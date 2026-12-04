@@ -1,0 +1,937 @@
+import crypto from 'node:crypto';
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { ROOT_DIR } from '../config.js';
+import { resolveCliSpawnSpec } from '../runners/detect.js';
+import { getActiveRunIds } from '../runners/manager.js';
+import { resolveSystemProxyEnv } from '../runners/proxy.js';
+
+const execFileAsync = promisify(execFile);
+
+export const RESTART_EXIT_CODE = 75;
+
+const SAFE_GITHUB_REPO_RE = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
+const SAFE_BRANCH_RE = /^[a-zA-Z0-9._/-]+$/;
+const RELEASE_META_FILE = path.join(ROOT_DIR, '.codeup-release.json');
+
+const PROTECTED_TOP_ENTRIES = new Set([
+  '.data',
+  '.local',
+  'node_modules',
+  'release',
+  '.git',
+  '.env',
+  '.env.local',
+  '.env.production',
+  '.env.development',
+  '.codeup-release.json',
+]);
+
+const PROTECTED_NESTED_NAMES = new Set([
+  'node_modules',
+  '.env',
+  '.env.local',
+  '.env.production',
+  '.env.development',
+  '.data',
+  '.local',
+]);
+
+export interface UpdateCommitItem {
+  sha: string;
+  shortSha: string;
+  message: string;
+  author: string;
+  date: string;
+  url: string;
+}
+
+export interface UpdateCheckResult {
+  configured: boolean;
+  githubRepo: string;
+  branch: string;
+  repoUrl: string;
+  installMode: 'git' | 'archive';
+  canAutoRestart: boolean;
+  currentVersion: string;
+  currentCommit: string;
+  currentCommitShort: string;
+  latestVersion: string;
+  latestCommit: string;
+  latestCommitShort: string;
+  latestCommitDate: string;
+  latestCommitMessage: string;
+  hasUpdate: boolean;
+  aheadCount: number;
+  behindCount: number;
+  commits: UpdateCommitItem[];
+  checkedAt: number;
+  error?: string;
+}
+
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'applying'
+  | 'installing'
+  | 'building'
+  | 'restarting'
+  | 'completed'
+  | 'failed';
+
+export interface UpdateJobState {
+  phase: UpdatePhase;
+  message: string;
+  logs: string[];
+  startedAt: number | null;
+  finishedAt: number | null;
+  error?: string;
+  needsManualRestart?: boolean;
+  targetVersion?: string;
+  targetCommit?: string;
+}
+
+interface ReleaseMetaFile {
+  version?: string;
+  commitSha?: string;
+  commitShort?: string;
+  commitMessage?: string;
+  commitDate?: string;
+  githubRepo?: string;
+  branch?: string;
+  updatedAt?: string;
+}
+
+interface RootPkgJson {
+  version?: string;
+  repository?: string | { url?: string };
+  update?: {
+    githubRepo?: string;
+    branch?: string;
+  };
+}
+
+let cachedCheck: UpdateCheckResult | null = null;
+let inFlightCheck: Promise<UpdateCheckResult> | null = null;
+let restartHandler: (() => void) | null = null;
+
+const updateJob: UpdateJobState = {
+  phase: 'idle',
+  message: '',
+  logs: [],
+  startedAt: null,
+  finishedAt: null,
+};
+
+export function setUpdaterRestartHandler(fn: () => void): void {
+  restartHandler = fn;
+}
+
+export function getUpdateJobState(): UpdateJobState {
+  return {
+    ...updateJob,
+    logs: [...updateJob.logs],
+  };
+}
+
+function appendLog(line: string): void {
+  const clean = line.trim();
+  if (!clean) return;
+  const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  updateJob.logs.push(`[${ts}] ${clean}`);
+  if (updateJob.logs.length > 120) {
+    updateJob.logs.splice(0, updateJob.logs.length - 120);
+  }
+}
+
+function setPhase(phase: UpdatePhase, message: string): void {
+  updateJob.phase = phase;
+  updateJob.message = message;
+  appendLog(message);
+}
+
+function parseGithubRepoFromUrl(raw?: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (SAFE_GITHUB_REPO_RE.test(trimmed)) return trimmed;
+  const m = trimmed.match(/github\.com[:/]([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+?)(?:\.git)?\/?$/i);
+  if (m?.[1] && SAFE_GITHUB_REPO_RE.test(m[1])) {
+    return m[1];
+  }
+  return '';
+}
+
+function readRootPkgJson(): RootPkgJson {
+  try {
+    const raw = fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8');
+    return JSON.parse(raw) as RootPkgJson;
+  } catch {
+    return {};
+  }
+}
+
+function readReleaseMeta(): ReleaseMetaFile {
+  if (!fs.existsSync(RELEASE_META_FILE)) return {};
+  try {
+    return JSON.parse(fs.readFileSync(RELEASE_META_FILE, 'utf8')) as ReleaseMetaFile;
+  } catch {
+    return {};
+  }
+}
+
+function runGitSyncQuiet(args: string[]): string {
+  try {
+    const res = spawnSync('git', args, {
+      cwd: ROOT_DIR,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5_000,
+    });
+    if (res.status === 0 && res.stdout) {
+      return res.stdout.trim();
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^v/i, '').split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/i, '').split('.').map((n) => Number.parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length, 3); i++) {
+    const va = pa[i] || 0;
+    const vb = pb[i] || 0;
+    if (va !== vb) return va > vb ? 1 : -1;
+  }
+  return 0;
+}
+
+function resolveCurlExe(): string {
+  if (process.platform === 'win32') {
+    const sysCurl = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'curl.exe');
+    if (fs.existsSync(sysCurl)) return sysCurl;
+    return 'curl.exe';
+  }
+  return 'curl';
+}
+
+function getProxyAwareEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    ...resolveSystemProxyEnv(),
+  };
+}
+
+async function httpGetText(url: string, accept = 'application/vnd.github+json'): Promise<string> {
+  const curl = resolveCurlExe();
+  try {
+    const { stdout } = await execFileAsync(
+      curl,
+      [
+        '-fsSL',
+        '--connect-timeout',
+        '10',
+        '--max-time',
+        '20',
+        '-H',
+        `Accept: ${accept}`,
+        '-H',
+        'User-Agent: codeup-auto-updater',
+        url,
+      ],
+      {
+        timeout: 25_000,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+        env: getProxyAwareEnv(),
+      }
+    );
+    return stdout;
+  } catch (curlErr) {
+    // Fallback to Node fetch when curl is unavailable or fails
+    try {
+      const res = await fetch(url, {
+        headers: {
+          Accept: accept,
+          'User-Agent': 'codeup-auto-updater',
+        },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} ${res.statusText}`);
+      }
+      return await res.text();
+    } catch {
+      const msg =
+        curlErr instanceof Error
+          ? ((curlErr as { stderr?: string }).stderr || curlErr.message).trim()
+          : String(curlErr);
+      throw new Error(msg || '网络请求失败');
+    }
+  }
+}
+
+async function httpDownloadFile(url: string, destFile: string): Promise<void> {
+  const curl = resolveCurlExe();
+  try {
+    await execFileAsync(
+      curl,
+      [
+        '-fsSL',
+        '--connect-timeout',
+        '15',
+        '--max-time',
+        '120',
+        '-H',
+        'User-Agent: codeup-auto-updater',
+        '-o',
+        destFile,
+        url,
+      ],
+      {
+        timeout: 130_000,
+        windowsHide: true,
+        env: getProxyAwareEnv(),
+      }
+    );
+    if (!fs.existsSync(destFile) || fs.statSync(destFile).size === 0) {
+      throw new Error('下载的更新包为空');
+    }
+  } catch (curlErr) {
+    try {
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'codeup-auto-updater' },
+        signal: AbortSignal.timeout(90_000),
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} ${res.statusText}`);
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length === 0) throw new Error('下载的更新包为空');
+      fs.writeFileSync(destFile, buf);
+    } catch {
+      const msg =
+        curlErr instanceof Error
+          ? ((curlErr as { stderr?: string }).stderr || curlErr.message).trim()
+          : String(curlErr);
+      throw new Error(`下载更新包失败：${msg}`);
+    }
+  }
+}
+
+export function getLocalInstallInfo(): {
+  githubRepo: string;
+  branch: string;
+  installMode: 'git' | 'archive';
+  currentVersion: string;
+  currentCommit: string;
+  currentCommitShort: string;
+  canAutoRestart: boolean;
+} {
+  const pkg = readRootPkgJson();
+  const releaseMeta = readReleaseMeta();
+  const isGit = fs.existsSync(path.join(ROOT_DIR, '.git'));
+
+  const repoFromOrigin = isGit ? parseGithubRepoFromUrl(runGitSyncQuiet(['remote', 'get-url', 'origin'])) : '';
+  const repoFromPkg =
+    parseGithubRepoFromUrl(pkg.update?.githubRepo) ||
+    parseGithubRepoFromUrl(typeof pkg.repository === 'string' ? pkg.repository : pkg.repository?.url);
+  const repoFromEnv = parseGithubRepoFromUrl(process.env.CODEUP_UPDATE_REPO);
+  const repoFromMeta = parseGithubRepoFromUrl(releaseMeta.githubRepo);
+
+  const githubRepo = repoFromEnv || repoFromPkg || repoFromOrigin || repoFromMeta || '';
+
+  const gitBranch = isGit ? runGitSyncQuiet(['rev-parse', '--abbrev-ref', 'HEAD']) : '';
+  const rawBranch =
+    (process.env.CODEUP_UPDATE_BRANCH || '').trim() ||
+    (pkg.update?.branch || '').trim() ||
+    (gitBranch && gitBranch !== 'HEAD' ? gitBranch : '') ||
+    (releaseMeta.branch || '').trim() ||
+    'main';
+  const branch = SAFE_BRANCH_RE.test(rawBranch) && !rawBranch.includes('..') ? rawBranch : 'main';
+
+  const currentVersion = (pkg.version || releaseMeta.version || '0.1.0').trim();
+  const currentCommit = isGit
+    ? runGitSyncQuiet(['rev-parse', 'HEAD'])
+    : (releaseMeta.commitSha || '').trim();
+
+  return {
+    githubRepo,
+    branch,
+    installMode: isGit ? 'git' : 'archive',
+    currentVersion,
+    currentCommit,
+    currentCommitShort: currentCommit ? currentCommit.slice(0, 7) : '',
+    canAutoRestart: process.env.CODEUP_MANAGED_BY_STARTER === '1',
+  };
+}
+
+export async function checkForUpdates(force = false): Promise<UpdateCheckResult> {
+  if (!force && cachedCheck && !cachedCheck.error && Date.now() - cachedCheck.checkedAt < 5 * 60_000) {
+    return cachedCheck;
+  }
+  if (!force && inFlightCheck) {
+    return inFlightCheck;
+  }
+
+  const runCheck = async (): Promise<UpdateCheckResult> => {
+    const local = getLocalInstallInfo();
+    const baseResult: UpdateCheckResult = {
+      configured: Boolean(local.githubRepo),
+      githubRepo: local.githubRepo,
+      branch: local.branch,
+      repoUrl: local.githubRepo ? `https://github.com/${local.githubRepo}` : '',
+      installMode: local.installMode,
+      canAutoRestart: local.canAutoRestart,
+      currentVersion: local.currentVersion,
+      currentCommit: local.currentCommit,
+      currentCommitShort: local.currentCommitShort,
+      latestVersion: local.currentVersion,
+      latestCommit: local.currentCommit,
+      latestCommitShort: local.currentCommitShort,
+      latestCommitDate: '',
+      latestCommitMessage: '',
+      hasUpdate: false,
+      aheadCount: 0,
+      behindCount: 0,
+      commits: [],
+      checkedAt: Date.now(),
+    };
+
+    if (!local.githubRepo) {
+      cachedCheck = baseResult;
+      return baseResult;
+    }
+
+    try {
+      const commitApiUrl = `https://api.github.com/repos/${local.githubRepo}/commits/${encodeURIComponent(local.branch)}`;
+      const rawPkgUrl = `https://raw.githubusercontent.com/${local.githubRepo}/${encodeURIComponent(local.branch)}/package.json`;
+
+      const [commitRaw, pkgRaw] = await Promise.all([
+        httpGetText(commitApiUrl),
+        httpGetText(rawPkgUrl, 'application/json').catch(() => ''),
+      ]);
+
+      const commitJson = JSON.parse(commitRaw) as {
+        sha?: string;
+        html_url?: string;
+        commit?: {
+          message?: string;
+          author?: { name?: string; date?: string };
+        };
+      };
+
+      const latestCommit = (commitJson.sha || '').trim();
+      const latestCommitShort = latestCommit.slice(0, 7);
+      const latestCommitMessage = (commitJson.commit?.message || '').split(/\r?\n/, 1)[0].trim();
+      const latestCommitDate = commitJson.commit?.author?.date || '';
+      const latestAuthor = commitJson.commit?.author?.name || '';
+
+      let latestVersion = local.currentVersion;
+      if (pkgRaw) {
+        try {
+          const remotePkg = JSON.parse(pkgRaw) as { version?: string };
+          if (remotePkg.version) latestVersion = remotePkg.version.trim();
+        } catch {
+          // ignore malformed remote package.json
+        }
+      }
+
+      let hasUpdate = false;
+      let aheadCount = 0;
+      let behindCount = 0;
+      let commits: UpdateCommitItem[] = [];
+
+      if (latestCommit && local.currentCommit) {
+        if (latestCommit !== local.currentCommit) {
+          try {
+            const cmpUrl = `https://api.github.com/repos/${local.githubRepo}/compare/${encodeURIComponent(local.currentCommit)}...${encodeURIComponent(latestCommit)}`;
+            const cmpRaw = await httpGetText(cmpUrl);
+            const cmpJson = JSON.parse(cmpRaw) as {
+              status?: string;
+              ahead_by?: number;
+              behind_by?: number;
+              commits?: Array<{
+                sha?: string;
+                html_url?: string;
+                commit?: {
+                  message?: string;
+                  author?: { name?: string; date?: string };
+                };
+              }>;
+            };
+            // base=currentCommit, head=latestCommit: ahead_by means remote has new commits for user
+            behindCount = Number(cmpJson.ahead_by || 0);
+            aheadCount = Number(cmpJson.behind_by || 0);
+            hasUpdate = behindCount > 0;
+            if (Array.isArray(cmpJson.commits)) {
+              commits = cmpJson.commits
+                .slice(-20)
+                .reverse()
+                .map((c) => {
+                  const sha = (c.sha || '').trim();
+                  return {
+                    sha,
+                    shortSha: sha.slice(0, 7),
+                    message: (c.commit?.message || '').split(/\r?\n/, 1)[0].trim(),
+                    author: c.commit?.author?.name || '',
+                    date: c.commit?.author?.date || '',
+                    url: c.html_url || `https://github.com/${local.githubRepo}/commit/${sha}`,
+                  };
+                });
+            }
+          } catch {
+            // Compare failed (e.g. commit not on remote history) -> fall back to semver + recent commits
+            hasUpdate = compareSemver(latestVersion, local.currentVersion) > 0;
+            behindCount = hasUpdate ? 1 : 0;
+            if (latestCommit) {
+              commits = [
+                {
+                  sha: latestCommit,
+                  shortSha: latestCommitShort,
+                  message: latestCommitMessage,
+                  author: latestAuthor,
+                  date: latestCommitDate,
+                  url: commitJson.html_url || `https://github.com/${local.githubRepo}/commit/${latestCommit}`,
+                },
+              ];
+            }
+          }
+        }
+      } else if (latestCommit) {
+        // Legacy zip install without .codeup-release.json: compare semver, or fetch recent commits
+        const verCmp = compareSemver(latestVersion, local.currentVersion);
+        hasUpdate = verCmp > 0 || !local.currentCommit;
+        behindCount = hasUpdate ? 1 : 0;
+        commits = [
+          {
+            sha: latestCommit,
+            shortSha: latestCommitShort,
+            message: latestCommitMessage,
+            author: latestAuthor,
+            date: latestCommitDate,
+            url: commitJson.html_url || `https://github.com/${local.githubRepo}/commit/${latestCommit}`,
+          },
+        ];
+      }
+
+      const result: UpdateCheckResult = {
+        ...baseResult,
+        latestVersion,
+        latestCommit,
+        latestCommitShort,
+        latestCommitDate,
+        latestCommitMessage,
+        hasUpdate,
+        aheadCount,
+        behindCount,
+        commits,
+        checkedAt: Date.now(),
+      };
+      cachedCheck = result;
+      return result;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const result: UpdateCheckResult = {
+        ...baseResult,
+        checkedAt: Date.now(),
+        error: `检查 GitHub 更新失败：${msg}`,
+      };
+      return result;
+    }
+  };
+
+  inFlightCheck = runCheck().finally(() => {
+    inFlightCheck = null;
+  });
+  return inFlightCheck;
+}
+
+function hashDependencyManifests(): string {
+  const hash = crypto.createHash('sha256');
+  const files = [
+    path.join(ROOT_DIR, 'package.json'),
+    path.join(ROOT_DIR, 'pnpm-lock.yaml'),
+    path.join(ROOT_DIR, 'server', 'package.json'),
+    path.join(ROOT_DIR, 'web', 'package.json'),
+  ];
+  for (const f of files) {
+    hash.update(f);
+    if (fs.existsSync(f)) {
+      try {
+        const content = fs.readFileSync(f, 'utf8');
+        if (f.endsWith('package.json')) {
+          const parsed = JSON.parse(content) as Record<string, unknown>;
+          hash.update(
+            JSON.stringify({
+              dependencies: parsed.dependencies || {},
+              devDependencies: parsed.devDependencies || {},
+            })
+          );
+        } else {
+          hash.update(content);
+        }
+      } catch {
+        hash.update('err');
+      }
+    }
+  }
+  return hash.digest('hex');
+}
+
+function runCommandStreaming(
+  command: string,
+  args: string[],
+  options: { cwd: string; shell?: boolean; env?: NodeJS.ProcessEnv; timeoutMs?: number }
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      shell: Boolean(options.shell),
+      windowsHide: true,
+      env: options.env || process.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let tail = '';
+    const onData = (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      tail = (tail + text).slice(-2000);
+      for (const line of text.split(/\r?\n/)) {
+        const clean = line.trim();
+        if (clean) appendLog(clean);
+      }
+    };
+    child.stdout?.on('data', onData);
+    child.stderr?.on('data', onData);
+
+    const timer = setTimeout(() => {
+      try {
+        if (process.platform === 'win32' && child.pid) {
+          const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          killer.on('error', () => {});
+        } else {
+          child.kill('SIGTERM');
+        }
+      } catch {
+        // ignore
+      }
+      reject(new Error(`命令超时（${Math.round((options.timeoutMs || 180_000) / 1000)}s）：${command} ${args.join(' ')}`));
+    }, options.timeoutMs || 180_000);
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`命令退出码 ${code}：${tail.split(/\r?\n/).filter(Boolean).slice(-3).join(' | ')}`));
+      }
+    });
+  });
+}
+
+function resolvePnpmExec(): { command: string; prefixArgs: string[]; shell: boolean } {
+  const pnpmSpec = resolveCliSpawnSpec('pnpm');
+  if (pnpmSpec) {
+    return { command: pnpmSpec.command, prefixArgs: pnpmSpec.prefixArgs, shell: pnpmSpec.shell };
+  }
+  const corepackSpec = resolveCliSpawnSpec('corepack');
+  if (corepackSpec) {
+    return {
+      command: corepackSpec.command,
+      prefixArgs: [...corepackSpec.prefixArgs, 'pnpm'],
+      shell: corepackSpec.shell,
+    };
+  }
+  const npxSpec = resolveCliSpawnSpec('npx');
+  if (npxSpec) {
+    return {
+      command: npxSpec.command,
+      prefixArgs: [...npxSpec.prefixArgs, '--yes', 'pnpm'],
+      shell: npxSpec.shell,
+    };
+  }
+  const isWin = process.platform === 'win32';
+  return { command: isWin ? 'pnpm.cmd' : 'pnpm', prefixArgs: [], shell: isWin };
+}
+
+function syncDirectoryTree(srcDir: string, dstDir: string, pruneStale: boolean): void {
+  fs.mkdirSync(dstDir, { recursive: true });
+  const srcEntries = fs.readdirSync(srcDir, { withFileTypes: true });
+  const srcNames = new Set(srcEntries.map((e) => e.name));
+
+  if (pruneStale && fs.existsSync(dstDir)) {
+    for (const existing of fs.readdirSync(dstDir, { withFileTypes: true })) {
+      if (PROTECTED_NESTED_NAMES.has(existing.name)) continue;
+      if (!srcNames.has(existing.name)) {
+        fs.rmSync(path.join(dstDir, existing.name), { recursive: true, force: true });
+      }
+    }
+  }
+
+  for (const entry of srcEntries) {
+    if (PROTECTED_NESTED_NAMES.has(entry.name)) continue;
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      syncDirectoryTree(srcPath, dstPath, pruneStale);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+function applyArchiveDirectory(extractedRoot: string): void {
+  const topEntries = fs.readdirSync(extractedRoot, { withFileTypes: true });
+  const PRUNE_DIRS = new Set(['scripts']);
+
+  for (const entry of topEntries) {
+    if (PROTECTED_TOP_ENTRIES.has(entry.name)) continue;
+    const srcPath = path.join(extractedRoot, entry.name);
+    const dstPath = path.join(ROOT_DIR, entry.name);
+
+    if (entry.isDirectory()) {
+      if (entry.name === 'server' || entry.name === 'web') {
+        fs.mkdirSync(dstPath, { recursive: true });
+        for (const sub of fs.readdirSync(srcPath, { withFileTypes: true })) {
+          if (PROTECTED_NESTED_NAMES.has(sub.name) || sub.name === 'dist') continue;
+          const subSrc = path.join(srcPath, sub.name);
+          const subDst = path.join(dstPath, sub.name);
+          if (sub.isDirectory()) {
+            syncDirectoryTree(subSrc, subDst, sub.name === 'src');
+          } else if (sub.isFile()) {
+            fs.copyFileSync(subSrc, subDst);
+          }
+        }
+      } else {
+        syncDirectoryTree(srcPath, dstPath, PRUNE_DIRS.has(entry.name));
+      }
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+async function applyArchiveUpdate(check: UpdateCheckResult): Promise<void> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-update-'));
+  const zipFile = path.join(tmpDir, 'update.zip');
+  const extractDir = path.join(tmpDir, 'extracted');
+
+  try {
+    const zipUrl = `https://codeload.github.com/${check.githubRepo}/zip/refs/heads/${encodeURIComponent(check.branch)}`;
+    setPhase('downloading', `正在从 GitHub 下载最新代码包（${check.latestCommitShort || check.latestVersion}）...`);
+    await httpDownloadFile(zipUrl, zipFile);
+
+    setPhase('applying', '正在解压并安全同步源码（自动保留 .data / .local / node_modules）...');
+    fs.mkdirSync(extractDir, { recursive: true });
+
+    if (process.platform === 'win32') {
+      const psCmd = `Expand-Archive -LiteralPath '${zipFile.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`;
+      await runCommandStreaming(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psCmd],
+        { cwd: tmpDir, timeoutMs: 60_000 }
+      );
+    } else {
+      await runCommandStreaming('unzip', ['-q', '-o', zipFile, '-d', extractDir], {
+        cwd: tmpDir,
+        timeoutMs: 60_000,
+      });
+    }
+
+    const extractedTop = fs
+      .readdirSync(extractDir, { withFileTypes: true })
+      .find((e) => e.isDirectory());
+    if (!extractedTop) {
+      throw new Error('更新包目录结构异常，未找到项目根目录');
+    }
+    const extractedRoot = path.join(extractDir, extractedTop.name);
+    if (
+      !fs.existsSync(path.join(extractedRoot, 'package.json')) ||
+      !fs.existsSync(path.join(extractedRoot, 'server', 'package.json')) ||
+      !fs.existsSync(path.join(extractedRoot, 'web', 'package.json'))
+    ) {
+      throw new Error('更新包校验失败：缺少核心 package.json 文件');
+    }
+
+    applyArchiveDirectory(extractedRoot);
+
+    fs.writeFileSync(
+      RELEASE_META_FILE,
+      JSON.stringify(
+        {
+          version: check.latestVersion,
+          commitSha: check.latestCommit,
+          commitShort: check.latestCommitShort,
+          commitMessage: check.latestCommitMessage,
+          commitDate: check.latestCommitDate,
+          githubRepo: check.githubRepo,
+          branch: check.branch,
+          updatedAt: new Date().toISOString(),
+        } satisfies ReleaseMetaFile,
+        null,
+        2
+      ),
+      'utf8'
+    );
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
+async function applyGitUpdate(check: UpdateCheckResult): Promise<void> {
+  setPhase('downloading', `正在从远端拉取 Git 更新（origin/${check.branch}）...`);
+  const dirty = runGitSyncQuiet(['status', '--porcelain', '--untracked-files=no']);
+  if (dirty) {
+    const preview = dirty
+      .split(/\r?\n/)
+      .slice(0, 5)
+      .join('、');
+    throw new Error(
+      `检测到本地有未提交的源码改动，为防止覆盖已中止自动更新：${preview}。请先 commit 或 stash 后再更新。`
+    );
+  }
+
+  const env = getProxyAwareEnv();
+  await runCommandStreaming('git', ['fetch', 'origin', check.branch], {
+    cwd: ROOT_DIR,
+    env,
+    timeoutMs: 60_000,
+  });
+
+  setPhase('applying', `正在快进合并 origin/${check.branch}...`);
+  await runCommandStreaming('git', ['pull', '--ff-only', 'origin', check.branch], {
+    cwd: ROOT_DIR,
+    env,
+    timeoutMs: 60_000,
+  });
+}
+
+export async function startApplyUpdate(): Promise<UpdateJobState> {
+  const busyPhases: UpdatePhase[] = [
+    'checking',
+    'downloading',
+    'applying',
+    'installing',
+    'building',
+    'restarting',
+  ];
+  if (busyPhases.includes(updateJob.phase)) {
+    throw Object.assign(new Error('已有更新任务正在进行中，请稍候...'), { status: 409 });
+  }
+
+  const activeRuns = getActiveRunIds();
+  if (activeRuns.length > 0) {
+    throw Object.assign(
+      new Error(`当前有 ${activeRuns.length} 个正在运行的 AI 任务，请等待完成或中止后再更新。`),
+      { status: 409 }
+    );
+  }
+
+  updateJob.logs = [];
+  updateJob.error = undefined;
+  updateJob.needsManualRestart = false;
+  updateJob.startedAt = Date.now();
+  updateJob.finishedAt = null;
+  setPhase('checking', '正在校验 GitHub 最新版本信息...');
+
+  const check = await checkForUpdates(true);
+  if (!check.configured) {
+    const err = '当前未配置 GitHub 更新源仓库，请先配置仓库后再试。';
+    updateJob.phase = 'failed';
+    updateJob.error = err;
+    updateJob.message = err;
+    updateJob.finishedAt = Date.now();
+    throw Object.assign(new Error(err), { status: 400 });
+  }
+  if (check.error) {
+    updateJob.phase = 'failed';
+    updateJob.error = check.error;
+    updateJob.message = check.error;
+    updateJob.finishedAt = Date.now();
+    throw Object.assign(new Error(check.error), { status: 502 });
+  }
+
+  updateJob.targetVersion = check.latestVersion;
+  updateJob.targetCommit = check.latestCommitShort;
+
+  // Execute heavy download/build asynchronously so HTTP POST returns immediately and UI polls status
+  void (async () => {
+    try {
+      const depsBefore = hashDependencyManifests();
+
+      if (check.installMode === 'git') {
+        await applyGitUpdate(check);
+      } else {
+        await applyArchiveUpdate(check);
+      }
+
+      const depsAfter = hashDependencyManifests();
+      const pnpm = resolvePnpmExec();
+      const needsInstall =
+        depsBefore !== depsAfter ||
+        !fs.existsSync(path.join(ROOT_DIR, 'node_modules')) ||
+        !fs.existsSync(path.join(ROOT_DIR, 'server', 'node_modules')) ||
+        !fs.existsSync(path.join(ROOT_DIR, 'web', 'node_modules'));
+
+      if (needsInstall) {
+        setPhase('installing', '检测到依赖变更，正在执行 pnpm install...');
+        await runCommandStreaming(pnpm.command, [...pnpm.prefixArgs, 'install'], {
+          cwd: ROOT_DIR,
+          shell: pnpm.shell,
+          env: getProxyAwareEnv(),
+          timeoutMs: 240_000,
+        });
+      }
+
+      setPhase('building', '正在重新构建前后端（pnpm build）...');
+      await runCommandStreaming(pnpm.command, [...pnpm.prefixArgs, 'build'], {
+        cwd: ROOT_DIR,
+        shell: pnpm.shell,
+        env: getProxyAwareEnv(),
+        timeoutMs: 240_000,
+      });
+
+      cachedCheck = null;
+
+      if (process.env.CODEUP_MANAGED_BY_STARTER === '1' && restartHandler) {
+        setPhase('restarting', '构建完成！正在原窗口平滑重启服务，页面稍后自动刷新...');
+        updateJob.finishedAt = Date.now();
+        setTimeout(() => {
+          restartHandler?.();
+        }, 650);
+      } else {
+        updateJob.needsManualRestart = true;
+        setPhase(
+          'completed',
+          '代码与构建已更新完成！由于当前未通过「启动工作台.cmd」托管启动，请手动重启后端服务以生效。'
+        );
+        updateJob.finishedAt = Date.now();
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      updateJob.phase = 'failed';
+      updateJob.error = msg;
+      updateJob.message = `更新失败：${msg}`;
+      updateJob.finishedAt = Date.now();
+      appendLog(`ERROR: ${msg}`);
+    }
+  })();
+
+  return getUpdateJobState();
+}

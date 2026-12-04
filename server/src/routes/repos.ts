@@ -1,0 +1,140 @@
+import crypto from 'node:crypto';
+import { Router } from 'express';
+import { isProtectedBranch, normalizeBranchName } from '../config.js';
+import { deleteRepo, getRepoById, listRepos, upsertRepo } from '../db/index.js';
+import {
+  inspectGitRepo,
+  isSafeBranchName,
+  listRepoBranches,
+  pickLocalFolderDialog,
+} from '../git/service.js';
+import { hasActiveRunForRepo } from '../runners/manager.js';
+
+export const reposRouter = Router();
+
+reposRouter.get('/', async (req, res, next) => {
+  try {
+    const repos = listRepos();
+    const withStatus = req.query.inspect === '1';
+    if (!withStatus) {
+      res.json({ repos });
+      return;
+    }
+    const enriched = await Promise.all(
+      repos.map(async (r) => ({
+        ...r,
+        inspection: await inspectGitRepo(r.local_path),
+      }))
+    );
+    res.json({ repos: enriched });
+  } catch (err) {
+    next(err);
+  }
+});
+
+reposRouter.post('/inspect', async (req, res, next) => {
+  try {
+    const localPath = typeof req.body?.localPath === 'string' ? req.body.localPath.trim() : '';
+    const inspection = await inspectGitRepo(localPath);
+    res.json(inspection);
+  } catch (err) {
+    next(err);
+  }
+});
+
+reposRouter.post('/pick-folder', async (_req, res, next) => {
+  try {
+    const pickedPath = await pickLocalFolderDialog();
+    if (!pickedPath) {
+      res.json({ cancelled: true, path: '', inspection: null });
+      return;
+    }
+    const inspection = await inspectGitRepo(pickedPath);
+    res.json({ cancelled: false, path: pickedPath, inspection });
+  } catch (err) {
+    next(err);
+  }
+});
+
+reposRouter.post('/', async (req, res, next) => {
+  try {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const name = String(body.name || '').trim();
+    const localPath = String(body.local_path || '').trim();
+    const baseBranch =
+      normalizeBranchName(String(body.base_branch || 'develop')) || 'develop';
+    const branchPrefix = String(body.branch_prefix || 'ai/').trim() || 'ai/';
+    const checkCommand = String(body.check_command || '').trim();
+    const codeupRepoId = String(body.codeup_repo_id || '').trim();
+    const extraRules = String(body.extra_rules || '').trim();
+
+    if (!name || !localPath) {
+      res.status(400).json({ error: '仓库名称和本地路径不能为空' });
+      return;
+    }
+    if (!isSafeBranchName(baseBranch)) {
+      res.status(400).json({ error: `基准分支名称无效：${baseBranch}` });
+      return;
+    }
+    const cleanPrefix = branchPrefix.replace(/\/+$/, '');
+    if (!cleanPrefix || !isSafeBranchName(cleanPrefix)) {
+      res.status(400).json({ error: `分支前缀名称无效：${branchPrefix}` });
+      return;
+    }
+    if (isProtectedBranch(baseBranch)) {
+      res.status(400).json({ error: `基准分支不能设为受保护发布分支 (${baseBranch})，请设为 develop` });
+      return;
+    }
+
+    const inspection = await inspectGitRepo(localPath);
+    if (!inspection.valid) {
+      res.status(400).json({ error: `本地路径校验失败：${inspection.error}` });
+      return;
+    }
+
+    const existingId = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : '';
+    const existing = existingId ? getRepoById(existingId) : undefined;
+    const repo = upsertRepo({
+      id: existing?.id || crypto.randomUUID().replace(/-/g, '').slice(0, 12),
+      name,
+      local_path: localPath,
+      base_branch: baseBranch,
+      branch_prefix: branchPrefix,
+      check_command: checkCommand,
+      codeup_repo_id: codeupRepoId,
+      extra_rules: extraRules,
+      created_at: existing?.created_at || Date.now(),
+    });
+
+    res.json({ repo, inspection });
+  } catch (err) {
+    next(err);
+  }
+});
+
+reposRouter.get('/:id/branches', async (req, res, next) => {
+  try {
+    const repo = getRepoById(req.params.id);
+    if (!repo) {
+      res.status(404).json({ error: '未找到关联本地仓库' });
+      return;
+    }
+    const refreshRemote = req.query.refresh === '1';
+    const result = await listRepoBranches(repo.local_path, {
+      baseBranch: repo.base_branch,
+      refreshRemote,
+    });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+reposRouter.delete('/:id', (req, res) => {
+  if (hasActiveRunForRepo(req.params.id)) {
+    res.status(409).json({ error: '该仓库当前有正在执行的 AI 任务，请先停止任务后再删除仓库配置' });
+    return;
+  }
+  deleteRepo(req.params.id);
+  res.json({ ok: true });
+});

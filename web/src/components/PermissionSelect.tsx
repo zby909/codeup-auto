@@ -1,0 +1,250 @@
+import { useEffect, useRef, useState } from 'react';
+import { HelpCircle, Shield, X } from 'lucide-react';
+import type { PermissionMode, RunnerType } from '../types';
+
+export interface PermissionTierInfo {
+  mode: PermissionMode;
+  optionLabel: string;
+  shortLabel: string;
+  clientEquivalent: string;
+  summary: string;
+}
+
+const PERMISSION_META: Record<RunnerType, PermissionTierInfo[]> = {
+  codex: [
+    {
+      mode: 'workspace',
+      optionLabel: '权限: 帮我批准 (隔离区)',
+      shortLabel: '帮我批准 (隔离区)',
+      clientEquivalent: '对应 Codex 客户端「帮我批准」',
+      summary: '传参 -s workspace-write --approve-for-me：仅允许读写当前 Worktree 目录，自动审批常规操作，默认禁止联网与修改外部文件（日常编码推荐）。',
+    },
+    {
+      mode: 'full',
+      optionLabel: '权限: 完全访问 (不限)',
+      shortLabel: '完全访问',
+      clientEquivalent: '对应 Codex 客户端「完全访问权限」',
+      summary: '传参 --dangerously-bypass-approvals-and-sandbox：关闭沙箱与审批，可联网装包、访问本地端口/MCP 及读写任意路径。',
+    },
+    {
+      mode: 'readonly',
+      optionLabel: '权限: 严格只读 (禁写)',
+      shortLabel: '严格只读',
+      clientEquivalent: '仅读代码与文档，严禁修改文件',
+      summary: '传参 -s read-only + 全盘只读：可读取代码与你附带的外部文档/截图，但禁止写入任何文件，适合排查分析与 Review。',
+    },
+  ],
+  agy: [
+    {
+      mode: 'workspace',
+      optionLabel: '权限: Turbo (自动执行)',
+      shortLabel: 'Turbo 自动执行',
+      clientEquivalent: '对应反重力客户端「Turbo」',
+      summary: '传参 --mode auto --dangerously-skip-permissions：直接自动执行命令与改代码（Windows 宿主机无反重力终端沙箱，无头模式下等价于 Turbo）。',
+    },
+    {
+      mode: 'full',
+      optionLabel: '权限: Turbo · 完全放行',
+      shortLabel: 'Turbo 完全放行',
+      clientEquivalent: '对应反重力客户端「Turbo」（当前与上一档一致）',
+      summary: 'Windows 下与「Turbo (自动执行)」传参一致，全部工具、命令与联网操作均自动放行，不弹审批中断。',
+    },
+    {
+      mode: 'readonly',
+      optionLabel: '权限: 严格只读 (禁写)',
+      shortLabel: '严格只读',
+      clientEquivalent: '对应反重力 Plan 只读规则',
+      summary: '传参 --mode plan + deny: write_file(*)：允许读文件与执行只读命令，硬性禁止写入任何文件。',
+    },
+  ],
+  pi: [
+    {
+      mode: 'workspace',
+      optionLabel: '权限: 默认读写',
+      shortLabel: '默认读写',
+      clientEquivalent: '开放 Pi 默认编码工具集',
+      summary: '在当前隔离 Worktree 中开放完整读写与终端工具，自动执行编码与校验。',
+    },
+    {
+      mode: 'full',
+      optionLabel: '权限: 完全放行',
+      shortLabel: '完全放行',
+      clientEquivalent: '开放 Pi 全部工具（与默认读写一致）',
+      summary: '开放完整读写与终端工具，无额外只读限制。',
+    },
+    {
+      mode: 'readonly',
+      optionLabel: '权限: 严格只读 (禁写)',
+      shortLabel: '严格只读',
+      clientEquivalent: '仅开放只读检索工具',
+      summary: '传参 --tools read,grep,find,ls：移除写文件与命令行执行工具，只允许只读检索分析。',
+    },
+  ],
+};
+
+export function getPermissionMeta(runner: RunnerType): PermissionTierInfo[] {
+  return PERMISSION_META[runner] || PERMISSION_META.agy;
+}
+
+export function getPermissionShortLabel(
+  runner: RunnerType,
+  mode?: PermissionMode
+): string {
+  const effective: PermissionMode = mode || 'workspace';
+  const item = getPermissionMeta(runner).find((x) => x.mode === effective);
+  return item?.shortLabel || '隔离区写入';
+}
+
+interface PermissionSelectProps {
+  runner: RunnerType;
+  value: PermissionMode;
+  onChange: (next: PermissionMode) => void;
+  disabled?: boolean;
+  size?: 'sm' | 'xs';
+  popoverDirection?: 'down' | 'up';
+  variant?: 'ghost' | 'boxed';
+}
+
+export function PermissionSelect({
+  runner,
+  value,
+  onChange,
+  disabled = false,
+  size = 'sm',
+  popoverDirection = 'down',
+  variant = 'ghost',
+}: PermissionSelectProps) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const options = getPermissionMeta(runner);
+  const activeOption = options.find((o) => o.mode === value) || options[0];
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', onDocMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  const runnerTitle =
+    runner === 'codex'
+      ? 'Codex CLI'
+      : runner === 'pi'
+        ? 'Pi CLI'
+        : 'Antigravity CLI (agy)';
+
+  return (
+    <div ref={wrapRef} className="relative inline-flex items-center gap-0.5">
+      <select
+        value={value}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.value as PermissionMode)}
+        className={`rounded-lg text-[#52525B] hover:text-[#171717] focus:outline-none disabled:opacity-50 transition cursor-pointer ${
+          variant === 'ghost'
+            ? 'bg-transparent hover:bg-white focus:bg-white'
+            : 'bg-white border border-[#E5E7EB] hover:border-[#CBD5E1]'
+        } ${size === 'xs' ? 'px-1.5 py-1 text-[11px]' : 'px-2 py-1 text-xs'}`}
+        title={`${activeOption.clientEquivalent} — ${activeOption.summary}`}
+      >
+        {options.map((opt) => (
+          <option key={opt.mode} value={opt.mode}>
+            {opt.optionLabel}
+          </option>
+        ))}
+      </select>
+
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className={`rounded-full transition cursor-pointer flex items-center justify-center p-1 ${
+          open
+            ? 'bg-[#EEF4FF] text-[#0757F3]'
+            : 'text-[#94A3B8] hover:text-[#052563] hover:bg-white'
+        }`}
+        title="查看当前引擎各权限档位的具体说明与客户端对照"
+        aria-label="查看权限档位说明"
+      >
+        <HelpCircle className="w-3.5 h-3.5" />
+      </button>
+
+      {open && (
+        <div
+          className={`absolute z-50 w-[356px] max-w-[92vw] rounded-2xl border border-[#E5E7EB] bg-white shadow-[0_16px_44px_-8px_rgba(15,23,42,0.16)] p-4 space-y-2.5 text-left ${
+            popoverDirection === 'up'
+              ? 'bottom-full mb-2 left-0'
+              : 'top-full mt-2 right-0'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-[#F1F5F9] pb-2.5">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#171717]">
+              <Shield className="w-3.5 h-3.5 text-[#0757F3]" />
+              <span>{runnerTitle} 权限模式对照</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="p-1 rounded-full text-[#94A3B8] hover:text-[#171717] hover:bg-[#F4F5F7] cursor-pointer transition"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="space-y-2">
+            {options.map((opt) => {
+              const selected = opt.mode === value;
+              return (
+                <button
+                  key={opt.mode}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => {
+                    onChange(opt.mode);
+                    setOpen(false);
+                  }}
+                  className={`w-full text-left rounded-xl border p-2.5 space-y-1 transition cursor-pointer disabled:cursor-default ${
+                    selected
+                      ? 'border-[#BFDBFE] bg-[#EEF4FF]/75'
+                      : 'border-[#E5E7EB] bg-[#F8FAFC] hover:bg-white hover:border-[#CBD5E1]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11.5px] font-semibold text-[#171717]">
+                      {opt.optionLabel.replace(/^权限:\s*/, '')}
+                    </span>
+                    {selected && (
+                      <span className="px-2 py-0.5 rounded-full bg-[#0757F3] text-white text-[9.5px] font-medium">
+                        当前选中
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[10.5px] font-medium text-[#052563]">
+                    {opt.clientEquivalent}
+                  </div>
+                  <div className="text-[11px] text-[#52525B] leading-relaxed">
+                    {opt.summary}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="rounded-xl bg-[#F8FAFC] border border-[#E5E7EB] px-3 py-2 text-[10.5px] text-[#71717A] leading-relaxed">
+            提示：<strong className="text-[#171717]">「只读出方案」</strong>
+            下无论选哪一档都会强制只读；日常编码保持第一档即可，仅 Codex 需要联网装包或访问本地服务时切「完全访问」。
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

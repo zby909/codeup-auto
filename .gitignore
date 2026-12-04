@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.local/
+.data/
+release/
+*.zip
+*.log
+*.tsbuildinfo
+.codeup-release.json
+.env
+.env.local
+.DS_Store

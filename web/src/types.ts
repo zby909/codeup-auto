@@ -1,0 +1,429 @@
+export type RunnerType = 'agy' | 'codex' | 'pi';
+export type RunMode = 'plan' | 'execute';
+export type PermissionMode = 'workspace' | 'full' | 'readonly';
+export type WorkspaceMode = 'worktree' | 'direct';
+export type ThemeMode = 'light' | 'dark' | 'system';
+export type RunStatus =
+  | 'queued'
+  | 'running'
+  | 'waiting_review'
+  | 'completed'
+  | 'failed'
+  | 'aborted';
+
+export interface CliInfo {
+  id: RunnerType;
+  name: string;
+  available: boolean;
+  version: string;
+  commandPath: string;
+  hint: string;
+}
+
+export interface ModelOption {
+  id: string;
+  label: string;
+  meta?: string;
+  efforts?: string[];
+  defaultEffort?: string;
+  variantMap?: Record<string, string>;
+}
+
+export interface RunnerModelsCatalog {
+  models: Record<RunnerType, ModelOption[]>;
+  defaults: Record<RunnerType, string>;
+  efforts: Record<RunnerType, string[]>;
+}
+
+export interface RunUsageTelemetry {
+  input_tokens?: number;
+  output_tokens?: number;
+  thinking_tokens?: number;
+  cache_read_tokens?: number;
+  total_tokens?: number;
+  duration_seconds?: number;
+  verified?: boolean;
+}
+
+export interface SafeYunxiaoProfile {
+  id: string;
+  name: string;
+  domain: string;
+  org_id: string;
+  project_id: string;
+  sprint_id: string;
+  has_token: boolean;
+  token_masked: string;
+  token_source: string;
+  is_active: boolean;
+  updated_at: number;
+}
+
+export interface SafeSettings {
+  active_yunxiao_profile_id?: string;
+  yunxiao_domain: string;
+  yunxiao_org_id: string;
+  yunxiao_project_id: string;
+  yunxiao_sprint_id: string;
+  yunxiao_use_mock: boolean;
+  has_yunxiao_token: boolean;
+  yunxiao_token_source: string;
+  yunxiao_token_masked: string;
+  default_runner: RunnerType;
+  default_permission_mode?: PermissionMode;
+  last_used_repo_id?: string;
+  last_used_runner?: string;
+  last_used_model?: string;
+  last_used_effort?: string;
+  last_used_permission_mode?: string;
+  agy_model: string;
+  codex_model: string;
+  pi_provider: string;
+  pi_model: string;
+  openai_base_url: string;
+  has_openai_key: boolean;
+  openai_api_key_masked: string;
+  openai_model: string;
+}
+
+export interface RepoInspection {
+  valid: boolean;
+  error?: string;
+  currentBranch?: string;
+  branches?: string[];
+  remoteUrl?: string;
+  hasDevelop?: boolean;
+  isDirty?: boolean;
+}
+
+export interface RepoBranchItem {
+  name: string;
+  hasLocal: boolean;
+  hasRemote: boolean;
+  isCurrent: boolean;
+  isBase: boolean;
+  isHardProtected: boolean;
+  isReleaseBranch: boolean;
+  committerDate: number;
+}
+
+export interface RepoBranchListResult {
+  currentBranch: string;
+  baseBranch: string;
+  branches: RepoBranchItem[];
+  fetchWarning?: string;
+}
+
+export interface RepoRecord {
+  id: string;
+  name: string;
+  local_path: string;
+  base_branch: string;
+  branch_prefix: string;
+  check_command: string;
+  codeup_repo_id: string;
+  extra_rules: string;
+  created_at: number;
+  inspection?: RepoInspection;
+}
+
+export interface YunxiaoIdentity {
+  mode: 'live' | 'mock';
+  tokenSource: string;
+  profileId?: string;
+  profileName?: string;
+  user: { id: string; name: string };
+  orgs: Array<{ id: string; name: string }>;
+  orgId: string;
+}
+
+export interface YunxiaoProject {
+  id: string;
+  name: string;
+  customCode?: string;
+  statusName?: string;
+}
+
+export interface YunxiaoSprint {
+  id: string;
+  name: string;
+  status?: string;
+}
+
+export interface YunxiaoImageRef {
+  fileId: string;
+  name: string;
+  proxyUrl: string;
+}
+
+export interface YunxiaoComment {
+  id: string;
+  content: string;
+  authorName: string;
+  createdAt: number;
+  images: YunxiaoImageRef[];
+}
+
+export interface YunxiaoWorkflowStatus {
+  id: string;
+  name: string;
+  displayName: string;
+}
+
+export interface CrossReviewCheckpoint {
+  crossSessionId: string;
+  reviewerRunner: RunnerType;
+  reviewerModel: string;
+  reviewerEffort: string;
+  autoFix: boolean;
+  maxFixRounds: number;
+  customPrompt: string;
+  reviewerSessionId: string;
+  pass: number;
+  stage: 'reviewer' | 'coder';
+  lastReviewSummary: string;
+  lastReviewerActualModel: string;
+  lastCoderReply: string;
+  status: 'running' | 'interrupted';
+  interruptedReason?: string;
+  updatedAt: number;
+}
+
+export interface QueuedFollowupItem {
+  id: string;
+  message: string;
+  mode?: RunMode;
+  runner?: RunnerType;
+  model?: string;
+  effort?: string;
+  permissionMode?: PermissionMode;
+  userImageFiles?: string[];
+  userAttachmentFiles?: string[];
+  createdAt: number;
+}
+
+export interface RunRecord {
+  id: string;
+  workitem_id: string;
+  workitem_serial: string;
+  workitem_subject: string;
+  workitem_type: string;
+  repo_id: string;
+  runner: RunnerType;
+  model: string;
+  effort?: string;
+  actual_model?: string;
+  actual_effort?: string;
+  last_usage?: string;
+  permission_mode?: PermissionMode;
+  workspace_mode?: WorkspaceMode;
+  mode: RunMode;
+  status: RunStatus;
+  branch_name: string;
+  base_branch: string;
+  worktree_path: string;
+  session_id: string;
+  user_notes: string;
+  synced_user_notes?: string | null;
+  synced_user_images?: string | null;
+  synced_user_attachments?: string | null;
+  cross_state?: string;
+  summary: string;
+  error_message: string;
+  mr_url: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface RunEventRecord {
+  id?: number;
+  run_id: string;
+  seq: number;
+  kind:
+    | 'system'
+    | 'user'
+    | 'thinking'
+    | 'message'
+    | 'tool_call'
+    | 'tool_result'
+    | 'command'
+    | 'error'
+    | 'done';
+  title: string;
+  content: string;
+  meta: string;
+  created_at: number;
+}
+
+export interface WorkitemSummary {
+  id: string;
+  serialNumber: string;
+  subject: string;
+  category: string;
+  workitemTypeName: string;
+  statusId: string;
+  statusName: string;
+  assignedToId?: string;
+  assignedToName: string;
+  creatorName: string;
+  verifierIds?: string[];
+  verifierNames?: string[];
+  verifierName?: string;
+  participantIds: string[];
+  participantNames: string[];
+  priority: string;
+  seriousLevel: string;
+  sprintId?: string;
+  sprintName?: string;
+  projectId?: string;
+  projectName?: string;
+  createdAt: number;
+  updatedAt: number;
+  isMine: boolean;
+  isLocal?: boolean;
+  webUrl?: string;
+  latestRun?: RunRecord | null;
+  cachedRepoId?: string;
+  hasCachedContext?: boolean;
+}
+
+export interface WorkitemPrefs {
+  repo_id: string;
+  base_branch: string;
+  workspace_mode?: WorkspaceMode;
+  runner: string;
+  model: string;
+  effort: string;
+  permission_mode: string;
+  review_runner?: string;
+  review_model?: string;
+  review_effort?: string;
+  review_dialogue_mode?: 'single' | 'loop-1' | 'loop-2' | '';
+  review_custom_prompt?: string;
+  user_notes: string;
+  user_images: UploadedImage[];
+  user_attachments: UploadedAttachment[];
+  updated_at?: number;
+}
+
+export interface WorkitemDetail extends WorkitemSummary {
+  descriptionMarkdown: string;
+  descriptionHtml?: string;
+  images: YunxiaoImageRef[];
+  comments: YunxiaoComment[];
+  attachments: Array<{ id: string; name: string; size?: number; url?: string }>;
+  workflowStatuses: YunxiaoWorkflowStatus[];
+}
+
+export interface DiffFileItem {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface WorktreeDiffResult {
+  exists: boolean;
+  branchName: string;
+  hasUncommitted: boolean;
+  commitCountAhead: number;
+  files: DiffFileItem[];
+  patch: string;
+  statusText: string;
+}
+
+export type DeliveryDraftTarget = 'commit' | 'comment' | 'all';
+export type DeliveryDraftSource = 'openai' | 'pi' | 'codex' | 'template';
+
+export interface DeliveryDraft {
+  commitMessage: string;
+  mrTitle: string;
+  commentBody: string;
+  usedLlm: boolean;
+  source?: DeliveryDraftSource;
+  target?: DeliveryDraftTarget;
+}
+
+export interface UploadedImage {
+  filename: string;
+  name: string;
+  size: number;
+  url: string;
+}
+
+export interface UploadedAttachment {
+  filename: string;
+  name: string;
+  ext: string;
+  size: number;
+  charCount: number;
+  preview: string;
+  warning?: string;
+}
+
+export type OpenWorktreeTarget = 'vscode' | 'explorer' | 'terminal';
+
+export interface StreamDeltaState {
+  text: string;
+  actor?: 'coder' | 'reviewer';
+  runner?: RunnerType;
+  model?: string;
+  label?: string;
+  round?: number;
+  crossSessionId?: string;
+}
+
+export interface UpdateCommitItem {
+  sha: string;
+  shortSha: string;
+  message: string;
+  author: string;
+  date: string;
+  url: string;
+}
+
+export interface UpdateCheckResult {
+  configured: boolean;
+  githubRepo: string;
+  branch: string;
+  repoUrl: string;
+  installMode: 'git' | 'archive';
+  canAutoRestart: boolean;
+  currentVersion: string;
+  currentCommit: string;
+  currentCommitShort: string;
+  latestVersion: string;
+  latestCommit: string;
+  latestCommitShort: string;
+  latestCommitDate: string;
+  latestCommitMessage: string;
+  hasUpdate: boolean;
+  aheadCount: number;
+  behindCount: number;
+  commits: UpdateCommitItem[];
+  checkedAt: number;
+  error?: string;
+}
+
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'applying'
+  | 'installing'
+  | 'building'
+  | 'restarting'
+  | 'completed'
+  | 'failed';
+
+export interface UpdateJobState {
+  phase: UpdatePhase;
+  message: string;
+  logs: string[];
+  startedAt: number | null;
+  finishedAt: number | null;
+  error?: string;
+  needsManualRestart?: boolean;
+  targetVersion?: string;
+  targetCommit?: string;
+}

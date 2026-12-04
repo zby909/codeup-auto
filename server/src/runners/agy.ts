@@ -1,0 +1,406 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { RUN_ASSETS_DIR } from '../config.js';
+import { resolveCliSpawnSpec } from './detect.js';
+import {
+  inferEffortFromModelId,
+  readAgyConfigDefaultModel,
+  resolveAgyConcreteModel,
+} from './models.js';
+import type { RunnerExecutionParams, RunningHandle } from './types.js';
+
+function summarizeToolTarget(parameters: unknown): string {
+  if (!parameters || typeof parameters !== 'object') return '';
+  const p = parameters as Record<string, unknown>;
+  const filePath = p.Path || p.TargetFile || p.AbsolutePath || p.DirectoryPath || p.SearchPath;
+  if (typeof filePath === 'string' && filePath.trim()) {
+    const clean = filePath.trim();
+    const base = path.basename(clean);
+    return base || clean.slice(-48);
+  }
+  const cmd = p.CommandLine || p.command;
+  if (typeof cmd === 'string' && cmd.trim()) {
+    const single = cmd.replace(/\s+/g, ' ').trim();
+    return single.length > 64 ? `${single.slice(0, 64)}...` : single;
+  }
+  const query = p.Query || p.Pattern;
+  if (typeof query === 'string' && query.trim()) {
+    return query.trim().slice(0, 48);
+  }
+  return '';
+}
+
+export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
+  const isWin = process.platform === 'win32';
+  const spec = resolveCliSpawnSpec('agy');
+  const assetsDir = path.join(RUN_ASSETS_DIR, params.runId);
+  fs.mkdirSync(assetsDir, { recursive: true });
+
+  const isReadOnly = params.mode !== 'execute' || params.permissionMode === 'readonly';
+
+  const args: string[] = [
+    '--input-format',
+    'stream-json',
+    '--output-format',
+    'stream-json',
+    '--mode',
+    isReadOnly ? 'plan' : 'auto',
+  ];
+
+  if (!isReadOnly) {
+    args.push('--dangerously-skip-permissions');
+  } else {
+    // In headless plan/readonly mode, grant read_file(*) + command(*) while strictly denying write_file(*).
+    const planSettingsPath = path.join(assetsDir, 'agy-plan-settings.json');
+    fs.writeFileSync(
+      planSettingsPath,
+      JSON.stringify(
+        {
+          permissions: {
+            allow: ['read_file(*)', 'command(*)'],
+            deny: ['write_file(*)'],
+          },
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+    args.push('--settings', planSettingsPath);
+  }
+
+  const { concreteModel, effectiveEffort } = resolveAgyConcreteModel(
+    params.model,
+    params.effort
+  );
+
+  if (concreteModel) {
+    args.push('--model', concreteModel);
+  }
+  if (effectiveEffort && !inferEffortFromModelId(concreteModel)) {
+    args.push('--effort', effectiveEffort);
+  }
+  if (params.resumeSessionId) {
+    args.push('--conversation', params.resumeSessionId);
+  }
+
+  if (
+    (params.imagePaths.length > 0 || (params.attachmentPaths && params.attachmentPaths.length > 0)) &&
+    fs.existsSync(assetsDir)
+  ) {
+    args.push('--add-dir', assetsDir);
+  }
+
+  const spawnCmd = spec ? spec.command : isWin ? 'agy.exe' : 'agy';
+  const spawnArgs = spec ? [...spec.prefixArgs, ...args] : args;
+  const child = spawn(spawnCmd, spawnArgs, {
+    cwd: params.worktreePath,
+    shell: spec ? spec.shell : false,
+    windowsHide: true,
+    env: { ...process.env, ...params.extraEnv },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  params.onEvent({
+    kind: 'system',
+    title: 'Antigravity CLI (agy) 已启动',
+    content: `Mode: ${isReadOnly ? 'plan (只读权限放行)' : `auto (${params.permissionMode === 'full' ? '完全放行' : '隔离工作区写入'})`} | Model: ${concreteModel || readAgyConfigDefaultModel() || '本机默认'}${effectiveEffort ? ` | Effort: ${effectiveEffort}` : ''}`,
+  });
+
+  const imageLines =
+    params.imagePaths.length > 0
+      ? `\n\n附带需求截图本地路径（请务必使用 read_file 工具查看这些图片）：\n${params.imagePaths.map((p) => `- ${p}`).join('\n')}`
+      : '';
+
+  const userPayload = JSON.stringify({
+    event: 'user',
+    message: { content: params.prompt + imageLines },
+  });
+  child.stdin.on('error', () => {
+    // ignore EPIPE if child exited early
+  });
+  child.stdin.write(`${userPayload}\n`, 'utf8');
+  child.stdin.end();
+
+  let buffer = '';
+  let lastSummary = '';
+  let stderrText = '';
+  let aborted = false;
+  let terminalError = '';
+
+  const stepTextBuffers = new Map<number, string>();
+  const startedToolSteps = new Set<number>();
+  const finishedToolSteps = new Set<number>();
+
+  const handleJsonLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let obj: Record<string, unknown>;
+    try {
+      obj = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      params.onEvent({ kind: 'system', title: 'agy', content: trimmed });
+      return;
+    }
+
+    const eventType = String(obj.event || '');
+
+    if (eventType === 'init') {
+      const convId = typeof obj.conversation_id === 'string' ? obj.conversation_id : '';
+      if (convId) params.onSessionId(convId);
+      const initObj = (obj.init || {}) as Record<string, unknown>;
+      const confirmedModel =
+        typeof initObj.model === 'string' && initObj.model.trim() ? initObj.model.trim() : '';
+      const resolvedModel =
+        confirmedModel || concreteModel || readAgyConfigDefaultModel() || 'AGY 默认模型';
+      const resolvedEffort =
+        inferEffortFromModelId(resolvedModel) || effectiveEffort || 'default';
+
+      params.onTelemetry?.({
+        actualModel: resolvedModel,
+        actualEffort: resolvedEffort,
+        usage: { verified: Boolean(confirmedModel) },
+      });
+
+      params.onEvent({
+        kind: 'system',
+        title: 'Antigravity 会话已就绪',
+        content: `Conversation: ${convId || '-'} | Model: ${resolvedModel}${confirmedModel ? ' (CLI已确认)' : ''} | Effort: ${resolvedEffort}${initObj.permission_mode ? ` | Permission: ${String(initObj.permission_mode)}` : ''}`,
+      });
+      return;
+    }
+
+    if (eventType === 'step_update') {
+      const su = (obj.step_update || {}) as Record<string, unknown>;
+      if (typeof su.conversation_id === 'string' && su.conversation_id) {
+        params.onSessionId(su.conversation_id);
+      }
+
+      const stepIdx = typeof su.step_index === 'number' ? su.step_index : -1;
+      const stepType = String(su.step_type || '');
+      const state = String(su.state || '');
+
+      if (stepType === 'agent_response') {
+        const delta = typeof su.text_delta === 'string' ? su.text_delta : '';
+        if (delta) {
+          const nextBuf = (stepTextBuffers.get(stepIdx) || '') + delta;
+          stepTextBuffers.set(stepIdx, nextBuf);
+          if (state !== 'DONE') {
+            params.onStreamDelta?.({ stepKey: `agy-${stepIdx}`, text: nextBuf, done: false });
+          }
+        }
+        if (state === 'DONE') {
+          const fullText = (stepTextBuffers.get(stepIdx) || '').trim();
+          stepTextBuffers.delete(stepIdx);
+          params.onStreamDelta?.({ stepKey: `agy-${stepIdx}`, text: fullText, done: true });
+          if (fullText) {
+            lastSummary = fullText;
+            params.onSummary(fullText);
+            params.onEvent({
+              kind: 'message',
+              title: 'Antigravity 回复',
+              content: fullText,
+            });
+          }
+        }
+        return;
+      }
+
+      if (stepType === 'tool') {
+        const toolName = String(
+          su.tool_name || (su.tool_info as { name?: string } | undefined)?.name || 'tool'
+        );
+        const toolInfo = (su.tool_info || {}) as {
+          name?: string;
+          parameters?: unknown;
+          output?: string;
+          error?: { type?: string; message?: string };
+        };
+        const targetHint = summarizeToolTarget(toolInfo.parameters);
+        const suffix = targetHint ? ` · ${targetHint}` : '';
+
+        if (state === 'ACTIVE' && !startedToolSteps.has(stepIdx)) {
+          startedToolSteps.add(stepIdx);
+          const paramPreview = toolInfo.parameters
+            ? JSON.stringify(toolInfo.parameters, null, 2).slice(0, 1200)
+            : '';
+          params.onEvent({
+            kind: 'tool_call',
+            title: `调用工具: ${toolName}${suffix}`,
+            content: paramPreview,
+            meta: { toolName },
+          });
+          return;
+        }
+
+        if (state === 'DONE' && !finishedToolSteps.has(stepIdx)) {
+          finishedToolSteps.add(stepIdx);
+          if (toolInfo.error?.message) {
+            params.onEvent({
+              kind: 'tool_result',
+              title: `${toolName} 失败${suffix}`,
+              content: toolInfo.error.message.slice(0, 2000),
+              meta: { toolName, isToolError: true },
+            });
+            return;
+          }
+          const isCmd = toolName === 'run_command' || toolName === 'bash';
+          const cmdLine =
+            toolInfo.parameters && typeof toolInfo.parameters === 'object'
+              ? String((toolInfo.parameters as Record<string, unknown>).CommandLine || '')
+              : '';
+          const out = typeof toolInfo.output === 'string' ? toolInfo.output : '';
+          params.onEvent({
+            kind: isCmd ? 'command' : 'tool_result',
+            title: `${toolName} 完成${suffix}${typeof su.duration_seconds === 'number' ? ` (${su.duration_seconds.toFixed(1)}s)` : ''}`,
+            content: (cmdLine ? `$ ${cmdLine}\n${out}` : out).slice(0, 3500).trim(),
+            meta: { toolName },
+          });
+        }
+        return;
+      }
+      return;
+    }
+
+    if (eventType === 'result') {
+      const resObj = (obj.result || {}) as {
+        conversation_id?: string;
+        status?: string;
+        response?: string;
+        error?: string;
+        duration_seconds?: number;
+        usage?: Record<string, unknown>;
+      };
+      if (resObj.conversation_id) params.onSessionId(resObj.conversation_id);
+      if (resObj.response && resObj.response.trim()) {
+        const text = resObj.response.trim();
+        if (text !== lastSummary) {
+          lastSummary = text;
+          params.onSummary(text);
+          params.onEvent({ kind: 'message', title: 'Antigravity 回复', content: text });
+        }
+      }
+      if (resObj.status && resObj.status !== 'SUCCESS') {
+        terminalError = resObj.error || `Antigravity 状态异常: ${resObj.status}`;
+        params.onEvent({ kind: 'error', title: 'Antigravity 错误', content: terminalError });
+      } else if (resObj.usage) {
+        const u = resObj.usage;
+        params.onTelemetry?.({
+          usage: {
+            input_tokens: typeof u.input_tokens === 'number' ? u.input_tokens : undefined,
+            cache_read_tokens:
+              typeof u.cache_read_tokens === 'number' ? u.cache_read_tokens : undefined,
+            thinking_tokens:
+              typeof u.thinking_tokens === 'number' ? u.thinking_tokens : undefined,
+            output_tokens: typeof u.output_tokens === 'number' ? u.output_tokens : undefined,
+            total_tokens: typeof u.total_tokens === 'number' ? u.total_tokens : undefined,
+            duration_seconds:
+              typeof resObj.duration_seconds === 'number' ? resObj.duration_seconds : undefined,
+            verified: true,
+          },
+        });
+        params.onEvent({
+          kind: 'system',
+          title: '本轮完成',
+          content: `耗时 ${resObj.duration_seconds ? `${resObj.duration_seconds.toFixed(1)}s` : '-'} | Tokens — input: ${u.input_tokens ?? '-'}, cache: ${u.cache_read_tokens ?? '-'}, thinking: ${u.thinking_tokens ?? '-'}, output: ${u.output_tokens ?? '-'}`,
+          meta: { usage: u },
+        });
+      }
+    }
+  };
+
+  child.stdout.on('data', (chunk: Buffer) => {
+    buffer += chunk.toString('utf8');
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? '';
+    for (const line of lines) handleJsonLine(line);
+  });
+
+  const HARMLESS_STDERR_LINE_RE =
+    /http:\s*TLS handshake error from 127\.0\.0\.1|client sent an HTTP request to an HTTPS server|ExperimentalWarning:|DeprecationWarning:/i;
+
+  child.stderr.on('data', (chunk: Buffer) => {
+    const text = chunk.toString('utf8');
+    const meaningfulLines = text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !HARMLESS_STDERR_LINE_RE.test(l));
+    if (meaningfulLines.length === 0) return;
+    const filtered = meaningfulLines.join('\n');
+    if (stderrText.length < 32_000) {
+      stderrText += `${filtered}\n`;
+    }
+    if (/error|failed|auth|permission|denied|no output/i.test(filtered)) {
+      params.onEvent({
+        kind: 'tool_result',
+        title: 'stderr',
+        content: filtered.slice(0, 1500),
+        meta: { isStderr: true, isToolError: true },
+      });
+    }
+  });
+
+  const done = new Promise<{ exitCode: number; summary: string; error?: string }>((resolve) => {
+    child.on('close', (code) => {
+      if (buffer.trim()) handleJsonLine(buffer);
+      const exitCode = code ?? 1;
+      const deniedOrEmpty =
+        !lastSummary.trim() &&
+        (/no output produced|auto-denied/i.test(stderrText) || exitCode === 0);
+
+      if (aborted) {
+        resolve({ exitCode: 130, summary: lastSummary, error: '已手动中止执行' });
+      } else if (terminalError || exitCode !== 0) {
+        resolve({
+          exitCode: exitCode || 1,
+          summary: lastSummary,
+          error:
+            terminalError ||
+            stderrText.trim().slice(0, 1200) ||
+            `Antigravity CLI 退出码 ${exitCode}`,
+        });
+      } else if (deniedOrEmpty) {
+        resolve({
+          exitCode: 1,
+          summary: '',
+          error:
+            stderrText.trim().slice(0, 1200) ||
+            'Antigravity 本轮未输出正文内容（可能触发了权限拦截或提前中止），请重试。',
+        });
+      } else {
+        resolve({ exitCode: 0, summary: lastSummary });
+      }
+    });
+
+    child.on('error', (err) => {
+      resolve({
+        exitCode: 1,
+        summary: lastSummary,
+        error: `无法启动 Antigravity CLI (agy)：${err.message}`,
+      });
+    });
+  });
+
+  return {
+    abort: () => {
+      aborted = true;
+      try {
+        if (isWin && child.pid) {
+          const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          killer.on('error', () => {
+            // ignore
+          });
+        } else {
+          child.kill('SIGTERM');
+        }
+      } catch {
+        // ignore
+      }
+    },
+    done,
+  };
+}

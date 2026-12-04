@@ -1,0 +1,73 @@
+export type RunnerType = 'agy' | 'codex' | 'pi';
+export type RunMode = 'plan' | 'execute';
+export type PermissionMode = 'workspace' | 'full' | 'readonly';
+export type WorkspaceMode = 'worktree' | 'direct';
+
+export type NormalizedEventKind =
+  | 'system'
+  | 'user'
+  | 'thinking'
+  | 'message'
+  | 'tool_call'
+  | 'tool_result'
+  | 'command'
+  | 'error'
+  | 'done';
+
+export interface NormalizedAgentEvent {
+  kind: NormalizedEventKind;
+  title: string;
+  content: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface RunUsageTelemetry {
+  input_tokens?: number;
+  output_tokens?: number;
+  thinking_tokens?: number;
+  cache_read_tokens?: number;
+  total_tokens?: number;
+  duration_seconds?: number;
+  verified?: boolean;
+}
+
+export interface RunTelemetryUpdate {
+  actualModel?: string;
+  actualEffort?: string;
+  usage?: RunUsageTelemetry;
+}
+
+export interface RunnerExecutionParams {
+  runId: string;
+  turnIndex: number;
+  worktreePath: string;
+  mode: RunMode;
+  prompt: string;
+  imagePaths: string[];
+  attachmentPaths?: string[];
+  model?: string;
+  effort?: string;
+  permissionMode?: PermissionMode;
+  provider?: string;
+  resumeSessionId?: string;
+  extraEnv?: Record<string, string>;
+  onSessionId: (sessionId: string) => void;
+  onEvent: (event: NormalizedAgentEvent) => void;
+  onSummary: (summary: string) => void;
+  onTelemetry?: (update: RunTelemetryUpdate) => void;
+  onStreamDelta?: (chunk: { stepKey: string; text: string; done?: boolean }) => void;
+}
+
+export interface RunningHandle {
+  abort: () => void;
+  done: Promise<{ exitCode: number; summary: string; error?: string }>;
+}
+
+export interface CliInfo {
+  id: RunnerType;
+  name: string;
+  available: boolean;
+  version: string;
+  commandPath: string;
+  hint: string;
+}

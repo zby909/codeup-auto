@@ -1,0 +1,259 @@
+import crypto from 'node:crypto';
+import { Router } from 'express';
+import {
+  createLocalTask,
+  deleteLocalTask,
+  getLatestRunsByWorkitem,
+  getWorkitemPrefs,
+  listAllWorkitemPrefs,
+  listRuns,
+  saveSettings,
+  updateYunxiaoProfilePartial,
+  upsertWorkitemPrefs,
+} from '../db/index.js';
+import { resolveSafeUploadPath } from './uploads.js';
+import {
+  downloadWorkitemFile,
+  getIdentity,
+  getWorkitemDetail,
+  listProjects,
+  listSprints,
+  listWorkitems,
+  postWorkitemComment,
+  resolveYunxiaoAuth,
+  updateWorkitemStatus,
+} from '../yunxiao/client.js';
+
+export const yunxiaoRouter = Router();
+
+yunxiaoRouter.get('/identity', async (req, res, next) => {
+  try {
+    const force = req.query.force === '1';
+    const identity = await getIdentity(force);
+    res.json(identity);
+  } catch (err) {
+    next(err);
+  }
+});
+
+yunxiaoRouter.get('/projects', async (_req, res, next) => {
+  try {
+    const projects = await listProjects();
+    res.json({ projects });
+  } catch (err) {
+    next(err);
+  }
+});
+
+yunxiaoRouter.get('/projects/:projectId/sprints', async (req, res, next) => {
+  try {
+    const sprints = await listSprints(req.params.projectId);
+    res.json({ sprints });
+  } catch (err) {
+    next(err);
+  }
+});
+
+yunxiaoRouter.get('/workitems', async (req, res, next) => {
+  try {
+    const auth = resolveYunxiaoAuth();
+    const projectId =
+      typeof req.query.projectId === 'string' && req.query.projectId.trim()
+        ? req.query.projectId.trim()
+        : auth.projectId;
+    const sprintId =
+      typeof req.query.sprintId === 'string'
+        ? req.query.sprintId.trim()
+        : auth.sprintId;
+
+    if (req.query.remember === '1' && projectId) {
+      saveSettings({ yunxiao_project_id: projectId, yunxiao_sprint_id: sprintId });
+      if (auth.profileId) {
+        updateYunxiaoProfilePartial(auth.profileId, {
+          project_id: projectId,
+          sprint_id: sprintId,
+        });
+      }
+    }
+
+    const result = await listWorkitems(projectId, sprintId || undefined);
+    const latestRunByWorkitem = getLatestRunsByWorkitem();
+
+    const allPrefs = listAllWorkitemPrefs();
+    const prefsByWorkitem = new Map(allPrefs.map((p) => [p.workitem_id, p]));
+
+    const items = result.items.map((item) => {
+      const p = prefsByWorkitem.get(item.id);
+      return {
+        ...item,
+        latestRun: latestRunByWorkitem.get(item.id) || null,
+        cachedRepoId: p?.repo_id || '',
+        hasCachedContext: Boolean(
+          p &&
+            (p.user_notes.trim() ||
+              (p.user_images && p.user_images !== '[]') ||
+              (p.user_attachments && p.user_attachments !== '[]'))
+        ),
+      };
+    });
+
+    res.json({ items, total: result.total, mode: result.mode });
+  } catch (err) {
+    next(err);
+  }
+});
+
+function parseValidUploadList<T extends { filename?: string }>(rawJson: string): T[] {
+  try {
+    const arr = JSON.parse(rawJson || '[]') as T[];
+    if (!Array.isArray(arr)) return [];
+    return arr.filter((x) => x && typeof x.filename === 'string' && resolveSafeUploadPath(x.filename));
+  } catch {
+    return [];
+  }
+}
+
+yunxiaoRouter.get('/workitems/:workitemId', async (req, res, next) => {
+  try {
+    const detail = await getWorkitemDetail(req.params.workitemId);
+    const runs = listRuns(req.params.workitemId);
+    const rawPrefs = getWorkitemPrefs(req.params.workitemId);
+    const prefs = rawPrefs
+      ? {
+          repo_id: rawPrefs.repo_id,
+          base_branch: rawPrefs.base_branch,
+          workspace_mode: rawPrefs.workspace_mode === 'direct' ? 'direct' : 'worktree',
+          runner: rawPrefs.runner,
+          model: rawPrefs.model,
+          effort: rawPrefs.effort,
+          permission_mode: rawPrefs.permission_mode,
+          review_runner: rawPrefs.review_runner || '',
+          review_model: rawPrefs.review_model || '',
+          review_effort: rawPrefs.review_effort || '',
+          review_dialogue_mode: rawPrefs.review_dialogue_mode || '',
+          review_custom_prompt: rawPrefs.review_custom_prompt || '',
+          user_notes: rawPrefs.user_notes,
+          user_images: parseValidUploadList(rawPrefs.user_images),
+          user_attachments: parseValidUploadList(rawPrefs.user_attachments),
+          updated_at: rawPrefs.updated_at,
+        }
+      : null;
+    res.json({ workitem: detail, runs, prefs });
+  } catch (err) {
+    next(err);
+  }
+});
+
+yunxiaoRouter.put('/workitems/:workitemId/prefs', (req, res) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const patch: Record<string, string> = {};
+  for (const k of [
+    'repo_id',
+    'base_branch',
+    'runner',
+    'model',
+    'effort',
+    'permission_mode',
+    'review_runner',
+    'review_model',
+    'review_effort',
+    'review_dialogue_mode',
+    'review_custom_prompt',
+    'user_notes',
+  ]) {
+    if (typeof body[k] === 'string') {
+      patch[k] = body[k];
+    }
+  }
+  if (body.workspace_mode === 'worktree' || body.workspace_mode === 'direct') {
+    patch.workspace_mode = body.workspace_mode;
+  }
+  if (Array.isArray(body.user_images)) {
+    patch.user_images = JSON.stringify(body.user_images);
+  }
+  if (Array.isArray(body.user_attachments)) {
+    patch.user_attachments = JSON.stringify(body.user_attachments);
+  }
+  const saved = upsertWorkitemPrefs(req.params.workitemId, patch);
+
+  if (body.updateLastUsed === true) {
+    const lastPatch: Record<string, string> = {};
+    if (typeof body.repo_id === 'string' && body.repo_id) lastPatch.last_used_repo_id = body.repo_id;
+    if (typeof body.runner === 'string' && body.runner) lastPatch.last_used_runner = body.runner;
+    if (typeof body.model === 'string') lastPatch.last_used_model = body.model;
+    if (typeof body.effort === 'string') lastPatch.last_used_effort = body.effort;
+    if (typeof body.permission_mode === 'string' && body.permission_mode) {
+      lastPatch.last_used_permission_mode = body.permission_mode;
+    }
+    if (Object.keys(lastPatch).length > 0) {
+      saveSettings(lastPatch);
+    }
+  }
+
+  res.json({ ok: true, updated_at: saved.updated_at });
+});
+
+yunxiaoRouter.get('/workitems/:workitemId/files/:fileId', async (req, res, next) => {
+  try {
+    const file = await downloadWorkitemFile(req.params.workitemId, req.params.fileId);
+    res.setHeader('Content-Type', file.contentType);
+    res.setHeader('Cache-Control', 'private, max-age=600');
+    res.send(file.buffer);
+  } catch (err) {
+    next(err);
+  }
+});
+
+yunxiaoRouter.put('/workitems/:workitemId/status', async (req, res, next) => {
+  try {
+    const statusId = typeof req.body?.statusId === 'string' ? req.body.statusId.trim() : '';
+    if (!statusId) {
+      res.status(400).json({ error: '缺少目标 statusId' });
+      return;
+    }
+    await updateWorkitemStatus(req.params.workitemId, statusId);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+yunxiaoRouter.post('/workitems/:workitemId/comments', async (req, res, next) => {
+  try {
+    const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+    if (!content) {
+      res.status(400).json({ error: '评论内容不能为空' });
+      return;
+    }
+    const result = await postWorkitemComment(req.params.workitemId, content);
+    res.json({ ok: true, result });
+  } catch (err) {
+    next(err);
+  }
+});
+
+yunxiaoRouter.post('/local-tasks', (req, res) => {
+  const subject = typeof req.body?.subject === 'string' ? req.body.subject.trim() : '';
+  const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+  const category = typeof req.body?.category === 'string' ? req.body.category.trim() : 'Task';
+  if (!subject) {
+    res.status(400).json({ error: '任务标题不能为空' });
+    return;
+  }
+  const shortId = crypto.randomUUID().replace(/-/g, '').slice(0, 6).toUpperCase();
+  const task = createLocalTask({
+    id: `local-${shortId.toLowerCase()}`,
+    serial_number: `LOCAL-${shortId}`,
+    subject,
+    description,
+    category,
+    status_name: '待处理',
+    created_at: Date.now(),
+  });
+  res.json({ task });
+});
+
+yunxiaoRouter.delete('/local-tasks/:id', (req, res) => {
+  deleteLocalTask(req.params.id);
+  res.json({ ok: true });
+});

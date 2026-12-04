@@ -1,0 +1,1314 @@
+import { useEffect, useState } from 'react';
+import {
+  ArrowUpCircle,
+  BookOpen,
+  Building2,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Cpu,
+  ExternalLink,
+  FolderGit2,
+  FolderOpen,
+  KeyRound,
+  Monitor,
+  Moon,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  Sun,
+  Trash2,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { api } from '../api';
+import { YUNXIAO_PAT_URL, type HelpGuideSection } from './HelpGuideModal';
+import type {
+  CliInfo,
+  PermissionMode,
+  RepoInspection,
+  RepoRecord,
+  RunnerType,
+  SafeSettings,
+  SafeYunxiaoProfile,
+  ThemeMode,
+} from '../types';
+
+interface SettingsModalProps {
+  open: boolean;
+  initialTab: 'repos' | 'yunxiao' | 'ai';
+  settings: SafeSettings | null;
+  yunxiaoProfiles: SafeYunxiaoProfile[];
+  clis: CliInfo[];
+  repos: RepoRecord[];
+  themeMode: ThemeMode;
+  hasUpdate: boolean;
+  onChangeThemeMode: (mode: ThemeMode) => void;
+  onOpenHelp: (section?: HelpGuideSection) => void;
+  onOpenUpdateModal: () => void;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}
+
+const INPUT_CLS =
+  'w-full bg-white border border-[#E5E7EB] rounded-lg px-3 py-1.5 text-xs text-[#171717] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0757F3] transition';
+
+export function SettingsModal({
+  open,
+  initialTab,
+  settings,
+  yunxiaoProfiles,
+  clis,
+  repos,
+  themeMode,
+  hasUpdate,
+  onChangeThemeMode,
+  onOpenHelp,
+  onOpenUpdateModal,
+  onClose,
+  onSaved,
+}: SettingsModalProps) {
+  const [tab, setTab] = useState<'repos' | 'yunxiao' | 'ai'>(initialTab);
+  const [cliList, setCliList] = useState<CliInfo[]>(clis);
+
+  // Repo form
+  const [editingRepoId, setEditingRepoId] = useState<string>('');
+  const [repoName, setRepoName] = useState('');
+  const [repoPath, setRepoPath] = useState('');
+  const [baseBranch, setBaseBranch] = useState('develop');
+  const [branchPrefix, setBranchPrefix] = useState('ai/');
+  const [checkCommand, setCheckCommand] = useState('');
+  const [codeupRepoId, setCodeupRepoId] = useState('');
+  const [extraRules, setExtraRules] = useState('');
+  const [inspection, setInspection] = useState<RepoInspection | null>(null);
+  const [inspecting, setInspecting] = useState(false);
+  const [pickingFolder, setPickingFolder] = useState(false);
+
+  // Yunxiao multi-profile form
+  const [editingProfileId, setEditingProfileId] = useState('');
+  const [profileName, setProfileName] = useState('');
+  const [yunxiaoDomain, setYunxiaoDomain] = useState('https://openapi-rdc.aliyuncs.com');
+  const [yunxiaoToken, setYunxiaoToken] = useState('');
+  const [yunxiaoOrgId, setYunxiaoOrgId] = useState('');
+  const [yunxiaoUseMock, setYunxiaoUseMock] = useState(false);
+  const [testingProfile, setTestingProfile] = useState(false);
+  const [switchingProfileId, setSwitchingProfileId] = useState('');
+  const [profileTestResult, setProfileTestResult] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+
+  // AI form
+  const [defaultRunner, setDefaultRunner] = useState<RunnerType>('agy');
+  const [defaultPermMode, setDefaultPermMode] = useState<PermissionMode>('workspace');
+  const [agyModel, setAgyModel] = useState('');
+  const [codexModel, setCodexModel] = useState('');
+  const [piProvider, setPiProvider] = useState('');
+  const [piModel, setPiModel] = useState('');
+  const [openaiBaseUrl, setOpenaiBaseUrl] = useState('');
+  const [openaiApiKey, setOpenaiApiKey] = useState('');
+  const [openaiModel, setOpenaiModel] = useState('gpt-4o');
+
+  const [saving, setSaving] = useState(false);
+  const [refreshingClis, setRefreshingClis] = useState(false);
+  const [tokenGuideOpen, setTokenGuideOpen] = useState(true);
+  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    setTab(initialTab);
+    if (open) {
+      setMsg(null);
+      setProfileTestResult(null);
+      setInspection(null);
+      setYunxiaoToken('');
+      setOpenaiApiKey('');
+    }
+  }, [initialTab, open]);
+
+  useEffect(() => {
+    setCliList(clis);
+  }, [clis]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (!settings) return;
+    setYunxiaoUseMock(settings.yunxiao_use_mock);
+    setDefaultRunner(settings.default_runner || 'agy');
+    setDefaultPermMode(settings.default_permission_mode || 'workspace');
+    setAgyModel(settings.agy_model || '');
+    setCodexModel(settings.codex_model || '');
+    setPiProvider(settings.pi_provider || '');
+    setPiModel(settings.pi_model || '');
+    setOpenaiBaseUrl(settings.openai_base_url || '');
+    setOpenaiModel(settings.openai_model || 'gpt-4o');
+  }, [settings, open]);
+
+  if (!open) return null;
+
+  const resetProfileForm = () => {
+    setEditingProfileId('');
+    setProfileName('');
+    setYunxiaoDomain('https://openapi-rdc.aliyuncs.com');
+    setYunxiaoToken('');
+    setYunxiaoOrgId('');
+    setProfileTestResult(null);
+  };
+
+  const loadProfileToForm = (p: SafeYunxiaoProfile) => {
+    setEditingProfileId(p.id);
+    setProfileName(p.name);
+    setYunxiaoDomain(p.domain || 'https://openapi-rdc.aliyuncs.com');
+    setYunxiaoToken('');
+    setYunxiaoOrgId(p.org_id || '');
+    setProfileTestResult(null);
+  };
+
+  const resetRepoForm = () => {
+    setEditingRepoId('');
+    setRepoName('');
+    setRepoPath('');
+    setBaseBranch('develop');
+    setBranchPrefix('ai/');
+    setCheckCommand('');
+    setCodeupRepoId('');
+    setExtraRules('');
+    setInspection(null);
+  };
+
+  const loadRepoToForm = (r: RepoRecord) => {
+    setEditingRepoId(r.id);
+    setRepoName(r.name);
+    setRepoPath(r.local_path);
+    setBaseBranch(r.base_branch);
+    setBranchPrefix(r.branch_prefix);
+    setCheckCommand(r.check_command);
+    setCodeupRepoId(r.codeup_repo_id);
+    setExtraRules(r.extra_rules);
+    setInspection(null);
+  };
+
+  const applyRepoInspection = (targetPath: string, res: RepoInspection) => {
+    setInspection(res);
+    if (res.valid) {
+      if (!repoName.trim()) {
+        const folder = targetPath.trim().split(/[\\/]/).filter(Boolean).pop() || '项目仓库';
+        setRepoName(folder);
+      }
+      if (res.hasDevelop) {
+        setBaseBranch('develop');
+      } else if (res.currentBranch) {
+        setBaseBranch(res.currentBranch);
+      }
+    }
+  };
+
+  const handleInspectPath = async () => {
+    if (!repoPath.trim()) return;
+    setInspecting(true);
+    setMsg(null);
+    try {
+      const res = await api.inspectRepo(repoPath.trim());
+      applyRepoInspection(repoPath.trim(), res);
+    } catch (e) {
+      setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setInspecting(false);
+    }
+  };
+
+  const handlePickFolder = async () => {
+    setPickingFolder(true);
+    setMsg(null);
+    try {
+      const res = await api.pickRepoFolder();
+      if (!res.cancelled && res.path) {
+        setRepoPath(res.path);
+        if (res.inspection) {
+          applyRepoInspection(res.path, res.inspection);
+        }
+      }
+    } catch (e) {
+      setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setPickingFolder(false);
+    }
+  };
+
+  const handleSaveRepo = async () => {
+    setSaving(true);
+    setMsg(null);
+    try {
+      await api.saveRepo({
+        id: editingRepoId || undefined,
+        name: repoName,
+        local_path: repoPath,
+        base_branch: baseBranch,
+        branch_prefix: branchPrefix,
+        check_command: checkCommand,
+        codeup_repo_id: codeupRepoId,
+        extra_rules: extraRules,
+      });
+      resetRepoForm();
+      await onSaved();
+      setMsg({ type: 'ok', text: '本地代码仓库已保存' });
+    } catch (e) {
+      setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteRepo = async (id: string) => {
+    if (!window.confirm('确认移除这个仓库配置吗？（不会删除本地磁盘文件）')) return;
+    setMsg(null);
+    try {
+      await api.deleteRepo(id);
+      if (editingRepoId === id) resetRepoForm();
+      await onSaved();
+      setMsg({ type: 'ok', text: '仓库配置已移除' });
+    } catch (e) {
+      setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+    }
+  };
+
+  const handleTestYunxiaoProfile = async () => {
+    setTestingProfile(true);
+    setProfileTestResult(null);
+    setMsg(null);
+    try {
+      const res = await api.testYunxiaoProfile({
+        id: editingProfileId || undefined,
+        domain: yunxiaoDomain.trim() || 'https://openapi-rdc.aliyuncs.com',
+        token: yunxiaoToken.trim() || undefined,
+        org_id: yunxiaoOrgId.trim() || undefined,
+      });
+      const orgName = res.orgs.find((o) => o.id === res.orgId)?.name || res.orgId;
+      if (!yunxiaoOrgId.trim() && res.orgId) {
+        setYunxiaoOrgId(res.orgId);
+      }
+      if (!profileName.trim() && orgName) {
+        setProfileName(orgName);
+      }
+      setProfileTestResult({
+        ok: true,
+        text: `验证通过：${res.userName} · 组织 ${orgName}${res.orgs.length > 1 ? `（共 ${res.orgs.length} 个可选组织）` : ''}`,
+      });
+    } catch (e) {
+      setProfileTestResult({
+        ok: false,
+        text: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setTestingProfile(false);
+    }
+  };
+
+  const handleSaveYunxiaoProfile = async (activate = true) => {
+    setSaving(true);
+    setMsg(null);
+    try {
+      await api.saveYunxiaoProfile({
+        id: editingProfileId || undefined,
+        name: profileName.trim(),
+        domain: yunxiaoDomain.trim() || 'https://openapi-rdc.aliyuncs.com',
+        token: yunxiaoToken.trim() || undefined,
+        org_id: yunxiaoOrgId.trim(),
+        activate,
+      });
+      resetProfileForm();
+      await onSaved();
+      setMsg({
+        type: 'ok',
+        text: activate ? '云效主体已保存并切换生效' : '云效主体配置已保存',
+      });
+    } catch (e) {
+      setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleActivateProfile = async (id: string) => {
+    setSwitchingProfileId(id);
+    setMsg(null);
+    try {
+      await api.activateYunxiaoProfile(id);
+      await onSaved();
+      setMsg({ type: 'ok', text: '已切换云效主体并刷新项目与任务列表' });
+    } catch (e) {
+      setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setSwitchingProfileId('');
+    }
+  };
+
+  const handleDeleteProfile = async (p: SafeYunxiaoProfile) => {
+    if (!window.confirm(`确认删除云效主体「${p.name}」吗？（不会影响已保存的历史 AI 运行记录）`)) {
+      return;
+    }
+    setMsg(null);
+    try {
+      await api.deleteYunxiaoProfile(p.id);
+      if (editingProfileId === p.id) resetProfileForm();
+      await onSaved();
+      setMsg({ type: 'ok', text: `已删除云效主体「${p.name}」` });
+    } catch (e) {
+      setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+    }
+  };
+
+  const handleToggleMockMode = async (nextMock: boolean) => {
+    setYunxiaoUseMock(nextMock);
+    setMsg(null);
+    try {
+      await api.saveSettings({ yunxiao_use_mock: nextMock });
+      await onSaved();
+      setMsg({
+        type: 'ok',
+        text: nextMock ? '已切换为离线演示模式' : '已关闭离线演示模式，恢复连接真实云效',
+      });
+    } catch (e) {
+      setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+    }
+  };
+
+  const handleSaveAi = async () => {
+    setSaving(true);
+    setMsg(null);
+    try {
+      await api.saveSettings({
+        default_runner: defaultRunner,
+        default_permission_mode: defaultPermMode,
+        agy_model: agyModel,
+        codex_model: codexModel,
+        pi_provider: piProvider,
+        pi_model: piModel,
+        openai_base_url: openaiBaseUrl,
+        openai_model: openaiModel,
+        ...(openaiApiKey.trim() ? { openai_api_key: openaiApiKey.trim() } : {}),
+      });
+      setOpenaiApiKey('');
+      await onSaved();
+      setMsg({ type: 'ok', text: 'AI 引擎与公司 GPT API 配置已保存' });
+    } catch (e) {
+      setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRefreshClis = async () => {
+    setRefreshingClis(true);
+    setMsg(null);
+    try {
+      const [res] = await Promise.all([
+        api.refreshClis(),
+        api.getModelsCatalog(true).catch(() => null),
+      ]);
+      setCliList(res.clis);
+      await onSaved();
+      setMsg({ type: 'ok', text: '已重新检测本机 AI CLI 与模型列表' });
+    } catch (e) {
+      setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setRefreshingClis(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-slate-950/30 backdrop-blur-[2px] flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-4xl max-h-[88vh] rounded-2xl border border-[#E5E7EB] bg-white shadow-[0_24px_64px_-12px_rgba(15,23,42,0.2)] flex flex-col overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div className="px-6 py-4 border-b border-[#E5E7EB] bg-white flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-4 flex-wrap">
+            <h2 className="flex items-center gap-2.5 font-serif text-[18px] font-medium tracking-[-0.015em] text-[#171717]">
+              <span className="jdix-section-dot" />
+              <span>工作台设置</span>
+            </h2>
+            <div className="flex items-center gap-1 rounded-full border border-[#EAECEF] bg-[#F4F5F7] p-1 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setTab('repos');
+                  setMsg(null);
+                }}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full transition cursor-pointer ${
+                  tab === 'repos'
+                    ? 'bg-white text-[#052563] font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                    : 'text-[#52525B] hover:text-[#171717]'
+                }`}
+              >
+                <FolderGit2 className="w-3.5 h-3.5" />
+                <span>本地代码仓库 ({repos.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTab('yunxiao');
+                  setMsg(null);
+                }}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full transition cursor-pointer ${
+                  tab === 'yunxiao'
+                    ? 'bg-white text-[#052563] font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                    : 'text-[#52525B] hover:text-[#171717]'
+                }`}
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                <span>云效连接</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTab('ai');
+                  setMsg(null);
+                }}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full transition cursor-pointer ${
+                  tab === 'ai'
+                    ? 'bg-white text-[#052563] font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                    : 'text-[#52525B] hover:text-[#171717]'
+                }`}
+              >
+                <Cpu className="w-3.5 h-3.5" />
+                <span>AI 引擎与公司 API</span>
+              </button>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenUpdateModal();
+              }}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-medium transition cursor-pointer ${
+                hasUpdate
+                  ? 'border-[#DCE8FF] bg-[#EEF4FF] text-[#052563] hover:bg-[#E1ECFF]'
+                  : 'border-[#E5E7EB] bg-[#F8FAFC] text-[#52525B] hover:text-[#171717] hover:bg-[#F1F5F9]'
+              }`}
+              title="检查工作台新版本并支持一键原地升级"
+            >
+              <ArrowUpCircle className={`w-3.5 h-3.5 ${hasUpdate ? 'text-[#0757F3]' : ''}`} />
+              <span>{hasUpdate ? '有新版本' : '检查更新'}</span>
+            </button>
+            <div
+              className="inline-flex items-center gap-0.5 rounded-full border border-[#EAECEF] bg-[#F4F5F7] p-0.5 text-[11px]"
+              role="group"
+              aria-label="外观主题"
+            >
+              {(
+                [
+                  { id: 'light', label: '浅色', Icon: Sun },
+                  { id: 'dark', label: '暗色', Icon: Moon },
+                  { id: 'system', label: '自动', Icon: Monitor },
+                ] as const
+              ).map(({ id, label, Icon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => onChangeThemeMode(id)}
+                  title={
+                    id === 'light'
+                      ? '始终使用浅色模式'
+                      : id === 'dark'
+                        ? '始终使用暗色模式'
+                        : '跟随操作系统外观自动切换'
+                  }
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full transition cursor-pointer ${
+                    themeMode === id
+                      ? 'bg-white text-[#052563] font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                      : 'text-[#52525B] hover:text-[#171717]'
+                  }`}
+                >
+                  <Icon className="w-3 h-3" />
+                  <span>{label}</span>
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded-full text-[#94A3B8] hover:text-[#171717] hover:bg-[#F4F5F7] cursor-pointer transition"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-6 space-y-4 bg-white">
+          {msg && (
+            <div
+              className={`rounded-xl border px-4 py-2.5 text-xs font-medium ${
+                msg.type === 'ok'
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                  : 'border-rose-200 bg-rose-50 text-rose-700'
+              }`}
+            >
+              {msg.text}
+            </div>
+          )}
+
+          {tab === 'repos' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+              {/* Saved repos */}
+              <div className="lg:col-span-5 space-y-2.5">
+                <div className="flex items-center justify-between text-xs font-semibold text-[#52525B]">
+                  <span>已绑定的本地仓库</span>
+                  {editingRepoId && (
+                    <button
+                      type="button"
+                      onClick={resetRepoForm}
+                      className="text-[#0757F3] hover:text-[#052563] hover:underline text-[11px] font-medium cursor-pointer"
+                    >
+                      + 新增仓库
+                    </button>
+                  )}
+                </div>
+                {repos.length === 0 ? (
+                  <div className="rounded-2xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-5 text-xs text-[#71717A] leading-relaxed">
+                    还没有绑定本地 Git 仓库。请在右侧填入你项目 A 的本地代码路径（如前端仓、后端仓，支持添加多个）。
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {repos.map((r) => (
+                      <div
+                        key={r.id}
+                        className={`rounded-2xl border p-3.5 space-y-1 transition ${
+                          editingRepoId === r.id
+                            ? 'border-[#0757F3]/60 bg-[#EEF4FF]/60'
+                            : 'border-[#E5E7EB] bg-white hover:border-[#CBD5E1]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => loadRepoToForm(r)}
+                            className="text-xs font-semibold text-[#171717] hover:text-[#0757F3] truncate cursor-pointer transition"
+                          >
+                            {r.name}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteRepo(r.id)}
+                            className="p-1 text-[#94A3B8] hover:text-rose-600 cursor-pointer transition"
+                            title="移除仓库"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                        <div className="text-[11px] font-mono text-[#71717A] truncate" title={r.local_path}>
+                          {r.local_path}
+                        </div>
+                        <div className="text-[11px] text-[#71717A]">
+                          基准分支：<span className="text-[#052563] font-mono font-medium">{r.base_branch}</span> · 前缀：
+                          <span className="font-mono">{r.branch_prefix}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Add/Edit repo form */}
+              <div className="lg:col-span-7 rounded-2xl border border-[#E5E7EB] bg-[#F8FAFC] p-5 space-y-3.5">
+                <div className="text-xs font-semibold text-[#171717] flex items-center gap-1.5">
+                  <Plus className="w-3.5 h-3.5 text-[#0757F3]" />
+                  <span>{editingRepoId ? '编辑本地仓库' : '添加本地 Git 仓库'}</span>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                    本地仓库绝对路径（含 .git 目录）
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={repoPath}
+                      onChange={(e) => setRepoPath(e.target.value)}
+                      placeholder="例如：D:\work\my-project 或 ~/code/my-project"
+                      className={`${INPUT_CLS} flex-1 font-mono`}
+                    />
+                    <button
+                      type="button"
+                      disabled={pickingFolder}
+                      onClick={() => void handlePickFolder()}
+                      className="btn-jdix-secondary px-3 py-1.5 text-xs shrink-0"
+                      title="打开系统文件夹选择窗口"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      <span>{pickingFolder ? '选择中...' : '选择目录'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={inspecting || !repoPath.trim()}
+                      onClick={() => void handleInspectPath()}
+                      className="btn-jdix-secondary px-3 py-1.5 text-xs shrink-0"
+                    >
+                      {inspecting ? '检测中...' : '检测仓库'}
+                    </button>
+                  </div>
+                  {inspection && (
+                    <div
+                      className={`mt-1.5 text-[11px] ${
+                        inspection.valid ? 'text-emerald-700' : 'text-rose-600'
+                      }`}
+                    >
+                      {inspection.valid
+                        ? `有效仓库 · 当前分支: ${inspection.currentBranch} · ${
+                            inspection.hasDevelop ? '已检测到 develop 分支' : '未检测到 develop，请确认基准分支'
+                          }`
+                        : inspection.error}
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">显示名称</label>
+                    <input
+                      type="text"
+                      value={repoName}
+                      onChange={(e) => setRepoName(e.target.value)}
+                      placeholder="如：前端仓 / 后端仓"
+                      className={INPUT_CLS}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                      基准开发分支（默认 develop）
+                    </label>
+                    <input
+                      type="text"
+                      value={baseBranch}
+                      onChange={(e) => setBaseBranch(e.target.value)}
+                      className={`${INPUT_CLS} font-mono`}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">AI 分支前缀</label>
+                    <input
+                      type="text"
+                      value={branchPrefix}
+                      onChange={(e) => setBranchPrefix(e.target.value)}
+                      placeholder="ai/"
+                      className={`${INPUT_CLS} font-mono`}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                      校验命令（可选，验收时一键跑）
+                    </label>
+                    <input
+                      type="text"
+                      value={checkCommand}
+                      onChange={(e) => setCheckCommand(e.target.value)}
+                      placeholder="如：pnpm typecheck && pnpm build"
+                      className={`${INPUT_CLS} font-mono`}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                    仓库编码规范/上下文提示（可选，每次都会发给 AI）
+                  </label>
+                  <textarea
+                    value={extraRules}
+                    onChange={(e) => setExtraRules(e.target.value)}
+                    rows={2}
+                    placeholder="例如：本项目使用 Vue3 + Element Plus + TypeScript，接口请求统一放在 src/api/..."
+                    className={INPUT_CLS}
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                    Codeup 仓库 ID 或路径（可选，仅在需要 API 建 MR 时填写）
+                  </label>
+                  <input
+                    type="text"
+                    value={codeupRepoId}
+                    onChange={(e) => setCodeupRepoId(e.target.value)}
+                    placeholder="留空即可，平时可用本地 Git 推送与合并"
+                    className={`${INPUT_CLS} font-mono`}
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2 pt-1">
+                  {editingRepoId && (
+                    <button
+                      type="button"
+                      onClick={resetRepoForm}
+                      className="px-3 py-1.5 rounded-lg text-xs text-[#71717A] hover:text-[#171717] hover:bg-[#EAECEF] cursor-pointer transition"
+                    >
+                      取消编辑
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={saving || !repoName.trim() || !repoPath.trim()}
+                    onClick={() => void handleSaveRepo()}
+                    className="btn-jdix-primary px-4 py-1.5 text-xs"
+                  >
+                    {saving ? '保存中...' : editingRepoId ? '更新仓库' : '保存仓库'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tab === 'yunxiao' && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                {/* Existing Yunxiao company profiles */}
+                <div className="lg:col-span-5 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-[#171717]">
+                      已配置的云效主体 ({yunxiaoProfiles.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={resetProfileForm}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0757F3] hover:text-[#052563] cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>新增主体</span>
+                    </button>
+                  </div>
+
+                  {yunxiaoProfiles.length === 0 ? (
+                    <div className="rounded-2xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-5 text-xs text-[#71717A] leading-relaxed">
+                      尚未添加云效主体连接。请在右侧新增公司主体的云效 Token（可添加多个公司主体并在顶部栏一键切换）。
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {yunxiaoProfiles.map((p) => {
+                        const isEditing = editingProfileId === p.id;
+                        return (
+                          <div
+                            key={p.id}
+                            className={`rounded-2xl border p-3.5 space-y-2 transition ${
+                              isEditing
+                                ? 'border-[#0757F3] bg-[#EEF4FF]/60'
+                                : p.is_active && !yunxiaoUseMock
+                                  ? 'border-emerald-200 bg-emerald-50/40'
+                                  : 'border-[#E5E7EB] bg-white hover:border-[#CBD5E1]'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => loadProfileToForm(p)}
+                                className="text-left min-w-0 flex-1 cursor-pointer"
+                              >
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <Building2 className="w-3.5 h-3.5 text-[#0757F3] shrink-0" />
+                                  <span className="text-xs font-semibold text-[#171717] truncate">
+                                    {p.name}
+                                  </span>
+                                  {p.is_active && !yunxiaoUseMock && (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-medium">
+                                      <CheckCircle2 className="w-2.5 h-2.5" />
+                                      当前使用
+                                    </span>
+                                  )}
+                                </div>
+                              </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {(!p.is_active || yunxiaoUseMock) && (
+                                  <button
+                                    type="button"
+                                    disabled={switchingProfileId === p.id}
+                                    onClick={() => void handleActivateProfile(p.id)}
+                                    className="px-2.5 py-0.5 rounded-full border border-[#DCE8FF] bg-[#EEF4FF] hover:bg-[#0757F3] text-[#052563] hover:text-white text-[10.5px] font-medium transition cursor-pointer disabled:opacity-50"
+                                  >
+                                    {switchingProfileId === p.id ? '切换中...' : '切换'}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteProfile(p)}
+                                  className="p-1 text-[#94A3B8] hover:text-rose-600 cursor-pointer transition"
+                                  title="删除此云效主体"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="text-[11px] font-mono text-[#71717A] truncate" title={p.domain}>
+                              {p.domain}
+                            </div>
+                            <div className="flex items-center justify-between gap-2 text-[10.5px] text-[#71717A]">
+                              <span className="font-mono">
+                                {p.has_token
+                                  ? `Token: ${p.token_masked}${p.token_source !== 'saved' ? ` (${p.token_source})` : ''}`
+                                  : '未配置 Token'}
+                              </span>
+                              {p.org_id && (
+                                <span className="font-mono truncate max-w-[120px]" title={`组织 ID: ${p.org_id}`}>
+                                  Org: {p.org_id.slice(0, 8)}…
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Add / Edit profile form */}
+                <div className="lg:col-span-7 rounded-2xl border border-[#E5E7EB] bg-[#F8FAFC] p-5 space-y-3.5">
+                  <div className="text-xs font-semibold text-[#171717] flex items-center gap-1.5">
+                    <Plus className="w-3.5 h-3.5 text-[#0757F3]" />
+                    <span>{editingProfileId ? '编辑云效主体连接' : '新增公司 / 云效主体连接'}</span>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                      主体名称（用于顶部栏快速识别与切换）
+                    </label>
+                    <input
+                      type="text"
+                      value={profileName}
+                      onChange={(e) => setProfileName(e.target.value)}
+                      placeholder="例如：总部主体 / 子公司 B / 外包项目云效"
+                      className={INPUT_CLS}
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                      云效 OpenAPI 接入点
+                    </label>
+                    <input
+                      type="text"
+                      value={yunxiaoDomain}
+                      onChange={(e) => setYunxiaoDomain(e.target.value)}
+                      placeholder="https://openapi-rdc.aliyuncs.com"
+                      className={`${INPUT_CLS} font-mono`}
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="block text-[11px] font-medium text-[#52525B]">
+                        {editingProfileId
+                          ? '更新个人访问令牌（留空则保持当前已保存的 Token）'
+                          : '个人访问令牌（云效个人设置 → 个人访问令牌）'}
+                      </label>
+                      <a
+                        href={YUNXIAO_PAT_URL}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0757F3] hover:text-[#052563] hover:underline shrink-0"
+                      >
+                        <span>去云效获取 Token</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                    <div className="flex gap-2">
+                      <input
+                        type="password"
+                        value={yunxiaoToken}
+                        onChange={(e) => setYunxiaoToken(e.target.value)}
+                        placeholder={editingProfileId ? '留空保持不变，输入新 pt-... 覆盖' : 'pt-...'}
+                        className={`${INPUT_CLS} flex-1 font-mono`}
+                      />
+                      <button
+                        type="button"
+                        disabled={testingProfile || (!yunxiaoToken.trim() && !editingProfileId)}
+                        onClick={() => void handleTestYunxiaoProfile()}
+                        className="btn-jdix-secondary px-3 py-1.5 text-xs shrink-0"
+                        title="校验 Token 是否有效并自动获取组织名称"
+                      >
+                        {testingProfile ? '验证中...' : '测试连接'}
+                      </button>
+                    </div>
+                    {profileTestResult && (
+                      <div
+                        className={`mt-1.5 text-[11px] ${
+                          profileTestResult.ok ? 'text-emerald-700' : 'text-rose-600'
+                        }`}
+                      >
+                        {profileTestResult.ok ? `✓ ${profileTestResult.text}` : profileTestResult.text}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                      组织 ID（可选，留空将通过 Token 自动识别）
+                    </label>
+                    <input
+                      type="text"
+                      value={yunxiaoOrgId}
+                      onChange={(e) => setYunxiaoOrgId(e.target.value)}
+                      placeholder="自动识别（点「测试连接」也会自动填入）"
+                      className={`${INPUT_CLS} font-mono`}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-end gap-2 pt-1 flex-wrap">
+                    {editingProfileId && (
+                      <button
+                        type="button"
+                        onClick={resetProfileForm}
+                        className="px-3 py-1.5 rounded-lg text-xs text-[#71717A] hover:text-[#171717] hover:bg-[#EAECEF] cursor-pointer transition"
+                      >
+                        取消编辑
+                      </button>
+                    )}
+                    {editingProfileId && (
+                      <button
+                        type="button"
+                        disabled={saving || !profileName.trim()}
+                        onClick={() => void handleSaveYunxiaoProfile(false)}
+                        className="btn-jdix-secondary px-3.5 py-1.5 text-xs"
+                      >
+                        仅保存修改
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={
+                        saving ||
+                        !profileName.trim() ||
+                        (!editingProfileId && !yunxiaoToken.trim())
+                      }
+                      onClick={() => void handleSaveYunxiaoProfile(true)}
+                      className="btn-jdix-primary px-4 py-1.5 text-xs"
+                    >
+                      {saving ? '保存中...' : editingProfileId ? '保存并切换使用' : '添加并切换使用'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Inline Yunxiao Token Acquisition & Minimum Permission Guide */}
+              <div className="rounded-2xl border border-[#DCE8FF] bg-[#EEF4FF]/60 overflow-hidden">
+                <div className="px-4 py-2.5 flex items-center justify-between gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => setTokenGuideOpen((v) => !v)}
+                    className="inline-flex items-center gap-2 text-xs font-semibold text-[#052563] cursor-pointer"
+                  >
+                    <ShieldCheck className="w-4 h-4 text-[#0757F3] shrink-0" />
+                    <span>云效 Token 获取方式与推荐最小权限说明</span>
+                    {tokenGuideOpen ? (
+                      <ChevronUp className="w-3.5 h-3.5 text-[#0757F3]" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5 text-[#0757F3]" />
+                    )}
+                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <a
+                      href={YUNXIAO_PAT_URL}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-[#C7DAFE] bg-white hover:bg-[#0757F3] text-[#052563] hover:text-white text-[11px] font-medium transition"
+                    >
+                      <span>打开云效令牌页</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenHelp('yunxiao');
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-[#DCE8FF] bg-white/75 hover:bg-white text-[#0757F3] text-[11px] font-medium transition cursor-pointer"
+                    >
+                      <BookOpen className="w-3 h-3" />
+                      <span>完整使用说明</span>
+                    </button>
+                  </div>
+                </div>
+
+                {tokenGuideOpen && (
+                  <div className="px-4 pb-3.5 pt-1 border-t border-[#DCE8FF] grid grid-cols-1 md:grid-cols-12 gap-3.5 text-[11.5px] leading-relaxed">
+                    <div className="md:col-span-5 space-y-1.5">
+                      <div className="font-semibold text-[#171717]">1. 获取路径</div>
+                      <ol className="list-decimal pl-4 space-y-1 text-[#3F3F46]">
+                        <li>
+                          登录云效，右上角<strong>头像 → 个人设置 → 个人访问令牌</strong>（或点上方按钮直达）。
+                        </li>
+                        <li>
+                          点击<strong>新建令牌</strong>，按右侧勾选权限并设置过期时间，<strong>立即复制 <code className="font-mono text-[#052563]">pt-...</code></strong>（仅显示一次）。
+                        </li>
+                        <li>
+                          粘贴至上方输入框后点<strong>测试连接</strong>，会自动校验并识别组织 ID。
+                        </li>
+                      </ol>
+                    </div>
+
+                    <div className="md:col-span-7 space-y-1.5">
+                      <div className="font-semibold text-[#171717]">
+                        2. 推荐权限（仅以下 2 项需「读写」，其余「只读」即可）
+                      </div>
+                      <div className="space-y-1.5 text-[#3F3F46]">
+                        <div className="flex items-start gap-2">
+                          <span className="px-1.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-semibold shrink-0 mt-0.5">
+                            读写
+                          </span>
+                          <span>
+                            <strong>项目协作：</strong>
+                            <strong className="text-[#171717]">工作项</strong>（拉取详情与切换状态）、
+                            <strong className="text-[#171717]">工作项评论</strong>（读取与回写评论）
+                          </span>
+                        </div>
+                        <div className="flex items-start gap-2">
+                          <span className="px-1.5 py-0.5 rounded-full bg-[#EEF4FF] border border-[#C7DAFE] text-[#052563] text-[10px] font-semibold shrink-0 mt-0.5">
+                            只读
+                          </span>
+                          <span>
+                            <strong>组织管理</strong>（组织/成员信息）+ <strong>项目协作</strong>（项目、迭代、工作项类型、工作流、附件、文件）
+                          </span>
+                        </div>
+                        <div className="flex items-start gap-2">
+                          <span className="px-1.5 py-0.5 rounded-full bg-[#F4F5F7] border border-[#E5E7EB] text-[#52525B] text-[10px] font-semibold shrink-0 mt-0.5">
+                            可选
+                          </span>
+                          <span>
+                            <strong>代码管理 → 合并请求（读写）</strong>：仅在工作台创建 MR 时需要；若只用本地 Commit / Push / 合并分支可不开通。
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Footer tip & Offline Mock toggle */}
+              <div className="rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap text-[11px] text-[#71717A]">
+                <span>
+                  每个主体独立记住各自上次选择的项目与迭代；本机 <code className="px-1 py-0.5 rounded bg-[#EEF4FF] text-[#052563]">.local/云效token.txt</code> 会自动作为默认主体加载。
+                </span>
+                <label className="inline-flex items-center gap-1.5 text-xs text-[#3F3F46] cursor-pointer shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={yunxiaoUseMock}
+                    onChange={(e) => void handleToggleMockMode(e.target.checked)}
+                    className="accent-[#0757F3]"
+                  />
+                  <span>离线演示模式</span>
+                </label>
+              </div>
+            </div>
+          )}
+
+          {tab === 'ai' && (
+            <div className="space-y-5">
+              {/* Detected CLIs */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[#171717]">本机 Coding CLI 检测</span>
+                  <button
+                    type="button"
+                    disabled={refreshingClis}
+                    onClick={() => void handleRefreshClis()}
+                    className="inline-flex items-center gap-1 text-xs text-[#0757F3] hover:text-[#052563] hover:underline font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${refreshingClis ? 'animate-spin' : ''}`} />
+                    <span>{refreshingClis ? '检测中...' : '重新检测'}</span>
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {cliList.map((c) => (
+                    <div
+                      key={c.id}
+                      className={`rounded-2xl border p-4 space-y-1.5 ${
+                        c.available
+                          ? 'border-emerald-200 bg-emerald-50/45'
+                          : 'border-[#E5E7EB] bg-[#F8FAFC] opacity-75'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-[#171717]">{c.name}</span>
+                        {c.available ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        ) : (
+                          <XCircle className="w-4 h-4 text-[#94A3B8] shrink-0" />
+                        )}
+                      </div>
+                      <div className="text-[11px] font-mono text-[#3F3F46]">
+                        {c.available ? c.version : '未安装'}
+                      </div>
+                      <div className="text-[11px] text-[#71717A] leading-relaxed">{c.hint}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Engine defaults & company GPT API */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="rounded-2xl border border-[#E5E7EB] bg-[#F8FAFC] p-4 space-y-3">
+                  <div className="text-xs font-semibold text-[#171717]">CLI 默认参数</div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">默认执行引擎</label>
+                    <select
+                      value={defaultRunner}
+                      onChange={(e) => setDefaultRunner(e.target.value as RunnerType)}
+                      className={INPUT_CLS}
+                    >
+                      <option value="agy">Antigravity CLI (agy)</option>
+                      <option value="codex">Codex CLI</option>
+                      <option value="pi">Pi CLI</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                      默认编码权限模式（Plan 模式始终强制只读）
+                    </label>
+                    <select
+                      value={defaultPermMode}
+                      onChange={(e) => setDefaultPermMode(e.target.value as PermissionMode)}
+                      className={INPUT_CLS}
+                    >
+                      <option value="workspace">
+                        隔离区写入（推荐：对应 Codex「帮我批准」/ 反重力「Turbo」）
+                      </option>
+                      <option value="full">
+                        完全放行（对应 Codex「完全访问权限」/ 反重力「Turbo」，允许联网与跨目录）
+                      </option>
+                      <option value="readonly">
+                        严格只读（禁止任何文件写入，仅允许只读排查）
+                      </option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                      Antigravity (agy) 指定模型（留空使用本机默认）
+                    </label>
+                    <input
+                      type="text"
+                      value={agyModel}
+                      onChange={(e) => setAgyModel(e.target.value)}
+                      placeholder="如 gemini-4-neon-xhigh / claude-sonnet-5-5-high"
+                      className={`${INPUT_CLS} font-mono`}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                      Codex 指定模型（留空使用本机 ~/.codex 默认）
+                    </label>
+                    <input
+                      type="text"
+                      value={codexModel}
+                      onChange={(e) => setCodexModel(e.target.value)}
+                      placeholder="留空走默认配置"
+                      className={`${INPUT_CLS} font-mono`}
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                        Pi Provider（可选）
+                      </label>
+                      <input
+                        type="text"
+                        value={piProvider}
+                        onChange={(e) => setPiProvider(e.target.value)}
+                        placeholder="如 openai / google"
+                        className={`${INPUT_CLS} font-mono`}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                        Pi Model（可选）
+                      </label>
+                      <input
+                        type="text"
+                        value={piModel}
+                        onChange={(e) => setPiModel(e.target.value)}
+                        placeholder="如 gpt-4o"
+                        className={`${INPUT_CLS} font-mono`}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-[#E5E7EB] bg-[#F8FAFC] p-4 space-y-3">
+                  <div className="text-xs font-semibold text-[#171717]">
+                    公司 GPT API（OpenAI 兼容接口）
+                  </div>
+                  <div className="text-[11px] text-[#71717A] leading-relaxed">
+                    用于自动生成 Commit / 云效评论草稿，同时在运行 Pi CLI 时自动注入{' '}
+                    <code className="px-1.5 py-0.5 rounded bg-[#EEF4FF] text-[#052563]">OPENAI_BASE_URL</code> 与{' '}
+                    <code className="px-1.5 py-0.5 rounded bg-[#EEF4FF] text-[#052563]">OPENAI_API_KEY</code>。
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">Base URL</label>
+                    <input
+                      type="text"
+                      value={openaiBaseUrl}
+                      onChange={(e) => setOpenaiBaseUrl(e.target.value)}
+                      placeholder="https://your-company-gateway/v1"
+                      className={`${INPUT_CLS} font-mono`}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                      API Key{' '}
+                      {settings?.has_openai_key && (
+                        <span className="text-emerald-700">
+                          (已配置 {settings.openai_api_key_masked})
+                        </span>
+                      )}
+                    </label>
+                    <input
+                      type="password"
+                      value={openaiApiKey}
+                      onChange={(e) => setOpenaiApiKey(e.target.value)}
+                      placeholder="留空保留已保存的 Key"
+                      className={`${INPUT_CLS} font-mono`}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">Model</label>
+                    <input
+                      type="text"
+                      value={openaiModel}
+                      onChange={(e) => setOpenaiModel(e.target.value)}
+                      placeholder="gpt-4o"
+                      className={`${INPUT_CLS} font-mono`}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleSaveAi()}
+                  className="btn-jdix-primary px-4 py-1.5 text-xs"
+                >
+                  {saving ? '保存中...' : '保存 AI 配置'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

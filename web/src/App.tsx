@@ -1,0 +1,2511 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Bot,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Compass,
+  ExternalLink,
+  FolderGit2,
+  Loader2,
+  Play,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  UserCheck,
+  Users,
+} from 'lucide-react';
+import { api } from './api';
+import { clearRunDeliveryDraft, DiffDeliveryPane } from './components/DiffDeliveryPane';
+import { HelpGuideModal, type HelpGuideSection } from './components/HelpGuideModal';
+import { LocalTaskModal } from './components/LocalTaskModal';
+import { PermissionSelect } from './components/PermissionSelect';
+import { RunsDrawer } from './components/RunsDrawer';
+import { clearRunComposerDraft, RunStreamPane } from './components/RunStreamPane';
+import { SettingsModal } from './components/SettingsModal';
+import { TaskDetailPane } from './components/TaskDetailPane';
+import { TaskSidebar } from './components/TaskSidebar';
+import { TopBar } from './components/TopBar';
+import { UpdateModal } from './components/UpdateModal';
+import type {
+  CliInfo,
+  CrossReviewCheckpoint,
+  PermissionMode,
+  QueuedFollowupItem,
+  RepoRecord,
+  RunEventRecord,
+  RunMode,
+  RunnerModelsCatalog,
+  RunnerType,
+  RunRecord,
+  RunStatus,
+  SafeSettings,
+  SafeYunxiaoProfile,
+  StreamDeltaState,
+  ThemeMode,
+  UpdateCheckResult,
+  UpdateJobState,
+  UploadedAttachment,
+  UploadedImage,
+  WorkitemDetail,
+  WorkitemPrefs,
+  WorkitemSummary,
+  WorkspaceMode,
+  YunxiaoIdentity,
+  YunxiaoProject,
+  YunxiaoSprint,
+} from './types';
+
+function readStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    const v = localStorage.getItem(key);
+    if (v === 'true') return true;
+    if (v === 'false') return false;
+  } catch {
+    // ignore
+  }
+  return fallback;
+}
+
+function readStoredStr(key: string, fallback: string): string {
+  try {
+    return localStorage.getItem(key) || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function readStoredNum(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const raw = Number(localStorage.getItem(key));
+    if (Number.isFinite(raw) && raw >= min && raw <= max) return raw;
+  } catch {
+    // ignore
+  }
+  return fallback;
+}
+
+export default function App() {
+  const [settings, setSettings] = useState<SafeSettings | null>(null);
+  const [yunxiaoProfiles, setYunxiaoProfiles] = useState<SafeYunxiaoProfile[]>([]);
+  const [clis, setClis] = useState<CliInfo[]>([]);
+  const [modelsCatalog, setModelsCatalog] = useState<RunnerModelsCatalog | null>(null);
+  const [repos, setRepos] = useState<RepoRecord[]>([]);
+  const [identity, setIdentity] = useState<YunxiaoIdentity | null>(null);
+  const [projects, setProjects] = useState<YunxiaoProject[]>([]);
+  const [sprints, setSprints] = useState<YunxiaoSprint[]>([]);
+  const [projectId, setProjectId] = useState('');
+  const [sprintId, setSprintId] = useState('');
+
+  const [workitems, setWorkitems] = useState<WorkitemSummary[]>([]);
+  const [loadingList, setLoadingList] = useState(false);
+  const [listError, setListError] = useState('');
+
+  // Theme mode (light / dark / system) persisted in localStorage
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
+    const raw = readStoredStr('codeup_theme', 'system');
+    return raw === 'light' || raw === 'dark' || raw === 'system' ? raw : 'system';
+  });
+  const [systemPrefersDark, setSystemPrefersDark] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : false
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    setSystemPrefersDark(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  const isDark = themeMode === 'dark' || (themeMode === 'system' && systemPrefersDark);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', isDark);
+    try {
+      localStorage.setItem('codeup_theme', themeMode);
+    } catch {
+      // ignore
+    }
+  }, [isDark, themeMode]);
+
+  const handleToggleTheme = useCallback(() => {
+    setThemeMode((prev) => {
+      const currentlyDark = prev === 'dark' || (prev === 'system' && systemPrefersDark);
+      return currentlyDark ? 'light' : 'dark';
+    });
+  }, [systemPrefersDark]);
+
+  // Resizable & collapsible sidebar state
+  const [sidebarWidth, setSidebarWidth] = useState(() =>
+    readStoredNum('codeup_sidebarWidth', 360, 240, 560)
+  );
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
+    readStoredBool('codeup_sidebarCollapsed', false)
+  );
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+  const sidebarWidthRef = useRef(sidebarWidth);
+  sidebarWidthRef.current = sidebarWidth;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('codeup_sidebarWidth', String(sidebarWidth));
+      localStorage.setItem('codeup_sidebarCollapsed', String(sidebarCollapsed));
+    } catch {
+      // ignore
+    }
+  }, [sidebarWidth, sidebarCollapsed]);
+
+  // Ctrl+B shortcut to toggle sidebar
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setSidebarCollapsed((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const sidebarResizeCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      sidebarResizeCleanupRef.current?.();
+    };
+  }, []);
+
+  const handleToggleSidebar = useCallback(() => {
+    setSidebarCollapsed((v) => !v);
+  }, []);
+
+  const handleResetSidebarWidth = useCallback(() => {
+    setSidebarWidth(360);
+  }, []);
+
+  const handleStartSidebarResize = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    sidebarResizeCleanupRef.current?.();
+    const startX = e.clientX;
+    const startW = sidebarWidthRef.current;
+    setIsResizingSidebar(true);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.min(560, Math.max(240, startW + (ev.clientX - startX)));
+      setSidebarWidth(next);
+    };
+    const cleanup = () => {
+      setIsResizingSidebar(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', cleanup);
+      window.removeEventListener('blur', cleanup);
+      sidebarResizeCleanupRef.current = null;
+    };
+
+    sidebarResizeCleanupRef.current = cleanup;
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', cleanup);
+    window.addEventListener('blur', cleanup);
+  }, []);
+
+  // Persisted sidebar filters
+  const [search, setSearch] = useState('');
+  const [onlyMine, setOnlyMine] = useState(() => readStoredBool('codeup_onlyMine', true));
+  const [hideClosed, setHideClosed] = useState(() => readStoredBool('codeup_hideClosed', true));
+  const [categoryFilter, setCategoryFilter] = useState(() =>
+    readStoredStr('codeup_categoryFilter', 'ALL')
+  );
+  const [statusFilters, setStatusFilters] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('codeup_statusFilters');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === 'string');
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('codeup_onlyMine', String(onlyMine));
+      localStorage.setItem('codeup_hideClosed', String(hideClosed));
+      localStorage.setItem('codeup_categoryFilter', categoryFilter);
+      localStorage.setItem('codeup_statusFilters', JSON.stringify(statusFilters));
+    } catch {
+      // ignore
+    }
+  }, [onlyMine, hideClosed, categoryFilter, statusFilters]);
+
+  // Selected workitem & runs
+  const [selectedWorkitemId, setSelectedWorkitemId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<WorkitemDetail | null>(null);
+  const [workitemPrefs, setWorkitemPrefs] = useState<WorkitemPrefs | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [taskRuns, setTaskRuns] = useState<RunRecord[]>([]);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [activeRun, setActiveRun] = useState<RunRecord | null>(null);
+  const [serverCrossCheckpoint, setServerCrossCheckpoint] = useState<{
+    runId: string;
+    cp: CrossReviewCheckpoint | null;
+  } | null>(null);
+  const [runEvents, setRunEvents] = useState<RunEventRecord[]>([]);
+  const [runQueue, setRunQueue] = useState<QueuedFollowupItem[]>([]);
+  const [streamingDelta, setStreamingDelta] = useState<StreamDeltaState | null>(null);
+  const [diffRefreshSeq, setDiffRefreshSeq] = useState(0);
+  const [allRuns, setAllRuns] = useState<RunRecord[]>([]);
+  const [globalRunningIds, setGlobalRunningIds] = useState<string[]>([]);
+  const [runsDrawerOpen, setRunsDrawerOpen] = useState(false);
+
+  // Desktop Notification toggle
+  const notificationSupported = typeof window !== 'undefined' && 'Notification' in window;
+  const [notificationsEnabled, setNotificationsEnabled] = useState(() => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return false;
+    return (
+      readStoredBool('codeup_desktopNotifications', false) && Notification.permission === 'granted'
+    );
+  });
+
+  // Launcher controls (hydrated per workitem from SQLite workitem_prefs, falling back to last_used_*)
+  const [selectedRepoId, setSelectedRepoId] = useState('');
+  const [selectedRunner, setSelectedRunner] = useState<RunnerType>('agy');
+  const [selectedModel, setSelectedModel] = useState('');
+  const [selectedEffort, setSelectedEffort] = useState('');
+  const [selectedPermission, setSelectedPermission] = useState<PermissionMode>('workspace');
+  const [selectedWorkspaceMode, setSelectedWorkspaceMode] = useState<WorkspaceMode>('worktree');
+  const [baseBranchOverride, setBaseBranchOverride] = useState('develop');
+  const [userNotesMap, setUserNotesMap] = useState<Record<string, string>>({});
+  const [userImagesMap, setUserImagesMap] = useState<Record<string, UploadedImage[]>>({});
+  const [userAttachmentsMap, setUserAttachmentsMap] = useState<
+    Record<string, UploadedAttachment[]>
+  >({});
+  const [launching, setLaunching] = useState(false);
+  const [workspaceTab, setWorkspaceTab] = useState<'context' | 'stream' | 'diff'>('context');
+  const [launcherCollapsed, setLauncherCollapsed] = useState(() =>
+    readStoredBool('codeup_launcherCollapsed', false)
+  );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('codeup_launcherCollapsed', String(launcherCollapsed));
+    } catch {
+      // ignore
+    }
+  }, [launcherCollapsed]);
+
+  // Modals & notifications
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<'repos' | 'yunxiao' | 'ai'>('repos');
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [helpSection, setHelpSection] = useState<HelpGuideSection>('quickstart');
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateJob, setUpdateJob] = useState<UpdateJobState | null>(null);
+  const [localTaskOpen, setLocalTaskOpen] = useState(false);
+  const [bannerError, setBannerError] = useState('');
+  const [onboardingDismissed, setOnboardingDismissed] = useState(() =>
+    readStoredBool('codeup_onboardingDismissed', false)
+  );
+
+  // Keep refs to latest settings/repos for clean hydration without re-triggering effects
+  const settingsRef = useRef<SafeSettings | null>(null);
+  const reposRef = useRef<RepoRecord[]>([]);
+  const userImagesMapRef = useRef<Record<string, UploadedImage[]>>(userImagesMap);
+  const userAttachmentsMapRef = useRef<Record<string, UploadedAttachment[]>>(userAttachmentsMap);
+  userImagesMapRef.current = userImagesMap;
+  userAttachmentsMapRef.current = userAttachmentsMap;
+  const detailReqSeqRef = useRef(0);
+  const listReqSeqRef = useRef(0);
+  const selectedWorkitemIdRef = useRef<string | null>(selectedWorkitemId);
+  selectedWorkitemIdRef.current = selectedWorkitemId;
+  const notesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingNotesSaveRef = useRef<{ wid: string; val: string } | null>(null);
+  const notificationsEnabledRef = useRef(notificationsEnabled);
+  const runStatusMapRef = useRef<Record<string, RunStatus>>({});
+  const pendingRunSelectRef = useRef<{
+    workitemId: string;
+    runId: string;
+    tab: 'stream' | 'diff';
+  } | null>(null);
+  const selectRunHandlerRef = useRef<(run: RunRecord, tab: 'stream' | 'diff') => void>(() => {});
+  settingsRef.current = settings;
+  reposRef.current = repos;
+  notificationsEnabledRef.current = notificationsEnabled;
+
+  const refreshAllRuns = useCallback(async () => {
+    try {
+      const runsRes = await api.listRuns();
+      setAllRuns(runsRes.runs);
+      setGlobalRunningIds(runsRes.activeRunIds);
+      const map: Record<string, RunStatus> = {};
+      for (const r of runsRes.runs) map[r.id] = r.status;
+      runStatusMapRef.current = map;
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleToggleNotifications = useCallback(async () => {
+    if (!notificationSupported) return;
+    if (notificationsEnabled) {
+      setNotificationsEnabled(false);
+      try {
+        localStorage.setItem('codeup_desktopNotifications', 'false');
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (Notification.permission === 'granted') {
+      setNotificationsEnabled(true);
+      try {
+        localStorage.setItem('codeup_desktopNotifications', 'true');
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (Notification.permission === 'denied') {
+      setBannerError('浏览器已禁止当前站点发送桌面通知，请在地址栏权限设置中允许通知后重试。');
+      return;
+    }
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm === 'granted') {
+        setNotificationsEnabled(true);
+        try {
+          localStorage.setItem('codeup_desktopNotifications', 'true');
+        } catch {
+          // ignore
+        }
+        new Notification('Codeup Auto 桌面通知已开启', {
+          body: 'AI 在后台完成方案规划、代码修改或出现异常时会自动提醒你。',
+        });
+      }
+    } catch {
+      // ignore
+    }
+  }, [notificationSupported, notificationsEnabled]);
+
+  const handleSelectRunFromDrawer = useCallback(
+    (run: RunRecord, tab: 'stream' | 'diff') => {
+      setRunsDrawerOpen(false);
+      if (selectedWorkitemId === run.workitem_id) {
+        setActiveRunId(run.id);
+        setWorkspaceTab(tab);
+      } else {
+        pendingRunSelectRef.current = {
+          workitemId: run.workitem_id,
+          runId: run.id,
+          tab,
+        };
+        setSelectedWorkitemId(run.workitem_id);
+      }
+    },
+    [selectedWorkitemId]
+  );
+  selectRunHandlerRef.current = handleSelectRunFromDrawer;
+
+  const persistPrefs = useCallback(
+    (workitemId: string, patch: Partial<WorkitemPrefs> & { updateLastUsed?: boolean }) => {
+      if (!workitemId) return;
+      void api.saveWorkitemPrefs(workitemId, patch).catch(() => {});
+      if (selectedWorkitemIdRef.current === workitemId) {
+        setWorkitemPrefs((prev) =>
+          prev
+            ? {
+                ...prev,
+                ...patch,
+              }
+            : ({
+                repo_id: patch.repo_id || '',
+                base_branch: patch.base_branch || '',
+                workspace_mode: patch.workspace_mode || 'worktree',
+                runner: patch.runner || '',
+                model: patch.model || '',
+                effort: patch.effort || '',
+                permission_mode: patch.permission_mode || '',
+                review_runner: patch.review_runner || '',
+                review_model: patch.review_model || '',
+                review_effort: patch.review_effort || '',
+                review_dialogue_mode: patch.review_dialogue_mode || '',
+                review_custom_prompt: patch.review_custom_prompt || '',
+                user_notes: patch.user_notes || '',
+                user_images: patch.user_images || [],
+                user_attachments: patch.user_attachments || [],
+              } as WorkitemPrefs)
+        );
+      }
+      if (patch.repo_id !== undefined) {
+        setWorkitems((prev) =>
+          prev.map((item) =>
+            item.id === workitemId ? { ...item, cachedRepoId: patch.repo_id || '' } : item
+          )
+        );
+      }
+      if (patch.updateLastUsed) {
+        setSettings((prev) =>
+          prev
+            ? {
+                ...prev,
+                ...(patch.repo_id ? { last_used_repo_id: patch.repo_id } : {}),
+                ...(patch.runner ? { last_used_runner: patch.runner } : {}),
+                ...(patch.model !== undefined ? { last_used_model: patch.model } : {}),
+                ...(patch.effort !== undefined ? { last_used_effort: patch.effort } : {}),
+                ...(patch.permission_mode
+                  ? { last_used_permission_mode: patch.permission_mode }
+                  : {}),
+              }
+            : prev
+        );
+      }
+    },
+    []
+  );
+
+  const loadBootstrap = useCallback(async () => {
+    setLoadingList(true);
+    setListError('');
+    try {
+      const [settingsRes, reposRes, runsRes] = await Promise.all([
+        api.getSettings(),
+        api.listRepos(true),
+        api.listRuns(),
+      ]);
+      setSettings(settingsRes.settings);
+      setYunxiaoProfiles(settingsRes.yunxiaoProfiles || []);
+      setClis(settingsRes.clis);
+      setRepos(reposRes.repos);
+      setAllRuns(runsRes.runs);
+      setGlobalRunningIds(runsRes.activeRunIds);
+      const statusMap: Record<string, RunStatus> = {};
+      for (const r of runsRes.runs) statusMap[r.id] = r.status;
+      runStatusMapRef.current = statusMap;
+
+      const preferredRunner =
+        (settingsRes.settings.last_used_runner as RunnerType) ||
+        settingsRes.settings.default_runner ||
+        'agy';
+      const preferredAvailable = settingsRes.clis.some(
+        (c) => c.id === preferredRunner && c.available
+      );
+      const firstAvailableCli = settingsRes.clis.find((c) => c.available)?.id;
+      const fallbackRunner: RunnerType = preferredAvailable
+        ? preferredRunner
+        : firstAvailableCli || preferredRunner;
+      setSelectedRunner(fallbackRunner);
+      setSelectedPermission(
+        (settingsRes.settings.last_used_permission_mode as PermissionMode) ||
+          settingsRes.settings.default_permission_mode ||
+          'workspace'
+      );
+
+      // Fetch available models per CLI in background so UI paints immediately
+      void api.getModelsCatalog().then(setModelsCatalog).catch(() => {});
+
+      if (reposRes.repos.length > 0) {
+        const preferredRepo = settingsRes.settings.last_used_repo_id;
+        setSelectedRepoId((prev) => {
+          if (prev && reposRes.repos.some((r) => r.id === prev)) return prev;
+          if (preferredRepo && reposRes.repos.some((r) => r.id === preferredRepo)) {
+            return preferredRepo;
+          }
+          return reposRes.repos[0].id;
+        });
+      } else {
+        setSelectedRepoId('');
+      }
+
+      const idRes = await api.getIdentity();
+      setIdentity(idRes);
+
+      const projRes = await api.listProjects();
+      setProjects(projRes.projects);
+
+      const savedProj = settingsRes.settings.yunxiao_project_id;
+      const targetProj =
+        (savedProj && projRes.projects.some((p) => p.id === savedProj) ? savedProj : '') ||
+        projRes.projects[0]?.id ||
+        '';
+      setProjectId(targetProj);
+
+      const seq = ++listReqSeqRef.current;
+      let targetSprint = settingsRes.settings.yunxiao_sprint_id || '';
+      if (targetProj) {
+        const sprRes = await api.listSprints(targetProj);
+        if (seq !== listReqSeqRef.current) return;
+        setSprints(sprRes.sprints);
+        if (!targetSprint || !sprRes.sprints.some((s) => s.id === targetSprint)) {
+          const activeSprint = sprRes.sprints.find((s) =>
+            /doing|running|in_progress|进行/i.test(s.status || '')
+          );
+          targetSprint = activeSprint?.id || sprRes.sprints[0]?.id || '';
+        }
+        setSprintId(targetSprint);
+
+        const wiRes = await api.listWorkitems(targetProj, targetSprint);
+        if (seq !== listReqSeqRef.current) return;
+        setWorkitems(wiRes.items);
+        setSelectedWorkitemId((prev) => {
+          if (prev && wiRes.items.some((i) => i.id === prev)) return prev;
+          const firstMine = wiRes.items.find((i) => i.isMine && !i.statusName.includes('关闭'));
+          return firstMine?.id || wiRes.items[0]?.id || null;
+        });
+      } else {
+        setSprints([]);
+        setSprintId('');
+        const wiRes = await api.listWorkitems('', '');
+        if (seq !== listReqSeqRef.current) return;
+        setWorkitems(wiRes.items);
+        setSelectedWorkitemId((prev) =>
+          prev && wiRes.items.some((i) => i.id === prev) ? prev : wiRes.items[0]?.id || null
+        );
+      }
+    } catch (e) {
+      setListError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoadingList(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadBootstrap();
+  }, [loadBootstrap]);
+
+  // Global SSE for live status badges, Runs Center, and desktop notifications
+  useEffect(() => {
+    const es = new EventSource('/api/runs/stream');
+    let hasConnectedOnce = false;
+    es.addEventListener('hello', (e) => {
+      try {
+        const data = JSON.parse((e as MessageEvent).data) as { activeRunIds?: string[] };
+        if (Array.isArray(data.activeRunIds)) {
+          setGlobalRunningIds(data.activeRunIds);
+        }
+        if (hasConnectedOnce) {
+          void refreshAllRuns();
+        }
+        hasConnectedOnce = true;
+      } catch {
+        // ignore parse error
+      }
+    });
+    es.addEventListener('run_status', (e) => {
+      try {
+        const updated = JSON.parse((e as MessageEvent).data) as RunRecord;
+        const prevStatus = runStatusMapRef.current[updated.id];
+        runStatusMapRef.current[updated.id] = updated.status;
+
+        setAllRuns((prev) => {
+          const exists = prev.some((r) => r.id === updated.id);
+          if (exists) {
+            return prev.map((r) => (r.id === updated.id ? updated : r));
+          }
+          return [updated, ...prev];
+        });
+        setWorkitems((prev) =>
+          prev.map((item) =>
+            item.id === updated.workitem_id ? { ...item, latestRun: updated } : item
+          )
+        );
+        setTaskRuns((prev) =>
+          prev.map((r) => (r.id === updated.id ? updated : r))
+        );
+        setGlobalRunningIds((prev) => {
+          const set = new Set(prev);
+          if (updated.status === 'running') set.add(updated.id);
+          else set.delete(updated.id);
+          return Array.from(set);
+        });
+
+        // Fire desktop notification when a background run finishes or fails
+        if (
+          prevStatus === 'running' &&
+          (updated.status === 'waiting_review' || updated.status === 'failed') &&
+          notificationsEnabledRef.current &&
+          typeof Notification !== 'undefined' &&
+          Notification.permission === 'granted'
+        ) {
+          const title =
+            updated.status === 'waiting_review'
+              ? `[${updated.workitem_serial}] ${updated.mode === 'plan' ? 'AI 方案已生成' : 'AI 编码完成，待验收'}`
+              : `[${updated.workitem_serial}] AI 执行异常`;
+          const body =
+            updated.status === 'failed'
+              ? updated.error_message || updated.workitem_subject
+              : `${updated.runner.toUpperCase()} · ${updated.workitem_subject}`;
+          const notif = new Notification(title, { body });
+          notif.onclick = () => {
+            window.focus();
+            selectRunHandlerRef.current(
+              updated,
+              updated.status === 'waiting_review' && updated.mode === 'execute' ? 'diff' : 'stream'
+            );
+            notif.close();
+          };
+        }
+      } catch {
+        // ignore parse error
+      }
+    });
+    return () => es.close();
+  }, []);
+
+  const loadWorkitemDetail = useCallback(async (workitemId: string) => {
+    const seq = ++detailReqSeqRef.current;
+    setLoadingDetail(true);
+    setBannerError('');
+    try {
+      const res = await api.getWorkitemDetail(workitemId);
+      if (seq !== detailReqSeqRef.current) return;
+      setDetail(res.workitem);
+      setWorkitemPrefs(res.prefs || null);
+      setTaskRuns(res.runs);
+
+      // Hydrate per-task cached preferences (repo, branch, engine, model, effort, permission, notes, images, attachments)
+      const prefs = res.prefs;
+      const latestRun = res.runs[0];
+      const curSettings = settingsRef.current;
+      const curRepos = reposRef.current;
+
+      const resolvedRepoId =
+        (prefs?.repo_id && curRepos.some((r) => r.id === prefs.repo_id) ? prefs.repo_id : '') ||
+        (latestRun?.repo_id && curRepos.some((r) => r.id === latestRun.repo_id)
+          ? latestRun.repo_id
+          : '') ||
+        (curSettings?.last_used_repo_id &&
+        curRepos.some((r) => r.id === curSettings.last_used_repo_id)
+          ? curSettings.last_used_repo_id
+          : '') ||
+        curRepos[0]?.id ||
+        '';
+      setSelectedRepoId(resolvedRepoId);
+
+      const resolvedRepoObj = curRepos.find((r) => r.id === resolvedRepoId);
+      setBaseBranchOverride(
+        prefs?.base_branch || latestRun?.base_branch || resolvedRepoObj?.base_branch || 'develop'
+      );
+      // Default safely to 'worktree' unless this specific task cached or ran in 'direct' mode
+      const resolvedWsMode: WorkspaceMode =
+        prefs?.workspace_mode === 'direct' ||
+        (!prefs?.workspace_mode && latestRun?.workspace_mode === 'direct')
+          ? 'direct'
+          : 'worktree';
+      setSelectedWorkspaceMode(resolvedWsMode);
+
+      const resolvedRunner = ((prefs?.runner ||
+        latestRun?.runner ||
+        curSettings?.last_used_runner ||
+        curSettings?.default_runner ||
+        'agy') as RunnerType);
+      setSelectedRunner(resolvedRunner);
+
+      const hasExplicitPrefsOrRun = Boolean(prefs?.runner || latestRun?.runner);
+      setSelectedModel(
+        prefs?.model !== undefined && prefs.runner
+          ? prefs.model
+          : latestRun?.model || (!hasExplicitPrefsOrRun ? curSettings?.last_used_model || '' : '')
+      );
+      setSelectedEffort(
+        prefs?.effort !== undefined && prefs.runner
+          ? prefs.effort
+          : latestRun?.effort || (!hasExplicitPrefsOrRun ? curSettings?.last_used_effort || '' : '')
+      );
+      setSelectedPermission(
+        ((prefs?.permission_mode ||
+          latestRun?.permission_mode ||
+          curSettings?.last_used_permission_mode ||
+          curSettings?.default_permission_mode ||
+          'workspace') as PermissionMode)
+      );
+
+      if (prefs) {
+        setUserNotesMap((prev) => ({ ...prev, [workitemId]: prefs.user_notes || '' }));
+        setUserImagesMap((prev) => ({ ...prev, [workitemId]: prefs.user_images || [] }));
+        setUserAttachmentsMap((prev) => ({ ...prev, [workitemId]: prefs.user_attachments || [] }));
+      } else if (latestRun?.user_notes) {
+        setUserNotesMap((prev) => ({
+          ...prev,
+          [workitemId]: prev[workitemId] ?? latestRun.user_notes,
+        }));
+      }
+
+      const pendingSelect =
+        pendingRunSelectRef.current?.workitemId === workitemId ? pendingRunSelectRef.current : null;
+      if (pendingSelect) {
+        pendingRunSelectRef.current = null;
+      }
+
+      if (res.runs.length > 0) {
+        if (pendingSelect && res.runs.some((r) => r.id === pendingSelect.runId)) {
+          setActiveRunId(pendingSelect.runId);
+          setWorkspaceTab(pendingSelect.tab);
+        } else {
+          setActiveRunId((prev) =>
+            prev && res.runs.some((r) => r.id === prev) ? prev : res.runs[0].id
+          );
+        }
+      } else {
+        setActiveRunId(null);
+        setActiveRun(null);
+        setServerCrossCheckpoint(null);
+        setRunEvents([]);
+        setRunQueue([]);
+        setStreamingDelta(null);
+        setWorkspaceTab('context');
+      }
+    } catch (e) {
+      if (seq !== detailReqSeqRef.current) return;
+      setBannerError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (seq === detailReqSeqRef.current) {
+        setLoadingDetail(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (selectedWorkitemId) {
+      void loadWorkitemDetail(selectedWorkitemId);
+    } else {
+      detailReqSeqRef.current++;
+      setDetail(null);
+      setWorkitemPrefs(null);
+      setTaskRuns([]);
+      setActiveRunId(null);
+    }
+  }, [selectedWorkitemId, loadWorkitemDetail]);
+
+  // Load selected run events & subscribe to SSE (throttled stream_delta + O(1) batched event dedup)
+  useEffect(() => {
+    if (!activeRunId) {
+      setActiveRun(null);
+      setServerCrossCheckpoint(null);
+      setRunEvents([]);
+      setRunQueue([]);
+      setStreamingDelta(null);
+      return;
+    }
+    let cancelled = false;
+    const seenSeqs = new Set<number>();
+    let pendingEvents: RunEventRecord[] = [];
+    let eventsFlushTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingDelta: StreamDeltaState | null | undefined = undefined;
+    let deltaFlushTimer: ReturnType<typeof setTimeout> | null = null;
+    let hasOpenedOnce = false;
+    let currentRunStatus: RunStatus = 'running';
+    let lastActivityAt = Date.now();
+    let resyncInFlight = false;
+
+    const flushPendingEvents = () => {
+      eventsFlushTimer = null;
+      if (cancelled || pendingEvents.length === 0) return;
+      const batch = pendingEvents;
+      pendingEvents = [];
+      setRunEvents((prev) => [...prev, ...batch]);
+    };
+
+    const flushPendingDelta = () => {
+      deltaFlushTimer = null;
+      if (cancelled || pendingDelta === undefined) return;
+      const next = pendingDelta;
+      pendingDelta = undefined;
+      setStreamingDelta(next);
+    };
+
+    const syncRunSnapshotToLists = (updated: RunRecord) => {
+      runStatusMapRef.current[updated.id] = updated.status;
+      setAllRuns((prev) =>
+        prev.some((r) => r.id === updated.id)
+          ? prev.map((r) => (r.id === updated.id ? updated : r))
+          : [updated, ...prev]
+      );
+      setTaskRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      setWorkitems((prev) =>
+        prev.map((item) =>
+          item.id === updated.workitem_id ? { ...item, latestRun: updated } : item
+        )
+      );
+      setGlobalRunningIds((prev) => {
+        const set = new Set(prev);
+        if (updated.status === 'running') set.add(updated.id);
+        else set.delete(updated.id);
+        return Array.from(set);
+      });
+    };
+
+    const resyncFromServer = async () => {
+      if (cancelled || resyncInFlight) return;
+      resyncInFlight = true;
+      try {
+        const res = await api.getRun(activeRunId);
+        if (cancelled) return;
+        lastActivityAt = Date.now();
+        currentRunStatus = res.run.status;
+        if (eventsFlushTimer) {
+          clearTimeout(eventsFlushTimer);
+          eventsFlushTimer = null;
+        }
+        for (const ev of res.events) seenSeqs.add(ev.seq);
+        setActiveRun(res.run);
+        setServerCrossCheckpoint({ runId: res.run.id, cp: res.crossCheckpoint ?? null });
+        setRunQueue(Array.isArray(res.queue) ? res.queue : []);
+        syncRunSnapshotToLists(res.run);
+        if (res.run.status !== 'running') {
+          if (deltaFlushTimer) {
+            clearTimeout(deltaFlushTimer);
+            deltaFlushTimer = null;
+          }
+          pendingDelta = undefined;
+          setStreamingDelta(null);
+        }
+        if (pendingEvents.length > 0) {
+          const resSeqs = new Set(res.events.map((r) => r.seq));
+          const extra = pendingEvents.filter((e) => !resSeqs.has(e.seq));
+          pendingEvents = [];
+          setRunEvents(extra.length > 0 ? [...res.events, ...extra] : res.events);
+        } else {
+          setRunEvents((prev) =>
+            prev.length === res.events.length &&
+            prev[prev.length - 1]?.seq === res.events[res.events.length - 1]?.seq
+              ? prev
+              : res.events
+          );
+        }
+      } catch {
+        // ignore transient resync errors; next watchdog tick or SSE reconnect will retry
+      } finally {
+        resyncInFlight = false;
+      }
+    };
+
+    setActiveRun((prev) => (prev?.id === activeRunId ? prev : null));
+    setServerCrossCheckpoint(null);
+    setRunEvents([]);
+    setRunQueue([]);
+    setStreamingDelta(null);
+    void resyncFromServer();
+
+    const es = new EventSource(`/api/runs/${encodeURIComponent(activeRunId)}/stream`);
+    es.onopen = () => {
+      lastActivityAt = Date.now();
+      if (hasOpenedOnce) {
+        // Reconnected after a network hiccup, OS sleep, or server restart: catch up any missed events
+        void resyncFromServer();
+      }
+      hasOpenedOnce = true;
+    };
+    es.addEventListener('event', (e) => {
+      try {
+        lastActivityAt = Date.now();
+        const ev = JSON.parse((e as MessageEvent).data) as RunEventRecord;
+        if (ev.kind === 'message' || ev.kind === 'done' || ev.kind === 'error') {
+          if (deltaFlushTimer) {
+            clearTimeout(deltaFlushTimer);
+            deltaFlushTimer = null;
+          }
+          pendingDelta = undefined;
+          setStreamingDelta(null);
+        }
+        if (seenSeqs.has(ev.seq)) return;
+        seenSeqs.add(ev.seq);
+        pendingEvents.push(ev);
+        if (ev.kind === 'message' || ev.kind === 'user' || ev.kind === 'done' || ev.kind === 'error') {
+          if (eventsFlushTimer) {
+            clearTimeout(eventsFlushTimer);
+            eventsFlushTimer = null;
+          }
+          flushPendingEvents();
+        } else if (!eventsFlushTimer) {
+          eventsFlushTimer = setTimeout(flushPendingEvents, 60);
+        }
+      } catch {
+        // ignore
+      }
+    });
+    es.addEventListener('stream_delta', (e) => {
+      try {
+        lastActivityAt = Date.now();
+        const chunk = JSON.parse((e as MessageEvent).data) as {
+          text?: string;
+          done?: boolean;
+          actor?: 'coder' | 'reviewer';
+          runner?: RunnerType;
+          model?: string;
+          label?: string;
+          round?: number;
+          crossSessionId?: string;
+        };
+        if (chunk.done) {
+          if (deltaFlushTimer) {
+            clearTimeout(deltaFlushTimer);
+            deltaFlushTimer = null;
+          }
+          pendingDelta = undefined;
+          setStreamingDelta(null);
+        } else if (typeof chunk.text === 'string') {
+          pendingDelta = {
+            text: chunk.text,
+            actor: chunk.actor,
+            runner: chunk.runner,
+            model: chunk.model,
+            label: chunk.label,
+            round: chunk.round,
+            crossSessionId: chunk.crossSessionId,
+          };
+          if (!deltaFlushTimer) {
+            deltaFlushTimer = setTimeout(flushPendingDelta, 100);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    });
+    es.addEventListener('diff_updated', () => {
+      lastActivityAt = Date.now();
+      setDiffRefreshSeq((n) => n + 1);
+    });
+    es.addEventListener('queue_update', (e) => {
+      try {
+        lastActivityAt = Date.now();
+        const data = JSON.parse((e as MessageEvent).data) as {
+          runId?: string;
+          queue?: QueuedFollowupItem[];
+        };
+        if (Array.isArray(data.queue)) {
+          setRunQueue(data.queue);
+        }
+      } catch {
+        // ignore
+      }
+    });
+    es.addEventListener('run_status', (e) => {
+      try {
+        lastActivityAt = Date.now();
+        const updated = JSON.parse((e as MessageEvent).data) as RunRecord;
+        currentRunStatus = updated.status;
+        setActiveRun(updated);
+        if (updated.status !== 'running') {
+          if (deltaFlushTimer) {
+            clearTimeout(deltaFlushTimer);
+            deltaFlushTimer = null;
+          }
+          pendingDelta = undefined;
+          setStreamingDelta(null);
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    // Self-healing watchdog: while a run is active, if SSE goes quiet for >12s or tab wakes up, resync
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && (currentRunStatus === 'running' || Date.now() - lastActivityAt > 8_000)) {
+        void resyncFromServer();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    const watchdogTimer = setInterval(() => {
+      if (currentRunStatus === 'running' && Date.now() - lastActivityAt >= 12_000) {
+        void resyncFromServer();
+      }
+    }, 6_000);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      clearInterval(watchdogTimer);
+      if (eventsFlushTimer) clearTimeout(eventsFlushTimer);
+      if (deltaFlushTimer) clearTimeout(deltaFlushTimer);
+      es.close();
+    };
+  }, [activeRunId]);
+
+  const handleSwitchYunxiaoProfile = async (profileId: string) => {
+    setListError('');
+    setLoadingList(true);
+    try {
+      await api.activateYunxiaoProfile(profileId);
+      setSelectedWorkitemId(null);
+      setDetail(null);
+      setActiveRunId(null);
+      setProjectId('');
+      setSprintId('');
+      await loadBootstrap();
+    } catch (e) {
+      setListError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoadingList(false);
+    }
+  };
+
+  const handleChangeProject = async (nextProjId: string) => {
+    const seq = ++listReqSeqRef.current;
+    setProjectId(nextProjId);
+    setLoadingList(true);
+    setListError('');
+    try {
+      const sprRes = await api.listSprints(nextProjId);
+      if (seq !== listReqSeqRef.current) return;
+      setSprints(sprRes.sprints);
+      const nextSprint = sprRes.sprints[0]?.id || '';
+      setSprintId(nextSprint);
+      const wiRes = await api.listWorkitems(nextProjId, nextSprint, true);
+      if (seq !== listReqSeqRef.current) return;
+      setWorkitems(wiRes.items);
+      setSelectedWorkitemId(wiRes.items[0]?.id || null);
+    } catch (e) {
+      if (seq !== listReqSeqRef.current) return;
+      setListError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (seq === listReqSeqRef.current) setLoadingList(false);
+    }
+  };
+
+  const handleChangeSprint = async (nextSprintId: string) => {
+    const seq = ++listReqSeqRef.current;
+    setSprintId(nextSprintId);
+    setLoadingList(true);
+    setListError('');
+    try {
+      const wiRes = await api.listWorkitems(projectId, nextSprintId, true);
+      if (seq !== listReqSeqRef.current) return;
+      setWorkitems(wiRes.items);
+      setSelectedWorkitemId(wiRes.items[0]?.id || null);
+    } catch (e) {
+      if (seq !== listReqSeqRef.current) return;
+      setListError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (seq === listReqSeqRef.current) setLoadingList(false);
+    }
+  };
+
+  const handleParseUrl = async (url: string) => {
+    const parsed = await api.parseYunxiaoUrl(url, true);
+    const nextProj = parsed.projectId || projectId;
+    if (!nextProj) {
+      throw new Error('未能确定目标云效项目 ID，请粘贴含 /projex/project/ 的完整链接');
+    }
+    const switchedProj = Boolean(parsed.projectId && parsed.projectId !== projectId);
+    const seq = ++listReqSeqRef.current;
+    setProjectId(nextProj);
+    setLoadingList(true);
+    setListError('');
+    try {
+      const sprRes = await api.listSprints(nextProj);
+      if (seq !== listReqSeqRef.current) return;
+      setSprints(sprRes.sprints);
+      const resolvedSprint =
+        parsed.sprintId ??
+        (switchedProj
+          ? sprRes.sprints.find((s) => /doing|running|in_progress|进行/i.test(s.status || ''))?.id ||
+            sprRes.sprints[0]?.id ||
+            ''
+          : sprintId);
+      setSprintId(resolvedSprint);
+      const wiRes = await api.listWorkitems(nextProj, resolvedSprint, true);
+      if (seq !== listReqSeqRef.current) return;
+      setWorkitems(wiRes.items);
+      if (parsed.workitemId && wiRes.items.some((i) => i.id === parsed.workitemId)) {
+        setSelectedWorkitemId(parsed.workitemId);
+      } else {
+        setSelectedWorkitemId(wiRes.items[0]?.id || null);
+      }
+    } finally {
+      if (seq === listReqSeqRef.current) setLoadingList(false);
+    }
+  };
+
+  const handleRefreshWorkitems = async (reloadDetail = true) => {
+    const seq = ++listReqSeqRef.current;
+    setLoadingList(true);
+    setListError('');
+    try {
+      const wiRes = await api.listWorkitems(projectId, sprintId);
+      if (seq !== listReqSeqRef.current) return;
+      setWorkitems(wiRes.items);
+      if (reloadDetail && selectedWorkitemId) {
+        await loadWorkitemDetail(selectedWorkitemId);
+      }
+    } catch (e) {
+      if (seq !== listReqSeqRef.current) return;
+      setListError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (seq === listReqSeqRef.current) setLoadingList(false);
+    }
+  };
+
+  const flushPendingNotesSave = useCallback(async () => {
+    if (notesTimerRef.current) {
+      clearTimeout(notesTimerRef.current);
+      notesTimerRef.current = null;
+    }
+    const pending = pendingNotesSaveRef.current;
+    if (!pending) return;
+    pendingNotesSaveRef.current = null;
+    if (selectedWorkitemIdRef.current === pending.wid) {
+      setWorkitemPrefs((prev) => (prev ? { ...prev, user_notes: pending.val } : prev));
+    }
+    await api.saveWorkitemPrefs(pending.wid, { user_notes: pending.val }).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    void flushPendingNotesSave();
+  }, [workspaceTab, selectedWorkitemId, flushPendingNotesSave]);
+
+  const handleLaunchRun = async (mode: RunMode) => {
+    if (!detail) return;
+    if (!selectedRepoId) {
+      setSettingsTab('repos');
+      setSettingsOpen(true);
+      return;
+    }
+    setLaunching(true);
+    setBannerError('');
+    try {
+      await flushPendingNotesSave();
+      const { run } = await api.startRun({
+        workitemId: detail.id,
+        repoId: selectedRepoId,
+        runner: selectedRunner,
+        model: selectedModel || undefined,
+        effort: selectedEffort || undefined,
+        permissionMode: selectedPermission,
+        workspaceMode: selectedWorkspaceMode,
+        mode,
+        baseBranch: baseBranchOverride,
+        userNotes: userNotesMap[detail.id] || '',
+        userImageFiles: (userImagesMap[detail.id] || []).map((i) => i.filename),
+        userAttachmentFiles: (userAttachmentsMap[detail.id] || []).map((a) => a.filename),
+      });
+      setTaskRuns((prev) => [run, ...prev]);
+      setAllRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
+      runStatusMapRef.current[run.id] = run.status;
+      setActiveRunId(run.id);
+      setActiveRun(run);
+      setServerCrossCheckpoint(null);
+      setRunEvents([]);
+      setRunQueue([]);
+      setStreamingDelta(null);
+      setWorkspaceTab('stream');
+    } catch (e) {
+      setBannerError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLaunching(false);
+    }
+  };
+
+  const handleStatusChange = async (newStatusId: string) => {
+    if (!detail || !newStatusId) return;
+    try {
+      await api.updateWorkitemStatus(detail.id, newStatusId);
+      await loadWorkitemDetail(detail.id);
+      await handleRefreshWorkitems(false);
+    } catch (e) {
+      setBannerError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handlePostComment = useCallback(
+    async (content: string) => {
+      if (!selectedWorkitemId) return;
+      await api.postWorkitemComment(selectedWorkitemId, content);
+      await loadWorkitemDetail(selectedWorkitemId);
+    },
+    [selectedWorkitemId, loadWorkitemDetail]
+  );
+
+  const handleContinueRun = useCallback(
+    async (payload: {
+      message: string;
+      mode?: RunMode;
+      runner?: RunnerType;
+      model?: string;
+      effort?: string;
+      permissionMode?: PermissionMode;
+      userImageFiles?: string[];
+    }) => {
+      if (!activeRunId) return;
+      await flushPendingNotesSave();
+      const res = await api.continueRun(activeRunId, payload);
+      setActiveRun(res.run);
+      if (Array.isArray(res.queue)) setRunQueue(res.queue);
+    },
+    [activeRunId, flushPendingNotesSave]
+  );
+
+  const handleEnqueueFollowup = useCallback(
+    async (payload: {
+      message: string;
+      mode?: RunMode;
+      runner?: RunnerType;
+      model?: string;
+      effort?: string;
+      permissionMode?: PermissionMode;
+      userImageFiles?: string[];
+    }) => {
+      if (!activeRunId) return;
+      await flushPendingNotesSave();
+      const res = await api.enqueueRunFollowup(activeRunId, payload);
+      setRunQueue(res.queue);
+      if (res.run) setActiveRun(res.run);
+    },
+    [activeRunId, flushPendingNotesSave]
+  );
+
+  const handleSteerRun = useCallback(
+    async (payload: {
+      message: string;
+      mode?: RunMode;
+      runner?: RunnerType;
+      model?: string;
+      effort?: string;
+      permissionMode?: PermissionMode;
+      userImageFiles?: string[];
+    }) => {
+      if (!activeRunId) return;
+      await flushPendingNotesSave();
+      const res = await api.steerRun(activeRunId, payload);
+      setActiveRun(res.run);
+      setRunQueue(res.queue);
+    },
+    [activeRunId, flushPendingNotesSave]
+  );
+
+  const handleRunQueuedNow = useCallback(
+    async (itemId: string) => {
+      if (!activeRunId) return;
+      await flushPendingNotesSave();
+      const res = await api.runQueuedFollowupNow(activeRunId, itemId);
+      setActiveRun(res.run);
+      setRunQueue(res.queue);
+    },
+    [activeRunId, flushPendingNotesSave]
+  );
+
+  const handleRemoveQueuedItem = useCallback(
+    async (itemId: string) => {
+      if (!activeRunId) return null;
+      const res = await api.removeQueuedFollowup(activeRunId, itemId);
+      setRunQueue(res.queue);
+      return res.removed;
+    },
+    [activeRunId]
+  );
+
+  const handleClearQueue = useCallback(async () => {
+    if (!activeRunId) return;
+    try {
+      const res = await api.clearRunQueue(activeRunId);
+      setRunQueue(res.queue);
+    } catch (e) {
+      setBannerError(e instanceof Error ? e.message : String(e));
+    }
+  }, [activeRunId]);
+
+  const handleAbortRun = useCallback(async () => {
+    if (!activeRunId) return;
+    try {
+      await api.abortRun(activeRunId);
+    } catch (e) {
+      setBannerError(e instanceof Error ? e.message : String(e));
+    }
+  }, [activeRunId]);
+
+  const handleResumeCrossReview = useCallback(async () => {
+    if (!activeRunId) return;
+    await flushPendingNotesSave();
+    const res = await api.resumeCrossReview(activeRunId);
+    setActiveRun(res.run);
+    setServerCrossCheckpoint(null);
+  }, [activeRunId, flushPendingNotesSave]);
+
+  const handleGoToDiff = useCallback(() => {
+    setWorkspaceTab('diff');
+  }, []);
+
+  const handleGoToStream = useCallback(() => {
+    setWorkspaceTab('stream');
+  }, []);
+
+  const handleUserNotesChange = useCallback(
+    (wid: string, val: string, immediate?: boolean) => {
+      setUserNotesMap((prev) => ({ ...prev, [wid]: val }));
+      if (notesTimerRef.current) {
+        clearTimeout(notesTimerRef.current);
+        notesTimerRef.current = null;
+      }
+      if (immediate) {
+        pendingNotesSaveRef.current = null;
+        persistPrefs(wid, { user_notes: val });
+      } else {
+        pendingNotesSaveRef.current = { wid, val };
+        notesTimerRef.current = setTimeout(() => {
+          notesTimerRef.current = null;
+          pendingNotesSaveRef.current = null;
+          persistPrefs(wid, { user_notes: val });
+        }, 400);
+      }
+    },
+    [persistPrefs]
+  );
+
+  const handleAddUserImages = useCallback(
+    (wid: string, imgs: UploadedImage[]) => {
+      const next = [...(userImagesMapRef.current[wid] || []), ...imgs];
+      setUserImagesMap((prev) => ({ ...prev, [wid]: next }));
+      persistPrefs(wid, { user_images: next });
+    },
+    [persistPrefs]
+  );
+
+  const handleRemoveUserImage = useCallback(
+    (wid: string, filename: string) => {
+      const next = (userImagesMapRef.current[wid] || []).filter((x) => x.filename !== filename);
+      setUserImagesMap((prev) => ({ ...prev, [wid]: next }));
+      persistPrefs(wid, { user_images: next });
+      void api.deleteUploadedImage(filename).catch(() => {});
+    },
+    [persistPrefs]
+  );
+
+  const handleAddUserAttachments = useCallback(
+    (wid: string, files: UploadedAttachment[]) => {
+      const next = [...(userAttachmentsMapRef.current[wid] || []), ...files];
+      setUserAttachmentsMap((prev) => ({ ...prev, [wid]: next }));
+      persistPrefs(wid, { user_attachments: next });
+    },
+    [persistPrefs]
+  );
+
+  const handleRemoveUserAttachment = useCallback(
+    (wid: string, filename: string) => {
+      const next = (userAttachmentsMapRef.current[wid] || []).filter((x) => x.filename !== filename);
+      setUserAttachmentsMap((prev) => ({ ...prev, [wid]: next }));
+      persistPrefs(wid, { user_attachments: next });
+      void api.deleteUploadedImage(filename).catch(() => {});
+    },
+    [persistPrefs]
+  );
+
+  const handleCreateLocalTask = async (
+    subject: string,
+    description: string,
+    category: string
+  ) => {
+    const { task } = await api.createLocalTask(subject, description, category);
+    await handleRefreshWorkitems(false);
+    setSelectedWorkitemId(task.id);
+  };
+
+  const handleDeleteRun = async (runId: string) => {
+    const targetRun = taskRuns.find((r) => r.id === runId) || allRuns.find((r) => r.id === runId);
+    const confirmMsg =
+      targetRun?.workspace_mode === 'direct'
+        ? '删除该次运行记录吗？（主目录直连模式：仅删除运行记录，绝不会删除你的本地代码目录与文件）'
+        : '删除该次运行记录并清理其临时 Worktree 目录吗？（不会影响你的主代码仓库）';
+    if (!window.confirm(confirmMsg)) return;
+    try {
+      await api.deleteRun(runId);
+      clearRunComposerDraft(runId);
+      clearRunDeliveryDraft(runId);
+      await refreshAllRuns();
+      if (selectedWorkitemId) {
+        await loadWorkitemDetail(selectedWorkitemId);
+      }
+      await handleRefreshWorkitems(false);
+    } catch (e) {
+      setBannerError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const waitingReviewCount = useMemo(
+    () => allRuns.filter((r) => r.status === 'waiting_review').length,
+    [allRuns]
+  );
+
+  const activeRepo = useMemo(
+    () => repos.find((r) => r.id === (activeRun?.repo_id || selectedRepoId)),
+    [repos, activeRun?.repo_id, selectedRepoId]
+  );
+
+  const selectedRepoObj = useMemo(
+    () => repos.find((r) => r.id === selectedRepoId),
+    [repos, selectedRepoId]
+  );
+
+  const selectedRunnerModels = modelsCatalog?.models?.[selectedRunner] || [];
+  const selectedModelOption = useMemo(() => {
+    if (selectedModel) {
+      return (
+        selectedRunnerModels.find(
+          (m) => m.id === selectedModel || Object.values(m.variantMap || {}).includes(selectedModel)
+        ) || null
+      );
+    }
+    const def = modelsCatalog?.defaults?.[selectedRunner] || '';
+    if (!def) return selectedRunnerModels[0] || null;
+    return (
+      selectedRunnerModels.find(
+        (m) => m.id === def || Object.values(m.variantMap || {}).includes(def)
+      ) || null
+    );
+  }, [selectedModel, selectedRunnerModels, modelsCatalog, selectedRunner]);
+
+  const selectedRunnerEfforts = useMemo(() => {
+    if (selectedModelOption && Array.isArray(selectedModelOption.efforts)) {
+      return selectedModelOption.efforts;
+    }
+    return modelsCatalog?.efforts?.[selectedRunner] || [];
+  }, [selectedModelOption, modelsCatalog, selectedRunner]);
+
+  useEffect(() => {
+    if (selectedEffort && selectedRunnerEfforts.length > 0 && !selectedRunnerEfforts.includes(selectedEffort)) {
+      setSelectedEffort('');
+    }
+  }, [selectedEffort, selectedRunnerEfforts]);
+
+  const effectiveDefaultEffort =
+    selectedModelOption?.defaultEffort ||
+    (selectedRunnerEfforts.length > 0 ? selectedRunnerEfforts[selectedRunnerEfforts.length - 1] : '');
+
+  const currentSupplementsCount = detail
+    ? (userNotesMap[detail.id]?.trim() ? 1 : 0) +
+      (userImagesMap[detail.id]?.length || 0) +
+      (userAttachmentsMap[detail.id]?.length || 0)
+    : 0;
+
+  // Detect whether Tab 01 supplementary notes/images/attachments changed since activeRun last synced
+  const hasPendingContextSync = useMemo(() => {
+    if (!detail || !activeRun || activeRun.workitem_id !== detail.id) return false;
+    const latestNotes = (userNotesMap[detail.id] || '').trim();
+    const syncedNotes = (activeRun.synced_user_notes ?? activeRun.user_notes ?? '').trim();
+    if (latestNotes !== syncedNotes) return true;
+
+    if (activeRun.synced_user_images !== undefined && activeRun.synced_user_images !== null) {
+      try {
+        const syncedImgs = new Set(JSON.parse(activeRun.synced_user_images || '[]') as string[]);
+        if ((userImagesMap[detail.id] || []).some((img) => !syncedImgs.has(img.filename))) {
+          return true;
+        }
+      } catch {
+        // ignore parse error
+      }
+    }
+
+    if (activeRun.synced_user_attachments !== undefined && activeRun.synced_user_attachments !== null) {
+      try {
+        const syncedAtts = new Set(JSON.parse(activeRun.synced_user_attachments || '[]') as string[]);
+        if ((userAttachmentsMap[detail.id] || []).some((att) => !syncedAtts.has(att.filename))) {
+          return true;
+        }
+      } catch {
+        // ignore parse error
+      }
+    }
+    return false;
+  }, [detail, activeRun, userNotesMap, userImagesMap, userAttachmentsMap]);
+
+  const activeCrossCheckpoint = useMemo<CrossReviewCheckpoint | null>(() => {
+    if (
+      !activeRun ||
+      (activeRun.status !== 'aborted' && activeRun.status !== 'failed') ||
+      !activeRun.worktree_path
+    ) {
+      return null;
+    }
+    if (activeRun.cross_state && activeRun.cross_state.trim()) {
+      try {
+        const parsed = JSON.parse(activeRun.cross_state) as CrossReviewCheckpoint;
+        if (parsed && parsed.crossSessionId) {
+          return { ...parsed, status: 'interrupted' };
+        }
+      } catch {
+        // ignore parse error
+      }
+    }
+    if (serverCrossCheckpoint && serverCrossCheckpoint.runId === activeRun.id) {
+      return serverCrossCheckpoint.cp;
+    }
+    return null;
+  }, [activeRun, serverCrossCheckpoint]);
+
+  const activeRunnerObj = clis.find((c) => c.id === selectedRunner);
+  const effectiveModelLabel =
+    selectedModel || modelsCatalog?.defaults?.[selectedRunner] || '默认模型';
+  const isStep2Running = activeRun?.status === 'running';
+  const isStep2Completed = Boolean(
+    activeRun && activeRun.status !== 'running' && activeRun.status !== 'queued'
+  );
+  const isStep3Ready = Boolean(
+    activeRun && activeRun.mode === 'execute' && activeRun.status === 'waiting_review'
+  );
+  const isStep3Delivered = Boolean(activeRun && activeRun.status === 'completed');
+
+  // Keep memo(TopBar) completely insulated from live SSE token streaming re-renders
+  const topBarActionsRef = useRef({
+    switchProfile: handleSwitchYunxiaoProfile,
+    changeProject: handleChangeProject,
+    changeSprint: handleChangeSprint,
+    parseUrl: handleParseUrl,
+    refresh: handleRefreshWorkitems,
+    toggleNotifications: handleToggleNotifications,
+    refreshAllRuns,
+  });
+  topBarActionsRef.current = {
+    switchProfile: handleSwitchYunxiaoProfile,
+    changeProject: handleChangeProject,
+    changeSprint: handleChangeSprint,
+    parseUrl: handleParseUrl,
+    refresh: handleRefreshWorkitems,
+    toggleNotifications: handleToggleNotifications,
+    refreshAllRuns,
+  };
+  const onTopBarSwitchProfile = useCallback(
+    (id: string) => topBarActionsRef.current.switchProfile(id),
+    []
+  );
+  const onTopBarChangeProject = useCallback((p: string) => void topBarActionsRef.current.changeProject(p), []);
+  const onTopBarChangeSprint = useCallback((s: string) => void topBarActionsRef.current.changeSprint(s), []);
+  const onTopBarParseUrl = useCallback((url: string) => topBarActionsRef.current.parseUrl(url), []);
+  const onTopBarRefresh = useCallback(() => void topBarActionsRef.current.refresh(), []);
+  const onTopBarToggleNotifications = useCallback(
+    () => void topBarActionsRef.current.toggleNotifications(),
+    []
+  );
+  const onTopBarOpenRunsDrawer = useCallback(() => {
+    setRunsDrawerOpen(true);
+    void topBarActionsRef.current.refreshAllRuns();
+  }, []);
+  const onTopBarOpenSettings = useCallback((t: 'repos' | 'yunxiao' | 'ai' = 'repos') => {
+    setSettingsTab(t);
+    setSettingsOpen(true);
+  }, []);
+  const handleOpenHelp = useCallback((section: HelpGuideSection = 'quickstart') => {
+    setHelpSection(section);
+    setHelpOpen(true);
+  }, []);
+  const onTopBarOpenHelp = useCallback(() => {
+    handleOpenHelp('quickstart');
+  }, [handleOpenHelp]);
+  const onTopBarOpenUpdateModal = useCallback(() => setUpdateModalOpen(true), []);
+  const handleUpdateState = useCallback(
+    (info: UpdateCheckResult | null, job: UpdateJobState | null) => {
+      if (info !== undefined) setUpdateInfo(info);
+      if (job !== undefined) setUpdateJob(job);
+    },
+    []
+  );
+  const onTopBarOpenNewLocalTask = useCallback(() => setLocalTaskOpen(true), []);
+
+  // Quiet background update check 2.5s after initial mount (non-blocking)
+  useEffect(() => {
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void api
+        .checkUpdates(false)
+        .then((res) => {
+          if (cancelled) return;
+          setUpdateInfo(res.update);
+          setUpdateJob(res.job);
+        })
+        .catch(() => {
+          // ignore offline / unconfigured update check errors
+        });
+    }, 2500);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, []);
+
+  const isUpdateBusy = Boolean(
+    updateJob &&
+      ['checking', 'downloading', 'applying', 'installing', 'building', 'restarting'].includes(
+        updateJob.phase
+      )
+  );
+
+  return (
+    <div className="h-screen flex flex-col bg-white text-[#171717] overflow-hidden">
+      <TopBar
+        identity={identity}
+        yunxiaoProfiles={yunxiaoProfiles}
+        projects={projects}
+        sprints={sprints}
+        projectId={projectId}
+        sprintId={sprintId}
+        loading={loadingList}
+        activeRunCount={globalRunningIds.length}
+        waitingReviewCount={waitingReviewCount}
+        totalRunCount={allRuns.length}
+        repoCount={repos.length}
+        notificationsEnabled={notificationsEnabled}
+        notificationSupported={notificationSupported}
+        isDark={isDark}
+        themeMode={themeMode}
+        hasUpdate={Boolean(updateInfo?.hasUpdate)}
+        updateBusy={isUpdateBusy}
+        updateLatestVersion={updateInfo?.latestVersion}
+        onSwitchYunxiaoProfile={onTopBarSwitchProfile}
+        onChangeProject={onTopBarChangeProject}
+        onChangeSprint={onTopBarChangeSprint}
+        onParseUrl={onTopBarParseUrl}
+        onRefresh={onTopBarRefresh}
+        onToggleNotifications={onTopBarToggleNotifications}
+        onToggleTheme={handleToggleTheme}
+        onOpenHelp={onTopBarOpenHelp}
+        onOpenUpdateModal={onTopBarOpenUpdateModal}
+        onOpenRunsDrawer={onTopBarOpenRunsDrawer}
+        onOpenSettings={onTopBarOpenSettings}
+        onOpenNewLocalTask={onTopBarOpenNewLocalTask}
+      />
+
+      {!onboardingDismissed &&
+        identity &&
+        (identity.mode === 'mock' || repos.length === 0 || !clis.some((c) => c.available)) && (
+          <div className="px-5 py-2 bg-[#EEF4FF]/85 border-b border-[#DCE8FF] flex items-center justify-between gap-3 flex-wrap text-xs shrink-0">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[#052563]">
+                <Sparkles className="w-3.5 h-3.5 text-[#0757F3]" />
+                <span>首次使用 3 步就绪：</span>
+              </span>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsTab('yunxiao');
+                  setSettingsOpen(true);
+                }}
+                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[11px] font-medium transition cursor-pointer ${
+                  identity.mode === 'live'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                    : 'bg-white border-[#C7DAFE] text-[#052563] hover:bg-[#0757F3] hover:text-white'
+                }`}
+              >
+                <span>{identity.mode === 'live' ? '✓ ① 云效已连接' : '① 配置云效 Token（当前演示模式）'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsTab('repos');
+                  setSettingsOpen(true);
+                }}
+                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[11px] font-medium transition cursor-pointer ${
+                  repos.length > 0
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                    : 'bg-white border-[#C7DAFE] text-[#052563] hover:bg-[#0757F3] hover:text-white'
+                }`}
+              >
+                <span>{repos.length > 0 ? `✓ ② 已绑定 ${repos.length} 个仓库` : '② 绑定本地代码仓库'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsTab('ai');
+                  setSettingsOpen(true);
+                }}
+                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[11px] font-medium transition cursor-pointer ${
+                  clis.some((c) => c.available)
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                    : 'bg-white border-amber-300 text-amber-800 hover:bg-amber-600 hover:text-white'
+                }`}
+              >
+                <span>
+                  {clis.some((c) => c.available)
+                    ? `✓ ③ 已检测到 ${clis
+                        .filter((c) => c.available)
+                        .map((c) => c.id.toUpperCase())
+                        .join(' / ')}`
+                    : '③ 检测或安装本机 AI CLI (AGY / Codex / Pi)'}
+                </span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleOpenHelp('yunxiao')}
+                className="text-[11px] font-medium text-[#0757F3] hover:text-[#052563] hover:underline cursor-pointer transition"
+              >
+                使用说明 / Token 权限
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOnboardingDismissed(true);
+                  try {
+                    localStorage.setItem('codeup_onboardingDismissed', 'true');
+                  } catch {
+                    // ignore
+                  }
+                }}
+                className="text-[11px] text-[#64748B] hover:text-[#171717] cursor-pointer transition"
+              >
+                暂不提示
+              </button>
+            </div>
+          </div>
+        )}
+
+      {listError && (
+        <div className="mx-5 mt-2 px-4 py-2 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 flex items-center justify-between">
+          <span>云效数据加载异常：{listError}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsTab('yunxiao');
+              setSettingsOpen(true);
+            }}
+            className="underline font-medium cursor-pointer"
+          >
+            检查设置
+          </button>
+        </div>
+      )}
+
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        <TaskSidebar
+          items={workitems}
+          repos={repos}
+          selectedId={selectedWorkitemId}
+          width={sidebarWidth}
+          collapsed={sidebarCollapsed}
+          isResizing={isResizingSidebar}
+          loading={loadingList}
+          search={search}
+          onlyMine={onlyMine}
+          hideClosed={hideClosed}
+          categoryFilter={categoryFilter}
+          statusFilters={statusFilters}
+          onSearchChange={setSearch}
+          onOnlyMineChange={setOnlyMine}
+          onHideClosedChange={setHideClosed}
+          onCategoryChange={setCategoryFilter}
+          onStatusFiltersChange={setStatusFilters}
+          onSelect={setSelectedWorkitemId}
+          onToggleCollapse={handleToggleSidebar}
+          onStartResize={handleStartSidebarResize}
+          onResetWidth={handleResetSidebarWidth}
+        />
+
+        {/* JDIX Pure White Editorial Workspace with Subtle Ambient Top Glow */}
+        <main className="relative flex-1 flex flex-col min-w-0 min-h-0 bg-white overflow-hidden">
+          {loadingDetail && !detail ? (
+            <div className="flex-1 flex items-center justify-center gap-2 text-xs text-[#71717A]">
+              <Loader2 className="w-4 h-4 animate-spin text-[#0757F3]" />
+              <span>正在加载工作项详情、评论与缓存配置...</span>
+            </div>
+          ) : !detail ? (
+            <div className="relative flex-1 flex flex-col items-center justify-center text-[#71717A] gap-3 p-10 text-center">
+              <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-72 overflow-hidden">
+                <div className="absolute -top-20 left-[18%] h-56 w-96 rounded-full bg-[radial-gradient(ellipse_at_center,rgba(7,87,243,0.07),transparent_70%)] blur-2xl" />
+                <div className="absolute inset-0 jdix-grid-overlay" />
+              </div>
+              <div className="relative w-12 h-12 rounded-2xl bg-[#EEF4FF] border border-[#DCE8FF] flex items-center justify-center">
+                <Bot className="w-5 h-5 text-[#0757F3]" />
+              </div>
+              <div className="relative font-serif text-[20px] font-medium text-[#171717] tracking-[-0.02em]">
+                从左侧选择一条研发任务开始
+              </div>
+              <div className="relative text-xs max-w-md text-[#71717A] leading-relaxed">
+                工作台会为你自动创建基于{' '}
+                <code className="px-1.5 py-0.5 rounded bg-[#F4F5F7] border border-[#E5E7EB] text-[#052563] font-mono">
+                  develop
+                </code>{' '}
+                的隔离 Git Worktree，并自动记住每条任务选择的仓库、引擎、最高思考档位与互审配置。
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* JDIX Hero Task Header — Compact, Crisp, Single-Line Config Bar */}
+              <div className="relative px-6 pt-3.5 pb-3 bg-white border-b border-[#E5E7EB] space-y-2.5 shrink-0 overflow-visible">
+                {/* Ambient JDIX Background Glow + Subtle 48px Grid */}
+                <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
+                  <div className="animate-ambient-drift absolute -top-20 left-[6%] h-40 w-[440px] rounded-full bg-[radial-gradient(ellipse_at_center,rgba(7,87,243,0.07),transparent_70%)] blur-2xl" />
+                  <div
+                    className="animate-ambient-drift absolute -top-16 right-[8%] h-36 w-[360px] rounded-full bg-[radial-gradient(ellipse_at_center,rgba(5,37,99,0.05),transparent_70%)] blur-2xl"
+                    style={{ animationDelay: '-6s' }}
+                  />
+                  <div className="absolute inset-0 jdix-grid-overlay" />
+                </div>
+
+                {/* Line 1: JDIX Ice-Blue Eyebrow Pill + Right Primary/Secondary CTAs */}
+                <div className="relative z-10 flex items-center justify-between gap-3 flex-wrap">
+                  <div className="flex items-center gap-2.5 flex-wrap min-w-0">
+                    <div className="inline-flex items-center gap-1.5 rounded-full border border-[#DCE8FF] bg-[#EEF4FF]/90 px-2.5 py-0.5 text-[11px] font-medium text-[#052563]">
+                      <span className="relative flex h-1.5 w-1.5 shrink-0">
+                        {isStep2Running && (
+                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#0757F3] opacity-65" />
+                        )}
+                        <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-[#0757F3]" />
+                      </span>
+                      <span className="font-mono font-semibold">{detail.serialNumber}</span>
+                      <span className="text-[#93B4F8]">·</span>
+                      <span>{detail.workitemTypeName}</span>
+                      <span className="text-[#93B4F8]">·</span>
+                      <span title={`负责人：${detail.assignedToName}`}>{detail.assignedToName}</span>
+                    </div>
+
+                    {detail.verifierName && (
+                      <span
+                        className="inline-flex items-center gap-1 rounded-full border border-emerald-200/80 bg-emerald-50/85 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800 max-w-[200px]"
+                        title={`验证人 / 测试负责：${detail.verifierName}`}
+                      >
+                        <UserCheck className="w-3 h-3 text-emerald-600 shrink-0" />
+                        <span className="truncate">验证: {detail.verifierName}</span>
+                      </span>
+                    )}
+
+                    {detail.participantNames && detail.participantNames.length > 0 && (
+                      <span
+                        className="inline-flex items-center gap-1 rounded-full border border-[#E5E7EB] bg-[#F8FAFC] px-2.5 py-0.5 text-[11px] font-medium text-[#52525B] max-w-[220px]"
+                        title={`参与者：${detail.participantNames.join('、')}`}
+                      >
+                        <Users className="w-3 h-3 text-[#71717A] shrink-0" />
+                        <span className="truncate">
+                          参与:{' '}
+                          {detail.participantNames.length <= 2
+                            ? detail.participantNames.join('、')
+                            : `${detail.participantNames.slice(0, 2).join('、')} +${detail.participantNames.length - 2}`}
+                        </span>
+                      </span>
+                    )}
+
+                    {detail.webUrl && (
+                      <a
+                        href={detail.webUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="group inline-flex items-center gap-1 text-[11.5px] text-[#0757F3] hover:text-[#052563] hover:underline underline-offset-2 transition font-medium"
+                      >
+                        <span>云效原单</span>
+                        <ExternalLink className="w-3 h-3 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+                      </a>
+                    )}
+                  </div>
+
+                  {/* Right Actions: Status + Config Toggle + JDIX Secondary + JDIX Primary Gradient */}
+                  <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                    {!detail.isLocal && detail.workflowStatuses.length > 0 && (
+                      <select
+                        value={detail.statusId}
+                        onChange={(e) => void handleStatusChange(e.target.value)}
+                        className="h-7 rounded-full border border-[#E5E7EB] bg-[#F8FAFC] hover:bg-[#F1F5F9] px-2.5 text-[11.5px] font-medium text-[#3F3F46] focus:outline-none focus:border-[#0757F3] transition cursor-pointer"
+                        title="直接切换云效任务状态"
+                      >
+                        {detail.workflowStatuses.map((st) => (
+                          <option key={st.id} value={st.id}>
+                            {st.displayName}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setLauncherCollapsed((v) => !v)}
+                      className={`inline-flex h-7 items-center gap-1 px-2.5 rounded-full border text-[11.5px] font-medium transition cursor-pointer ${
+                        launcherCollapsed
+                          ? 'border-[#DCE8FF] bg-[#EEF4FF] text-[#052563]'
+                          : 'border-[#E5E7EB] bg-white hover:bg-[#F8FAFC] text-[#52525B] hover:text-[#171717]'
+                      }`}
+                      title={
+                        launcherCollapsed
+                          ? '展开执行配置条（仓库、目录模式、AI 引擎与模型）'
+                          : '收起执行配置条以获得更大阅读视野'
+                      }
+                    >
+                      <SlidersHorizontal className="w-3 h-3" />
+                      <span className="hidden sm:inline">{launcherCollapsed ? '配置' : '收起'}</span>
+                      {launcherCollapsed ? (
+                        <ChevronDown className="w-3 h-3" />
+                      ) : (
+                        <ChevronUp className="w-3 h-3" />
+                      )}
+                    </button>
+
+                    <div className="h-3.5 w-px bg-[#E5E7EB] mx-0.5 hidden sm:block" />
+
+                    <button
+                      type="button"
+                      disabled={launching}
+                      onClick={() => void handleLaunchRun('plan')}
+                      className="btn-jdix-secondary px-3 py-1 text-xs"
+                      title="只读分析代码并输出改造方案，不会修改任何文件"
+                    >
+                      <Compass className="w-3.5 h-3.5" />
+                      <span>{launching ? '启动中...' : '只读出方案'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={launching}
+                      onClick={() => void handleLaunchRun('execute')}
+                      className="btn-jdix-primary px-3.5 py-1 text-xs"
+                      title="立即让 AI 编写代码并自动执行校验"
+                    >
+                      <Play className="w-3 h-3 fill-current" />
+                      <span>开始编码</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Line 2: JDIX Signature Editorial Serif Display Title */}
+                <h1 className="relative z-10 font-serif text-[20px] font-medium text-[#171717] leading-[1.3] tracking-[-0.02em]">
+                  {detail.subject}
+                </h1>
+
+                {/* Line 3: Single-Row Property Strip (Compact so it never wraps at 1440px!) */}
+                {!launcherCollapsed && (
+                  <div className="relative z-20 flex items-center gap-0.5 flex-wrap rounded-xl border border-[#E5E7EB] bg-[#F8FAFC]/90 backdrop-blur-xs px-2 py-0.5 text-[11.5px]">
+                    {/* Workspace Properties */}
+                    <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg hover:bg-white transition">
+                      <FolderGit2 className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
+                      {repos.length === 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSettingsTab('repos');
+                            setSettingsOpen(true);
+                          }}
+                          className="text-[#0757F3] font-medium hover:underline cursor-pointer"
+                        >
+                          绑定本地仓库 →
+                        </button>
+                      ) : (
+                        <select
+                          value={selectedRepoId}
+                          onChange={(e) => {
+                            const nextRepoId = e.target.value;
+                            setSelectedRepoId(nextRepoId);
+                            const rObj = repos.find((r) => r.id === nextRepoId);
+                            const nextBase = rObj?.base_branch || 'develop';
+                            setBaseBranchOverride(nextBase);
+                            persistPrefs(detail.id, {
+                              repo_id: nextRepoId,
+                              base_branch: nextBase,
+                              updateLastUsed: true,
+                            });
+                          }}
+                          className="bg-transparent text-[#171717] font-medium focus:outline-none max-w-[140px] truncate cursor-pointer"
+                          title="该任务绑定的本地仓库（自动记忆）"
+                        >
+                          {repos.map((r) => (
+                            <option key={r.id} value={r.id}>
+                              {r.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+
+                    <select
+                      value={selectedWorkspaceMode}
+                      onChange={(e) => {
+                        const nextMode = e.target.value as WorkspaceMode;
+                        setSelectedWorkspaceMode(nextMode);
+                        persistPrefs(detail.id, { workspace_mode: nextMode });
+                      }}
+                      className={`rounded-lg px-1.5 py-1 text-[11.5px] font-medium focus:outline-none transition cursor-pointer ${
+                        selectedWorkspaceMode === 'direct'
+                          ? 'bg-amber-50 text-amber-800 ring-1 ring-amber-300/80'
+                          : 'bg-transparent text-[#52525B] hover:text-[#171717] hover:bg-white'
+                      }`}
+                      title={
+                        selectedWorkspaceMode === 'direct'
+                          ? '主目录直连：直接在本地项目目录当前分支执行，完整保留所有未入 Git 的本地忽略文件'
+                          : '隔离 Worktree（默认推荐）：从基准分支创建独立目录并行开发，自动挂载全仓 node_modules 并拷贝非缓存的 Git 忽略文件'
+                      }
+                    >
+                      <option value="worktree">隔离 Worktree</option>
+                      <option value="direct">主目录当前分支</option>
+                    </select>
+
+                    {selectedWorkspaceMode === 'worktree' ? (
+                      <div className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg hover:bg-white transition text-[11.5px]">
+                        <span className="text-[11px] text-[#94A3B8]">←</span>
+                        <input
+                          type="text"
+                          value={baseBranchOverride}
+                          onChange={(e) => setBaseBranchOverride(e.target.value)}
+                          onBlur={() =>
+                            persistPrefs(detail.id, {
+                              base_branch: baseBranchOverride.trim() || 'develop',
+                            })
+                          }
+                          className="w-[62px] bg-transparent font-mono text-[11px] font-medium text-[#3F3F46] focus:outline-none"
+                          title="从该开发分支创建独立 Worktree 分支（默认 develop）"
+                        />
+                      </div>
+                    ) : (
+                      <span
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-50 text-[11px] font-mono text-amber-800"
+                        title={`将直接工作在 ${selectedRepoObj?.local_path || '主仓库'} 的当前分支`}
+                      >
+                        <span className="font-sans opacity-75">当前</span>
+                        <span className="font-semibold">
+                          {selectedRepoObj?.inspection?.currentBranch || '主目录'}
+                        </span>
+                      </span>
+                    )}
+
+                    <span className="w-px h-3.5 bg-[#E5E7EB] mx-1 hidden md:inline-block" />
+
+                    {/* AI Engine Properties — concise labels so all controls stay on 1 line at 1440px */}
+                    <select
+                      value={selectedRunner}
+                      onChange={(e) => {
+                        const r = e.target.value as RunnerType;
+                        setSelectedRunner(r);
+                        setSelectedModel('');
+                        setSelectedEffort('');
+                        persistPrefs(detail.id, {
+                          runner: r,
+                          model: '',
+                          effort: '',
+                          updateLastUsed: true,
+                        });
+                      }}
+                      className="bg-transparent hover:bg-white focus:bg-white rounded-lg px-1.5 py-1 text-[11.5px] font-medium text-[#171717] focus:outline-none transition cursor-pointer"
+                      title="选择 AI 执行引擎"
+                    >
+                      {clis.map((c) => {
+                        const shortName =
+                          c.id === 'agy'
+                            ? 'Antigravity (agy)'
+                            : c.id === 'codex'
+                              ? 'Codex CLI'
+                              : c.id === 'pi'
+                                ? 'Pi CLI'
+                                : c.name;
+                        return (
+                          <option key={c.id} value={c.id} disabled={!c.available}>
+                            {c.available ? '● ' : '○ '}
+                            {shortName}
+                          </option>
+                        );
+                      })}
+                    </select>
+
+                    <select
+                      value={selectedModel}
+                      onChange={(e) => {
+                        const m = e.target.value;
+                        setSelectedModel(m);
+                        setSelectedEffort('');
+                        persistPrefs(detail.id, {
+                          runner: selectedRunner,
+                          model: m,
+                          effort: '',
+                          updateLastUsed: true,
+                        });
+                      }}
+                      className="bg-transparent hover:bg-white focus:bg-white rounded-lg px-1.5 py-1 text-[11.5px] font-mono text-[#3F3F46] max-w-[168px] truncate focus:outline-none transition cursor-pointer"
+                      title="选择本次执行使用的具体模型（自动记忆）"
+                    >
+                      <option value="">
+                        默认
+                        {modelsCatalog?.defaults?.[selectedRunner]
+                          ? ` (${modelsCatalog.defaults[selectedRunner]})`
+                          : ''}
+                      </option>
+                      {selectedRunnerModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label}
+                        </option>
+                      ))}
+                    </select>
+
+                    {selectedRunnerEfforts.length > 0 && (
+                      <select
+                        value={selectedEffort}
+                        onChange={(e) => {
+                          const ef = e.target.value;
+                          setSelectedEffort(ef);
+                          persistPrefs(detail.id, {
+                            runner: selectedRunner,
+                            model: selectedModel,
+                            effort: ef,
+                            updateLastUsed: true,
+                          });
+                        }}
+                        className={`rounded-lg px-1.5 py-1 text-[11.5px] font-medium focus:outline-none transition cursor-pointer ${
+                          !selectedEffort
+                            ? 'bg-[#EEF4FF] text-[#052563] border border-[#DCE8FF]'
+                            : 'bg-transparent hover:bg-white text-[#52525B]'
+                        }`}
+                        title="默认自动启用该模型真实支持的最高思考/推理档位，也可手动下调"
+                      >
+                        <option value="">
+                          ✦ 思考: 最高
+                          {effectiveDefaultEffort ? ` (${effectiveDefaultEffort})` : ''}
+                        </option>
+                        {selectedRunnerEfforts.map((ef) => (
+                          <option key={ef} value={ef}>
+                            思考: {ef}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    <PermissionSelect
+                      runner={selectedRunner}
+                      value={selectedPermission}
+                      onChange={(p) => {
+                        setSelectedPermission(p);
+                        persistPrefs(detail.id, {
+                          permission_mode: p,
+                          updateLastUsed: true,
+                        });
+                      }}
+                      size="xs"
+                      variant="ghost"
+                      popoverDirection="down"
+                    />
+                  </div>
+                )}
+
+                {launcherCollapsed && (
+                  <div className="relative z-10 flex items-center gap-2 flex-wrap text-[11.5px] text-[#71717A]">
+                    <span className="font-medium text-[#171717]">
+                      {selectedRepoObj?.name || '未选仓库'}
+                    </span>
+                    <span className="text-[#CBD5E1]">·</span>
+                    <span className="font-mono text-[11px]">
+                      {selectedWorkspaceMode === 'direct'
+                        ? `主目录 (${selectedRepoObj?.inspection?.currentBranch || '当前分支'})`
+                        : `Worktree ← ${baseBranchOverride}`}
+                    </span>
+                    <span className="text-[#CBD5E1]">·</span>
+                    <span>{activeRunnerObj?.name || selectedRunner.toUpperCase()}</span>
+                    <span className="font-mono text-[11px] text-[#3F3F46] truncate max-w-[180px]">
+                      {effectiveModelLabel}
+                    </span>
+                    {selectedRunnerEfforts.length > 0 && (
+                      <span className="inline-flex items-center gap-0.5 text-[#052563] font-medium">
+                        <Sparkles className="w-3 h-3 text-[#0757F3]" />
+                        {selectedEffort || `最高(${effectiveDefaultEffort})`}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {bannerError && (
+                  <div className="relative z-10 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-700">
+                    {bannerError}
+                  </div>
+                )}
+
+                {/* JDIX Iconic Rounded-Full Pill Stepper with Deep Cobalt Active Underline */}
+                <div className="relative z-10 flex items-center justify-between gap-3 flex-wrap">
+                  <nav
+                    aria-label="AI 研发工作流步骤"
+                    className="inline-flex items-center rounded-full border border-[#EAECEF] bg-[#F4F5F7] p-0.5 gap-0.5 overflow-x-auto"
+                  >
+                    {/* Step 01 */}
+                    <button
+                      type="button"
+                      onClick={() => setWorkspaceTab('context')}
+                      className={`relative inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full text-xs transition-all duration-200 cursor-pointer whitespace-nowrap ${
+                        workspaceTab === 'context'
+                          ? 'jdix-tab-active bg-white text-[#052563] font-semibold shadow-[0_1px_3px_rgba(15,23,42,0.06)]'
+                          : 'text-[#52525B] hover:text-[#171717] font-medium'
+                      }`}
+                    >
+                      {taskRuns.length > 0 && workspaceTab !== 'context' ? (
+                        <Check className="w-3 h-3 text-emerald-600" />
+                      ) : (
+                        <span
+                          className={`font-mono text-[10.5px] ${
+                            workspaceTab === 'context' ? 'text-[#0757F3]' : 'text-[#94A3B8]'
+                          }`}
+                        >
+                          01
+                        </span>
+                      )}
+                      <span>需求与补充</span>
+                      {currentSupplementsCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded-full bg-[#EEF4FF] text-[#052563] text-[10px] font-mono tabular-nums">
+                          +{currentSupplementsCount}
+                        </span>
+                      )}
+                    </button>
+
+                    {/* Step 02 */}
+                    <button
+                      type="button"
+                      onClick={() => setWorkspaceTab('stream')}
+                      className={`relative inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full text-xs transition-all duration-200 cursor-pointer whitespace-nowrap ${
+                        workspaceTab === 'stream'
+                          ? 'jdix-tab-active bg-white text-[#052563] font-semibold shadow-[0_1px_3px_rgba(15,23,42,0.06)]'
+                          : 'text-[#52525B] hover:text-[#171717] font-medium'
+                      }`}
+                    >
+                      {isStep2Running ? (
+                        <span className="relative flex h-2 w-2">
+                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#0757F3] opacity-65" />
+                          <span className="relative inline-flex rounded-full h-2 w-2 bg-[#0757F3]" />
+                        </span>
+                      ) : isStep2Completed && workspaceTab !== 'stream' ? (
+                        <Check className="w-3 h-3 text-emerald-600" />
+                      ) : (
+                        <span
+                          className={`font-mono text-[10.5px] ${
+                            workspaceTab === 'stream' ? 'text-[#0757F3]' : 'text-[#94A3B8]'
+                          }`}
+                        >
+                          02
+                        </span>
+                      )}
+                      <span>AI 规划与编码</span>
+                      {isStep2Running ? (
+                        <span className="text-[10.5px] font-medium text-[#0757F3]">运行中</span>
+                      ) : (
+                        runEvents.length > 0 && (
+                          <span className="text-[10.5px] font-mono text-[#94A3B8] tabular-nums">
+                            {runEvents.length}
+                          </span>
+                        )
+                      )}
+                    </button>
+
+                    {/* Step 03 */}
+                    <button
+                      type="button"
+                      onClick={() => setWorkspaceTab('diff')}
+                      className={`relative inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full text-xs transition-all duration-200 cursor-pointer whitespace-nowrap ${
+                        workspaceTab === 'diff'
+                          ? 'jdix-tab-active bg-white text-[#052563] font-semibold shadow-[0_1px_3px_rgba(15,23,42,0.06)]'
+                          : 'text-[#52525B] hover:text-[#171717] font-medium'
+                      }`}
+                    >
+                      {isStep3Delivered && workspaceTab !== 'diff' ? (
+                        <Check className="w-3 h-3 text-emerald-600" />
+                      ) : (
+                        <span
+                          className={`font-mono text-[10.5px] ${
+                            workspaceTab === 'diff' ? 'text-[#0757F3]' : 'text-[#94A3B8]'
+                          }`}
+                        >
+                          03
+                        </span>
+                      )}
+                      <span>审阅与交付</span>
+                      {isStep3Ready && (
+                        <span className="px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-medium">
+                          待验收
+                        </span>
+                      )}
+                      {isStep3Delivered && (
+                        <span className="px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-medium">
+                          已交付
+                        </span>
+                      )}
+                    </button>
+                  </nav>
+
+                  {taskRuns.length > 0 && (
+                    <div className="flex items-center gap-1 shrink-0">
+                      <select
+                        value={activeRunId || ''}
+                        onChange={(e) => setActiveRunId(e.target.value)}
+                        className="rounded-full border border-[#E5E7EB] bg-[#F8FAFC] hover:bg-white px-2.5 py-1 text-[11px] font-mono text-[#52525B] hover:text-[#171717] max-w-[270px] truncate focus:outline-none focus:border-[#0757F3] transition cursor-pointer"
+                        title="切换历史运行记录"
+                      >
+                        {taskRuns.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.runner.toUpperCase()}
+                            {r.actual_model || r.model ? `/${r.actual_model || r.model}` : ''} · {r.mode} ·{' '}
+                            {r.branch_name || r.id.slice(0, 6)} ({r.status})
+                          </option>
+                        ))}
+                      </select>
+                      {activeRunId && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteRun(activeRunId)}
+                          className="p-1 rounded-full text-[#94A3B8] hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
+                          title="删除本次运行记录"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Tab Content */}
+              {workspaceTab === 'context' && (
+                <TaskDetailPane
+                  detail={detail}
+                  userNotes={userNotesMap[detail.id] || ''}
+                  userImages={userImagesMap[detail.id] || []}
+                  userAttachments={userAttachmentsMap[detail.id] || []}
+                  hasPendingContextSync={hasPendingContextSync}
+                  onUserNotesChange={handleUserNotesChange}
+                  onAddUserImages={handleAddUserImages}
+                  onRemoveUserImage={handleRemoveUserImage}
+                  onAddUserAttachments={handleAddUserAttachments}
+                  onRemoveUserAttachment={handleRemoveUserAttachment}
+                  onPostComment={handlePostComment}
+                />
+              )}
+
+              {workspaceTab === 'stream' && (
+                <RunStreamPane
+                  run={activeRun}
+                  events={runEvents}
+                  streamingDelta={streamingDelta}
+                  clis={clis}
+                  modelsCatalog={modelsCatalog}
+                  workitem={detail}
+                  hasPendingContextSync={hasPendingContextSync}
+                  crossCheckpoint={activeCrossCheckpoint}
+                  queuedFollowups={runQueue}
+                  onPostPlanToYunxiao={handlePostComment}
+                  onContinue={handleContinueRun}
+                  onEnqueue={handleEnqueueFollowup}
+                  onSteer={handleSteerRun}
+                  onRunQueuedNow={handleRunQueuedNow}
+                  onRemoveQueued={handleRemoveQueuedItem}
+                  onClearQueue={handleClearQueue}
+                  onResumeCrossReview={handleResumeCrossReview}
+                  onAbort={handleAbortRun}
+                  onGoToDiff={handleGoToDiff}
+                />
+              )}
+
+              {workspaceTab === 'diff' && (
+                <DiffDeliveryPane
+                  run={activeRun}
+                  repo={activeRepo}
+                  workitem={detail}
+                  workitemPrefs={workitemPrefs}
+                  events={runEvents}
+                  crossStreamingLabel={
+                    streamingDelta?.crossSessionId
+                      ? streamingDelta.label || '双 AI 实时对话进行中...'
+                      : null
+                  }
+                  crossCheckpoint={activeCrossCheckpoint}
+                  diffRefreshSeq={diffRefreshSeq}
+                  clis={clis}
+                  modelsCatalog={modelsCatalog}
+                  onSaveReviewPrefs={persistPrefs}
+                  onBeforeCrossReview={flushPendingNotesSave}
+                  onResumeCrossReview={handleResumeCrossReview}
+                  onRunUpdated={async () => {
+                    if (activeRunId) {
+                      const res = await api.getRun(activeRunId);
+                      setActiveRun(res.run);
+                      setRunEvents(res.events);
+                    }
+                    await refreshAllRuns();
+                    await handleRefreshWorkitems(false);
+                  }}
+                  onWorkitemUpdated={async () => {
+                    if (selectedWorkitemId) await loadWorkitemDetail(selectedWorkitemId);
+                    await handleRefreshWorkitems(false);
+                  }}
+                  onAbort={handleAbortRun}
+                  onGoToStream={handleGoToStream}
+                  onSendReviewToFix={async (reviewMarkdown, customPrompt) => {
+                    if (!activeRunId) return;
+                    await flushPendingNotesSave();
+                    const trimmedCustom = (customPrompt || '').trim();
+                    const prompt = trimmedCustom
+                      ? [
+                          '## 用户补充要求 / 意见（最高优先级）',
+                          trimmedCustom,
+                          '',
+                          '请务必优先遵守并落实上述用户意见，再结合以下交叉 Code Review 报告中的「阻塞问题」与「修复清单」，逐项核实并在当前工作分支直接完成代码修复与校验；若 Review 建议与用户意见冲突或不适用，以用户意见为准并在回复中简短说明原因：',
+                          '',
+                          '---',
+                          reviewMarkdown,
+                        ].join('\n')
+                      : [
+                          '请根据以下交叉 Code Review 报告中的「阻塞问题」与「修复清单」，逐项核实并在当前工作分支直接完成代码修复与校验；若某条建议不适用，请在回复中简短说明原因：',
+                          '',
+                          reviewMarkdown,
+                        ].join('\n');
+                    const { run } = await api.continueRun(activeRunId, {
+                      message: prompt,
+                      mode: 'execute',
+                    });
+                    setActiveRun(run);
+                    setWorkspaceTab('stream');
+                  }}
+                />
+              )}
+            </>
+          )}
+        </main>
+      </div>
+
+      <RunsDrawer
+        open={runsDrawerOpen}
+        runs={allRuns}
+        repos={repos}
+        activeRunId={activeRunId}
+        onClose={() => setRunsDrawerOpen(false)}
+        onRefresh={async () => {
+          await refreshAllRuns();
+          await handleRefreshWorkitems();
+        }}
+        onSelectRun={handleSelectRunFromDrawer}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        initialTab={settingsTab}
+        settings={settings}
+        yunxiaoProfiles={yunxiaoProfiles}
+        clis={clis}
+        repos={repos}
+        themeMode={themeMode}
+        hasUpdate={Boolean(updateInfo?.hasUpdate)}
+        onChangeThemeMode={setThemeMode}
+        onOpenHelp={handleOpenHelp}
+        onOpenUpdateModal={onTopBarOpenUpdateModal}
+        onClose={() => setSettingsOpen(false)}
+        onSaved={loadBootstrap}
+      />
+
+      <UpdateModal
+        open={updateModalOpen}
+        updateInfo={updateInfo}
+        updateJob={updateJob}
+        activeRunCount={globalRunningIds.length}
+        onUpdateState={handleUpdateState}
+        onClose={() => setUpdateModalOpen(false)}
+      />
+
+      <HelpGuideModal
+        open={helpOpen}
+        initialSection={helpSection}
+        onClose={() => setHelpOpen(false)}
+        onOpenSettings={onTopBarOpenSettings}
+      />
+
+      <LocalTaskModal
+        open={localTaskOpen}
+        onClose={() => setLocalTaskOpen(false)}
+        onCreate={handleCreateLocalTask}
+      />
+    </div>
+  );
+}

@@ -1,0 +1,794 @@
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { DATA_DIR, ensureDataDirs } from '../config.js';
+
+ensureDataDirs();
+
+const dbPath = path.join(DATA_DIR, 'workbench.db');
+const db = new DatabaseSync(dbPath);
+
+db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA busy_timeout = 5000;');
+db.exec('PRAGMA foreign_keys = ON;');
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS repos (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    local_path TEXT NOT NULL,
+    base_branch TEXT NOT NULL DEFAULT 'develop',
+    branch_prefix TEXT NOT NULL DEFAULT 'ai/',
+    check_command TEXT NOT NULL DEFAULT '',
+    codeup_repo_id TEXT NOT NULL DEFAULT '',
+    extra_rules TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    workitem_id TEXT NOT NULL,
+    workitem_serial TEXT NOT NULL,
+    workitem_subject TEXT NOT NULL,
+    workitem_type TEXT NOT NULL DEFAULT '',
+    repo_id TEXT NOT NULL,
+    runner TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    branch_name TEXT NOT NULL DEFAULT '',
+    base_branch TEXT NOT NULL DEFAULT 'develop',
+    worktree_path TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    user_notes TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
+    mr_url TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS run_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    meta TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_run_events_run_id ON run_events (run_id, seq);
+  CREATE INDEX IF NOT EXISTS idx_runs_workitem ON runs (workitem_id, updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS local_tasks (
+    id TEXT PRIMARY KEY,
+    serial_number TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'Task',
+    status_name TEXT NOT NULL DEFAULT '待处理',
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS workitem_prefs (
+    workitem_id TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL DEFAULT '',
+    base_branch TEXT NOT NULL DEFAULT '',
+    runner TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    effort TEXT NOT NULL DEFAULT '',
+    permission_mode TEXT NOT NULL DEFAULT '',
+    user_notes TEXT NOT NULL DEFAULT '',
+    user_images TEXT NOT NULL DEFAULT '[]',
+    user_attachments TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS yunxiao_profiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    domain TEXT NOT NULL DEFAULT 'https://openapi-rdc.aliyuncs.com',
+    token TEXT NOT NULL DEFAULT '',
+    org_id TEXT NOT NULL DEFAULT '',
+    project_id TEXT NOT NULL DEFAULT '',
+    sprint_id TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+`);
+
+// Safe schema migration for telemetry, permission & workspace_mode columns on existing DBs
+const runCols = new Set(
+  (db.prepare('PRAGMA table_info(runs)').all() as Array<{ name: string }>).map((c) => c.name)
+);
+for (const [col, def] of [
+  ['effort', "TEXT NOT NULL DEFAULT ''"],
+  ['actual_model', "TEXT NOT NULL DEFAULT ''"],
+  ['actual_effort', "TEXT NOT NULL DEFAULT ''"],
+  ['last_usage', "TEXT NOT NULL DEFAULT '{}'"],
+  ['permission_mode', "TEXT NOT NULL DEFAULT 'workspace'"],
+  ['workspace_mode', "TEXT NOT NULL DEFAULT 'worktree'"],
+  ['synced_user_notes', 'TEXT'],
+  ['synced_user_images', 'TEXT'],
+  ['synced_user_attachments', 'TEXT'],
+  ['cross_state', "TEXT NOT NULL DEFAULT ''"],
+] as const) {
+  if (!runCols.has(col)) {
+    db.exec(`ALTER TABLE runs ADD COLUMN ${col} ${def};`);
+  }
+}
+
+const prefCols = new Set(
+  (db.prepare('PRAGMA table_info(workitem_prefs)').all() as Array<{ name: string }>).map(
+    (c) => c.name
+  )
+);
+if (!prefCols.has('workspace_mode')) {
+  db.exec(`ALTER TABLE workitem_prefs ADD COLUMN workspace_mode TEXT NOT NULL DEFAULT 'worktree';`);
+}
+for (const col of [
+  'review_runner',
+  'review_model',
+  'review_effort',
+  'review_dialogue_mode',
+  'review_custom_prompt',
+] as const) {
+  if (!prefCols.has(col)) {
+    db.exec(`ALTER TABLE workitem_prefs ADD COLUMN ${col} TEXT NOT NULL DEFAULT '';`);
+  }
+}
+
+export interface AppSettings {
+  active_yunxiao_profile_id: string;
+  yunxiao_default_local_deleted: string;
+  yunxiao_domain: string;
+  yunxiao_token: string;
+  yunxiao_org_id: string;
+  yunxiao_project_id: string;
+  yunxiao_sprint_id: string;
+  yunxiao_use_mock: string;
+  default_runner: 'agy' | 'codex' | 'pi';
+  default_permission_mode: 'workspace' | 'full' | 'readonly';
+  last_used_repo_id: string;
+  last_used_runner: string;
+  last_used_model: string;
+  last_used_effort: string;
+  last_used_permission_mode: string;
+  agy_model: string;
+  codex_model: string;
+  pi_provider: string;
+  pi_model: string;
+  openai_base_url: string;
+  openai_api_key: string;
+  openai_model: string;
+}
+
+const DEFAULT_SETTINGS: AppSettings = {
+  active_yunxiao_profile_id: '',
+  yunxiao_default_local_deleted: 'false',
+  yunxiao_domain: 'https://openapi-rdc.aliyuncs.com',
+  yunxiao_token: '',
+  yunxiao_org_id: '',
+  yunxiao_project_id: '',
+  yunxiao_sprint_id: '',
+  yunxiao_use_mock: 'false',
+  default_runner: 'agy',
+  default_permission_mode: 'workspace',
+  last_used_repo_id: '',
+  last_used_runner: '',
+  last_used_model: '',
+  last_used_effort: '',
+  last_used_permission_mode: 'workspace',
+  agy_model: '',
+  codex_model: '',
+  pi_provider: '',
+  pi_model: '',
+  openai_base_url: '',
+  openai_api_key: '',
+  openai_model: 'gpt-4o',
+};
+
+export function getSettings(): AppSettings {
+  const rows = db.prepare('SELECT key, value FROM settings').all() as Array<{
+    key: string;
+    value: string;
+  }>;
+  const map: Record<string, string> = {};
+  for (const r of rows) {
+    map[r.key] = r.value;
+  }
+  const merged = {
+    ...DEFAULT_SETTINGS,
+    ...map,
+  } as AppSettings;
+  if (!['agy', 'codex', 'pi'].includes(merged.default_runner)) {
+    merged.default_runner = 'agy';
+  }
+  if (!['workspace', 'full', 'readonly'].includes(merged.default_permission_mode)) {
+    merged.default_permission_mode = 'workspace';
+  }
+  if (merged.last_used_runner && !['agy', 'codex', 'pi'].includes(merged.last_used_runner)) {
+    merged.last_used_runner = 'agy';
+  }
+  return merged;
+}
+
+export function saveSettings(partial: Partial<AppSettings>): AppSettings {
+  const stmt = db.prepare(
+    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  );
+  for (const [key, val] of Object.entries(partial)) {
+    if (val === undefined) continue;
+    if (!(key in DEFAULT_SETTINGS)) continue;
+    stmt.run(key, String(val));
+  }
+  return getSettings();
+}
+
+export interface RepoRecord {
+  id: string;
+  name: string;
+  local_path: string;
+  base_branch: string;
+  branch_prefix: string;
+  check_command: string;
+  codeup_repo_id: string;
+  extra_rules: string;
+  created_at: number;
+}
+
+export function listRepos(): RepoRecord[] {
+  return db
+    .prepare('SELECT * FROM repos ORDER BY created_at DESC')
+    .all() as unknown as RepoRecord[];
+}
+
+export function getRepoById(id: string): RepoRecord | undefined {
+  return db.prepare('SELECT * FROM repos WHERE id = ?').get(id) as unknown as
+    | RepoRecord
+    | undefined;
+}
+
+export function upsertRepo(repo: RepoRecord): RepoRecord {
+  db.prepare(`
+    INSERT INTO repos (id, name, local_path, base_branch, branch_prefix, check_command, codeup_repo_id, extra_rules, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      local_path = excluded.local_path,
+      base_branch = excluded.base_branch,
+      branch_prefix = excluded.branch_prefix,
+      check_command = excluded.check_command,
+      codeup_repo_id = excluded.codeup_repo_id,
+      extra_rules = excluded.extra_rules
+  `).run(
+    repo.id,
+    repo.name,
+    repo.local_path,
+    repo.base_branch,
+    repo.branch_prefix,
+    repo.check_command,
+    repo.codeup_repo_id,
+    repo.extra_rules,
+    repo.created_at
+  );
+  return repo;
+}
+
+export function deleteRepo(id: string): void {
+  db.prepare('DELETE FROM repos WHERE id = ?').run(id);
+}
+
+export interface YunxiaoProfileRecord {
+  id: string;
+  name: string;
+  domain: string;
+  token: string;
+  org_id: string;
+  project_id: string;
+  sprint_id: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export function listYunxiaoProfiles(): YunxiaoProfileRecord[] {
+  return db
+    .prepare('SELECT * FROM yunxiao_profiles ORDER BY created_at ASC')
+    .all() as unknown as YunxiaoProfileRecord[];
+}
+
+export function getYunxiaoProfileById(id: string): YunxiaoProfileRecord | undefined {
+  if (!id) return undefined;
+  return db
+    .prepare('SELECT * FROM yunxiao_profiles WHERE id = ?')
+    .get(id) as unknown as YunxiaoProfileRecord | undefined;
+}
+
+export function upsertYunxiaoProfile(
+  profile: Omit<YunxiaoProfileRecord, 'updated_at'> & { updated_at?: number }
+): YunxiaoProfileRecord {
+  const now = profile.updated_at ?? Date.now();
+  const next: YunxiaoProfileRecord = {
+    ...profile,
+    domain: (profile.domain || 'https://openapi-rdc.aliyuncs.com').trim() || 'https://openapi-rdc.aliyuncs.com',
+    updated_at: now,
+  };
+  db.prepare(`
+    INSERT INTO yunxiao_profiles (
+      id, name, domain, token, org_id, project_id, sprint_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      domain = excluded.domain,
+      token = excluded.token,
+      org_id = excluded.org_id,
+      project_id = excluded.project_id,
+      sprint_id = excluded.sprint_id,
+      updated_at = excluded.updated_at
+  `).run(
+    next.id,
+    next.name,
+    next.domain,
+    next.token,
+    next.org_id,
+    next.project_id,
+    next.sprint_id,
+    next.created_at,
+    next.updated_at
+  );
+  return next;
+}
+
+export function updateYunxiaoProfilePartial(
+  id: string,
+  patch: Partial<Omit<YunxiaoProfileRecord, 'id' | 'created_at'>>
+): YunxiaoProfileRecord | undefined {
+  const existing = getYunxiaoProfileById(id);
+  if (!existing) return undefined;
+  return upsertYunxiaoProfile({
+    ...existing,
+    ...patch,
+    updated_at: Date.now(),
+  });
+}
+
+export function deleteYunxiaoProfile(id: string): void {
+  db.prepare('DELETE FROM yunxiao_profiles WHERE id = ?').run(id);
+}
+
+export type RunStatus =
+  | 'queued'
+  | 'running'
+  | 'waiting_review'
+  | 'completed'
+  | 'failed'
+  | 'aborted';
+
+export interface CrossReviewCheckpoint {
+  crossSessionId: string;
+  reviewerRunner: 'agy' | 'codex' | 'pi';
+  reviewerModel: string;
+  reviewerEffort: string;
+  autoFix: boolean;
+  maxFixRounds: number;
+  customPrompt: string;
+  reviewerSessionId: string;
+  pass: number;
+  stage: 'reviewer' | 'coder';
+  lastReviewSummary: string;
+  lastReviewerActualModel: string;
+  lastCoderReply: string;
+  status: 'running' | 'interrupted';
+  interruptedReason?: string;
+  updatedAt: number;
+}
+
+export interface RunRecord {
+  id: string;
+  workitem_id: string;
+  workitem_serial: string;
+  workitem_subject: string;
+  workitem_type: string;
+  repo_id: string;
+  runner: 'agy' | 'codex' | 'pi';
+  model: string;
+  effort: string;
+  actual_model: string;
+  actual_effort: string;
+  last_usage: string;
+  permission_mode: 'workspace' | 'full' | 'readonly';
+  workspace_mode: 'worktree' | 'direct';
+  mode: 'plan' | 'execute';
+  status: RunStatus;
+  branch_name: string;
+  base_branch: string;
+  worktree_path: string;
+  session_id: string;
+  user_notes: string;
+  synced_user_notes?: string | null;
+  synced_user_images?: string | null;
+  synced_user_attachments?: string | null;
+  cross_state?: string;
+  summary: string;
+  error_message: string;
+  mr_url: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export function createRunRecord(run: RunRecord): RunRecord {
+  db.prepare(`
+    INSERT INTO runs (
+      id, workitem_id, workitem_serial, workitem_subject, workitem_type,
+      repo_id, runner, model, effort, actual_model, actual_effort, last_usage, permission_mode,
+      workspace_mode, mode, status, branch_name, base_branch, worktree_path, session_id,
+      user_notes, synced_user_notes, synced_user_images, synced_user_attachments, cross_state,
+      summary, error_message, mr_url, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    run.id,
+    run.workitem_id,
+    run.workitem_serial,
+    run.workitem_subject,
+    run.workitem_type,
+    run.repo_id,
+    run.runner,
+    run.model,
+    run.effort,
+    run.actual_model,
+    run.actual_effort,
+    run.last_usage,
+    run.permission_mode,
+    run.workspace_mode || 'worktree',
+    run.mode,
+    run.status,
+    run.branch_name,
+    run.base_branch,
+    run.worktree_path,
+    run.session_id,
+    run.user_notes,
+    run.synced_user_notes ?? null,
+    run.synced_user_images ?? null,
+    run.synced_user_attachments ?? null,
+    run.cross_state ?? '',
+    run.summary,
+    run.error_message,
+    run.mr_url,
+    run.created_at,
+    run.updated_at
+  );
+  return run;
+}
+
+export function updateRunRecord(id: string, patch: Partial<RunRecord>): RunRecord | undefined {
+  const existing = getRunById(id);
+  if (!existing) return undefined;
+  const next: RunRecord = {
+    ...existing,
+    ...patch,
+    updated_at: Date.now(),
+  };
+  db.prepare(`
+    UPDATE runs SET
+      mode = ?, status = ?, branch_name = ?, base_branch = ?, worktree_path = ?,
+      session_id = ?, user_notes = ?, synced_user_notes = ?, synced_user_images = ?, synced_user_attachments = ?,
+      cross_state = ?, summary = ?, error_message = ?, mr_url = ?,
+      runner = ?, model = ?, effort = ?, actual_model = ?, actual_effort = ?, last_usage = ?,
+      permission_mode = ?, updated_at = ?
+    WHERE id = ?
+  `).run(
+    next.mode,
+    next.status,
+    next.branch_name,
+    next.base_branch,
+    next.worktree_path,
+    next.session_id,
+    next.user_notes,
+    next.synced_user_notes ?? null,
+    next.synced_user_images ?? null,
+    next.synced_user_attachments ?? null,
+    next.cross_state ?? '',
+    next.summary,
+    next.error_message,
+    next.mr_url,
+    next.runner,
+    next.model,
+    next.effort,
+    next.actual_model,
+    next.actual_effort,
+    next.last_usage,
+    next.permission_mode,
+    next.updated_at,
+    id
+  );
+  return next;
+}
+
+export function getRunById(id: string): RunRecord | undefined {
+  return db.prepare('SELECT * FROM runs WHERE id = ?').get(id) as unknown as
+    | RunRecord
+    | undefined;
+}
+
+export function listRuns(workitemId?: string): RunRecord[] {
+  if (workitemId) {
+    return db
+      .prepare('SELECT * FROM runs WHERE workitem_id = ? ORDER BY updated_at DESC')
+      .all(workitemId) as unknown as RunRecord[];
+  }
+  return db
+    .prepare('SELECT * FROM runs ORDER BY updated_at DESC LIMIT 100')
+    .all() as unknown as RunRecord[];
+}
+
+export function listRunsWithWorktree(): RunRecord[] {
+  return db
+    .prepare("SELECT * FROM runs WHERE worktree_path != '' ORDER BY updated_at DESC")
+    .all() as unknown as RunRecord[];
+}
+
+export function getLatestRunsByWorkitem(): Map<string, RunRecord> {
+  const rows = db
+    .prepare(
+      `SELECT r.* FROM runs r
+       INNER JOIN (
+         SELECT workitem_id, MAX(updated_at) AS max_u
+         FROM runs
+         GROUP BY workitem_id
+       ) latest ON r.workitem_id = latest.workitem_id AND r.updated_at = latest.max_u
+       ORDER BY r.updated_at DESC`
+    )
+    .all() as unknown as RunRecord[];
+  const map = new Map<string, RunRecord>();
+  for (const r of rows) {
+    if (!map.has(r.workitem_id)) map.set(r.workitem_id, r);
+  }
+  return map;
+}
+
+export function deleteRunRecord(id: string): void {
+  db.prepare('DELETE FROM run_events WHERE run_id = ?').run(id);
+  db.prepare('DELETE FROM runs WHERE id = ?').run(id);
+}
+
+export function recoverStaleRunningRuns(): number {
+  const stale = db
+    .prepare("SELECT id, cross_state FROM runs WHERE status = 'running'")
+    .all() as Array<{ id: string; cross_state?: string }>;
+  if (stale.length === 0) return 0;
+  const now = Date.now();
+  const stmt = db.prepare(
+    "UPDATE runs SET status = 'aborted', error_message = ?, cross_state = ?, updated_at = ? WHERE id = ?"
+  );
+  const lastEventStmt = db.prepare(
+    'SELECT meta FROM run_events WHERE run_id = ? ORDER BY seq DESC LIMIT 1'
+  );
+  for (const r of stale) {
+    const lastEv = lastEventStmt.get(r.id) as { meta?: string } | undefined;
+    let wasCross = false;
+    let nextCrossState = r.cross_state || '';
+    if (nextCrossState) {
+      try {
+        const parsed = JSON.parse(nextCrossState) as CrossReviewCheckpoint;
+        if (parsed && parsed.crossSessionId) {
+          wasCross = true;
+          parsed.status = 'interrupted';
+          parsed.interruptedReason = '服务重启中断';
+          parsed.updatedAt = now;
+          nextCrossState = JSON.stringify(parsed);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (!wasCross && lastEv?.meta) {
+      try {
+        wasCross = (JSON.parse(lastEv.meta) as Record<string, unknown>).isCrossDialogue === true;
+      } catch {
+        wasCross = false;
+      }
+    }
+    const errText = wasCross
+      ? '服务重启导致双 AI 交叉验证中断，可点击「一键断点续跑」接着未完成阶段继续'
+      : '服务重启导致本轮中断，可点击「一键重试本轮」继续';
+    stmt.run(errText, nextCrossState, now, r.id);
+    appendRunEvent({
+      run_id: r.id,
+      kind: 'error',
+      title: wasCross ? '双 AI 互审中断（服务已重启）' : '进程中断（服务已重启）',
+      content: wasCross
+        ? '上一次服务退出时双 AI 交叉验证仍在运行，已保留断点与双方会话，可点击下方「一键断点续跑」无缝继续。'
+        : '上一次服务退出时该任务仍在运行，已自动标记为中断状态，可点击下方「一键重试本轮」恢复。',
+      meta: wasCross
+        ? JSON.stringify({ isCrossDialogue: true, isInterruptedCross: true })
+        : '{}',
+      created_at: now,
+    });
+  }
+  return stale.length;
+}
+
+export interface RunEventRecord {
+  id?: number;
+  run_id: string;
+  seq: number;
+  kind:
+    | 'system'
+    | 'user'
+    | 'thinking'
+    | 'message'
+    | 'tool_call'
+    | 'tool_result'
+    | 'command'
+    | 'error'
+    | 'done';
+  title: string;
+  content: string;
+  meta: string;
+  created_at: number;
+}
+
+export function appendRunEvent(ev: Omit<RunEventRecord, 'id' | 'seq'>): RunEventRecord {
+  const row = db
+    .prepare('SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM run_events WHERE run_id = ?')
+    .get(ev.run_id) as { maxSeq: number };
+  const seq = (row?.maxSeq ?? 0) + 1;
+  const info = db
+    .prepare(
+      'INSERT INTO run_events (run_id, seq, kind, title, content, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    )
+    .run(ev.run_id, seq, ev.kind, ev.title, ev.content, ev.meta, ev.created_at);
+  return {
+    id: Number(info.lastInsertRowid),
+    seq,
+    ...ev,
+  };
+}
+
+export function listRunEvents(runId: string): RunEventRecord[] {
+  return db
+    .prepare('SELECT * FROM run_events WHERE run_id = ? ORDER BY seq ASC')
+    .all(runId) as unknown as RunEventRecord[];
+}
+
+export interface LocalTaskRecord {
+  id: string;
+  serial_number: string;
+  subject: string;
+  description: string;
+  category: string;
+  status_name: string;
+  created_at: number;
+}
+
+export function listLocalTasks(): LocalTaskRecord[] {
+  return db
+    .prepare('SELECT * FROM local_tasks ORDER BY created_at DESC')
+    .all() as unknown as LocalTaskRecord[];
+}
+
+export function createLocalTask(task: LocalTaskRecord): LocalTaskRecord {
+  db.prepare(
+    'INSERT INTO local_tasks (id, serial_number, subject, description, category, status_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  ).run(
+    task.id,
+    task.serial_number,
+    task.subject,
+    task.description,
+    task.category,
+    task.status_name,
+    task.created_at
+  );
+  return task;
+}
+
+export function deleteLocalTask(id: string): void {
+  db.prepare('DELETE FROM local_tasks WHERE id = ?').run(id);
+}
+
+export interface WorkitemPrefsRecord {
+  workitem_id: string;
+  repo_id: string;
+  base_branch: string;
+  workspace_mode: string;
+  runner: string;
+  model: string;
+  effort: string;
+  permission_mode: string;
+  review_runner: string;
+  review_model: string;
+  review_effort: string;
+  review_dialogue_mode: string;
+  review_custom_prompt: string;
+  user_notes: string;
+  user_images: string;
+  user_attachments: string;
+  updated_at: number;
+}
+
+export function getWorkitemPrefs(workitemId: string): WorkitemPrefsRecord | undefined {
+  return db
+    .prepare('SELECT * FROM workitem_prefs WHERE workitem_id = ?')
+    .get(workitemId) as unknown as WorkitemPrefsRecord | undefined;
+}
+
+export function listAllWorkitemPrefs(): WorkitemPrefsRecord[] {
+  return db.prepare('SELECT * FROM workitem_prefs').all() as unknown as WorkitemPrefsRecord[];
+}
+
+export function upsertWorkitemPrefs(
+  workitemId: string,
+  patch: Partial<Omit<WorkitemPrefsRecord, 'workitem_id' | 'updated_at'>>
+): WorkitemPrefsRecord {
+  const existing = getWorkitemPrefs(workitemId);
+  const next: WorkitemPrefsRecord = {
+    workitem_id: workitemId,
+    repo_id: patch.repo_id ?? existing?.repo_id ?? '',
+    base_branch: patch.base_branch ?? existing?.base_branch ?? '',
+    workspace_mode: patch.workspace_mode ?? existing?.workspace_mode ?? 'worktree',
+    runner: patch.runner ?? existing?.runner ?? '',
+    model: patch.model ?? existing?.model ?? '',
+    effort: patch.effort ?? existing?.effort ?? '',
+    permission_mode: patch.permission_mode ?? existing?.permission_mode ?? '',
+    review_runner: patch.review_runner ?? existing?.review_runner ?? '',
+    review_model: patch.review_model ?? existing?.review_model ?? '',
+    review_effort: patch.review_effort ?? existing?.review_effort ?? '',
+    review_dialogue_mode: patch.review_dialogue_mode ?? existing?.review_dialogue_mode ?? '',
+    review_custom_prompt: patch.review_custom_prompt ?? existing?.review_custom_prompt ?? '',
+    user_notes: patch.user_notes ?? existing?.user_notes ?? '',
+    user_images: patch.user_images ?? existing?.user_images ?? '[]',
+    user_attachments: patch.user_attachments ?? existing?.user_attachments ?? '[]',
+    updated_at: Date.now(),
+  };
+
+  db.prepare(`
+    INSERT INTO workitem_prefs (
+      workitem_id, repo_id, base_branch, workspace_mode, runner, model, effort, permission_mode,
+      review_runner, review_model, review_effort, review_dialogue_mode, review_custom_prompt,
+      user_notes, user_images, user_attachments, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(workitem_id) DO UPDATE SET
+      repo_id = excluded.repo_id,
+      base_branch = excluded.base_branch,
+      workspace_mode = excluded.workspace_mode,
+      runner = excluded.runner,
+      model = excluded.model,
+      effort = excluded.effort,
+      permission_mode = excluded.permission_mode,
+      review_runner = excluded.review_runner,
+      review_model = excluded.review_model,
+      review_effort = excluded.review_effort,
+      review_dialogue_mode = excluded.review_dialogue_mode,
+      review_custom_prompt = excluded.review_custom_prompt,
+      user_notes = excluded.user_notes,
+      user_images = excluded.user_images,
+      user_attachments = excluded.user_attachments,
+      updated_at = excluded.updated_at
+  `).run(
+    next.workitem_id,
+    next.repo_id,
+    next.base_branch,
+    next.workspace_mode,
+    next.runner,
+    next.model,
+    next.effort,
+    next.permission_mode,
+    next.review_runner,
+    next.review_model,
+    next.review_effort,
+    next.review_dialogue_mode,
+    next.review_custom_prompt,
+    next.user_notes,
+    next.user_images,
+    next.user_attachments,
+    next.updated_at
+  );
+
+  return next;
+}

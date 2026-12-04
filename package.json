@@ -1,0 +1,29 @@
+{
+  "name": "codeup-auto",
+  "version": "0.2.0",
+  "private": true,
+  "description": "云效迭代 AI 半自动研发工作台",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zby909/codeup-auto.git"
+  },
+  "update": {
+    "githubRepo": "zby909/codeup-auto",
+    "branch": "main"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "setup": "pnpm install && pnpm build",
+    "dev": "concurrently -n server,web -c cyan,magenta \"pnpm --filter server dev\" \"pnpm --filter web dev\"",
+    "build": "pnpm --filter server build && pnpm --filter web build",
+    "start": "pnpm --filter server start",
+    "start:open": "node server/dist/index.js --open",
+    "typecheck": "pnpm --filter server typecheck && pnpm --filter web typecheck",
+    "pack:share": "node scripts/pack-share.mjs"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

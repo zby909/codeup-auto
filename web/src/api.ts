@@ -1,0 +1,433 @@
+import type {
+  CliInfo,
+  CrossReviewCheckpoint,
+  DeliveryDraft,
+  OpenWorktreeTarget,
+  PermissionMode,
+  QueuedFollowupItem,
+  RepoBranchListResult,
+  RepoInspection,
+  RepoRecord,
+  RunEventRecord,
+  RunMode,
+  RunnerModelsCatalog,
+  RunnerType,
+  RunRecord,
+  SafeSettings,
+  SafeYunxiaoProfile,
+  UpdateCheckResult,
+  UpdateJobState,
+  UploadedAttachment,
+  UploadedImage,
+  WorkitemDetail,
+  WorkitemPrefs,
+  WorkitemSummary,
+  WorkspaceMode,
+  WorktreeDiffResult,
+  YunxiaoIdentity,
+  YunxiaoProject,
+  YunxiaoSprint,
+} from './types';
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers || {}),
+    },
+  });
+  const text = await res.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = { error: text };
+  }
+  if (!res.ok) {
+    const errMsg =
+      (data as { error?: string } | null)?.error || `请求失败 (${res.status})`;
+    throw new Error(errMsg);
+  }
+  return data as T;
+}
+
+export const api = {
+  getSettings: () =>
+    request<{ settings: SafeSettings; yunxiaoProfiles: SafeYunxiaoProfile[]; clis: CliInfo[] }>(
+      '/api/settings'
+    ),
+  saveSettings: (payload: Record<string, unknown>) =>
+    request<{ ok: boolean }>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  saveYunxiaoProfile: (payload: {
+    id?: string;
+    name: string;
+    domain?: string;
+    token?: string;
+    clear_token?: boolean;
+    org_id?: string;
+    activate?: boolean;
+  }) =>
+    request<{ ok: boolean; profile: SafeYunxiaoProfile; yunxiaoProfiles: SafeYunxiaoProfile[] }>(
+      '/api/settings/yunxiao-profiles',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  activateYunxiaoProfile: (id: string) =>
+    request<{ ok: boolean; profile: SafeYunxiaoProfile; yunxiaoProfiles: SafeYunxiaoProfile[] }>(
+      `/api/settings/yunxiao-profiles/${encodeURIComponent(id)}/activate`,
+      { method: 'POST' }
+    ),
+  testYunxiaoProfile: (payload: { id?: string; domain?: string; token?: string; org_id?: string }) =>
+    request<{
+      ok: boolean;
+      userName: string;
+      orgId: string;
+      orgs: Array<{ id: string; name: string }>;
+    }>('/api/settings/yunxiao-profiles/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteYunxiaoProfile: (id: string) =>
+    request<{ ok: boolean; yunxiaoProfiles: SafeYunxiaoProfile[] }>(
+      `/api/settings/yunxiao-profiles/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+  refreshClis: () => request<{ clis: CliInfo[] }>('/api/settings/clis?force=1'),
+  getModelsCatalog: (force = false) =>
+    request<RunnerModelsCatalog>(`/api/settings/models${force ? '?force=1' : ''}`),
+  parseYunxiaoUrl: (url: string, save = true) =>
+    request<{ projectId?: string; sprintId?: string; workitemId?: string }>(
+      '/api/settings/parse-url',
+      { method: 'POST', body: JSON.stringify({ url, save }) }
+    ),
+
+  getIdentity: (force = false) =>
+    request<YunxiaoIdentity>(`/api/yunxiao/identity${force ? '?force=1' : ''}`),
+  listProjects: () =>
+    request<{ projects: YunxiaoProject[] }>('/api/yunxiao/projects'),
+  listSprints: (projectId: string) =>
+    request<{ sprints: YunxiaoSprint[] }>(
+      `/api/yunxiao/projects/${encodeURIComponent(projectId)}/sprints`
+    ),
+  listWorkitems: (projectId: string, sprintId?: string, remember = false) => {
+    const q = new URLSearchParams();
+    if (projectId) q.set('projectId', projectId);
+    if (sprintId !== undefined) q.set('sprintId', sprintId);
+    if (remember) q.set('remember', '1');
+    return request<{ items: WorkitemSummary[]; total: number; mode: 'live' | 'mock' }>(
+      `/api/yunxiao/workitems?${q.toString()}`
+    );
+  },
+  getWorkitemDetail: (workitemId: string) =>
+    request<{ workitem: WorkitemDetail; runs: RunRecord[]; prefs: WorkitemPrefs | null }>(
+      `/api/yunxiao/workitems/${encodeURIComponent(workitemId)}`
+    ),
+  saveWorkitemPrefs: (
+    workitemId: string,
+    payload: Partial<WorkitemPrefs> & { updateLastUsed?: boolean }
+  ) =>
+    request<{ ok: boolean; updated_at: number }>(
+      `/api/yunxiao/workitems/${encodeURIComponent(workitemId)}/prefs`,
+      { method: 'PUT', body: JSON.stringify(payload) }
+    ),
+  updateWorkitemStatus: (workitemId: string, statusId: string) =>
+    request<{ ok: boolean }>(
+      `/api/yunxiao/workitems/${encodeURIComponent(workitemId)}/status`,
+      { method: 'PUT', body: JSON.stringify({ statusId }) }
+    ),
+  postWorkitemComment: (workitemId: string, content: string) =>
+    request<{ ok: boolean }>(
+      `/api/yunxiao/workitems/${encodeURIComponent(workitemId)}/comments`,
+      { method: 'POST', body: JSON.stringify({ content }) }
+    ),
+  createLocalTask: (subject: string, description: string, category: string) =>
+    request<{ task: { id: string } }>('/api/yunxiao/local-tasks', {
+      method: 'POST',
+      body: JSON.stringify({ subject, description, category }),
+    }),
+  deleteLocalTask: (id: string) =>
+    request<{ ok: boolean }>(`/api/yunxiao/local-tasks/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  listRepos: (inspect = false) =>
+    request<{ repos: RepoRecord[] }>(`/api/repos${inspect ? '?inspect=1' : ''}`),
+  inspectRepo: (localPath: string) =>
+    request<RepoInspection>('/api/repos/inspect', {
+      method: 'POST',
+      body: JSON.stringify({ localPath }),
+    }),
+  pickRepoFolder: () =>
+    request<{ cancelled: boolean; path: string; inspection: RepoInspection | null }>(
+      '/api/repos/pick-folder',
+      { method: 'POST' }
+    ),
+  saveRepo: (repo: Partial<RepoRecord>) =>
+    request<{ repo: RepoRecord; inspection: RepoInspection }>('/api/repos', {
+      method: 'POST',
+      body: JSON.stringify(repo),
+    }),
+  listRepoBranches: (repoId: string, refresh = false) =>
+    request<RepoBranchListResult>(
+      `/api/repos/${encodeURIComponent(repoId)}/branches${refresh ? '?refresh=1' : ''}`
+    ),
+  deleteRepo: (id: string) =>
+    request<{ ok: boolean }>(`/api/repos/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  uploadImage: (dataUrl: string, name?: string) =>
+    request<{ image: UploadedImage }>('/api/uploads/image', {
+      method: 'POST',
+      body: JSON.stringify({ dataUrl, name }),
+    }),
+  uploadFile: (name: string, dataBase64: string) =>
+    request<{ file: UploadedAttachment }>('/api/uploads/file', {
+      method: 'POST',
+      body: JSON.stringify({ name, dataBase64 }),
+    }),
+  previewUploadedFile: (filename: string) =>
+    request<{
+      filename: string;
+      name: string;
+      charCount: number;
+      content: string;
+      truncated: boolean;
+    }>(`/api/uploads/file/${encodeURIComponent(filename)}/preview`),
+  deleteUploadedImage: (filename: string) =>
+    request<{ ok: boolean }>(`/api/uploads/${encodeURIComponent(filename)}`, {
+      method: 'DELETE',
+    }),
+
+  listRuns: (workitemId?: string) =>
+    request<{ runs: RunRecord[]; activeRunIds: string[] }>(
+      workitemId ? `/api/runs?workitemId=${encodeURIComponent(workitemId)}` : '/api/runs'
+    ),
+  startRun: (payload: {
+    workitemId: string;
+    repoId: string;
+    runner: RunnerType;
+    model?: string;
+    effort?: string;
+    permissionMode?: PermissionMode;
+    workspaceMode?: WorkspaceMode;
+    mode: RunMode;
+    baseBranch?: string;
+    userNotes?: string;
+    userImageFiles?: string[];
+    userAttachmentFiles?: string[];
+  }) =>
+    request<{ run: RunRecord }>('/api/runs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getRun: (runId: string) =>
+    request<{
+      run: RunRecord;
+      events: RunEventRecord[];
+      active: boolean;
+      crossCheckpoint?: CrossReviewCheckpoint | null;
+      queue?: QueuedFollowupItem[];
+    }>(`/api/runs/${encodeURIComponent(runId)}`),
+  continueRun: (
+    runId: string,
+    payload: {
+      message: string;
+      mode?: RunMode;
+      runner?: RunnerType;
+      model?: string;
+      effort?: string;
+      permissionMode?: PermissionMode;
+      userImageFiles?: string[];
+      userAttachmentFiles?: string[];
+    }
+  ) =>
+    request<{ run: RunRecord; queue?: QueuedFollowupItem[] }>(
+      `/api/runs/${encodeURIComponent(runId)}/continue`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  enqueueRunFollowup: (
+    runId: string,
+    payload: {
+      message: string;
+      mode?: RunMode;
+      runner?: RunnerType;
+      model?: string;
+      effort?: string;
+      permissionMode?: PermissionMode;
+      userImageFiles?: string[];
+      userAttachmentFiles?: string[];
+    }
+  ) =>
+    request<{
+      mode: 'queued' | 'started';
+      item?: QueuedFollowupItem;
+      run?: RunRecord;
+      queue: QueuedFollowupItem[];
+    }>(`/api/runs/${encodeURIComponent(runId)}/queue`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  steerRun: (
+    runId: string,
+    payload: {
+      message: string;
+      mode?: RunMode;
+      runner?: RunnerType;
+      model?: string;
+      effort?: string;
+      permissionMode?: PermissionMode;
+      userImageFiles?: string[];
+      userAttachmentFiles?: string[];
+    }
+  ) =>
+    request<{ run: RunRecord; queue: QueuedFollowupItem[] }>(
+      `/api/runs/${encodeURIComponent(runId)}/steer`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  runQueuedFollowupNow: (runId: string, itemId: string) =>
+    request<{ run: RunRecord; queue: QueuedFollowupItem[] }>(
+      `/api/runs/${encodeURIComponent(runId)}/queue/${encodeURIComponent(itemId)}/run-now`,
+      { method: 'POST' }
+    ),
+  removeQueuedFollowup: (runId: string, itemId: string) =>
+    request<{ ok: boolean; removed: QueuedFollowupItem | null; queue: QueuedFollowupItem[] }>(
+      `/api/runs/${encodeURIComponent(runId)}/queue/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' }
+    ),
+  clearRunQueue: (runId: string) =>
+    request<{ ok: boolean; queue: QueuedFollowupItem[] }>(
+      `/api/runs/${encodeURIComponent(runId)}/queue`,
+      { method: 'DELETE' }
+    ),
+  abortRun: (runId: string) =>
+    request<{ ok: boolean; aborted: boolean }>(
+      `/api/runs/${encodeURIComponent(runId)}/abort`,
+      { method: 'POST' }
+    ),
+  getRunDiff: (runId: string) =>
+    request<{ diff: WorktreeDiffResult }>(
+      `/api/runs/${encodeURIComponent(runId)}/diff`
+    ),
+  runCheck: (runId: string, command?: string) =>
+    request<{ exitCode: number; output: string; durationMs: number }>(
+      `/api/runs/${encodeURIComponent(runId)}/check`,
+      { method: 'POST', body: JSON.stringify({ command }) }
+    ),
+  draftDelivery: (runId: string, target: 'commit' | 'comment' | 'all' = 'all') =>
+    request<{ draft: DeliveryDraft }>(
+      `/api/runs/${encodeURIComponent(runId)}/draft-delivery`,
+      { method: 'POST', body: JSON.stringify({ target }) }
+    ),
+  commitPush: (runId: string, commitMessage: string, push: boolean) =>
+    request<{ committed: boolean; pushed: boolean; commitHash: string; output: string }>(
+      `/api/runs/${encodeURIComponent(runId)}/commit-push`,
+      { method: 'POST', body: JSON.stringify({ commitMessage, push }) }
+    ),
+  mergeLocal: (
+    runId: string,
+    payload: {
+      sourceBranch?: string;
+      targetBranch: string;
+      pushTarget: boolean;
+      allowReleaseTarget?: boolean;
+    }
+  ) =>
+    request<{
+      sourceBranch: string;
+      targetBranch: string;
+      pushed: boolean;
+      restoredBranch?: string;
+      output: string;
+    }>(`/api/runs/${encodeURIComponent(runId)}/merge-local`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  createMr: (
+    runId: string,
+    payload: {
+      title: string;
+      description: string;
+      codeupRepoId?: string;
+      sourceBranch?: string;
+      targetBranch?: string;
+    }
+  ) =>
+    request<{ mr: { webUrl: string; localId?: number } }>(
+      `/api/runs/${encodeURIComponent(runId)}/create-mr`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  cleanupRun: (runId: string, deleteBranch = false) =>
+    request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}/cleanup`, {
+      method: 'POST',
+      body: JSON.stringify({ deleteBranch }),
+    }),
+  cleanupCompletedRuns: () =>
+    request<{ ok: boolean; cleaned: number }>('/api/runs/cleanup-completed', {
+      method: 'POST',
+    }),
+  openRunWorktree: (runId: string, target: OpenWorktreeTarget) =>
+    request<{ ok: boolean; target: OpenWorktreeTarget; launched: string; path: string }>(
+      `/api/runs/${encodeURIComponent(runId)}/open`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ target }),
+      }
+    ),
+  revertRunFile: (runId: string, filePath: string) =>
+    request<{ ok: boolean; action: 'reverted' | 'deleted'; filePath: string }>(
+      `/api/runs/${encodeURIComponent(runId)}/revert-file`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ filePath }),
+      }
+    ),
+  reviewRunDiff: (
+    runId: string,
+    payload: {
+      runner: RunnerType;
+      model?: string;
+      effort?: string;
+      autoFix?: boolean;
+      maxFixRounds?: number;
+      customPrompt?: string;
+    }
+  ) =>
+    request<{ ok: boolean; run: RunRecord; crossSessionId: string }>(
+      `/api/runs/${encodeURIComponent(runId)}/review-diff`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+  resumeCrossReview: (runId: string) =>
+    request<{ ok: boolean; run: RunRecord; crossSessionId: string }>(
+      `/api/runs/${encodeURIComponent(runId)}/review-diff/resume`,
+      { method: 'POST' }
+    ),
+  deleteRun: (runId: string) =>
+    request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}`, {
+      method: 'DELETE',
+    }),
+
+  // Self-updater (GitHub public repo / git pull dual-mode)
+  checkUpdates: (force = false) =>
+    request<{ update: UpdateCheckResult; job: UpdateJobState }>(
+      `/api/updater/check${force ? '?force=1' : ''}`
+    ),
+  getUpdateStatus: () => request<{ job: UpdateJobState }>('/api/updater/status'),
+  applyUpdate: () =>
+    request<{ job: UpdateJobState }>('/api/updater/apply', {
+      method: 'POST',
+    }),
+  healthCheck: () => request<{ ok: boolean; time: string }>('/api/health'),
+};
