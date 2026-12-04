@@ -557,6 +557,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       setCheckResult(res);
     } catch (e) {
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      void loadDiff(run.id);
     } finally {
       setChecking(false);
     }
@@ -630,6 +631,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       await onRunUpdated();
     } catch (e) {
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      void loadDiff(run.id);
     } finally {
       setSubmitting(null);
     }
@@ -738,6 +740,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       }
     } catch (e) {
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      void loadDiff(run.id);
     } finally {
       setSubmitting(null);
     }
@@ -767,6 +770,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       await onRunUpdated();
     } catch (e) {
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      void loadDiff(run.id);
     } finally {
       setSubmitting(null);
     }
@@ -786,6 +790,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       setDiff(null);
     } catch (e) {
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      void loadDiff(run.id);
     } finally {
       setSubmitting(null);
     }
@@ -808,6 +813,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       });
     } catch (e) {
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      void loadDiff(run.id);
     } finally {
       setOpeningTarget(null);
     }
@@ -868,6 +874,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       onGoToStream();
     } catch (e) {
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      void loadDiff(run.id);
     } finally {
       setStartingReview(false);
     }
@@ -883,6 +890,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       await onSendReviewToFix(crossSummary.latestReviewerMarkdown, trimmedPrompt || undefined);
     } catch (e) {
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      void loadDiff(run.id);
     } finally {
       setSendingFix(false);
     }
@@ -1014,7 +1022,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         <div className="w-full space-y-4 animate-panel-enter">
           {feedback && (
             <div
-              className={`animate-msg-enter rounded-2xl border px-4 py-2.5 text-xs font-medium whitespace-pre-wrap ${
+              className={`animate-msg-enter rounded-2xl border px-4 py-2.5 text-xs font-medium whitespace-pre-wrap max-h-64 overflow-y-auto ${
                 feedback.type === 'ok'
                   ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
                   : 'border-rose-200 bg-rose-50 text-rose-700'
@@ -1492,7 +1500,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   className="btn-jdix-secondary px-3.5 py-1.5 text-xs"
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>{submitting === 'commit' ? '提交中...' : '仅本地 Commit'}</span>
+                  <span>{submitting === 'commit' ? '提交中（含钩子校验）...' : '仅本地 Commit'}</span>
                 </button>
                 <button
                   type="button"
@@ -1506,7 +1514,11 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   className="btn-jdix-primary px-4 py-1.5 text-xs"
                 >
                   <Upload className="w-3.5 h-3.5" />
-                  <span>{submitting === 'push' ? '推送中...' : `Commit 并推送 ${run.branch_name}`}</span>
+                  <span>
+                    {submitting === 'push'
+                      ? '提交并推送中（含钩子校验）...'
+                      : `Commit 并推送 ${run.branch_name}`}
+                  </span>
                 </button>
               </div>
 

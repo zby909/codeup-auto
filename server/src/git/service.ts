@@ -17,6 +17,7 @@ export interface GitCommandResult {
   stdout: string;
   stderr: string;
   exitCode: number;
+  timedOut?: boolean;
 }
 
 export async function runGit(
@@ -31,15 +32,30 @@ export async function runGit(
       maxBuffer: 10 * 1024 * 1024,
       windowsHide: true,
     });
-    return { stdout: stdout.toString(), stderr: stderr.toString(), exitCode: 0 };
+    return { stdout: stdout.toString(), stderr: stderr.toString(), exitCode: 0, timedOut: false };
   } catch (err: unknown) {
-    const e = err as { stdout?: Buffer | string; stderr?: Buffer | string; code?: number; message?: string };
+    const e = err as {
+      stdout?: Buffer | string;
+      stderr?: Buffer | string;
+      code?: number;
+      killed?: boolean;
+      message?: string;
+    };
     return {
       stdout: e.stdout ? e.stdout.toString() : '',
       stderr: e.stderr ? e.stderr.toString() : e.message || 'git failed',
       exitCode: typeof e.code === 'number' ? e.code : 1,
+      timedOut: Boolean(e.killed),
     };
   }
+}
+
+function formatGitFailureOutput(res: GitCommandResult, maxChars = 1800): string {
+  const parts = [res.stderr.trim(), res.stdout.trim()].filter(Boolean);
+  const combined = parts.join('\n').trim();
+  if (!combined) return '';
+  if (combined.length <= maxChars) return combined;
+  return `…（前文已省略）\n${combined.slice(-maxChars)}`;
 }
 
 export interface RepoInspection {
@@ -854,13 +870,58 @@ export async function commitAndPushWorktree(
 
   const statusRes = await runGit(worktreePath, ['status', '--porcelain']);
   if (statusRes.stdout.trim()) {
-    const addRes = await runGit(worktreePath, ['add', '-A']);
+    const beforeStashRes = await runGit(worktreePath, [
+      'stash',
+      'list',
+      '-n',
+      '1',
+      '--format=%H %gs',
+    ]);
+    const beforeStashTop = beforeStashRes.exitCode === 0 ? beforeStashRes.stdout.trim() : '';
+
+    const addRes = await runGit(worktreePath, ['add', '-A'], 60_000);
     if (addRes.exitCode !== 0) {
-      throw new Error(`git add 失败：${addRes.stderr}`);
+      throw new Error(`git add 失败：${formatGitFailureOutput(addRes) || addRes.stderr}`);
     }
-    const commitRes = await runGit(worktreePath, ['commit', '-m', commitMessage.trim()]);
+
+    // Allow up to 5 minutes for repos with heavy husky pre-commit hooks (typecheck + lint-staged)
+    const commitRes = await runGit(
+      worktreePath,
+      ['commit', '-m', commitMessage.trim()],
+      300_000
+    );
     if (commitRes.exitCode !== 0) {
-      throw new Error(`git commit 失败：${commitRes.stderr || commitRes.stdout}`);
+      const detail = formatGitFailureOutput(commitRes);
+      let recoveryNote = '';
+      try {
+        const [afterStatusRes, afterStashRes] = await Promise.all([
+          runGit(worktreePath, ['status', '--porcelain']),
+          runGit(worktreePath, ['stash', 'list', '-n', '1', '--format=%H %gs']),
+        ]);
+        const afterStatus = afterStatusRes.stdout.trim();
+        const afterStashTop = afterStashRes.exitCode === 0 ? afterStashRes.stdout.trim() : '';
+        if (
+          !afterStatus &&
+          afterStashTop &&
+          afterStashTop !== beforeStashTop &&
+          /lint-staged/i.test(afterStashTop)
+        ) {
+          const popRes = await runGit(worktreePath, ['stash', 'pop'], 60_000);
+          if (popRes.exitCode === 0) {
+            recoveryNote =
+              '\n\n[工作台安全保护] 检测到 pre-commit (lint-staged) 失败/中断后将改动留在了 git stash，已自动无损还原回工作区，代码未丢失。';
+          } else {
+            recoveryNote =
+              `\n\n[工作台安全保护] 检测到改动被 lint-staged 备份在 git stash（${afterStashTop}），自动 pop 未成功，请勿删除 stash，可在终端手动执行 git stash pop 恢复。`;
+          }
+        }
+      } catch {
+        // ignore recovery probe failures
+      }
+      const prefix = commitRes.timedOut
+        ? 'git commit 超时（超过 5 分钟，可能被 pre-commit 钩子阻塞）'
+        : 'git commit 失败';
+      throw new Error(`${prefix}：${detail || '未知错误'}${recoveryNote}`);
     }
     committed = true;
     logs.push(commitRes.stdout.trim());
@@ -873,9 +934,9 @@ export async function commitAndPushWorktree(
 
   let pushed = false;
   if (shouldPush) {
-    const pushRes = await runGit(worktreePath, ['push', '-u', 'origin', actualBranch], 60_000);
+    const pushRes = await runGit(worktreePath, ['push', '-u', 'origin', actualBranch], 120_000);
     if (pushRes.exitCode !== 0) {
-      throw new Error(`git push 失败：${pushRes.stderr || pushRes.stdout}`);
+      throw new Error(`git push 失败：${formatGitFailureOutput(pushRes) || pushRes.stderr}`);
     }
     pushed = true;
     logs.push((pushRes.stdout + '\n' + pushRes.stderr).trim());
@@ -1069,6 +1130,28 @@ async function mergeBranchesLocalImpl(
     logs.push(`已基于 origin/${targetBranch} 创建并切换到本地分支 ${targetBranch}`);
   } else {
     throw new Error(`未找到目标分支 "${targetBranch}"（本地与 origin 均不存在，请先点击刷新分支或核对分支名）`);
+  }
+
+  const aheadRes = await runGit(repoLocalPath, [
+    'rev-list',
+    '--count',
+    `${targetBranch}..${mergeSourceRef}`,
+  ]);
+  const commitsToMerge = aheadRes.exitCode === 0 ? Number(aheadRes.stdout.trim()) : -1;
+  if (commitsToMerge === 0) {
+    await restorePrevBranchIfNeeded();
+    let stashHint = '';
+    try {
+      const stashRes = await runGit(repoLocalPath, ['stash', 'list', '-n', '3', '--format=%gs']);
+      if (stashRes.exitCode === 0 && /lint-staged/i.test(stashRes.stdout)) {
+        stashHint = '（检测到仓库存在 lint-staged 备份 stash，请检查未提交改动是否被暂存在 git stash 中）';
+      }
+    } catch {
+      // ignore
+    }
+    throw new Error(
+      `合并拦截：源分支 "${sourceBranch}" 相对目标分支 "${targetBranch}" 没有任何新提交（0 commits ahead），已取消空合并。请确认改动是否已成功 Commit${stashHint}。`
+    );
   }
 
   const mergeRes = await runGit(repoLocalPath, [
