@@ -34,6 +34,7 @@ const INCLUDE_FILES = [
 const INCLUDE_DIRS = [
   'server/src',
   'server/dist',
+  'server/tests',
   'web/src',
   'web/dist',
   'web/public',

@@ -3,7 +3,7 @@ import {
   deleteRunRecord,
   getRepoById,
   getRunById,
-  listRunEvents,
+  listRunEventsWindow,
   listRuns,
   listRunsWithWorktree,
 } from '../db/index.js';
@@ -175,14 +175,36 @@ runsRouter.get('/:id', (req, res) => {
     res.status(404).json({ error: '未找到执行记录' });
     return;
   }
-  const events = listRunEvents(run.id);
-  const crossCheckpoint = getResumableCrossCheckpoint(run, events);
+  const all = req.query.all === '1' || req.query.all === 'true';
+  const rawLimit = Number(req.query.limit);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 300;
+  const windowed = listRunEventsWindow(run.id, { limit, all });
+  const crossCheckpoint = getResumableCrossCheckpoint(run, windowed.events);
   res.json({
     run,
-    events,
+    events: windowed.events,
+    eventsMeta: windowed.meta,
     active: isRunActive(run.id),
     crossCheckpoint,
     queue: getRunQueue(run.id),
+  });
+});
+
+runsRouter.get('/:id/events', (req, res) => {
+  const run = getRunById(req.params.id);
+  if (!run) {
+    res.status(404).json({ error: '未找到执行记录' });
+    return;
+  }
+  const all = req.query.all === '1' || req.query.all === 'true';
+  const rawBefore = Number(req.query.beforeSeq);
+  const beforeSeq = Number.isFinite(rawBefore) && rawBefore > 0 ? Math.floor(rawBefore) : undefined;
+  const rawLimit = Number(req.query.limit);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 400;
+  const windowed = listRunEventsWindow(run.id, { beforeSeq, limit, all });
+  res.json({
+    events: windowed.events,
+    eventsMeta: windowed.meta,
   });
 });
 
@@ -681,6 +703,7 @@ runsRouter.post('/:id/review-diff', async (req, res, next) => {
       return;
     }
     const autoFix = req.body?.autoFix === true;
+    const untilPass = autoFix && req.body?.untilPass === true;
     const maxFixRounds =
       typeof req.body?.maxFixRounds === 'number' ? req.body.maxFixRounds : undefined;
     const customPrompt =
@@ -692,6 +715,7 @@ runsRouter.post('/:id/review-diff', async (req, res, next) => {
       reviewerModel,
       reviewerEffort,
       autoFix,
+      untilPass,
       maxFixRounds,
       customPrompt,
     });

@@ -1,0 +1,676 @@
+import { memo, useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowLeftRight,
+  Bot,
+  Brain,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  Copy,
+  Download,
+  Loader2,
+  MessageSquarePlus,
+  ScanSearch,
+  SlidersHorizontal,
+  Terminal,
+  User,
+  Wrench,
+} from 'lucide-react';
+import type { RunEventRecord } from '../../types';
+import { MarkdownView } from '../MarkdownView';
+import {
+  isIgnorableNoiseEvent,
+  isProcessActivityEvent,
+  isToolErrorEvent,
+  parseMeta,
+  summarizeActivityGroup,
+} from './streamHelpers';
+
+const AssistantMessageCard = memo(function AssistantMessageCard({
+  ev,
+  serialNumber,
+  canPostYunxiao,
+  onPostYunxiao,
+}: {
+  ev: RunEventRecord;
+  serialNumber?: string;
+  canPostYunxiao?: boolean;
+  onPostYunxiao?: (markdown: string) => Promise<void>;
+}) {
+  const [showRaw, setShowRaw] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [posting, setPosting] = useState(false);
+  const [posted, setPosted] = useState(false);
+  const [postErr, setPostErr] = useState('');
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(ev.content);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleExportMd = () => {
+    const safeSerial = (serialNumber || 'ai-output').replace(/[^a-zA-Z0-9_-]+/g, '-');
+    const blob = new Blob([ev.content], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${safeSerial}-plan.md`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handlePostToYunxiao = async () => {
+    if (!onPostYunxiao) return;
+    const ok = window.confirm(
+      `确认将这份 AI 输出（约 ${ev.content.length} 字）直接发表为 ${serialNumber || '当前工作项'} 的云效评论吗？`
+    );
+    if (!ok) return;
+    setPosting(true);
+    setPostErr('');
+    try {
+      await onPostYunxiao(ev.content);
+      setPosted(true);
+      setTimeout(() => setPosted(false), 3000);
+    } catch (e) {
+      setPostErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPosting(false);
+    }
+  };
+
+  const meta = useMemo(() => parseMeta(ev.meta), [ev.meta]);
+  const isCrossDialogue = meta.isCrossDialogue === true;
+  const actor = meta.actor === 'reviewer' ? 'reviewer' : meta.actor === 'coder' ? 'coder' : null;
+  const cardBorderCls =
+    actor === 'reviewer'
+      ? 'border-[#E5E7EB] border-l-[3px] border-l-[#052563] bg-white'
+      : actor === 'coder' && isCrossDialogue
+        ? 'border-[#E5E7EB] border-l-[3px] border-l-emerald-600 bg-white'
+        : 'border-[#E5E7EB] bg-white';
+
+  return (
+    <div
+      className={`jdix-cv-auto animate-msg-enter mr-auto w-full max-w-[92%] rounded-2xl rounded-tl-[6px] border ${cardBorderCls} px-5 py-4 space-y-3 transition-colors hover:border-[#D6DCE6]`}
+    >
+      <div className="flex items-center justify-between text-[11.5px] text-[#171717] font-semibold border-b border-[#F1F5F9] pb-2.5 gap-2 flex-wrap">
+        <span className="inline-flex items-center gap-2 flex-wrap">
+          {actor === 'reviewer' ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#052563] text-white text-[10px] font-semibold">
+              <ScanSearch className="w-3 h-3" />
+              Reviewer
+            </span>
+          ) : actor === 'coder' && isCrossDialogue ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-semibold">
+              <Wrench className="w-3 h-3" />
+              Coder
+            </span>
+          ) : (
+            <span className="w-5 h-5 rounded-md bg-[#EEF4FF] text-[#0757F3] inline-flex items-center justify-center">
+              <Bot className="w-3.5 h-3.5" />
+            </span>
+          )}
+          <span>{ev.title}</span>
+          {typeof meta.model === 'string' && meta.model && isCrossDialogue && (
+            <span className="font-mono text-[10.5px] font-normal text-[#71717A]">{meta.model}</span>
+          )}
+        </span>
+        <div className="flex items-center gap-1 font-normal flex-wrap">
+          <button
+            type="button"
+            onClick={() => setShowRaw((v) => !v)}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] text-[#71717A] hover:text-[#171717] hover:bg-[#F4F5F7] transition cursor-pointer"
+          >
+            <Code2 className="w-3 h-3" />
+            <span>{showRaw ? '渲染视图' : '原文'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleCopy()}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] text-[#71717A] hover:text-[#171717] hover:bg-[#F4F5F7] transition cursor-pointer"
+          >
+            {copied ? (
+              <Check className="w-3 h-3 text-emerald-600 animate-pop-spring" />
+            ) : (
+              <Copy className="w-3 h-3" />
+            )}
+            <span>{copied ? '已复制' : '复制'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleExportMd}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] text-[#71717A] hover:text-[#171717] hover:bg-[#F4F5F7] transition cursor-pointer"
+            title="导出为本地 .md Markdown 文件"
+          >
+            <Download className="w-3 h-3" />
+            <span>.md</span>
+          </button>
+          {canPostYunxiao && onPostYunxiao && (
+            <button
+              type="button"
+              disabled={posting}
+              onClick={() => void handlePostToYunxiao()}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] text-[#052563] hover:bg-[#EEF4FF] font-medium cursor-pointer disabled:opacity-50 transition"
+              title="直接同步发表为当前云效工作项的评论"
+            >
+              {posting ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : posted ? (
+                <Check className="w-3 h-3 text-emerald-600" />
+              ) : (
+                <MessageSquarePlus className="w-3 h-3 text-[#0757F3]" />
+              )}
+              <span>{posting ? '同步中...' : posted ? '已发云效' : '发到云效'}</span>
+            </button>
+          )}
+          <span className="text-[#94A3B8] font-mono text-[10.5px] ml-1 tabular-nums">
+            {new Date(ev.created_at).toLocaleTimeString('zh-CN')}
+          </span>
+        </div>
+      </div>
+
+      {postErr && (
+        <div className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-1.5">
+          同步云效失败：{postErr}
+        </div>
+      )}
+
+      {showRaw ? (
+        <pre className="text-xs font-mono text-[#3F3F46] whitespace-pre-wrap break-words leading-relaxed bg-[#F8FAFC] p-3.5 rounded-xl border border-[#E5E7EB]">
+          {ev.content}
+        </pre>
+      ) : (
+        <MarkdownView content={ev.content} />
+      )}
+    </div>
+  );
+});
+
+const CollapsibleBlock = memo(function CollapsibleBlock({
+  iconKind,
+  title,
+  content,
+  defaultOpen = false,
+  tone = 'zinc',
+  compact = false,
+}: {
+  iconKind: 'thinking' | 'command' | 'tool' | 'error';
+  title: string;
+  content: string;
+  defaultOpen?: boolean;
+  tone?: 'zinc' | 'amber' | 'rose' | 'sky';
+  compact?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const toneClass =
+    tone === 'rose'
+      ? 'border-rose-200 bg-rose-50/75 text-rose-800'
+      : 'border-[#E5E7EB] bg-white text-[#52525B]';
+
+  const icon =
+    iconKind === 'thinking' ? (
+      <Brain className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
+    ) : iconKind === 'command' ? (
+      <Terminal className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
+    ) : iconKind === 'tool' ? (
+      <Wrench className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
+    ) : (
+      <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+    );
+
+  return (
+    <div className={`rounded-xl border ${toneClass} overflow-hidden`}>
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className={`w-full flex items-center justify-between gap-2 text-left hover:bg-[#F8FAFC] transition cursor-pointer ${
+          compact ? 'px-3 py-1.5 text-[11px]' : 'px-3.5 py-2 text-xs'
+        }`}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          {icon}
+          <span className="font-mono text-[11px] truncate">{title}</span>
+        </div>
+        {open ? (
+          <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-50" />
+        ) : (
+          <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-50" />
+        )}
+      </button>
+      {open && content && (
+        <pre className="px-3.5 pb-3 pt-2 text-[11px] font-mono whitespace-pre-wrap break-words border-t border-[#F1F5F9] max-h-72 overflow-y-auto bg-[#F8FAFC] text-[#3F3F46]">
+          {content}
+        </pre>
+      )}
+    </div>
+  );
+});
+
+const ActivityGroupBlock = memo(function ActivityGroupBlock({
+  events,
+  isLive = false,
+  forceExpanded = false,
+}: {
+  events: RunEventRecord[];
+  isLive?: boolean;
+  forceExpanded?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(forceExpanded);
+  useEffect(() => {
+    setExpanded(forceExpanded);
+  }, [forceExpanded]);
+  const isOpen = expanded;
+  const stats = useMemo(() => summarizeActivityGroup(events), [events]);
+
+  const breakdownParts: string[] = [];
+  if (stats.toolOps > 0) breakdownParts.push(`工具 ${stats.toolOps}`);
+  if (stats.cmdOps > 0) breakdownParts.push(`命令 ${stats.cmdOps}`);
+  if (stats.thinkOps > 0) breakdownParts.push(`思考 ${stats.thinkOps}`);
+  if (stats.toolErrOps > 0) breakdownParts.push(`重试/空路径 ${stats.toolErrOps}`);
+
+  return (
+    <div
+      className={`relative mr-auto w-full max-w-[92%] rounded-xl border overflow-hidden transition ${
+        isLive
+          ? 'border-[#DCE8FF] bg-white shadow-[0_2px_10px_-4px_rgba(7,87,243,0.12)]'
+          : 'border-dashed border-[#CBD5E1] bg-white/75 hover:bg-white hover:border-[#94A3B8]'
+      }`}
+    >
+      {isLive && <div className="h-[2px] w-full jdix-live-filament" />}
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="w-full px-3.5 py-2 flex items-center justify-between gap-2 text-left text-[11px] text-[#64748B] transition cursor-pointer"
+        title="点击展开查看期间的工具调用、命令执行与思考详情"
+      >
+        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+          {isLive ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0757F3] shrink-0" />
+          ) : (
+            <Wrench className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
+          )}
+
+          {stats.actorPrefix && (
+            <span className="px-2 py-0.5 rounded-full bg-[#EEF4FF] text-[#052563] text-[10px] font-medium shrink-0">
+              {stats.actorPrefix}
+            </span>
+          )}
+
+          {isLive ? (
+            <span className="font-medium text-[#171717] truncate">
+              正在执行：{stats.latestTitle || '工具调用'}
+            </span>
+          ) : (
+            <span className="font-medium text-[#52525B] shrink-0">
+              已折叠 {events.length} 条调用过程
+            </span>
+          )}
+
+          {breakdownParts.length > 0 && (
+            <span className="text-[10.5px] text-[#94A3B8] font-mono tabular-nums shrink-0">
+              · {breakdownParts.join(' · ')}
+            </span>
+          )}
+
+          {!isLive && stats.touchedFiles.length > 0 && (
+            <span className="hidden md:inline-flex items-center gap-1 min-w-0 truncate">
+              {stats.touchedFiles.map((f) => (
+                <span
+                  key={f}
+                  className="px-1.5 py-0.5 rounded-md bg-[#F8FAFC] border border-[#E5E7EB] font-mono text-[10px] text-[#64748B] truncate max-w-[140px]"
+                >
+                  {f}
+                </span>
+              ))}
+            </span>
+          )}
+        </div>
+
+        <div className="inline-flex items-center gap-1 text-[10.5px] text-[#94A3B8] shrink-0">
+          <span>{isOpen ? '收起' : '展开'}</span>
+          {isOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+        </div>
+      </button>
+
+      {isOpen && (
+        <div className="border-t border-[#E5E7EB] bg-[#F8FAFC] px-3 py-2.5 space-y-1.5">
+          {events.map((ev) => {
+            if (ev.kind === 'thinking') {
+              return (
+                <CollapsibleBlock
+                  key={ev.seq}
+                  iconKind="thinking"
+                  title={ev.title || '思考过程'}
+                  content={ev.content}
+                  compact
+                />
+              );
+            }
+            if (ev.kind === 'command') {
+              return (
+                <CollapsibleBlock
+                  key={ev.seq}
+                  iconKind="command"
+                  title={ev.title}
+                  content={ev.content}
+                  compact
+                />
+              );
+            }
+            if (isToolErrorEvent(ev)) {
+              return (
+                <CollapsibleBlock
+                  key={ev.seq}
+                  iconKind="error"
+                  title={ev.title}
+                  content={ev.content}
+                  tone="rose"
+                  compact
+                />
+              );
+            }
+            return (
+              <CollapsibleBlock
+                key={ev.seq}
+                iconKind="tool"
+                title={ev.title}
+                content={ev.content}
+                compact
+              />
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+});
+
+type TimelineSegment =
+  | { type: 'single'; ev: RunEventRecord }
+  | { type: 'activity_group'; key: string; events: RunEventRecord[] };
+
+const INITIAL_VISIBLE_SEGMENTS = 50;
+
+export const EventsTimelineList = memo(function EventsTimelineList({
+  events,
+  runId,
+  serialNumber,
+  canPostYunxiao,
+  onPostYunxiao,
+  isRunning = false,
+  expandAllProcess = false,
+}: {
+  events: RunEventRecord[];
+  runId?: string;
+  serialNumber: string;
+  canPostYunxiao: boolean;
+  onPostYunxiao?: (markdown: string) => Promise<void>;
+  isRunning?: boolean;
+  expandAllProcess?: boolean;
+}) {
+  const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_SEGMENTS);
+
+  useEffect(() => {
+    setVisibleLimit(INITIAL_VISIBLE_SEGMENTS);
+  }, [runId]);
+
+  const segments = useMemo<TimelineSegment[]>(() => {
+    const out: TimelineSegment[] = [];
+    let buffer: RunEventRecord[] = [];
+
+    const flush = () => {
+      if (buffer.length === 0) return;
+      if (buffer.length === 1) {
+        out.push({ type: 'single', ev: buffer[0] });
+      } else {
+        out.push({
+          type: 'activity_group',
+          key: `grp-${buffer[0].seq}`,
+          events: buffer,
+        });
+      }
+      buffer = [];
+    };
+
+    for (const ev of events) {
+      if (isIgnorableNoiseEvent(ev)) {
+        continue;
+      }
+      if (isProcessActivityEvent(ev)) {
+        buffer.push(ev);
+      } else {
+        flush();
+        out.push({ type: 'single', ev });
+      }
+    }
+    flush();
+    return out;
+  }, [events]);
+
+  const hiddenCount = Math.max(0, segments.length - visibleLimit);
+  const visibleSegments = hiddenCount > 0 ? segments.slice(hiddenCount) : segments;
+
+  return (
+    <>
+      {hiddenCount > 0 && (
+        <div className="flex items-center justify-center gap-2 py-1">
+          <button
+            type="button"
+            onClick={() => setVisibleLimit((n) => n + 50)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full border border-[#E5E7EB] bg-white hover:bg-[#F8FAFC] hover:border-[#CBD5E1] text-[11px] font-medium text-[#52525B] hover:text-[#052563] shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition cursor-pointer"
+          >
+            <span>加载更早 50 条记录（还有 {hiddenCount} 条已折叠）</span>
+          </button>
+          {hiddenCount > 50 && (
+            <button
+              type="button"
+              onClick={() => setVisibleLimit(segments.length)}
+              className="px-2.5 py-1 rounded-full text-[11px] font-medium text-[#71717A] hover:text-[#052563] hover:bg-[#EEF4FF] transition cursor-pointer"
+            >
+              全部展开
+            </button>
+          )}
+        </div>
+      )}
+
+      {visibleSegments.map((seg, idx) => {
+        if (seg.type === 'activity_group') {
+          const isLastAndLive = isRunning && idx === visibleSegments.length - 1;
+          return (
+            <ActivityGroupBlock
+              key={seg.key}
+              events={seg.events}
+              isLive={isLastAndLive}
+              forceExpanded={expandAllProcess}
+            />
+          );
+        }
+
+        const ev = seg.ev;
+        const meta = parseMeta(ev.meta);
+
+        if (ev.kind === 'system' && meta.isCrossBanner === true) {
+          return (
+            <div
+              key={ev.seq}
+              className="jdix-banner-sheen animate-msg-enter mr-auto w-full max-w-[92%] rounded-2xl bg-gradient-to-r from-[#052563] to-[#0A41B3] text-white px-4 py-3 flex items-center justify-between gap-3 text-xs shadow-[0_4px_16px_-4px_rgba(7,87,243,0.3)]"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <ArrowLeftRight className="w-4 h-4 text-[#93C5FD] shrink-0" />
+                <div className="min-w-0">
+                  <div className="font-semibold truncate">{ev.title}</div>
+                  <div className="text-[11px] text-blue-100/85 font-mono truncate">{ev.content}</div>
+                </div>
+              </div>
+              <span className="text-[10.5px] font-mono text-blue-200/80 shrink-0 tabular-nums">
+                {new Date(ev.created_at).toLocaleTimeString('zh-CN')}
+              </span>
+            </div>
+          );
+        }
+
+        if (ev.kind === 'system' && meta.isCrossHandoff === true) {
+          const toCoder = meta.to === 'coder';
+          return (
+            <div
+              key={ev.seq}
+              className={`mr-auto w-full max-w-[92%] rounded-xl border px-4 py-2.5 flex items-center justify-between gap-3 text-xs ${
+                toCoder
+                  ? 'border-emerald-200 bg-emerald-50/75 text-emerald-800'
+                  : 'border-[#DCE8FF] bg-[#EEF4FF]/80 text-[#052563]'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <ArrowLeftRight
+                  className={`w-3.5 h-3.5 shrink-0 ${toCoder ? 'text-emerald-600' : 'text-[#0757F3]'}`}
+                />
+                <div className="min-w-0">
+                  <div className="font-semibold">{ev.title}</div>
+                  {ev.content && <div className="text-[11px] opacity-80">{ev.content}</div>}
+                </div>
+              </div>
+              <span className="text-[10px] font-mono opacity-60 shrink-0 tabular-nums">
+                {new Date(ev.created_at).toLocaleTimeString('zh-CN')}
+              </span>
+            </div>
+          );
+        }
+
+        if (ev.kind === 'system' && meta.isConfigSwitch === true) {
+          return (
+            <div
+              key={ev.seq}
+              className="mr-auto w-full max-w-[92%] rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] px-4 py-2.5 flex items-start justify-between gap-3 text-xs text-[#3F3F46]"
+            >
+              <div className="flex items-start gap-2">
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[#0757F3] shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-[#171717]">{ev.title}</div>
+                  <div className="font-mono text-[11px] text-[#71717A]">{ev.content}</div>
+                </div>
+              </div>
+              <span className="text-[10.5px] font-mono text-[#94A3B8] shrink-0 tabular-nums">
+                {new Date(ev.created_at).toLocaleTimeString('zh-CN')}
+              </span>
+            </div>
+          );
+        }
+
+        if (ev.kind === 'user') {
+          return (
+            <div key={ev.seq} className="flex justify-end w-full">
+              <div className="jdix-cv-auto animate-msg-enter w-fit max-w-[78%] min-w-[240px] rounded-2xl rounded-tr-[6px] border border-[#C7DAFE] bg-[#EEF4FF]/95 text-[#171717] px-4 py-3 space-y-1.5 shadow-[0_2px_10px_-4px_rgba(7,87,243,0.14)]">
+                <div className="flex items-center justify-between gap-4 text-[11px] text-[#52525B] font-medium">
+                  <span className="text-[#71717A] font-mono text-[10.5px] tabular-nums">
+                    {new Date(ev.created_at).toLocaleTimeString('zh-CN')}
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="text-[#052563] font-semibold">{ev.title}</span>
+                    <span className="w-4 h-4 rounded-full bg-[#052563] text-white inline-flex items-center justify-center">
+                      <User className="w-2.5 h-2.5" />
+                    </span>
+                  </span>
+                </div>
+                <div className="text-[13px] text-[#171717] whitespace-pre-wrap break-words leading-[1.68]">
+                  {ev.content}
+                </div>
+              </div>
+            </div>
+          );
+        }
+
+        if (ev.kind === 'message') {
+          return (
+            <AssistantMessageCard
+              key={ev.seq}
+              ev={ev}
+              serialNumber={serialNumber}
+              canPostYunxiao={canPostYunxiao}
+              onPostYunxiao={onPostYunxiao}
+            />
+          );
+        }
+
+        if (ev.kind === 'thinking') {
+          return (
+            <div key={ev.seq} className="mr-auto w-full max-w-[92%]">
+              <CollapsibleBlock
+                iconKind="thinking"
+                title={ev.title || '思考过程'}
+                content={ev.content}
+                defaultOpen={false}
+              />
+            </div>
+          );
+        }
+
+        if (ev.kind === 'command') {
+          return (
+            <div key={ev.seq} className="mr-auto w-full max-w-[92%]">
+              <CollapsibleBlock iconKind="command" title={ev.title} content={ev.content} />
+            </div>
+          );
+        }
+
+        if (ev.kind === 'tool_call' || ev.kind === 'tool_result') {
+          return (
+            <div key={ev.seq} className="mr-auto w-full max-w-[92%]">
+              <CollapsibleBlock iconKind="tool" title={ev.title} content={ev.content} />
+            </div>
+          );
+        }
+
+        if (ev.kind === 'error') {
+          return (
+            <div key={ev.seq} className="mr-auto w-full max-w-[92%]">
+              <CollapsibleBlock
+                iconKind="error"
+                title={ev.title || '错误'}
+                content={ev.content}
+                defaultOpen={true}
+                tone="rose"
+              />
+            </div>
+          );
+        }
+
+        if (ev.kind === 'done') {
+          return (
+            <div
+              key={ev.seq}
+              className="mr-auto w-full max-w-[92%] rounded-xl border border-emerald-200 bg-emerald-50/80 px-4 py-2.5 flex items-center justify-between gap-2 text-xs text-emerald-800"
+            >
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <div>
+                  <div className="font-semibold">{ev.title}</div>
+                  {ev.content && <div className="text-[11px] opacity-85">{ev.content}</div>}
+                </div>
+              </div>
+            </div>
+          );
+        }
+
+        // system
+        return (
+          <div
+            key={ev.seq}
+            className="mr-auto w-full max-w-[92%] rounded-xl border border-[#E5E7EB] bg-white px-3.5 py-2 text-[11px] text-[#71717A]"
+          >
+            <span className="font-semibold text-[#3F3F46] mr-2">{ev.title}</span>
+            <span className="whitespace-pre-wrap">{ev.content}</span>
+          </div>
+        );
+      })}
+    </>
+  );
+});

@@ -10,6 +10,7 @@ import {
   ExternalLink,
   FolderGit2,
   FolderOpen,
+  HardDrive,
   KeyRound,
   Monitor,
   Moon,
@@ -23,6 +24,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { YUNXIAO_PAT_URL, type HelpGuideSection } from './HelpGuideModal';
+import { StorageCleanupTab } from './StorageCleanupTab';
 import type {
   CliInfo,
   PermissionMode,
@@ -36,7 +38,7 @@ import type {
 
 interface SettingsModalProps {
   open: boolean;
-  initialTab: 'repos' | 'yunxiao' | 'ai';
+  initialTab: 'repos' | 'yunxiao' | 'ai' | 'storage';
   settings: SafeSettings | null;
   yunxiaoProfiles: SafeYunxiaoProfile[];
   clis: CliInfo[];
@@ -68,7 +70,7 @@ export function SettingsModal({
   onClose,
   onSaved,
 }: SettingsModalProps) {
-  const [tab, setTab] = useState<'repos' | 'yunxiao' | 'ai'>(initialTab);
+  const [tab, setTab] = useState<'repos' | 'yunxiao' | 'ai' | 'storage'>(initialTab);
   const [cliList, setCliList] = useState<CliInfo[]>(clis);
 
   // Repo form
@@ -484,6 +486,21 @@ export function SettingsModal({
               >
                 <Cpu className="w-3.5 h-3.5" />
                 <span>AI 引擎与公司 API</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTab('storage');
+                  setMsg(null);
+                }}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full transition cursor-pointer ${
+                  tab === 'storage'
+                    ? 'bg-white text-[#052563] font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                    : 'text-[#52525B] hover:text-[#171717]'
+                }`}
+              >
+                <HardDrive className="w-3.5 h-3.5" />
+                <span>存储清理</span>
               </button>
             </div>
           </div>
@@ -1307,6 +1324,8 @@ export function SettingsModal({
               </div>
             </div>
           )}
+
+          {tab === 'storage' && <StorageCleanupTab onCleaned={onSaved} />}
         </div>
       </div>
     </div>

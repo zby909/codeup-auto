@@ -176,6 +176,7 @@ export interface CrossReviewCheckpoint {
   reviewerModel: string;
   reviewerEffort: string;
   autoFix: boolean;
+  untilPass?: boolean;
   maxFixRounds: number;
   customPrompt: string;
   reviewerSessionId: string;
@@ -255,6 +256,60 @@ export interface RunEventRecord {
   created_at: number;
 }
 
+export interface RunEventsMeta {
+  total: number;
+  loaded: number;
+  hasMore: boolean;
+  omittedCount: number;
+  windowStartSeq: number;
+}
+
+export interface StorageCategoryStats {
+  bytes: number;
+  count: number;
+  cleanableBytes: number;
+  cleanableCount: number;
+  protectedCount: number;
+}
+
+export interface StorageOverview {
+  dataDir: string;
+  totalBytes: number;
+  cleanableBytes: number;
+  activeRunCount: number;
+  worktrees: StorageCategoryStats;
+  piSessions: StorageCategoryStats;
+  uploads: StorageCategoryStats;
+  runAssets: StorageCategoryStats;
+  database: {
+    bytes: number;
+    dbBytes: number;
+    walBytes: number;
+    runCount: number;
+    eventCount: number;
+    queueCount: number;
+  };
+}
+
+export interface StorageCleanupOptions {
+  worktrees?: boolean;
+  piSessions?: boolean;
+  uploads?: boolean;
+  runAssets?: boolean;
+  vacuumDb?: boolean;
+}
+
+export interface StorageCleanupResult {
+  freedBytes: number;
+  removedWorktrees: number;
+  removedPiSessions: number;
+  removedUploads: number;
+  removedRunAssets: number;
+  vacuumed: boolean;
+  warnings: string[];
+  overview: StorageOverview;
+}
+
 export interface WorkitemSummary {
   id: string;
   serialNumber: string;
@@ -298,7 +353,7 @@ export interface WorkitemPrefs {
   review_runner?: string;
   review_model?: string;
   review_effort?: string;
-  review_dialogue_mode?: 'single' | 'loop-1' | 'loop-2' | '';
+  review_dialogue_mode?: 'single' | 'loop-2' | 'until-pass' | '';
   review_custom_prompt?: string;
   user_notes: string;
   user_images: UploadedImage[];

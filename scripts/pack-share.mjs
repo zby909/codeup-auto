@@ -30,7 +30,7 @@ const INCLUDE_FILES = [
   'web/index.html',
 ];
 
-const INCLUDE_DIRS = ['server/src', 'web/src', 'web/public'];
+const INCLUDE_DIRS = ['server/src', 'server/tests', 'web/src', 'web/public'];
 
 const FORBIDDEN_PATTERNS = [
   /(^|[\\/])\.data([\\/]|$)/i,

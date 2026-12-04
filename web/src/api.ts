@@ -9,12 +9,16 @@ import type {
   RepoInspection,
   RepoRecord,
   RunEventRecord,
+  RunEventsMeta,
   RunMode,
   RunnerModelsCatalog,
   RunnerType,
   RunRecord,
   SafeSettings,
   SafeYunxiaoProfile,
+  StorageCleanupOptions,
+  StorageCleanupResult,
+  StorageOverview,
   UpdateCheckResult,
   UpdateJobState,
   UploadedAttachment,
@@ -224,14 +228,33 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  getRun: (runId: string) =>
-    request<{
+  getRun: (runId: string, opts?: { limit?: number; all?: boolean }) => {
+    const q = new URLSearchParams();
+    if (opts?.limit) q.set('limit', String(opts.limit));
+    if (opts?.all) q.set('all', '1');
+    const qs = q.toString();
+    return request<{
       run: RunRecord;
       events: RunEventRecord[];
+      eventsMeta?: RunEventsMeta;
       active: boolean;
       crossCheckpoint?: CrossReviewCheckpoint | null;
       queue?: QueuedFollowupItem[];
-    }>(`/api/runs/${encodeURIComponent(runId)}`),
+    }>(`/api/runs/${encodeURIComponent(runId)}${qs ? `?${qs}` : ''}`);
+  },
+  getRunEventsOlder: (
+    runId: string,
+    beforeSeq: number,
+    opts?: { limit?: number; all?: boolean }
+  ) => {
+    const q = new URLSearchParams({ beforeSeq: String(beforeSeq) });
+    if (opts?.limit) q.set('limit', String(opts.limit));
+    if (opts?.all) q.set('all', '1');
+    return request<{
+      events: RunEventRecord[];
+      eventsMeta: RunEventsMeta;
+    }>(`/api/runs/${encodeURIComponent(runId)}/events?${q.toString()}`);
+  },
   continueRun: (
     runId: string,
     payload: {
@@ -398,6 +421,7 @@ export const api = {
       model?: string;
       effort?: string;
       autoFix?: boolean;
+      untilPass?: boolean;
       maxFixRounds?: number;
       customPrompt?: string;
     }
@@ -417,6 +441,14 @@ export const api = {
   deleteRun: (runId: string) =>
     request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}`, {
       method: 'DELETE',
+    }),
+
+  // Storage stats & safe one-click cleanup
+  getStorageOverview: () => request<StorageOverview>('/api/settings/storage'),
+  cleanupStorage: (options: StorageCleanupOptions) =>
+    request<StorageCleanupResult>('/api/settings/storage/cleanup', {
+      method: 'POST',
+      body: JSON.stringify(options),
     }),
 
   // Self-updater (GitHub public repo / git pull dual-mode)

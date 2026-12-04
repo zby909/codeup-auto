@@ -38,6 +38,7 @@ export function buildCrossReviewPrompt(input: {
   diff: WorktreeDiffResult;
   round: number;
   autoFix: boolean;
+  untilPass?: boolean;
   customPrompt?: string;
   workitemDescription?: string;
   repoExtraRules?: string;
@@ -45,7 +46,7 @@ export function buildCrossReviewPrompt(input: {
   attachments?: PromptAttachment[];
   imageCount?: number;
 }): string {
-  const { run, diff, round, autoFix } = input;
+  const { run, diff, round, autoFix, untilPass } = input;
   const userFocus = (input.customPrompt || '').trim();
   const focusSection = userFocus
     ? `\n## 用户本次指定的互审重点（最高优先级）\n${userFocus}\n\n请务必优先围绕上述用户要求重点核查并明确给出检查结论。\n`
@@ -95,9 +96,11 @@ ${diff.patch.slice(0, 45_000)}
 2. **阻塞问题（Must Fix）**：逻辑错误、类型漏洞、空指针/边界崩溃、遗漏需求点、破坏既有行为（若无则写「无」）。
 3. **风险与优化建议（Should Check）**：Loading/错误态、权限控制、可维护性或性能隐患（注意：纯代码风格小偏好不要标成阻塞问题）。
 4. **修复清单**：${
-    autoFix
-      ? '如果有需要修复的问题，请整理为清晰的编号清单，本轮结束后将直接交由 Coder 自动修复并由你再次复核。'
-      : '若有需要改动的项，整理为简洁的编号清单，方便一键发回编码引擎直接修复。'
+    untilPass
+      ? '本轮已开启「直至可提交」自动互审循环：请严格区分真正的阻塞问题（Must Fix）与非阻塞风格建议，只把必须修复的问题列入修复清单交由 Coder 自动修复，确认无阻塞问题后请直接给 PASS。'
+      : autoFix
+        ? '如果有需要修复的问题，请整理为清晰的编号清单，本轮结束后将直接交由 Coder 自动修复并由你再次复核。'
+        : '若有需要改动的项，整理为简洁的编号清单，方便一键发回编码引擎直接修复。'
   }
 `;
 }
@@ -200,17 +203,22 @@ export function buildCrossReverifyPrompt(input: {
   round: number;
   coderReply: string;
   isFinalCheck: boolean;
+  untilPass?: boolean;
   customPrompt?: string;
 }): string {
-  const { run, diff, round, coderReply, isFinalCheck } = input;
+  const { run, diff, round, coderReply, isFinalCheck, untilPass } = input;
   const userFocus = (input.customPrompt || '').trim();
   const focusNote = userFocus
     ? `\n## 用户最初指定的审查重点（请一并确认是否满足）\n${userFocus}\n`
     : '';
+  const convergenceNote =
+    untilPass && round >= 3
+      ? `\n> **收敛提示（第 ${round} 轮 · 直至可提交模式）**：请聚焦真正会引发功能错误、回归、空指针、类型漏洞或需求遗漏的阻塞问题；对于纯代码风格偏好、可选重构或 Coder 已给出充分代码依据的合理权衡，请勿反复打回，确认无阻塞问题即标记 \`结论标记：PASS\`。\n`
+      : '';
   return `# 交叉代码复核（Cross-Engine Re-Verify · 第 ${round} 轮${isFinalCheck ? ' · 最终复核' : ''}）
 
 Coder (${run.runner.toUpperCase()}) 已根据你上一轮的审查意见完成了回复与修复。请你以**严格只读模式**复核最新的 Git Diff（**严禁修改任何文件**）：
-${focusNote}
+${focusNote}${convergenceNote}
 ## Coder 本轮回复说明
 ${coderReply ? coderReply.slice(0, 12_000) : '（Coder 已完成修改，无额外文本说明）'}
 

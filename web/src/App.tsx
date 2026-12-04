@@ -34,6 +34,7 @@ import type {
   QueuedFollowupItem,
   RepoRecord,
   RunEventRecord,
+  RunEventsMeta,
   RunMode,
   RunnerModelsCatalog,
   RunnerType,
@@ -260,6 +261,8 @@ export default function App() {
     cp: CrossReviewCheckpoint | null;
   } | null>(null);
   const [runEvents, setRunEvents] = useState<RunEventRecord[]>([]);
+  const [runEventsMeta, setRunEventsMeta] = useState<RunEventsMeta | null>(null);
+  const [loadingOlderEvents, setLoadingOlderEvents] = useState(false);
   const [runQueue, setRunQueue] = useState<QueuedFollowupItem[]>([]);
   const [streamingDelta, setStreamingDelta] = useState<StreamDeltaState | null>(null);
   const [diffRefreshSeq, setDiffRefreshSeq] = useState(0);
@@ -305,7 +308,7 @@ export default function App() {
 
   // Modals & notifications
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'repos' | 'yunxiao' | 'ai'>('repos');
+  const [settingsTab, setSettingsTab] = useState<'repos' | 'yunxiao' | 'ai' | 'storage'>('repos');
   const [helpOpen, setHelpOpen] = useState(false);
   const [helpSection, setHelpSection] = useState<HelpGuideSection>('quickstart');
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -792,6 +795,8 @@ export default function App() {
       setActiveRun(null);
       setServerCrossCheckpoint(null);
       setRunEvents([]);
+      setRunEventsMeta(null);
+      setLoadingOlderEvents(false);
       setRunQueue([]);
       setStreamingDelta(null);
       return;
@@ -807,12 +812,43 @@ export default function App() {
     let lastActivityAt = Date.now();
     let resyncInFlight = false;
 
+    const mergeBySeq = (base: RunEventRecord[], incoming: RunEventRecord[]): RunEventRecord[] => {
+      if (base.length === 0) return incoming;
+      if (incoming.length === 0) return base;
+      const bySeq = new Map<number, RunEventRecord>();
+      for (const ev of base) {
+        if (ev.run_id === activeRunId) bySeq.set(ev.seq, ev);
+      }
+      for (const ev of incoming) {
+        bySeq.set(ev.seq, ev);
+      }
+      return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+    };
+
     const flushPendingEvents = () => {
       eventsFlushTimer = null;
       if (cancelled || pendingEvents.length === 0) return;
       const batch = pendingEvents;
       pendingEvents = [];
-      setRunEvents((prev) => [...prev, ...batch]);
+      let addedCount = 0;
+      let nextLen = 0;
+      setRunEvents((prev) => {
+        const merged = mergeBySeq(prev, batch);
+        addedCount = Math.max(0, merged.length - prev.length);
+        nextLen = merged.length;
+        return merged;
+      });
+      if (addedCount > 0) {
+        setRunEventsMeta((prevMeta) =>
+          prevMeta
+            ? {
+                ...prevMeta,
+                total: Math.max(prevMeta.total + addedCount, nextLen),
+                loaded: nextLen,
+              }
+            : null
+        );
+      }
     };
 
     const flushPendingDelta = () => {
@@ -869,18 +905,38 @@ export default function App() {
           pendingDelta = undefined;
           setStreamingDelta(null);
         }
-        if (pendingEvents.length > 0) {
-          const resSeqs = new Set(res.events.map((r) => r.seq));
-          const extra = pendingEvents.filter((e) => !resSeqs.has(e.seq));
-          pendingEvents = [];
-          setRunEvents(extra.length > 0 ? [...res.events, ...extra] : res.events);
-        } else {
-          setRunEvents((prev) =>
-            prev.length === res.events.length &&
-            prev[prev.length - 1]?.seq === res.events[res.events.length - 1]?.seq
-              ? prev
-              : res.events
-          );
+        const incoming = pendingEvents.length > 0 ? [...res.events, ...pendingEvents] : res.events;
+        pendingEvents = [];
+        let mergedLen = incoming.length;
+        setRunEvents((prev) => {
+          const sameRunPrev = prev.filter((e) => e.run_id === activeRunId);
+          const merged = mergeBySeq(sameRunPrev, incoming);
+          mergedLen = merged.length;
+          if (
+            prev.length === merged.length &&
+            prev[0]?.seq === merged[0]?.seq &&
+            prev[prev.length - 1]?.seq === merged[merged.length - 1]?.seq
+          ) {
+            return prev;
+          }
+          return merged;
+        });
+        if (res.eventsMeta) {
+          const serverMeta = res.eventsMeta;
+          setRunEventsMeta((prevMeta) => {
+            if (prevMeta && prevMeta.windowStartSeq > 0 && prevMeta.windowStartSeq < serverMeta.windowStartSeq) {
+              return {
+                ...prevMeta,
+                total: Math.max(prevMeta.total, serverMeta.total, mergedLen),
+                loaded: mergedLen,
+              };
+            }
+            return {
+              ...serverMeta,
+              total: Math.max(serverMeta.total, mergedLen),
+              loaded: mergedLen,
+            };
+          });
         }
       } catch {
         // ignore transient resync errors; next watchdog tick or SSE reconnect will retry
@@ -892,6 +948,8 @@ export default function App() {
     setActiveRun((prev) => (prev?.id === activeRunId ? prev : null));
     setServerCrossCheckpoint(null);
     setRunEvents([]);
+    setRunEventsMeta(null);
+    setLoadingOlderEvents(false);
     setRunQueue([]);
     setStreamingDelta(null);
     void resyncFromServer();
@@ -1407,6 +1465,51 @@ export default function App() {
     await handleRefreshWorkitems(false);
     setSelectedWorkitemId(task.id);
   };
+
+  const activeRunIdRef = useRef<string | null>(null);
+  activeRunIdRef.current = activeRunId;
+  const runEventsMetaRef = useRef<RunEventsMeta | null>(null);
+  runEventsMetaRef.current = runEventsMeta;
+
+  const handleLoadOlderEvents = useCallback(async (all = false) => {
+    const reqRunId = activeRunIdRef.current;
+    const meta = runEventsMetaRef.current;
+    if (!reqRunId || !meta || !meta.hasMore || meta.windowStartSeq <= 1) return;
+    setLoadingOlderEvents(true);
+    try {
+      const res = await api.getRunEventsOlder(reqRunId, meta.windowStartSeq, {
+        limit: 400,
+        all,
+      });
+      if (activeRunIdRef.current !== reqRunId) return;
+      let nextLoaded = 0;
+      setRunEvents((prev) => {
+        const bySeq = new Map<number, RunEventRecord>();
+        for (const ev of prev) {
+          if (ev.run_id === reqRunId) bySeq.set(ev.seq, ev);
+        }
+        for (const ev of res.events) {
+          bySeq.set(ev.seq, ev);
+        }
+        const merged = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+        nextLoaded = merged.length;
+        return merged;
+      });
+      setRunEventsMeta((prevMeta) => ({
+        total: Math.max(prevMeta?.total || 0, res.eventsMeta.total, nextLoaded),
+        loaded: nextLoaded,
+        hasMore: res.eventsMeta.hasMore,
+        omittedCount: res.eventsMeta.omittedCount,
+        windowStartSeq: res.eventsMeta.windowStartSeq,
+      }));
+    } catch (e) {
+      setBannerError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (activeRunIdRef.current === reqRunId) {
+        setLoadingOlderEvents(false);
+      }
+    }
+  }, []);
 
   const handleDeleteRun = async (runId: string) => {
     const targetRun = taskRuns.find((r) => r.id === runId) || allRuns.find((r) => r.id === runId);
@@ -2274,9 +2377,9 @@ export default function App() {
                       {isStep2Running ? (
                         <span className="text-[10.5px] font-medium text-[#0757F3]">运行中</span>
                       ) : (
-                        runEvents.length > 0 && (
+                        (runEventsMeta?.total || runEvents.length) > 0 && (
                           <span className="text-[10.5px] font-mono text-[#94A3B8] tabular-nums">
-                            {runEvents.length}
+                            {runEventsMeta?.total || runEvents.length}
                           </span>
                         )
                       )}
@@ -2369,6 +2472,9 @@ export default function App() {
                 <RunStreamPane
                   run={activeRun}
                   events={runEvents}
+                  eventsMeta={runEventsMeta}
+                  loadingOlderEvents={loadingOlderEvents}
+                  onLoadOlderEvents={handleLoadOlderEvents}
                   streamingDelta={streamingDelta}
                   clis={clis}
                   modelsCatalog={modelsCatalog}
@@ -2412,7 +2518,24 @@ export default function App() {
                     if (activeRunId) {
                       const res = await api.getRun(activeRunId);
                       setActiveRun(res.run);
-                      setRunEvents(res.events);
+                      setRunEvents((prev) => {
+                        const bySeq = new Map<number, RunEventRecord>();
+                        for (const ev of prev) {
+                          if (ev.run_id === activeRunId) bySeq.set(ev.seq, ev);
+                        }
+                        for (const ev of res.events) bySeq.set(ev.seq, ev);
+                        return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+                      });
+                      if (res.eventsMeta) {
+                        const serverMeta = res.eventsMeta;
+                        setRunEventsMeta((prevMeta) =>
+                          prevMeta &&
+                          prevMeta.windowStartSeq > 0 &&
+                          prevMeta.windowStartSeq < serverMeta.windowStartSeq
+                            ? { ...prevMeta, total: Math.max(prevMeta.total, serverMeta.total) }
+                            : serverMeta
+                        );
+                      }
                     }
                     await refreshAllRuns();
                     await handleRefreshWorkitems(false);

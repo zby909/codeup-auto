@@ -1,10 +1,12 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { DATA_DIR, ensureDataDirs } from '../config.js';
 
 ensureDataDirs();
 
-const dbPath = path.join(DATA_DIR, 'workbench.db');
+const dbPath = process.env.CODEUP_DB_PATH?.trim() || path.join(DATA_DIR, 'workbench.db');
+fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 const db = new DatabaseSync(dbPath);
 
 db.exec('PRAGMA journal_mode = WAL;');
@@ -101,6 +103,17 @@ db.exec(`
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS run_followup_queue (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    sort_order INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_run_followup_queue_run
+    ON run_followup_queue (run_id, sort_order ASC, created_at ASC);
 `);
 
 // Safe schema migration for telemetry, permission & workspace_mode columns on existing DBs
@@ -376,11 +389,13 @@ export interface CrossReviewCheckpoint {
   reviewerModel: string;
   reviewerEffort: string;
   autoFix: boolean;
+  untilPass?: boolean;
   maxFixRounds: number;
   customPrompt: string;
   reviewerSessionId: string;
   pass: number;
   stage: 'reviewer' | 'coder';
+  lastDiffHash?: string;
   lastReviewSummary: string;
   lastReviewerActualModel: string;
   lastCoderReply: string;
@@ -527,6 +542,12 @@ export function listRuns(workitemId?: string): RunRecord[] {
     .all() as unknown as RunRecord[];
 }
 
+export function listAllRuns(): RunRecord[] {
+  return db
+    .prepare('SELECT * FROM runs ORDER BY updated_at DESC')
+    .all() as unknown as RunRecord[];
+}
+
 export function listRunsWithWorktree(): RunRecord[] {
   return db
     .prepare("SELECT * FROM runs WHERE worktree_path != '' ORDER BY updated_at DESC")
@@ -553,6 +574,7 @@ export function getLatestRunsByWorkitem(): Map<string, RunRecord> {
 }
 
 export function deleteRunRecord(id: string): void {
+  db.prepare('DELETE FROM run_followup_queue WHERE run_id = ?').run(id);
   db.prepare('DELETE FROM run_events WHERE run_id = ?').run(id);
   db.prepare('DELETE FROM runs WHERE id = ?').run(id);
 }
@@ -655,6 +677,256 @@ export function listRunEvents(runId: string): RunEventRecord[] {
   return db
     .prepare('SELECT * FROM run_events WHERE run_id = ? ORDER BY seq ASC')
     .all(runId) as unknown as RunEventRecord[];
+}
+
+export interface RunEventsWindowMeta {
+  total: number;
+  loaded: number;
+  hasMore: boolean;
+  omittedCount: number;
+  windowStartSeq: number;
+}
+
+export interface RunEventsWindowResult {
+  events: RunEventRecord[];
+  meta: RunEventsWindowMeta;
+}
+
+export function listRunEventsWindow(
+  runId: string,
+  opts?: { limit?: number; beforeSeq?: number; all?: boolean }
+): RunEventsWindowResult {
+  const limit = Math.min(1000, Math.max(20, Math.floor(opts?.limit ?? 300)));
+  const totalRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM run_events WHERE run_id = ?')
+    .get(runId) as { cnt: number } | undefined;
+  const total = Number(totalRow?.cnt || 0);
+
+  if (total === 0) {
+    return {
+      events: [],
+      meta: { total: 0, loaded: 0, hasMore: false, omittedCount: 0, windowStartSeq: 0 },
+    };
+  }
+
+  // Incremental paging for older process events strictly before `beforeSeq`
+  if (typeof opts?.beforeSeq === 'number' && Number.isFinite(opts.beforeSeq) && opts.beforeSeq > 1) {
+    const beforeSeq = Math.floor(opts.beforeSeq);
+    if (opts.all) {
+      const batch = db
+        .prepare('SELECT * FROM run_events WHERE run_id = ? AND seq < ? ORDER BY seq ASC')
+        .all(runId, beforeSeq) as unknown as RunEventRecord[];
+      return {
+        events: batch,
+        meta: {
+          total,
+          loaded: total,
+          hasMore: false,
+          omittedCount: 0,
+          windowStartSeq: batch[0]?.seq ?? 1,
+        },
+      };
+    }
+    const batchDesc = db
+      .prepare('SELECT * FROM run_events WHERE run_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?')
+      .all(runId, beforeSeq, limit) as unknown as RunEventRecord[];
+    const batch = batchDesc.reverse();
+    const nextWindowStart = batch.length > 0 ? batch[0].seq : beforeSeq;
+    const remRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM run_events
+         WHERE run_id = ? AND seq < ?
+           AND NOT (kind IN ('user', 'message', 'done', 'error') OR (kind = 'system' AND meta LIKE '%"isCross%'))`
+      )
+      .get(runId, nextWindowStart) as { cnt: number } | undefined;
+    const omittedCount = Number(remRow?.cnt || 0);
+    return {
+      events: batch,
+      meta: {
+        total,
+        loaded: batch.length,
+        hasMore: omittedCount > 0,
+        omittedCount,
+        windowStartSeq: nextWindowStart,
+      },
+    };
+  }
+
+  // Initial load: if full requested or small enough, return everything directly
+  if (opts?.all || total <= limit) {
+    const all = listRunEvents(runId);
+    return {
+      events: all,
+      meta: {
+        total,
+        loaded: all.length,
+        hasMore: false,
+        omittedCount: 0,
+        windowStartSeq: all[0]?.seq ?? 0,
+      },
+    };
+  }
+
+  // Large run: return the latest `limit` events PLUS all earlier key conversation / cross-review events
+  const tailDesc = db
+    .prepare('SELECT * FROM run_events WHERE run_id = ? ORDER BY seq DESC LIMIT ?')
+    .all(runId, limit) as unknown as RunEventRecord[];
+  const tail = tailDesc.reverse();
+  const windowStartSeq = tail[0]?.seq ?? 1;
+
+  const earlierKey = db
+    .prepare(
+      `SELECT * FROM run_events
+       WHERE run_id = ? AND seq < ?
+         AND (kind IN ('user', 'message', 'done', 'error') OR (kind = 'system' AND meta LIKE '%"isCross%'))
+       ORDER BY seq ASC`
+    )
+    .all(runId, windowStartSeq) as unknown as RunEventRecord[];
+
+  const merged = [...earlierKey, ...tail];
+  const omittedCount = Math.max(0, total - merged.length);
+  return {
+    events: merged,
+    meta: {
+      total,
+      loaded: merged.length,
+      hasMore: omittedCount > 0,
+      omittedCount,
+      windowStartSeq,
+    },
+  };
+}
+
+export interface PersistedQueuedFollowupItem {
+  id: string;
+  message: string;
+  mode?: 'plan' | 'execute';
+  runner?: 'agy' | 'codex' | 'pi';
+  model?: string;
+  effort?: string;
+  permissionMode?: 'workspace' | 'full' | 'readonly';
+  userImageFiles?: string[];
+  userAttachmentFiles?: string[];
+  createdAt: number;
+}
+
+function parseQueuedRow(row: { payload: string }): PersistedQueuedFollowupItem | null {
+  try {
+    const parsed = JSON.parse(row.payload) as PersistedQueuedFollowupItem;
+    if (parsed && typeof parsed.id === 'string' && typeof parsed.message === 'string') {
+      return parsed;
+    }
+  } catch {
+    // ignore malformed row
+  }
+  return null;
+}
+
+export function listRunFollowupQueue(runId: string): PersistedQueuedFollowupItem[] {
+  const rows = db
+    .prepare(
+      'SELECT payload FROM run_followup_queue WHERE run_id = ? ORDER BY sort_order ASC, created_at ASC'
+    )
+    .all(runId) as Array<{ payload: string }>;
+  const out: PersistedQueuedFollowupItem[] = [];
+  for (const r of rows) {
+    const item = parseQueuedRow(r);
+    if (item) out.push(item);
+  }
+  return out;
+}
+
+export function listAllRunFollowupQueueItems(): PersistedQueuedFollowupItem[] {
+  const rows = db
+    .prepare('SELECT payload FROM run_followup_queue ORDER BY created_at ASC')
+    .all() as Array<{ payload: string }>;
+  const out: PersistedQueuedFollowupItem[] = [];
+  for (const r of rows) {
+    const item = parseQueuedRow(r);
+    if (item) out.push(item);
+  }
+  return out;
+}
+
+export function enqueueRunFollowupItem(
+  runId: string,
+  item: PersistedQueuedFollowupItem
+): PersistedQueuedFollowupItem[] {
+  const row = db
+    .prepare('SELECT COALESCE(MAX(sort_order), 0) AS maxOrd FROM run_followup_queue WHERE run_id = ?')
+    .get(runId) as { maxOrd: number } | undefined;
+  const nextOrd = (row?.maxOrd ?? 0) + 1;
+  db.prepare(
+    'INSERT OR REPLACE INTO run_followup_queue (id, run_id, payload, sort_order, created_at) VALUES (?, ?, ?, ?, ?)'
+  ).run(item.id, runId, JSON.stringify(item), nextOrd, item.createdAt || Date.now());
+  return listRunFollowupQueue(runId);
+}
+
+export function prependRunFollowupItem(
+  runId: string,
+  item: PersistedQueuedFollowupItem
+): PersistedQueuedFollowupItem[] {
+  const row = db
+    .prepare('SELECT COALESCE(MIN(sort_order), 1) AS minOrd FROM run_followup_queue WHERE run_id = ?')
+    .get(runId) as { minOrd: number } | undefined;
+  const prevOrd = (row?.minOrd ?? 1) - 1;
+  db.prepare(
+    'INSERT OR REPLACE INTO run_followup_queue (id, run_id, payload, sort_order, created_at) VALUES (?, ?, ?, ?, ?)'
+  ).run(item.id, runId, JSON.stringify(item), prevOrd, item.createdAt || Date.now());
+  return listRunFollowupQueue(runId);
+}
+
+export function popNextRunFollowupItem(runId: string): PersistedQueuedFollowupItem | null {
+  const row = db
+    .prepare(
+      'SELECT id, payload FROM run_followup_queue WHERE run_id = ? ORDER BY sort_order ASC, created_at ASC LIMIT 1'
+    )
+    .get(runId) as { id: string; payload: string } | undefined;
+  if (!row) return null;
+  db.prepare('DELETE FROM run_followup_queue WHERE id = ?').run(row.id);
+  return parseQueuedRow(row);
+}
+
+export function removeRunFollowupItem(
+  runId: string,
+  itemId: string
+): { removed: PersistedQueuedFollowupItem | null; queue: PersistedQueuedFollowupItem[] } {
+  const row = db
+    .prepare('SELECT id, payload FROM run_followup_queue WHERE run_id = ? AND id = ?')
+    .get(runId, itemId) as { id: string; payload: string } | undefined;
+  if (!row) {
+    return { removed: null, queue: listRunFollowupQueue(runId) };
+  }
+  db.prepare('DELETE FROM run_followup_queue WHERE id = ?').run(row.id);
+  return { removed: parseQueuedRow(row), queue: listRunFollowupQueue(runId) };
+}
+
+export function clearRunFollowupQueue(runId: string): PersistedQueuedFollowupItem[] {
+  const existing = listRunFollowupQueue(runId);
+  db.prepare('DELETE FROM run_followup_queue WHERE run_id = ?').run(runId);
+  return existing;
+}
+
+export function getDbStats(): {
+  dbPath: string;
+  runCount: number;
+  eventCount: number;
+  queueCount: number;
+} {
+  const r = db.prepare('SELECT COUNT(*) AS c FROM runs').get() as { c: number };
+  const e = db.prepare('SELECT COUNT(*) AS c FROM run_events').get() as { c: number };
+  const q = db.prepare('SELECT COUNT(*) AS c FROM run_followup_queue').get() as { c: number };
+  return {
+    dbPath,
+    runCount: Number(r?.c || 0),
+    eventCount: Number(e?.c || 0),
+    queueCount: Number(q?.c || 0),
+  };
+}
+
+export function vacuumDatabase(): void {
+  db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  db.exec('VACUUM;');
 }
 
 export interface LocalTaskRecord {

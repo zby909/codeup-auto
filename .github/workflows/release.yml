@@ -44,6 +44,9 @@ jobs:
       - name: Build server & web
         run: pnpm build
 
+      - name: Run automated regression tests
+        run: pnpm test
+
       - name: Pack pre-built release archive
         run: pnpm pack:release
 

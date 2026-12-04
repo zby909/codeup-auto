@@ -13,6 +13,7 @@ import {
 } from '../db/index.js';
 import { detectAvailableClis } from '../runners/detect.js';
 import { getRunnerModelsCatalog } from '../runners/models.js';
+import { cleanupStorage, getStorageOverview } from '../storage/service.js';
 import {
   clearYunxiaoCache,
   ensureDefaultYunxiaoProfile,
@@ -398,4 +399,28 @@ settingsRouter.post('/parse-url', (req, res) => {
     }
   }
   res.json(parsed);
+});
+
+settingsRouter.get('/storage', async (_req, res, next) => {
+  try {
+    res.json(await getStorageOverview());
+  } catch (err) {
+    next(err);
+  }
+});
+
+settingsRouter.post('/storage/cleanup', async (req, res, next) => {
+  try {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const result = await cleanupStorage({
+      worktrees: body.worktrees === true,
+      piSessions: body.piSessions === true,
+      uploads: body.uploads === true,
+      runAssets: body.runAssets === true,
+      vacuumDb: body.vacuumDb === true,
+    });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
 });

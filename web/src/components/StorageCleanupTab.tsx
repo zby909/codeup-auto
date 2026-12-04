@@ -1,0 +1,400 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Database,
+  FileImage,
+  FolderGit2,
+  HardDrive,
+  Loader2,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  Trash2,
+} from 'lucide-react';
+import { api } from '../api';
+import type { StorageCleanupResult, StorageOverview } from '../types';
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+interface StorageCleanupTabProps {
+  onCleaned?: () => Promise<void>;
+}
+
+export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
+  const [overview, setOverview] = useState<StorageOverview | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [cleaning, setCleaning] = useState(false);
+  const [error, setError] = useState('');
+  const [lastResult, setLastResult] = useState<StorageCleanupResult | null>(null);
+
+  const [optWorktrees, setOptWorktrees] = useState(true);
+  const [optPiSessions, setOptPiSessions] = useState(true);
+  const [optRunAssets, setOptRunAssets] = useState(true);
+  const [optUploads, setOptUploads] = useState(true);
+  const [optVacuumDb, setOptVacuumDb] = useState(true);
+
+  const fetchOverview = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const data = await api.getStorageOverview();
+      setOverview(data);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchOverview();
+  }, [fetchOverview]);
+
+  const selectedBytes = overview
+    ? (optWorktrees ? overview.worktrees.cleanableBytes : 0) +
+      (optPiSessions ? overview.piSessions.cleanableBytes : 0) +
+      (optRunAssets ? overview.runAssets.cleanableBytes : 0) +
+      (optUploads ? overview.uploads.cleanableBytes : 0)
+    : 0;
+
+  const hasSelectedAction =
+    Boolean(overview) &&
+    ((optWorktrees && (overview?.worktrees.cleanableCount ?? 0) > 0) ||
+      (optPiSessions && (overview?.piSessions.cleanableCount ?? 0) > 0) ||
+      (optRunAssets && (overview?.runAssets.cleanableCount ?? 0) > 0) ||
+      (optUploads && (overview?.uploads.cleanableCount ?? 0) > 0) ||
+      optVacuumDb);
+
+  const handleCleanup = async () => {
+    if (!overview || cleaning || !hasSelectedAction) return;
+    setCleaning(true);
+    setError('');
+    setLastResult(null);
+    try {
+      const res = await api.cleanupStorage({
+        worktrees: optWorktrees,
+        piSessions: optPiSessions,
+        runAssets: optRunAssets,
+        uploads: optUploads,
+        vacuumDb: optVacuumDb,
+      });
+      setOverview(res.overview);
+      setLastResult(res);
+      if (onCleaned) {
+        await onCleaned();
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCleaning(false);
+    }
+  };
+
+  if (loading && !overview) {
+    return (
+      <div className="py-16 flex flex-col items-center justify-center gap-2 text-xs text-[#71717A]">
+        <Loader2 className="w-5 h-5 animate-spin text-[#0757F3]" />
+        <span>正在扫描工作台 .data/ 空间占用（安全跳过 node_modules 符号链接）...</span>
+      </div>
+    );
+  }
+
+  const totalBytes = overview?.totalBytes || 0;
+  const segments = overview
+    ? [
+        { label: 'Worktree 隔离目录', bytes: overview.worktrees.bytes, color: 'bg-[#0757F3]' },
+        { label: 'Pi 会话日志', bytes: overview.piSessions.bytes, color: 'bg-violet-500' },
+        { label: '上传截图与附件', bytes: overview.uploads.bytes, color: 'bg-amber-500' },
+        { label: '任务临时素材', bytes: overview.runAssets.bytes, color: 'bg-teal-500' },
+        { label: 'SQLite 数据库', bytes: overview.database.bytes, color: 'bg-slate-500' },
+      ]
+    : [];
+
+  return (
+    <div className="space-y-4">
+      {/* Summary Header Card */}
+      <div className="rounded-xl border border-[#DCE8FF] bg-[#EEF4FF]/60 p-4 space-y-3">
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2">
+              <HardDrive className="w-4 h-4 text-[#0757F3] shrink-0" />
+              <span className="text-sm font-semibold text-[#052563]">
+                工作台本地存储空间（.data/）
+              </span>
+              {overview && overview.activeRunCount > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-white border border-[#DCE8FF] text-[10.5px] font-medium text-[#0757F3]">
+                  {overview.activeRunCount} 个任务运行中（受保护）
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-[#52525B] font-mono truncate">
+              {overview?.dataDir || '.data'}
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={loading || cleaning}
+            onClick={() => void fetchOverview()}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white hover:bg-[#F8FAFC] border border-[#DCE8FF] text-[11px] font-medium text-[#052563] cursor-pointer transition disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+            <span>重新扫描</span>
+          </button>
+        </div>
+
+        {/* Big Numbers */}
+        {overview && (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className="rounded-lg bg-white border border-[#E5E7EB] px-3 py-2.5">
+              <div className="text-[11px] text-[#71717A]">当前总占用</div>
+              <div className="text-lg font-semibold font-mono tabular-nums text-[#171717] mt-0.5">
+                {formatBytes(overview.totalBytes)}
+              </div>
+            </div>
+            <div className="rounded-lg bg-white border border-[#E5E7EB] px-3 py-2.5">
+              <div className="text-[11px] text-[#71717A]">可安全释放</div>
+              <div className="text-lg font-semibold font-mono tabular-nums text-emerald-700 mt-0.5">
+                {formatBytes(overview.cleanableBytes)}
+              </div>
+            </div>
+            <div className="rounded-lg bg-white border border-[#E5E7EB] px-3 py-2.5">
+              <div className="text-[11px] text-[#71717A]">数据库记录</div>
+              <div className="text-xs font-mono tabular-nums text-[#171717] mt-1.5">
+                {overview.database.runCount} 次任务 · {overview.database.eventCount.toLocaleString()} 条事件
+                {overview.database.queueCount > 0 && ` · ${overview.database.queueCount} 条排队`}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Proportional Bar */}
+        {overview && totalBytes > 0 && (
+          <div className="space-y-1.5">
+            <div className="h-2.5 w-full rounded-full bg-white border border-[#E5E7EB] overflow-hidden flex">
+              {segments.map((seg) => {
+                const pct = (seg.bytes / totalBytes) * 100;
+                if (pct < 0.3) return null;
+                return (
+                  <div
+                    key={seg.label}
+                    className={`${seg.color} h-full transition-all duration-300`}
+                    style={{ width: `${Math.max(1.5, pct)}%` }}
+                    title={`${seg.label}: ${formatBytes(seg.bytes)} (${pct.toFixed(1)}%)`}
+                  />
+                );
+              })}
+            </div>
+            <div className="flex items-center gap-3 flex-wrap text-[11px] text-[#52525B]">
+              {segments.map((seg) => (
+                <span key={seg.label} className="inline-flex items-center gap-1.5">
+                  <span className={`w-2 h-2 rounded-full ${seg.color}`} />
+                  <span>{seg.label}</span>
+                  <span className="font-mono tabular-nums text-[#171717]">
+                    {formatBytes(seg.bytes)}
+                  </span>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Feedback banners */}
+      {error && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700 flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {lastResult && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900 space-y-1">
+          <div className="flex items-center gap-2 font-medium">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>
+              瘦身完成！共释放{' '}
+              <strong className="font-mono tabular-nums">{formatBytes(lastResult.freedBytes)}</strong>
+              （Worktree {lastResult.removedWorktrees} 个 · Pi 会话 {lastResult.removedPiSessions} 个 ·
+              临时素材 {lastResult.removedRunAssets} 个 · 孤儿上传 {lastResult.removedUploads} 个
+              {lastResult.vacuumed ? ' · 已完成 SQLite VACUUM' : ''}）
+            </span>
+          </div>
+          {lastResult.warnings.length > 0 && (
+            <ul className="pl-6 list-disc text-[11px] text-amber-800 space-y-0.5">
+              {lastResult.warnings.map((w, idx) => (
+                <li key={idx}>{w}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {/* Safety Notice */}
+      <div className="rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] px-3.5 py-2.5 text-[11.5px] text-[#52525B] flex items-start gap-2">
+        <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+        <span>
+          <strong className="text-[#171717]">多重安全护栏：</strong>
+          自动跳过所有「运行中」和「待验收」任务的 Worktree / 会话 / 素材，永不触碰主代码仓库与
+          `node_modules` 符号链接，也保留所有需求已引用及 30 分钟内新上传的草稿图片与文档。
+        </span>
+      </div>
+
+      {/* Category Selection Cards */}
+      {overview && (
+        <div className="space-y-2">
+          <label className="flex items-start justify-between gap-3 rounded-xl border border-[#E5E7EB] bg-white hover:border-[#DCE8FF] px-3.5 py-3 cursor-pointer transition">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <input
+                type="checkbox"
+                checked={optWorktrees}
+                onChange={(e) => setOptWorktrees(e.target.checked)}
+                className="mt-0.5 accent-[#0757F3]"
+              />
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#171717]">
+                  <FolderGit2 className="w-3.5 h-3.5 text-[#0757F3]" />
+                  <span>清理已结束 / 孤儿 Worktree 隔离目录</span>
+                </div>
+                <p className="text-[11px] text-[#71717A] mt-0.5">
+                  共 {overview.worktrees.count} 个目录（总计 {formatBytes(overview.worktrees.bytes)}），
+                  受保护 {overview.worktrees.protectedCount} 个，可清理 {overview.worktrees.cleanableCount} 个
+                </p>
+              </div>
+            </div>
+            <span className="text-xs font-mono tabular-nums font-semibold text-emerald-700 shrink-0">
+              {formatBytes(overview.worktrees.cleanableBytes)}
+            </span>
+          </label>
+
+          <label className="flex items-start justify-between gap-3 rounded-xl border border-[#E5E7EB] bg-white hover:border-[#DCE8FF] px-3.5 py-3 cursor-pointer transition">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <input
+                type="checkbox"
+                checked={optPiSessions}
+                onChange={(e) => setOptPiSessions(e.target.checked)}
+                className="mt-0.5 accent-[#0757F3]"
+              />
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#171717]">
+                  <Terminal className="w-3.5 h-3.5 text-violet-600" />
+                  <span>清理已结束任务的 Pi CLI 历史会话</span>
+                </div>
+                <p className="text-[11px] text-[#71717A] mt-0.5">
+                  共 {overview.piSessions.count} 项（总计 {formatBytes(overview.piSessions.bytes)}），
+                  受保护 {overview.piSessions.protectedCount} 项，可清理 {overview.piSessions.cleanableCount} 项
+                </p>
+              </div>
+            </div>
+            <span className="text-xs font-mono tabular-nums font-semibold text-emerald-700 shrink-0">
+              {formatBytes(overview.piSessions.cleanableBytes)}
+            </span>
+          </label>
+
+          <label className="flex items-start justify-between gap-3 rounded-xl border border-[#E5E7EB] bg-white hover:border-[#DCE8FF] px-3.5 py-3 cursor-pointer transition">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <input
+                type="checkbox"
+                checked={optRunAssets}
+                onChange={(e) => setOptRunAssets(e.target.checked)}
+                className="mt-0.5 accent-[#0757F3]"
+              />
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#171717]">
+                  <Sparkles className="w-3.5 h-3.5 text-teal-600" />
+                  <span>清理已结束任务的临时运行副本（run-assets）</span>
+                </div>
+                <p className="text-[11px] text-[#71717A] mt-0.5">
+                  共 {overview.runAssets.count} 个任务目录（总计 {formatBytes(overview.runAssets.bytes)}），
+                  受保护 {overview.runAssets.protectedCount} 个，可清理 {overview.runAssets.cleanableCount} 个
+                </p>
+              </div>
+            </div>
+            <span className="text-xs font-mono tabular-nums font-semibold text-emerald-700 shrink-0">
+              {formatBytes(overview.runAssets.cleanableBytes)}
+            </span>
+          </label>
+
+          <label className="flex items-start justify-between gap-3 rounded-xl border border-[#E5E7EB] bg-white hover:border-[#DCE8FF] px-3.5 py-3 cursor-pointer transition">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <input
+                type="checkbox"
+                checked={optUploads}
+                onChange={(e) => setOptUploads(e.target.checked)}
+                className="mt-0.5 accent-[#0757F3]"
+              />
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#171717]">
+                  <FileImage className="w-3.5 h-3.5 text-amber-600" />
+                  <span>清理未被引用的孤儿上传截图与文档（uploads）</span>
+                </div>
+                <p className="text-[11px] text-[#71717A] mt-0.5">
+                  共 {overview.uploads.count} 个文件（总计 {formatBytes(overview.uploads.bytes)}），
+                  需求引用/草稿受保护 {overview.uploads.protectedCount} 个，可清理 {overview.uploads.cleanableCount} 个
+                </p>
+              </div>
+            </div>
+            <span className="text-xs font-mono tabular-nums font-semibold text-emerald-700 shrink-0">
+              {formatBytes(overview.uploads.cleanableBytes)}
+            </span>
+          </label>
+
+          <label className="flex items-start justify-between gap-3 rounded-xl border border-[#E5E7EB] bg-white hover:border-[#DCE8FF] px-3.5 py-3 cursor-pointer transition">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <input
+                type="checkbox"
+                checked={optVacuumDb}
+                onChange={(e) => setOptVacuumDb(e.target.checked)}
+                className="mt-0.5 accent-[#0757F3]"
+              />
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#171717]">
+                  <Database className="w-3.5 h-3.5 text-slate-600" />
+                  <span>执行 SQLite 日志归档与压缩整理（WAL Checkpoint + VACUUM）</span>
+                </div>
+                <p className="text-[11px] text-[#71717A] mt-0.5">
+                  主库 {formatBytes(overview.database.dbBytes)} + WAL 日志{' '}
+                  {formatBytes(overview.database.walBytes)}（空闲时执行，自动回收删除记录后的碎片空间）
+                </p>
+              </div>
+            </div>
+            <span className="text-[11px] font-mono text-[#71717A] shrink-0">
+              {overview.activeRunCount > 0 ? '运行中跳过' : '安全可执行'}
+            </span>
+          </label>
+        </div>
+      )}
+
+      {/* Action Footer */}
+      <div className="flex items-center justify-between gap-3 pt-1">
+        <div className="text-xs text-[#52525B]">
+          本次预计释放约{' '}
+          <strong className="font-mono tabular-nums text-[#052563]">
+            {formatBytes(selectedBytes)}
+          </strong>
+          {optVacuumDb ? '（另含数据库碎片整理）' : ''}
+        </div>
+        <button
+          type="button"
+          disabled={cleaning || !hasSelectedAction}
+          onClick={() => void handleCleanup()}
+          className="btn-jdix-primary px-4 py-2 text-xs disabled:opacity-45"
+        >
+          {cleaning ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : (
+            <Trash2 className="w-3.5 h-3.5" />
+          )}
+          <span>{cleaning ? '正在安全清理...' : '一键安全瘦身'}</span>
+        </button>
+      </div>
+    </div>
+  );
+}
