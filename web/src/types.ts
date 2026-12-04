@@ -387,8 +387,13 @@ export interface UpdateCheckResult {
   githubRepo: string;
   branch: string;
   repoUrl: string;
+  releasesUrl: string;
   installMode: 'git' | 'archive';
   canAutoRestart: boolean;
+  prebuiltReady: boolean;
+  prebuiltUrl: string;
+  prebuiltSha256: string;
+  prebuiltSizeBytes: number;
   currentVersion: string;
   currentCommit: string;
   currentCommitShort: string;

@@ -21,7 +21,8 @@
     "start": "pnpm --filter server start",
     "start:open": "node server/dist/index.js --open",
     "typecheck": "pnpm --filter server typecheck && pnpm --filter web typecheck",
-    "pack:share": "node scripts/pack-share.mjs"
+    "pack:share": "node scripts/pack-share.mjs",
+    "pack:release": "node scripts/pack-release.mjs"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"

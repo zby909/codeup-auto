@@ -21,6 +21,7 @@ const INCLUDE_FILES = [
   'start.command',
   'scripts/start.mjs',
   'scripts/pack-share.mjs',
+  'scripts/pack-release.mjs',
   'server/package.json',
   'server/tsconfig.json',
   'web/package.json',

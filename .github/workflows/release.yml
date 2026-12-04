@@ -1,0 +1,108 @@
+name: Build & Publish Pre-built Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build server & web
+        run: pnpm build
+
+      - name: Pack pre-built release archive
+        run: pnpm pack:release
+
+      - name: Compute release metadata
+        id: meta
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const { execFileSync } = require("node:child_process");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const manifest = JSON.parse(fs.readFileSync("release/release-manifest.json", "utf8"));
+            const ref = process.env.GITHUB_REF || "";
+            const sha = process.env.GITHUB_SHA || "";
+            const shortSha = sha.slice(0, 7);
+            const isTag = ref.startsWith("refs/tags/v");
+            const tag = isTag ? ref.slice("refs/tags/".length) : "latest";
+            const title = isTag ? `Codeup Auto ${tag}` : `Codeup Auto v${pkg.version} (${shortSha})`;
+            const commitMsg = execFileSync("git", ["log", "-1", "--pretty=%s"], { encoding: "utf8" }).trim();
+            const sizeKb = (manifest.sizeBytes / 1024).toFixed(1);
+
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, `tag=${tag}\n`);
+            fs.appendFileSync(out, `title=${title}\n`);
+            fs.appendFileSync(out, `is_tag=${isTag}\n`);
+
+            const notes = [
+              `## ${title}`,
+              "",
+              `- **最新提交**：\`${shortSha}\` — ${commitMsg}`,
+              `- **预编译产物**：\`${manifest.assetName}\`（${sizeKb} KB，已内置编译好的 \`server/dist\` 与 \`web/dist\`）`,
+              `- **SHA-256**：\`${manifest.sha256}\``,
+              "",
+              "### 快速使用 / 更新方式",
+              "- **已有工作台用户**：在工作台顶栏点击 **「有新版本」**（或「设置 → 检查更新」），点击 **「一键更新并重启」** 即可自动拉取此预编译包并完成 SHA-256 校验与原地秒更（无需本机重新编译，严格保留 `.data/` 与 `.local/`）。",
+              "- **新同事首次使用**：下载下方 `codeup-auto-prebuilt.zip` 解压，Windows 双击 `启动工作台.cmd`（macOS 双击 `start.command`）即可自动启动。",
+              "",
+            ].join("\n");
+            fs.writeFileSync("release/RELEASE_NOTES.md", notes, "utf8");
+          '
+
+      - name: Update rolling tag for main branch builds
+        if: steps.meta.outputs.is_tag == 'false'
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f latest "${GITHUB_SHA}"
+          git push -f origin refs/tags/latest
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.title }}
+          body_path: release/RELEASE_NOTES.md
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: |
+            release/codeup-auto-prebuilt.zip
+            release/codeup-auto-prebuilt.zip.sha256
+            release/release-manifest.json

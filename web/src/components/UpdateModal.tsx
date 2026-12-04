@@ -268,10 +268,24 @@ export function UpdateModal({
                     <span>已是最新版本</span>
                   </span>
                 ) : null}
+                {updateInfo?.prebuiltReady && (
+                  <span
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10.5px] font-medium"
+                    title={`GitHub Actions 已产出预编译包（SHA-256: ${updateInfo.prebuiltSha256.slice(0, 12)}…），更新时免本机编译`}
+                  >
+                    <Package className="w-3 h-3 text-emerald-600" />
+                    <span>
+                      预编译秒更
+                      {updateInfo.prebuiltSizeBytes > 0
+                        ? ` (${(updateInfo.prebuiltSizeBytes / 1024).toFixed(0)} KB)`
+                        : ''}
+                    </span>
+                  </span>
+                )}
               </div>
 
               {updateInfo?.configured ? (
-                <div className="flex items-center gap-2 flex-wrap text-[11px] text-[#71717A]">
+                <div className="flex items-center gap-2.5 flex-wrap text-[11px] text-[#71717A]">
                   <span>更新源：</span>
                   <a
                     href={updateInfo.repoUrl}
@@ -284,6 +298,17 @@ export function UpdateModal({
                     </span>
                     <ExternalLink className="w-3 h-3" />
                   </a>
+                  {updateInfo.releasesUrl && (
+                    <a
+                      href={updateInfo.releasesUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-[#52525B] hover:text-[#0757F3] hover:underline"
+                    >
+                      <span>Releases 预编译包</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
                 </div>
               ) : (
                 <div className="text-[11px] text-amber-800">

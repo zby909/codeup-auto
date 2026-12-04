@@ -54,8 +54,13 @@ export interface UpdateCheckResult {
   githubRepo: string;
   branch: string;
   repoUrl: string;
+  releasesUrl: string;
   installMode: 'git' | 'archive';
   canAutoRestart: boolean;
+  prebuiltReady: boolean;
+  prebuiltUrl: string;
+  prebuiltSha256: string;
+  prebuiltSizeBytes: number;
   currentVersion: string;
   currentCommit: string;
   currentCommitShort: string;
@@ -70,6 +75,18 @@ export interface UpdateCheckResult {
   commits: UpdateCommitItem[];
   checkedAt: number;
   error?: string;
+}
+
+interface PrebuiltReleaseManifest {
+  version?: string;
+  commitSha?: string;
+  commitShort?: string;
+  commitMessage?: string;
+  commitDate?: string;
+  assetName?: string;
+  sha256?: string;
+  sizeBytes?: number;
+  builtAt?: string;
 }
 
 export type UpdatePhase =
@@ -386,8 +403,13 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
       githubRepo: local.githubRepo,
       branch: local.branch,
       repoUrl: local.githubRepo ? `https://github.com/${local.githubRepo}` : '',
+      releasesUrl: local.githubRepo ? `https://github.com/${local.githubRepo}/releases` : '',
       installMode: local.installMode,
       canAutoRestart: local.canAutoRestart,
+      prebuiltReady: false,
+      prebuiltUrl: '',
+      prebuiltSha256: '',
+      prebuiltSizeBytes: 0,
       currentVersion: local.currentVersion,
       currentCommit: local.currentCommit,
       currentCommitShort: local.currentCommitShort,
@@ -411,10 +433,12 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
     try {
       const commitApiUrl = `https://api.github.com/repos/${local.githubRepo}/commits/${encodeURIComponent(local.branch)}`;
       const rawPkgUrl = `https://raw.githubusercontent.com/${local.githubRepo}/${encodeURIComponent(local.branch)}/package.json`;
+      const manifestUrl = `https://github.com/${local.githubRepo}/releases/latest/download/release-manifest.json`;
 
-      const [commitRaw, pkgRaw] = await Promise.all([
+      const [commitRaw, pkgRaw, manifestRaw] = await Promise.all([
         httpGetText(commitApiUrl),
         httpGetText(rawPkgUrl, 'application/json').catch(() => ''),
+        httpGetText(manifestUrl, 'application/json').catch(() => ''),
       ]);
 
       const commitJson = JSON.parse(commitRaw) as {
@@ -439,6 +463,33 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
           if (remotePkg.version) latestVersion = remotePkg.version.trim();
         } catch {
           // ignore malformed remote package.json
+        }
+      }
+
+      let prebuiltReady = false;
+      let prebuiltUrl = '';
+      let prebuiltSha256 = '';
+      let prebuiltSizeBytes = 0;
+      if (manifestRaw) {
+        try {
+          const manifest = JSON.parse(manifestRaw) as PrebuiltReleaseManifest;
+          const mSha = (manifest.commitSha || '').trim();
+          const mHash = (manifest.sha256 || '').trim().toLowerCase();
+          const mAsset = (manifest.assetName || '').trim();
+          if (
+            mSha &&
+            latestCommit &&
+            mSha === latestCommit &&
+            /^[a-f0-9]{64}$/.test(mHash) &&
+            /^[a-zA-Z0-9._-]+\.zip$/.test(mAsset)
+          ) {
+            prebuiltReady = true;
+            prebuiltUrl = `https://github.com/${local.githubRepo}/releases/latest/download/${encodeURIComponent(mAsset)}`;
+            prebuiltSha256 = mHash;
+            prebuiltSizeBytes = Number(manifest.sizeBytes || 0);
+          }
+        } catch {
+          // ignore malformed release manifest
         }
       }
 
@@ -522,6 +573,10 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
 
       const result: UpdateCheckResult = {
         ...baseResult,
+        prebuiltReady,
+        prebuiltUrl,
+        prebuiltSha256,
+        prebuiltSizeBytes,
         latestVersion,
         latestCommit,
         latestCommitShort,
@@ -692,7 +747,7 @@ function syncDirectoryTree(srcDir: string, dstDir: string, pruneStale: boolean):
   }
 }
 
-function applyArchiveDirectory(extractedRoot: string): void {
+function applyArchiveDirectory(extractedRoot: string, includeDist = false): void {
   const topEntries = fs.readdirSync(extractedRoot, { withFileTypes: true });
   const PRUNE_DIRS = new Set(['scripts']);
 
@@ -705,11 +760,12 @@ function applyArchiveDirectory(extractedRoot: string): void {
       if (entry.name === 'server' || entry.name === 'web') {
         fs.mkdirSync(dstPath, { recursive: true });
         for (const sub of fs.readdirSync(srcPath, { withFileTypes: true })) {
-          if (PROTECTED_NESTED_NAMES.has(sub.name) || sub.name === 'dist') continue;
+          if (PROTECTED_NESTED_NAMES.has(sub.name)) continue;
+          if (sub.name === 'dist' && !includeDist) continue;
           const subSrc = path.join(srcPath, sub.name);
           const subDst = path.join(dstPath, sub.name);
           if (sub.isDirectory()) {
-            syncDirectoryTree(subSrc, subDst, sub.name === 'src');
+            syncDirectoryTree(subSrc, subDst, sub.name === 'src' || sub.name === 'dist');
           } else if (sub.isFile()) {
             fs.copyFileSync(subSrc, subDst);
           }
@@ -723,6 +779,125 @@ function applyArchiveDirectory(extractedRoot: string): void {
   }
 }
 
+function verifyZipSha256(zipFile: string, expectedSha256: string): void {
+  const actual = crypto.createHash('sha256').update(fs.readFileSync(zipFile)).digest('hex');
+  if (actual.toLowerCase() !== expectedSha256.toLowerCase()) {
+    throw new Error(
+      `预编译包 SHA-256 校验不通过（期望 ${expectedSha256.slice(0, 12)}…，实际 ${actual.slice(0, 12)}…），已中止覆盖。`
+    );
+  }
+  appendLog(`SHA-256 校验通过（${actual.slice(0, 12)}…）`);
+}
+
+async function extractZipToDir(zipFile: string, extractDir: string, cwd: string): Promise<string> {
+  fs.mkdirSync(extractDir, { recursive: true });
+  if (process.platform === 'win32') {
+    const psCmd = `Expand-Archive -LiteralPath '${zipFile.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`;
+    await runCommandStreaming(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psCmd],
+      { cwd, timeoutMs: 60_000 }
+    );
+  } else {
+    await runCommandStreaming('unzip', ['-q', '-o', zipFile, '-d', extractDir], {
+      cwd,
+      timeoutMs: 60_000,
+    });
+  }
+
+  const extractedTop = fs
+    .readdirSync(extractDir, { withFileTypes: true })
+    .find((e) => e.isDirectory());
+  if (!extractedTop) {
+    throw new Error('更新包目录结构异常，未找到项目根目录');
+  }
+  return path.join(extractDir, extractedTop.name);
+}
+
+/**
+ * Download & verify a GitHub Actions pre-built Release archive.
+ * - `mode === 'full'`: syncs source + pre-built server/dist & web/dist (for zip/archive installs)
+ * - `mode === 'dist-only'`: overlays only server/dist & web/dist (for git clone installs after git pull)
+ */
+async function applyPrebuiltReleaseZip(
+  check: UpdateCheckResult,
+  mode: 'full' | 'dist-only'
+): Promise<boolean> {
+  if (!check.prebuiltReady || !check.prebuiltUrl || !check.prebuiltSha256) return false;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-prebuilt-'));
+  const zipFile = path.join(tmpDir, 'prebuilt.zip');
+  const extractDir = path.join(tmpDir, 'extracted');
+
+  try {
+    const sizeLabel =
+      check.prebuiltSizeBytes > 0 ? ` · ${(check.prebuiltSizeBytes / 1024).toFixed(0)} KB` : '';
+    setPhase(
+      'downloading',
+      `正在下载 GitHub 预编译 Release 包（${check.latestCommitShort || check.latestVersion}${sizeLabel}）...`
+    );
+    await httpDownloadFile(check.prebuiltUrl, zipFile);
+    verifyZipSha256(zipFile, check.prebuiltSha256);
+
+    setPhase(
+      'applying',
+      mode === 'full'
+        ? '正在解压并同步源码与预编译产物（自动保留 .data / .local / node_modules）...'
+        : '正在解压并覆写预编译产物 server/dist 与 web/dist（免本机编译）...'
+    );
+    const extractedRoot = await extractZipToDir(zipFile, extractDir, tmpDir);
+
+    const serverDist = path.join(extractedRoot, 'server', 'dist');
+    const webDist = path.join(extractedRoot, 'web', 'dist');
+    if (
+      !fs.existsSync(path.join(serverDist, 'index.js')) ||
+      !fs.existsSync(path.join(webDist, 'index.html'))
+    ) {
+      throw new Error('预编译包缺少 server/dist/index.js 或 web/dist/index.html');
+    }
+
+    if (mode === 'full') {
+      if (
+        !fs.existsSync(path.join(extractedRoot, 'package.json')) ||
+        !fs.existsSync(path.join(extractedRoot, 'server', 'package.json')) ||
+        !fs.existsSync(path.join(extractedRoot, 'web', 'package.json'))
+      ) {
+        throw new Error('预编译包校验失败：缺少核心 package.json 文件');
+      }
+      applyArchiveDirectory(extractedRoot, true);
+      fs.writeFileSync(
+        RELEASE_META_FILE,
+        JSON.stringify(
+          {
+            version: check.latestVersion,
+            commitSha: check.latestCommit,
+            commitShort: check.latestCommitShort,
+            commitMessage: check.latestCommitMessage,
+            commitDate: check.latestCommitDate,
+            githubRepo: check.githubRepo,
+            branch: check.branch,
+            updatedAt: new Date().toISOString(),
+          } satisfies ReleaseMetaFile,
+          null,
+          2
+        ),
+        'utf8'
+      );
+    } else {
+      syncDirectoryTree(serverDist, path.join(ROOT_DIR, 'server', 'dist'), true);
+      syncDirectoryTree(webDist, path.join(ROOT_DIR, 'web', 'dist'), true);
+    }
+
+    appendLog('预编译产物已就绪，将跳过本机重新编译步骤。');
+    return true;
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
 async function applyArchiveUpdate(check: UpdateCheckResult): Promise<void> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-update-'));
   const zipFile = path.join(tmpDir, 'update.zip');
@@ -730,33 +905,11 @@ async function applyArchiveUpdate(check: UpdateCheckResult): Promise<void> {
 
   try {
     const zipUrl = `https://codeload.github.com/${check.githubRepo}/zip/refs/heads/${encodeURIComponent(check.branch)}`;
-    setPhase('downloading', `正在从 GitHub 下载最新代码包（${check.latestCommitShort || check.latestVersion}）...`);
+    setPhase('downloading', `正在从 GitHub 下载最新源码包（${check.latestCommitShort || check.latestVersion}）...`);
     await httpDownloadFile(zipUrl, zipFile);
 
     setPhase('applying', '正在解压并安全同步源码（自动保留 .data / .local / node_modules）...');
-    fs.mkdirSync(extractDir, { recursive: true });
-
-    if (process.platform === 'win32') {
-      const psCmd = `Expand-Archive -LiteralPath '${zipFile.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`;
-      await runCommandStreaming(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', psCmd],
-        { cwd: tmpDir, timeoutMs: 60_000 }
-      );
-    } else {
-      await runCommandStreaming('unzip', ['-q', '-o', zipFile, '-d', extractDir], {
-        cwd: tmpDir,
-        timeoutMs: 60_000,
-      });
-    }
-
-    const extractedTop = fs
-      .readdirSync(extractDir, { withFileTypes: true })
-      .find((e) => e.isDirectory());
-    if (!extractedTop) {
-      throw new Error('更新包目录结构异常，未找到项目根目录');
-    }
-    const extractedRoot = path.join(extractDir, extractedTop.name);
+    const extractedRoot = await extractZipToDir(zipFile, extractDir, tmpDir);
     if (
       !fs.existsSync(path.join(extractedRoot, 'package.json')) ||
       !fs.existsSync(path.join(extractedRoot, 'server', 'package.json')) ||
@@ -765,7 +918,7 @@ async function applyArchiveUpdate(check: UpdateCheckResult): Promise<void> {
       throw new Error('更新包校验失败：缺少核心 package.json 文件');
     }
 
-    applyArchiveDirectory(extractedRoot);
+    applyArchiveDirectory(extractedRoot, false);
 
     fs.writeFileSync(
       RELEASE_META_FILE,
@@ -874,9 +1027,26 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
   void (async () => {
     try {
       const depsBefore = hashDependencyManifests();
+      let prebuiltApplied = false;
 
       if (check.installMode === 'git') {
         await applyGitUpdate(check);
+        if (check.prebuiltReady) {
+          try {
+            prebuiltApplied = await applyPrebuiltReleaseZip(check, 'dist-only');
+          } catch (prebuiltErr) {
+            const detail = prebuiltErr instanceof Error ? prebuiltErr.message : String(prebuiltErr);
+            appendLog(`预编译包下载/校验失败（${detail}），自动回退为本机 pnpm build...`);
+          }
+        }
+      } else if (check.prebuiltReady) {
+        try {
+          prebuiltApplied = await applyPrebuiltReleaseZip(check, 'full');
+        } catch (prebuiltErr) {
+          const detail = prebuiltErr instanceof Error ? prebuiltErr.message : String(prebuiltErr);
+          appendLog(`预编译包下载/校验失败（${detail}），自动回退为源码包 + 本机 pnpm build...`);
+          await applyArchiveUpdate(check);
+        }
       } else {
         await applyArchiveUpdate(check);
       }
@@ -899,18 +1069,25 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
         });
       }
 
-      setPhase('building', '正在重新构建前后端（pnpm build）...');
-      await runCommandStreaming(pnpm.command, [...pnpm.prefixArgs, 'build'], {
-        cwd: ROOT_DIR,
-        shell: pnpm.shell,
-        env: getProxyAwareEnv(),
-        timeoutMs: 240_000,
-      });
+      if (!prebuiltApplied) {
+        setPhase('building', '正在重新构建前后端（pnpm build）...');
+        await runCommandStreaming(pnpm.command, [...pnpm.prefixArgs, 'build'], {
+          cwd: ROOT_DIR,
+          shell: pnpm.shell,
+          env: getProxyAwareEnv(),
+          timeoutMs: 240_000,
+        });
+      }
 
       cachedCheck = null;
 
       if (process.env.CODEUP_MANAGED_BY_STARTER === '1' && restartHandler) {
-        setPhase('restarting', '构建完成！正在原窗口平滑重启服务，页面稍后自动刷新...');
+        setPhase(
+          'restarting',
+          prebuiltApplied
+            ? '预编译包更新就绪！正在原窗口平滑重启服务，页面稍后自动刷新...'
+            : '构建完成！正在原窗口平滑重启服务，页面稍后自动刷新...'
+        );
         updateJob.finishedAt = Date.now();
         setTimeout(() => {
           restartHandler?.();
@@ -919,7 +1096,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
         updateJob.needsManualRestart = true;
         setPhase(
           'completed',
-          '代码与构建已更新完成！由于当前未通过「启动工作台.cmd」托管启动，请手动重启后端服务以生效。'
+          '代码与产物已更新完成！由于当前未通过「启动工作台.cmd」托管启动，请手动重启后端服务以生效。'
         );
         updateJob.finishedAt = Date.now();
       }
