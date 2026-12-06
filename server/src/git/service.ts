@@ -626,6 +626,7 @@ export async function prepareDirectWorkspace(
 
 export interface DiffFileItem {
   path: string;
+  oldPath?: string;
   status: string;
   additions: number;
   deletions: number;
@@ -639,6 +640,7 @@ export interface WorktreeDiffResult {
   files: DiffFileItem[];
   patch: string;
   statusText: string;
+  truncated?: boolean;
 }
 
 export async function getWorktreeDiff(
@@ -679,24 +681,82 @@ export async function getWorktreeDiff(
     }
   }
 
-  // Tracked diff (committed + unstaged + staged relative to merge-base)
-  const [numstatRes, diffRes] = await Promise.all([
-    runGit(worktreePath, ['-c', 'core.quotepath=false', 'diff', '--numstat', compareRef]),
+  // Tracked diff (committed + unstaged + staged relative to merge-base) using NUL-delimited -z output
+  // so paths with spaces, Chinese UTF-8 chars, and renames are parsed losslessly.
+  const [numstatRes, nameStatusRes, diffRes] = await Promise.all([
+    runGit(worktreePath, ['-c', 'core.quotepath=false', 'diff', '--numstat', '-z', compareRef]),
+    runGit(worktreePath, ['-c', 'core.quotepath=false', 'diff', '--name-status', '-z', compareRef]),
     runGit(worktreePath, ['-c', 'core.quotepath=false', 'diff', '--no-color', compareRef]),
   ]);
 
   const filesMap = new Map<string, DiffFileItem>();
-  for (const line of numstatRes.stdout.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    const parts = line.split('\t');
+  const numTokens = numstatRes.stdout.split('\0');
+  for (let i = 0; i < numTokens.length; ) {
+    const tok = numTokens[i++];
+    if (!tok) continue;
+    const parts = tok.split('\t');
     if (parts.length < 3) continue;
     const adds = parts[0] === '-' ? 0 : Number(parts[0]) || 0;
     const dels = parts[1] === '-' ? 0 : Number(parts[1]) || 0;
-    const filePath = parts.slice(2).join('\t');
-    filesMap.set(filePath, { path: filePath, status: 'M', additions: adds, deletions: dels });
+    const third = parts.slice(2).join('\t');
+    if (third === '') {
+      const oldPath = numTokens[i++] || '';
+      const newPath = numTokens[i++] || '';
+      if (newPath) {
+        filesMap.set(newPath, {
+          path: newPath,
+          oldPath: oldPath || undefined,
+          status: 'R',
+          additions: adds,
+          deletions: dels,
+        });
+      }
+    } else {
+      filesMap.set(third, { path: third, status: 'M', additions: adds, deletions: dels });
+    }
   }
 
+  const nsTokens = nameStatusRes.stdout.split('\0');
+  for (let i = 0; i < nsTokens.length; ) {
+    const rawCode = nsTokens[i++];
+    if (!rawCode) continue;
+    const codeChar = rawCode[0];
+    if (codeChar === 'R' || codeChar === 'C') {
+      const oldPath = nsTokens[i++] || '';
+      const newPath = nsTokens[i++] || '';
+      if (!newPath) continue;
+      const existing = filesMap.get(newPath);
+      if (existing) {
+        existing.status = codeChar;
+        if (oldPath) existing.oldPath = oldPath;
+      } else {
+        filesMap.set(newPath, {
+          path: newPath,
+          oldPath: oldPath || undefined,
+          status: codeChar,
+          additions: 0,
+          deletions: 0,
+        });
+      }
+    } else {
+      const filePath = nsTokens[i++] || '';
+      if (!filePath) continue;
+      const existing = filesMap.get(filePath);
+      if (existing) {
+        existing.status = codeChar;
+      } else {
+        filesMap.set(filePath, { path: filePath, status: codeChar, additions: 0, deletions: 0 });
+      }
+    }
+  }
+
+  const MAX_PATCH = 250_000;
+  let truncated = false;
   let patch = diffRes.stdout;
+  if (diffRes.exitCode !== 0 && filesMap.size > 0 && !patch.trim()) {
+    truncated = true;
+    patch = `... [Diff 过大或计算超时（${formatGitFailureOutput(diffRes, 300) || '超出 10MB 缓冲上限'}），完整改动请在 VS Code 或本地 Git 工具查看]`;
+  }
 
   // Include untracked files in file list & patch preview
   const untrackedLines = statusText
@@ -707,43 +767,35 @@ export async function getWorktreeDiff(
   for (const rel of untrackedLines) {
     const full = path.join(worktreePath, rel);
     let lineCount = 0;
-    try {
-      const stat = fs.lstatSync(full);
-      if (stat.isFile() && !stat.isSymbolicLink() && stat.size < 200_000) {
-        const buf = fs.readFileSync(full);
-        const isBinary = buf.subarray(0, 8192).includes(0);
-        if (isBinary) {
-          patch += `\ndiff --git a/${rel} b/${rel}\nnew file (binary)\n`;
+    if (patch.length >= MAX_PATCH) {
+      truncated = true;
+    } else {
+      try {
+        const stat = fs.lstatSync(full);
+        if (stat.isFile() && !stat.isSymbolicLink() && stat.size < 200_000) {
+          const buf = fs.readFileSync(full);
+          const isBinary = buf.subarray(0, 8192).includes(0);
+          if (isBinary) {
+            patch += `\ndiff --git a/${rel} b/${rel}\nnew file (binary)\n`;
+          } else {
+            const content = buf.toString('utf8');
+            const lines = content.split(/\r?\n/);
+            lineCount = lines.length;
+            patch += `\ndiff --git a/${rel} b/${rel}\nnew file mode 100644\n--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${lineCount} @@\n${lines.map((l) => `+${l}`).join('\n')}\n`;
+          }
         } else {
-          const content = buf.toString('utf8');
-          const lines = content.split(/\r?\n/);
-          lineCount = lines.length;
-          patch += `\ndiff --git a/${rel} b/${rel}\nnew file mode 100644\n--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${lineCount} @@\n${lines.map((l) => `+${l}`).join('\n')}\n`;
+          patch += `\ndiff --git a/${rel} b/${rel}\nnew file (binary or >200KB)\n`;
         }
-      } else {
-        patch += `\ndiff --git a/${rel} b/${rel}\nnew file (binary or >200KB)\n`;
+      } catch {
+        // ignore unreadable file
       }
-    } catch {
-      // ignore unreadable file
     }
     filesMap.set(rel, { path: rel, status: 'A', additions: lineCount, deletions: 0 });
   }
 
-  // Refine status codes from porcelain output
-  for (const line of statusText.split(/\r?\n/)) {
-    if (line.length < 4) continue;
-    const code = line.slice(0, 2).trim() || 'M';
-    const rawRel = line.slice(3).trim().replace(/^"|"$/g, '');
-    const rel = rawRel.includes(' -> ') ? rawRel.split(' -> ').pop()!.trim().replace(/^"|"$/g, '') : rawRel;
-    const existing = filesMap.get(rel);
-    if (existing) {
-      existing.status = code === '??' ? 'A' : code;
-    }
-  }
-
   // Cap huge patches so browser stays snappy
-  const MAX_PATCH = 250_000;
   if (patch.length > MAX_PATCH) {
+    truncated = true;
     patch = `${patch.slice(0, MAX_PATCH)}\n\n... [Diff 过长，已截断前 250KB，完整改动请在本地 Git 工具查看]`;
   }
 
@@ -755,6 +807,7 @@ export async function getWorktreeDiff(
     files: Array.from(filesMap.values()),
     patch,
     statusText,
+    truncated,
   };
 }
 
@@ -771,9 +824,11 @@ export async function runCheckCommand(
   }
   const started = Date.now();
   return new Promise((resolve) => {
+    const isPosix = process.platform !== 'win32';
     const child = spawn(command, {
       cwd: worktreePath,
       shell: true,
+      detached: isPosix,
       windowsHide: true,
       env: process.env,
     });
@@ -781,9 +836,11 @@ export async function runCheckCommand(
     let settled = false;
     let forceCloseTimer: NodeJS.Timeout | undefined;
     const cap = 120_000;
-    const append = (chunk: Buffer) => {
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    const append = (chunk: string) => {
       if (output.length < cap) {
-        output += chunk.toString('utf8');
+        output += chunk;
       }
     };
     child.stdout.on('data', append);
@@ -812,6 +869,12 @@ export async function runCheckCommand(
           killer.on('error', () => {
             // ignore taskkill spawn error
           });
+        } else if (child.pid) {
+          try {
+            process.kill(-child.pid, 'SIGTERM');
+          } catch {
+            child.kill('SIGTERM');
+          }
         } else {
           child.kill('SIGTERM');
         }
@@ -820,7 +883,15 @@ export async function runCheckCommand(
       }
       forceCloseTimer = setTimeout(() => {
         try {
-          child.kill('SIGKILL');
+          if (isPosix && child.pid) {
+            try {
+              process.kill(-child.pid, 'SIGKILL');
+            } catch {
+              child.kill('SIGKILL');
+            }
+          } else {
+            child.kill('SIGKILL');
+          }
         } catch {
           // ignore
         }
@@ -1138,44 +1209,71 @@ async function mergeBranchesLocalImpl(
     `${targetBranch}..${mergeSourceRef}`,
   ]);
   const commitsToMerge = aheadRes.exitCode === 0 ? Number(aheadRes.stdout.trim()) : -1;
+  let skippedMergePushOnly = false;
   if (commitsToMerge === 0) {
-    await restorePrevBranchIfNeeded();
-    let stashHint = '';
-    try {
-      const stashRes = await runGit(repoLocalPath, ['stash', 'list', '-n', '3', '--format=%gs']);
-      if (stashRes.exitCode === 0 && /lint-staged/i.test(stashRes.stdout)) {
-        stashHint = '（检测到仓库存在 lint-staged 备份 stash，请检查未提交改动是否被暂存在 git stash 中）';
-      }
-    } catch {
-      // ignore
+    // Allow retrying push ONLY if a previous local merge of THIS source branch already succeeded
+    // (both targetBranch and mergeSourceRef are ahead of origin/targetBranch)
+    let targetAheadOfOrigin = 0;
+    let sourceAheadOfOrigin = 0;
+    if (pushTarget && hasRemoteTarget.exitCode === 0) {
+      const [unpushedRes, srcAheadOriginRes] = await Promise.all([
+        runGit(repoLocalPath, ['rev-list', '--count', `origin/${targetBranch}..${targetBranch}`]),
+        runGit(repoLocalPath, ['rev-list', '--count', `origin/${targetBranch}..${mergeSourceRef}`]),
+      ]);
+      targetAheadOfOrigin = unpushedRes.exitCode === 0 ? Number(unpushedRes.stdout.trim()) || 0 : 0;
+      sourceAheadOfOrigin =
+        srcAheadOriginRes.exitCode === 0 ? Number(srcAheadOriginRes.stdout.trim()) || 0 : 0;
     }
-    throw new Error(
-      `合并拦截：源分支 "${sourceBranch}" 相对目标分支 "${targetBranch}" 没有任何新提交（0 commits ahead），已取消空合并。请确认改动是否已成功 Commit${stashHint}。`
-    );
+    if (targetAheadOfOrigin > 0 && sourceAheadOfOrigin > 0) {
+      skippedMergePushOnly = true;
+      logs.push(
+        `源分支已合并在本地 ${targetBranch}（领先 origin/${targetBranch} 共 ${targetAheadOfOrigin} 个提交），直接补推远程...`
+      );
+    } else {
+      await restorePrevBranchIfNeeded();
+      let stashHint = '';
+      try {
+        const stashRes = await runGit(repoLocalPath, ['stash', 'list', '-n', '3', '--format=%gs']);
+        if (stashRes.exitCode === 0 && /lint-staged/i.test(stashRes.stdout)) {
+          stashHint = '（检测到仓库存在 lint-staged 备份 stash，请检查未提交改动是否被暂存在 git stash 中）';
+        }
+      } catch {
+        // ignore
+      }
+      throw new Error(
+        `合并拦截：源分支 "${sourceBranch}" 相对目标分支 "${targetBranch}" 没有任何新提交（0 commits ahead），已取消空合并。请确认改动是否已成功 Commit${stashHint}。`
+      );
+    }
   }
 
-  const mergeRes = await runGit(repoLocalPath, [
-    'merge',
-    '--no-ff',
-    mergeSourceRef,
-    '-m',
-    `Merge branch '${sourceBranch}' into ${targetBranch}`,
-  ]);
-  if (mergeRes.exitCode !== 0) {
-    await runGit(repoLocalPath, ['merge', '--abort']);
-    const restored = await restorePrevBranchIfNeeded();
-    throw new Error(
-      `合并 ${sourceBranch} → ${targetBranch} 存在冲突，已自动回滚 merge --abort${restored ? ` 并切回 ${restored}` : ''}：\n${mergeRes.stderr || mergeRes.stdout}`
+  if (!skippedMergePushOnly) {
+    const mergeRes = await runGit(
+      repoLocalPath,
+      [
+        'merge',
+        '--no-ff',
+        mergeSourceRef,
+        '-m',
+        `Merge branch '${sourceBranch}' into ${targetBranch}`,
+      ],
+      120_000
     );
+    if (mergeRes.exitCode !== 0) {
+      await runGit(repoLocalPath, ['merge', '--abort']);
+      const restored = await restorePrevBranchIfNeeded();
+      throw new Error(
+        `合并 ${sourceBranch} → ${targetBranch} 存在冲突，已自动回滚 merge --abort${restored ? ` 并切回 ${restored}` : ''}：\n${formatGitFailureOutput(mergeRes)}`
+      );
+    }
+    logs.push(mergeRes.stdout.trim() || `已将 ${sourceBranch} 合并到 ${targetBranch}`);
   }
-  logs.push(mergeRes.stdout.trim() || `已将 ${sourceBranch} 合并到 ${targetBranch}`);
 
   if (pushTarget) {
-    const pushRes = await runGit(repoLocalPath, ['push', '-u', 'origin', targetBranch], 60_000);
+    const pushRes = await runGit(repoLocalPath, ['push', '-u', 'origin', targetBranch], 120_000);
     if (pushRes.exitCode !== 0) {
       const restored = await restorePrevBranchIfNeeded();
       throw new Error(
-        `已本地合并 ${sourceBranch} → ${targetBranch}${restored ? `（主仓库已切回 ${restored}）` : ''}，但推送 origin/${targetBranch} 失败：\n${pushRes.stderr || pushRes.stdout}`
+        `已本地合并 ${sourceBranch} → ${targetBranch}${restored ? `（主仓库已切回 ${restored}）` : ''}，但推送 origin/${targetBranch} 失败（重试「合并并推送」可直接补推）：\n${formatGitFailureOutput(pushRes)}`
       );
     }
     logs.push(`已推送 origin/${targetBranch}`);
@@ -1253,25 +1351,29 @@ export async function revertWorktreeFile(
     }
   }
 
-  // Check if file is tracked in git index
-  const lsRes = await runGit(worktreePath, ['ls-files', '--error-unmatch', '--', cleanRel]);
-  if (lsRes.exitCode === 0) {
-    const inHead = await runGit(worktreePath, ['cat-file', '-e', `HEAD:${cleanRel}`]);
-    if (inHead.exitCode !== 0) {
-      // Newly added & staged file (not present in HEAD) -> remove from index and working tree
-      const rmRes = await runGit(worktreePath, ['rm', '-f', '--', cleanRel]);
-      if (rmRes.exitCode !== 0) {
-        throw new Error(`移除新增暂存文件失败：${rmRes.stderr || rmRes.stdout}`);
-      }
-      return { action: 'deleted', filePath: cleanRel };
+  // Check HEAD first so staged deletions (`git rm`) are still recognized and restorable from HEAD
+  const inHead = await runGit(worktreePath, ['cat-file', '-e', `HEAD:${cleanRel}`]);
+  if (inHead.exitCode === 0) {
+    const fileStatus = await runGit(worktreePath, ['status', '--porcelain', '--', cleanRel]);
+    if (!fileStatus.stdout.trim()) {
+      throw new Error('该文件改动已 Commit 到当前分支，单文件撤销仅支持未提交的工作区/暂存区改动');
     }
-    // Unstage first if staged, then restore from HEAD
     await runGit(worktreePath, ['reset', 'HEAD', '--', cleanRel]);
     const coRes = await runGit(worktreePath, ['checkout', '--', cleanRel]);
     if (coRes.exitCode !== 0) {
       throw new Error(`撤销文件改动失败：${coRes.stderr || coRes.stdout}`);
     }
     return { action: 'reverted', filePath: cleanRel };
+  }
+
+  // Newly added & staged file (not present in HEAD) -> remove from index and working tree
+  const lsRes = await runGit(worktreePath, ['ls-files', '--error-unmatch', '--', cleanRel]);
+  if (lsRes.exitCode === 0) {
+    const rmRes = await runGit(worktreePath, ['rm', '-f', '--', cleanRel]);
+    if (rmRes.exitCode !== 0) {
+      throw new Error(`移除新增暂存文件失败：${rmRes.stderr || rmRes.stdout}`);
+    }
+    return { action: 'deleted', filePath: cleanRel };
   }
 
   // Untracked file -> delete safely

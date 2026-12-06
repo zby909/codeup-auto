@@ -19,44 +19,151 @@ function escapeHtmlAttr(input: string): string {
     .replace(/>/g, '&gt;');
 }
 
-function sanitizeRichHtml(input: string): string {
-  let out = input
-    // Strip dangerous container elements completely
-    .replace(/<(script|style|iframe|object|embed|applet|form|svg|math|meta|link|base)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
-    .replace(/<(script|style|iframe|object|embed|applet|form|svg|math|meta|link|base|input|button|textarea|select)\b[^>]*\/?>/gi, '')
-    // Strip HTML comments that might smuggle markup
-    .replace(/<!--[\s\S]*?-->/g, '');
-
-  // Strip inline event handlers (on*="...", on*='...', on*=unquoted) and dangerous srcdoc/formaction
-  out = out.replace(
-    /\s+(?:on[a-z]+|srcdoc|formaction)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi,
-    ''
+function decodeHtmlNumericEntities(input: string): string {
+  return decodeHtmlEntities(
+    input
+      .replace(/&#x([0-9a-f]+);?/gi, (_m, hex: string) => {
+        const cp = Number.parseInt(hex, 16);
+        return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+      })
+      .replace(/&#(\d+);?/g, (_m, dec: string) => {
+        const cp = Number.parseInt(dec, 10);
+        return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+      })
   );
+}
 
-  // Neutralize javascript:/vbscript:/data:text/html URLs in href/src
-  out = out.replace(
-    /\b(href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi,
-    (full, attr, dqVal, sqVal) => {
-      const val = (dqVal ?? sqVal ?? '').trim();
-      const normalized = val.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
-      if (
-        normalized.startsWith('javascript:') ||
-        normalized.startsWith('vbscript:') ||
-        normalized.startsWith('data:text/html') ||
-        normalized.startsWith('data:application/')
-      ) {
-        return `${attr}="#"`;
-      }
-      return full;
+const DANGEROUS_CONTAINER_TAG_RE =
+  /<(script|style|iframe|object|embed|applet|form|svg|math|meta|link|base|template|noscript|portal|frameset|frame)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const DANGEROUS_SINGLE_TAG_RE =
+  /<\/?(script|style|iframe|object|embed|applet|form|svg|math|meta|link|base|template|noscript|portal|frameset|frame|input|button|textarea|select|option)\b[^>]*\/?>/gi;
+const VOID_TAGS = new Set(['br', 'hr', 'img', 'wbr']);
+const SAFE_CLASS_RE = /^[a-zA-Z0-9 _:/.\-[\]]+$/;
+const SAFE_DIM_RE = /^\d{1,5}(?:px|%)?$/i;
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp);base64,[a-z0-9+/=]+$/i;
+
+function isSafeUrl(rawVal: string, allowSafeDataImage: boolean): boolean {
+  const decoded = decodeHtmlNumericEntities(rawVal).trim();
+  if (!decoded) return false;
+  const compact = decoded.replace(/[\u0000-\u0020]+/g, '');
+  const lower = compact.toLowerCase();
+  if (
+    lower.startsWith('https://') ||
+    lower.startsWith('http://') ||
+    lower.startsWith('mailto:') ||
+    lower.startsWith('#') ||
+    lower.startsWith('?') ||
+    (lower.startsWith('/') && !lower.startsWith('//'))
+  ) {
+    return true;
+  }
+  if (allowSafeDataImage && SAFE_DATA_IMAGE_RE.test(compact)) {
+    return true;
+  }
+  return false;
+}
+
+function parseTagAttributes(rawAttrs: string): Array<{ name: string; value: string }> {
+  const attrs: Array<{ name: string; value: string }> = [];
+  let i = 0;
+  const len = rawAttrs.length;
+  while (i < len) {
+    while (i < len && (/[\s/]/.test(rawAttrs[i]))) i++;
+    if (i >= len) break;
+    const nameStart = i;
+    while (i < len && !/[\s=/>"'`]/.test(rawAttrs[i])) i++;
+    const name = rawAttrs.slice(nameStart, i).toLowerCase();
+    if (!name) {
+      i++;
+      continue;
     }
-  );
+    while (i < len && /\s/.test(rawAttrs[i])) i++;
+    let value = '';
+    if (i < len && rawAttrs[i] === '=') {
+      i++;
+      while (i < len && /\s/.test(rawAttrs[i])) i++;
+      if (i < len && (rawAttrs[i] === '"' || rawAttrs[i] === "'")) {
+        const quote = rawAttrs[i++];
+        const valStart = i;
+        while (i < len && rawAttrs[i] !== quote) i++;
+        value = rawAttrs.slice(valStart, i);
+        if (i < len && rawAttrs[i] === quote) i++;
+      } else {
+        const valStart = i;
+        while (i < len && !/[\s>]/.test(rawAttrs[i])) i++;
+        value = rawAttrs.slice(valStart, i);
+      }
+    }
+    attrs.push({ name, value });
+  }
+  return attrs;
+}
 
-  // Force external links to open safely in a new tab
-  out = out.replace(/<a\b([^>]*)>/gi, (_m, attrs: string) => {
-    const cleaned = attrs
-      .replace(/\s+target\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-      .replace(/\s+rel\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-    return `<a${cleaned} target="_blank" rel="noreferrer noopener">`;
+function sanitizeRichHtml(input: string): string {
+  // Loop stripping dangerous container/single tags & comments until stable to defeat nested tag smuggling
+  let out = input;
+  for (let pass = 0; pass < 6; pass++) {
+    const next = out
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(DANGEROUS_CONTAINER_TAG_RE, '')
+      .replace(DANGEROUS_SINGLE_TAG_RE, '');
+    if (next === out) break;
+    out = next;
+  }
+
+  // Rebuild every HTML tag with an explicit attribute allowlist so no event handler (e.g. "onerror=...) can ever pass
+  out = out.replace(/<(\/?)([a-z][a-z0-9]*)\b([^>]*)>/gi, (_full, slash: string, rawTag: string, rawAttrs: string) => {
+    const tag = rawTag.toLowerCase();
+    if (slash) {
+      return VOID_TAGS.has(tag) ? '' : `</${tag}>`;
+    }
+
+    const parsedAttrs = parseTagAttributes(rawAttrs);
+    const safePairs: string[] = [];
+    let hasHref = false;
+
+    for (const { name, value } of parsedAttrs) {
+      const decodedVal = decodeHtmlEntities(value).trim();
+      if (tag === 'a' && name === 'href') {
+        hasHref = true;
+        const safeHref = isSafeUrl(value, false) ? decodedVal : '#';
+        safePairs.push(`href="${escapeHtmlAttr(safeHref)}"`);
+      } else if (tag === 'img' && name === 'src') {
+        if (isSafeUrl(value, true)) {
+          safePairs.push(`src="${escapeHtmlAttr(decodedVal)}"`);
+        }
+      } else if (tag === 'img' && (name === 'alt' || name === 'title')) {
+        safePairs.push(`${name}="${escapeHtmlAttr(decodedVal)}"`);
+      } else if (tag === 'img' && (name === 'width' || name === 'height')) {
+        if (SAFE_DIM_RE.test(decodedVal)) {
+          safePairs.push(`${name}="${escapeHtmlAttr(decodedVal)}"`);
+        }
+      } else if (name === 'title') {
+        safePairs.push(`title="${escapeHtmlAttr(decodedVal)}"`);
+      } else if (name === 'class') {
+        if (SAFE_CLASS_RE.test(decodedVal)) {
+          safePairs.push(`class="${escapeHtmlAttr(decodedVal)}"`);
+        }
+      } else if ((tag === 'td' || tag === 'th') && (name === 'colspan' || name === 'rowspan')) {
+        if (/^\d{1,3}$/.test(decodedVal)) {
+          safePairs.push(`${name}="${decodedVal}"`);
+        }
+      } else if (tag === 'ol' && name === 'start') {
+        if (/^\d{1,5}$/.test(decodedVal)) {
+          safePairs.push(`start="${decodedVal}"`);
+        }
+      }
+    }
+
+    if (tag === 'a') {
+      if (!hasHref) {
+        safePairs.push('href="#"');
+      }
+      safePairs.push('target="_blank"', 'rel="noreferrer noopener"');
+    }
+
+    const attrOut = safePairs.length > 0 ? ` ${safePairs.join(' ')}` : '';
+    return VOID_TAGS.has(tag) ? `<${tag}${attrOut} />` : `<${tag}${attrOut}>`;
   });
 
   return out;
@@ -195,7 +302,9 @@ function htmlToMarkdown(
   html: string,
   onImage: (src: string, alt?: string) => string
 ): string {
-  let out = html;
+  let out = html
+    .replace(/<(script|style|iframe|object|embed|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '');
   out = out.replace(/<img\b[^>]*>/gi, (tag) => {
     const srcMatch = tag.match(/\bsrc=["']([^"']+)["']/i);
     const altMatch = tag.match(/\b(?:alt|name)=["']([^"']+)["']/i);
@@ -206,6 +315,7 @@ function htmlToMarkdown(
     return clean ? `[${clean}](${href})` : href;
   });
   out = out.replace(/<br\s*\/?>/gi, '\n');
+  out = out.replace(/<\/(?:td|th)>/gi, ' | ');
   out = out.replace(/<\/(?:p|div|li|tr|h[1-6]|article|blockquote)>/gi, '\n');
   out = out.replace(/<li\b[^>]*>/gi, '- ');
   out = out.replace(/<h([1-6])\b[^>]*>/gi, (_m, lvl) => `${'#'.repeat(Number(lvl))} `);

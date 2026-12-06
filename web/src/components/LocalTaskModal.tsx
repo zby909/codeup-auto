@@ -15,8 +15,11 @@ export function LocalTaskModal({ open, onClose, onCreate }: LocalTaskModalProps)
   const [err, setErr] = useState('');
 
   useEffect(() => {
+    if (open) setErr('');
+  }, [open]);
+
+  useEffect(() => {
     if (!open) return;
-    setErr('');
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !saving) onClose();
     };

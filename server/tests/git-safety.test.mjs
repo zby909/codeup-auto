@@ -166,3 +166,115 @@ test('mergeBranchesLocal blocks 0-commit empty merges and restores previous bran
   );
   assert.equal(git(tmpRepo, ['rev-parse', '--abbrev-ref', 'HEAD']), 'ai/empty-branch');
 });
+
+test('getWorktreeDiff accurately reports committed renames, deletions, and filenames with spaces', async () => {
+  git(tmpRepo, ['checkout', 'main']);
+  git(tmpRepo, ['checkout', '-B', 'ai/test-rename-space']);
+
+  // Add a file with spaces, rename alpha.ts -> beta renamed.ts, delete README.md
+  fs.writeFileSync(path.join(tmpRepo, 'space file.ts'), 'export const s = "space";\n', 'utf8');
+  git(tmpRepo, ['mv', 'alpha.ts', 'beta renamed.ts']);
+  git(tmpRepo, ['rm', 'README.md']);
+  git(tmpRepo, ['add', 'space file.ts']);
+  git(tmpRepo, ['commit', '-m', 'feat: rename, delete, and space path']);
+
+  const diff = await getWorktreeDiff(tmpRepo, 'main');
+  assert.equal(diff.exists, true);
+  const byPath = new Map(diff.files.map((f) => [f.path, f]));
+
+  const renamed = byPath.get('beta renamed.ts');
+  assert.ok(renamed, 'renamed file must appear under new path');
+  assert.equal(renamed.status, 'R');
+  assert.equal(renamed.oldPath, 'alpha.ts');
+
+  const added = byPath.get('space file.ts');
+  assert.ok(added, 'added file with space must appear');
+  assert.equal(added.status, 'A');
+
+  const deleted = byPath.get('README.md');
+  assert.ok(deleted, 'deleted file must appear');
+  assert.equal(deleted.status, 'D');
+
+  // Re-trying revertWorktreeFile on an already-committed file should throw a helpful error
+  await assert.rejects(
+    () => revertWorktreeFile(tmpRepo, 'space file.ts'),
+    /已提交|Commit|没有未提交/
+  );
+
+  // Staged `git rm` must be cleanly restored by revertWorktreeFile
+  git(tmpRepo, ['rm', 'space file.ts']);
+  assert.equal(fs.existsSync(path.join(tmpRepo, 'space file.ts')), false);
+  const rev = await revertWorktreeFile(tmpRepo, 'space file.ts');
+  assert.equal(rev.action, 'reverted');
+  assert.equal(fs.existsSync(path.join(tmpRepo, 'space file.ts')), true);
+});
+
+test('mergeBranchesLocal allows push-only retry when local target is already merged and ahead of origin', async () => {
+  const bareOrigin = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-bare-origin-'));
+  const cloneDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-clone-'));
+  try {
+    git(bareOrigin, ['init', '--bare', '-b', 'develop']);
+    git(cloneDir, ['init', '-b', 'develop']);
+    git(cloneDir, ['config', 'user.name', 'Test Bot']);
+    git(cloneDir, ['config', 'user.email', 'test@example.com']);
+    git(cloneDir, ['remote', 'add', 'origin', bareOrigin]);
+    fs.writeFileSync(path.join(cloneDir, 'base.txt'), 'v1\n', 'utf8');
+    git(cloneDir, ['add', '.']);
+    git(cloneDir, ['commit', '-m', 'init develop']);
+    git(cloneDir, ['push', '-u', 'origin', 'develop']);
+
+    // Create feature branch with 1 commit and push it
+    git(cloneDir, ['checkout', '-b', 'ai/feat-retry']);
+    fs.writeFileSync(path.join(cloneDir, 'feat.txt'), 'hello\n', 'utf8');
+    git(cloneDir, ['add', '.']);
+    git(cloneDir, ['commit', '-m', 'feat: retry push']);
+    git(cloneDir, ['push', '-u', 'origin', 'ai/feat-retry']);
+
+    // Step 1: Merge locally WITHOUT pushing (simulates prior merge succeeded locally, push failed)
+    const localOnly = await mergeBranchesLocal({
+      repoLocalPath: cloneDir,
+      sourceBranch: 'ai/feat-retry',
+      targetBranch: 'develop',
+      pushTarget: false,
+    });
+    assert.equal(localOnly.pushed, false);
+
+    // Step 2: Retry with pushTarget: true -> must push local develop instead of failing with 0 commits ahead
+    const retried = await mergeBranchesLocal({
+      repoLocalPath: cloneDir,
+      sourceBranch: 'ai/feat-retry',
+      targetBranch: 'develop',
+      pushTarget: true,
+    });
+    assert.equal(retried.pushed, true);
+    const localHead = git(cloneDir, ['rev-parse', 'develop']);
+    const remoteHead = git(bareOrigin, ['rev-parse', 'develop']);
+    assert.equal(localHead, remoteHead, 'origin/develop must be updated by push-only retry');
+
+    // Step 3: Verify unrelated unpushed commit on local develop does NOT let an empty 0-commit AI branch slip through!
+    git(cloneDir, ['checkout', 'develop']);
+    git(cloneDir, ['checkout', '-b', 'ai/empty-while-dev-ahead']);
+    git(cloneDir, ['checkout', 'develop']);
+    fs.writeFileSync(path.join(cloneDir, 'unrelated.txt'), 'local dev only\n', 'utf8');
+    git(cloneDir, ['add', '.']);
+    git(cloneDir, ['commit', '-m', 'chore: unrelated local develop commit']);
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: cloneDir,
+          sourceBranch: 'ai/empty-while-dev-ahead',
+          targetBranch: 'develop',
+          pushTarget: true,
+        }),
+      /没有任何新提交|0 commits ahead/
+    );
+    assert.equal(
+      git(bareOrigin, ['rev-parse', 'develop']),
+      remoteHead,
+      'origin/develop must NOT be pushed when AI branch has 0 commits'
+    );
+  } finally {
+    fs.rmSync(cloneDir, { recursive: true, force: true });
+    fs.rmSync(bareOrigin, { recursive: true, force: true });
+  }
+});

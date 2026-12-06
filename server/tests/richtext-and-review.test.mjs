@@ -7,17 +7,39 @@ import {
   parseReviewVerdict,
 } from '../dist/runners/review.js';
 
-test('parseYunxiaoRichText strips XSS vectors while keeping safe markup', () => {
-  const dirty =
-    '<p onclick="alert(1)">需求说明</p><script>alert(2)</script><iframe src="https://evil.test"></iframe><a href="javascript:alert(3)">bad</a><a href="https://example.com">ok</a>';
+test('parseYunxiaoRichText strips XSS bypass variants without corrupting safe URLs', () => {
+  const dirty = [
+    '<p onclick="alert(1)">需求说明</p>',
+    '<img/onerror=alert(2) src=x />',
+    '<img src="https://example.com/a.png"onerror=alert(8) />',
+    '<img src="data:image/svg+xml,<svg onload=alert(9)>" />',
+    '<img src="data:image/png;base64,iVBORw0KGgo=" alt="safe" />',
+    '<scr<script></script>ipt>window.nested = 1;</script>',
+    '<script>window.pwned = 1;</script>',
+    '<style>body { display: none; }</style>',
+    '<iframe src="https://evil.test"></iframe>',
+    '<a href="javascript:alert(3)">q</a>',
+    '<a href=javascript:alert(4)>unquoted</a>',
+    '<a href="&#106;avascript:alert(5)">entity</a>',
+    '<a href="vbscript:msgbox(6)">vbs</a>',
+    '<a href="data:text/html,<script>alert(7)</script>">datahtml</a>',
+    '<a href="https://example.com/online=1">ok</a>',
+    '<table><tr><td>ColA</td><td>ColB</td></tr></table>',
+  ].join('');
   const res = parseYunxiaoRichText(dirty, 'WI-100');
-  assert.ok(!res.html.includes('<script'), 'should strip script tags');
+  assert.ok(!res.html.includes('<script'), 'should strip script tags including nested smuggling');
+  assert.ok(!res.html.includes('<style'), 'should strip style tags');
   assert.ok(!res.html.includes('<iframe'), 'should strip iframe tags');
-  assert.ok(!res.html.includes('onclick'), 'should strip inline event handlers');
-  assert.ok(!res.html.includes('javascript:'), 'should neutralize javascript: URLs');
-  assert.ok(res.html.includes('https://example.com'), 'should keep safe https links');
+  assert.ok(!res.html.includes('alert('), 'should strip all inline event handlers and JS payloads');
+  assert.ok(!/\b(?:onclick|onerror|onload)\s*=/i.test(res.html), 'should strip quote-adjacent and slash-separated event handlers');
+  assert.ok(!/javascript:|vbscript:|data:text\/html|data:image\/svg/i.test(res.html), 'should neutralize dangerous URL schemes and SVG data URLs');
+  assert.ok(!res.html.includes('&#106;avascript'), 'should neutralize entity-obfuscated javascript: URLs');
+  assert.ok(res.html.includes('https://example.com/online=1'), 'should preserve legitimate URLs containing /online=');
+  assert.ok(res.html.includes('data:image/png;base64,iVBORw0KGgo='), 'should allow safe raster data:image/png');
   assert.ok(res.html.includes('target="_blank"'), 'should enforce target=_blank');
   assert.ok(res.markdown.includes('需求说明'), 'should preserve text in markdown');
+  assert.ok(!res.markdown.includes('window.pwned'), 'markdown should drop script body');
+  assert.ok(res.markdown.includes('ColA') && res.markdown.includes(' | ') && res.markdown.includes('ColB'), 'markdown should separate table cells');
 });
 
 test('parseYunxiaoRichText extracts &amp;-encoded Yunxiao image fileIdentifier and rewrites proxyUrl', () => {
@@ -35,12 +57,15 @@ test('parseYunxiaoRichText extracts &amp;-encoded Yunxiao image fileIdentifier a
   );
 });
 
-test('parseReviewVerdict handles explicit tags, markdown formatting, and Chinese fallbacks', () => {
+test('parseReviewVerdict handles explicit tags, markdown formatting, and Chinese negations safely', () => {
   assert.equal(parseReviewVerdict('结论标记：PASS\n\n未发现阻塞问题。'), 'PASS');
   assert.equal(parseReviewVerdict('1. **总体结论**：**结论标记**: `PASS` ✅'), 'PASS');
   assert.equal(parseReviewVerdict('结论标记：NEEDS_FIX\n\n存在空指针风险。'), 'NEEDS_FIX');
   assert.equal(parseReviewVerdict('总体结论：✅ 可直接提交，未见回归'), 'PASS');
   assert.equal(parseReviewVerdict('总体结论：❌ 存在阻塞问题，请修复'), 'NEEDS_FIX');
+  assert.equal(parseReviewVerdict('总体结论：当前不可直接提交，请先修复边界问题'), 'NEEDS_FIX');
+  assert.equal(parseReviewVerdict('总体结论：尚未复核通过，存在回归风险'), 'NEEDS_FIX');
+  assert.equal(parseReviewVerdict('总体结论：不能直接提交，缺少单测'), 'NEEDS_FIX');
   assert.equal(parseReviewVerdict(''), 'NEEDS_FIX');
 });
 

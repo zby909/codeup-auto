@@ -710,8 +710,14 @@ export function listRunEventsWindow(
   }
 
   // Incremental paging for older process events strictly before `beforeSeq`
-  if (typeof opts?.beforeSeq === 'number' && Number.isFinite(opts.beforeSeq) && opts.beforeSeq > 1) {
+  if (typeof opts?.beforeSeq === 'number' && Number.isFinite(opts.beforeSeq) && opts.beforeSeq >= 1) {
     const beforeSeq = Math.floor(opts.beforeSeq);
+    if (beforeSeq <= 1) {
+      return {
+        events: [],
+        meta: { total, loaded: 0, hasMore: false, omittedCount: 0, windowStartSeq: 1 },
+      };
+    }
     if (opts.all) {
       const batch = db
         .prepare('SELECT * FROM run_events WHERE run_id = ? AND seq < ? ORDER BY seq ASC')

@@ -133,6 +133,9 @@ function main() {
       } else if (rel.endsWith('.command') || rel.endsWith('.sh')) {
         const raw = fs.readFileSync(src, 'utf8').replace(/\r\n/g, '\n');
         fs.writeFileSync(dest, raw, 'utf8');
+        if (process.platform !== 'win32') {
+          fs.chmodSync(dest, 0o755);
+        }
       } else {
         fs.copyFileSync(src, dest);
       }

@@ -263,6 +263,7 @@ settingsRouter.delete('/yunxiao-profiles/:id', (req, res) => {
   const settingsPatch: Record<string, string> = {};
   if (target.id === 'default-local') {
     settingsPatch.yunxiao_default_local_deleted = 'true';
+    settingsPatch.yunxiao_token = '';
   }
   if (settings.active_yunxiao_profile_id === target.id) {
     const nextActive = remaining[0]?.id || '';
@@ -323,6 +324,47 @@ settingsRouter.put('/', async (req, res, next) => {
         res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
         return;
       }
+      const currentAuth = resolveYunxiaoAuth();
+      const newTokenProvided =
+        typeof body.yunxiao_token === 'string' && Boolean(body.yunxiao_token.trim());
+      if (
+        currentAuth.token &&
+        !newTokenProvided &&
+        body.clear_yunxiao_token !== true &&
+        getOriginSafe(patch.yunxiao_domain) !== getOriginSafe(currentAuth.domain)
+      ) {
+        res.status(400).json({
+          error: '修改云效 API 域名时请重新输入 Token（或勾选清除），防止旧令牌误发往新域名',
+        });
+        return;
+      }
+    }
+    if (patch.openai_base_url) {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(patch.openai_base_url);
+      } catch {
+        res.status(400).json({ error: 'OpenAI API Base URL 格式无效，请填写 http:// 或 https:// 地址' });
+        return;
+      }
+      if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+        res.status(400).json({ error: 'OpenAI API Base URL 仅允许 http:// 或 https:// 协议' });
+        return;
+      }
+      const prevSettings = getSettings();
+      const newKeyProvided = typeof body.openai_api_key === 'string' && Boolean(body.openai_api_key.trim());
+      if (
+        prevSettings.openai_api_key.trim() &&
+        prevSettings.openai_base_url.trim() &&
+        !newKeyProvided &&
+        body.clear_openai_key !== true &&
+        getOriginSafe(patch.openai_base_url) !== getOriginSafe(prevSettings.openai_base_url)
+      ) {
+        res.status(400).json({
+          error: '修改 OpenAI API 域名时请重新输入 API Key（或勾选清除），防止旧 Key 误发往新域名',
+        });
+        return;
+      }
     }
     if (typeof body.yunxiao_use_mock === 'boolean') {
       patch.yunxiao_use_mock = body.yunxiao_use_mock ? 'true' : 'false';
@@ -343,6 +385,7 @@ settingsRouter.put('/', async (req, res, next) => {
     const activeId = getSettings().active_yunxiao_profile_id;
     if (activeId) {
       const profileSync: Partial<YunxiaoProfileRecord> = {};
+      if (patch.yunxiao_domain !== undefined) profileSync.domain = patch.yunxiao_domain;
       if (patch.yunxiao_org_id !== undefined) profileSync.org_id = patch.yunxiao_org_id;
       if (patch.yunxiao_project_id !== undefined) profileSync.project_id = patch.yunxiao_project_id;
       if (patch.yunxiao_sprint_id !== undefined) profileSync.sprint_id = patch.yunxiao_sprint_id;

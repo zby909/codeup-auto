@@ -1,6 +1,7 @@
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeftRight,
   Bot,
   Brain,
@@ -200,6 +201,7 @@ const CollapsibleBlock = memo(function CollapsibleBlock({
   title,
   content,
   defaultOpen = false,
+  forceExpanded,
   tone = 'zinc',
   compact = false,
 }: {
@@ -207,10 +209,16 @@ const CollapsibleBlock = memo(function CollapsibleBlock({
   title: string;
   content: string;
   defaultOpen?: boolean;
+  forceExpanded?: boolean;
   tone?: 'zinc' | 'amber' | 'rose' | 'sky';
   compact?: boolean;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [open, setOpen] = useState(forceExpanded ?? defaultOpen);
+  useEffect(() => {
+    if (forceExpanded !== undefined) {
+      setOpen(forceExpanded);
+    }
+  }, [forceExpanded]);
   const toneClass =
     tone === 'rose'
       ? 'border-rose-200 bg-rose-50/75 text-rose-800'
@@ -392,6 +400,14 @@ const ActivityGroupBlock = memo(function ActivityGroupBlock({
       )}
     </div>
   );
+}, (prev, next) => {
+  if (prev.isLive !== next.isLive || prev.forceExpanded !== next.forceExpanded) return false;
+  if (prev.events.length !== next.events.length) return false;
+  if (prev.events.length === 0) return true;
+  return (
+    prev.events[0]?.seq === next.events[0]?.seq &&
+    prev.events[prev.events.length - 1]?.seq === next.events[next.events.length - 1]?.seq
+  );
 });
 
 type TimelineSegment =
@@ -403,6 +419,7 @@ const INITIAL_VISIBLE_SEGMENTS = 50;
 export const EventsTimelineList = memo(function EventsTimelineList({
   events,
   runId,
+  windowStartSeq = 0,
   serialNumber,
   canPostYunxiao,
   onPostYunxiao,
@@ -411,6 +428,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
 }: {
   events: RunEventRecord[];
   runId?: string;
+  windowStartSeq?: number;
   serialNumber: string;
   canPostYunxiao: boolean;
   onPostYunxiao?: (markdown: string) => Promise<void>;
@@ -418,9 +436,15 @@ export const EventsTimelineList = memo(function EventsTimelineList({
   expandAllProcess?: boolean;
 }) {
   const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_SEGMENTS);
+  const prevRunIdRef = useRef<string | undefined>(runId);
+  const prevFirstSeqRef = useRef<number>(events[0]?.seq ?? 0);
+  const prevWindowStartSeqRef = useRef<number>(windowStartSeq);
 
   useEffect(() => {
     setVisibleLimit(INITIAL_VISIBLE_SEGMENTS);
+    prevRunIdRef.current = runId;
+    prevFirstSeqRef.current = events[0]?.seq ?? 0;
+    prevWindowStartSeqRef.current = windowStartSeq;
   }, [runId]);
 
   const segments = useMemo<TimelineSegment[]>(() => {
@@ -455,6 +479,25 @@ export const EventsTimelineList = memo(function EventsTimelineList({
     flush();
     return out;
   }, [events]);
+
+  // When server pagination prepends older events (windowStartSeq or firstSeq decreases on the same run),
+  // immediately reveal them instead of hiding them behind a second client collapse button.
+  useEffect(() => {
+    const firstSeq = events[0]?.seq ?? 0;
+    const sameRun = prevRunIdRef.current === runId;
+    const windowExpanded =
+      prevWindowStartSeqRef.current > 0 &&
+      windowStartSeq > 0 &&
+      windowStartSeq < prevWindowStartSeqRef.current;
+    const firstSeqDecreased =
+      prevFirstSeqRef.current > 0 && firstSeq > 0 && firstSeq < prevFirstSeqRef.current;
+    if (sameRun && (windowExpanded || firstSeqDecreased)) {
+      setVisibleLimit((prev) => Math.max(prev, segments.length));
+    }
+    prevRunIdRef.current = runId;
+    prevFirstSeqRef.current = firstSeq;
+    prevWindowStartSeqRef.current = windowStartSeq;
+  }, [runId, windowStartSeq, events, segments.length]);
 
   const hiddenCount = Math.max(0, segments.length - visibleLimit);
   const visibleSegments = hiddenCount > 0 ? segments.slice(hiddenCount) : segments;
@@ -608,6 +651,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
                 title={ev.title || '思考过程'}
                 content={ev.content}
                 defaultOpen={false}
+                forceExpanded={expandAllProcess}
               />
             </div>
           );
@@ -616,7 +660,12 @@ export const EventsTimelineList = memo(function EventsTimelineList({
         if (ev.kind === 'command') {
           return (
             <div key={ev.seq} className="mr-auto w-full max-w-[92%]">
-              <CollapsibleBlock iconKind="command" title={ev.title} content={ev.content} />
+              <CollapsibleBlock
+                iconKind="command"
+                title={ev.title}
+                content={ev.content}
+                forceExpanded={expandAllProcess}
+              />
             </div>
           );
         }
@@ -624,7 +673,12 @@ export const EventsTimelineList = memo(function EventsTimelineList({
         if (ev.kind === 'tool_call' || ev.kind === 'tool_result') {
           return (
             <div key={ev.seq} className="mr-auto w-full max-w-[92%]">
-              <CollapsibleBlock iconKind="tool" title={ev.title} content={ev.content} />
+              <CollapsibleBlock
+                iconKind="tool"
+                title={ev.title}
+                content={ev.content}
+                forceExpanded={expandAllProcess}
+              />
             </div>
           );
         }
@@ -644,15 +698,39 @@ export const EventsTimelineList = memo(function EventsTimelineList({
         }
 
         if (ev.kind === 'done') {
+          const isWarnDone =
+            meta.verdict === 'NEEDS_FIX' ||
+            meta.stagnated === true ||
+            /已中止|熔断|上限|中断/.test(ev.title || '');
           return (
             <div
               key={ev.seq}
-              className="mr-auto w-full max-w-[92%] rounded-xl border border-emerald-200 bg-emerald-50/80 px-4 py-2.5 flex items-center justify-between gap-2 text-xs text-emerald-800"
+              className={`mr-auto w-full max-w-[92%] rounded-xl border px-4 py-2.5 flex items-center justify-between gap-2 text-xs ${
+                isWarnDone
+                  ? 'border-amber-200 bg-amber-50/85 text-amber-900'
+                  : 'border-emerald-200 bg-emerald-50/80 text-emerald-800'
+              }`}
             >
               <div className="flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                {isWarnDone ? (
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                )}
                 <div>
-                  <div className="font-semibold">{ev.title}</div>
+                  <div className="font-semibold flex items-center gap-1.5 flex-wrap">
+                    <span>{ev.title}</span>
+                    {meta.verdict === 'PASS' && (
+                      <span className="px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-mono">
+                        PASS
+                      </span>
+                    )}
+                    {meta.verdict === 'NEEDS_FIX' && (
+                      <span className="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[10px] font-mono">
+                        NEEDS_FIX
+                      </span>
+                    )}
+                  </div>
                   {ev.content && <div className="text-[11px] opacity-85">{ev.content}</div>}
                 </div>
               </div>

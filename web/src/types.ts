@@ -372,6 +372,7 @@ export interface WorkitemDetail extends WorkitemSummary {
 
 export interface DiffFileItem {
   path: string;
+  oldPath?: string;
   status: string;
   additions: number;
   deletions: number;
@@ -385,6 +386,7 @@ export interface WorktreeDiffResult {
   files: DiffFileItem[];
   patch: string;
   statusText: string;
+  truncated?: boolean;
 }
 
 export type DeliveryDraftTarget = 'commit' | 'comment' | 'all';

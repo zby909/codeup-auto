@@ -27,7 +27,9 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
     } else {
       args.push('-c', `sandbox_mode="${sandboxMode}"`);
       if (isReadOnly) {
-        args.push('-c', 'sandbox_permissions=["disk-full-read-access"]');
+        args.push('-c', 'sandbox_permissions=["disk-full-read-access"]', '-c', 'mcp_servers={}');
+      } else {
+        args.push('-c', 'approval_policy="never"');
       }
     }
     if (params.model) args.push('-m', params.model);
@@ -41,11 +43,18 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
     if (isFullBypass) {
       args.push('--dangerously-bypass-approvals-and-sandbox');
     } else if (isReadOnly) {
-      args.push('-s', 'read-only', '-c', 'sandbox_permissions=["disk-full-read-access"]');
+      args.push(
+        '-s',
+        'read-only',
+        '-c',
+        'sandbox_permissions=["disk-full-read-access"]',
+        '-c',
+        'mcp_servers={}'
+      );
     } else {
       args.push('-s', 'workspace-write', '--approve-for-me');
     }
-    if (params.attachmentPaths && params.attachmentPaths.length > 0) {
+    if (fs.existsSync(assetsDir)) {
       args.push('--add-dir', assetsDir);
     }
     if (params.model) args.push('-m', params.model);
@@ -202,37 +211,58 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
     }
   };
 
-  child.stdout.on('data', (chunk: Buffer) => {
-    buffer += chunk.toString('utf8');
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+
+  child.stdout.on('data', (chunk: string) => {
+    buffer += chunk;
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? '';
     for (const line of lines) handleJsonLine(line);
   });
 
-  child.stderr.on('data', (chunk: Buffer) => {
-    const text = chunk.toString('utf8');
+  const HARMLESS_CODEX_STDERR_RE =
+    /failed to record rollout items:|ExperimentalWarning:|DeprecationWarning:/i;
+
+  let stderrBuf = '';
+  const flushStderrLines = (flushRemainder = false) => {
+    const parts = stderrBuf.split(/\r?\n/);
+    stderrBuf = flushRemainder ? '' : (parts.pop() ?? '');
+    const meaningfulLines = parts
+      .map((l) => l.trim())
+      .filter((l) => l && !HARMLESS_CODEX_STDERR_RE.test(l));
+    if (meaningfulLines.length === 0) return;
+    const filtered = meaningfulLines.join('\n');
     if (stderrText.length < 32_000) {
-      stderrText += text;
+      stderrText += `${filtered}\n`;
     }
-    if (text.trim()) {
-      // Avoid flooding UI with harmless warnings, show only meaningful lines
-      const trimmed = text.trim();
-      if (trimmed.toLowerCase().includes('error') || trimmed.toLowerCase().includes('failed')) {
-        params.onEvent({ kind: 'error', title: 'stderr', content: trimmed.slice(0, 2000) });
-      }
+    if (/error|failed/i.test(filtered)) {
+      params.onEvent({
+        kind: 'tool_result',
+        title: 'stderr',
+        content: filtered.slice(0, 2000),
+        meta: { isStderr: true, isToolError: true },
+      });
     }
+  };
+
+  child.stderr.on('data', (chunk: string) => {
+    stderrBuf += chunk;
+    flushStderrLines(false);
   });
 
   const done = new Promise<{ exitCode: number; summary: string; error?: string }>((resolve) => {
     child.on('close', (code) => {
       if (buffer.trim()) handleJsonLine(buffer);
+      if (stderrBuf.trim()) flushStderrLines(true);
       const exitCode = code ?? 1;
       if (!aborted && exitCode === 0 && fs.existsSync(lastMsgFile)) {
         try {
           const fromFile = fs.readFileSync(lastMsgFile, 'utf8').trim();
-          if (fromFile) {
+          if (fromFile && fromFile !== lastSummary) {
             lastSummary = fromFile;
             params.onSummary(fromFile);
+            params.onEvent({ kind: 'message', title: 'Codex 回复', content: fromFile });
           }
         } catch {
           // ignore

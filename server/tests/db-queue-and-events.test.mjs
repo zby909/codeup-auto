@@ -8,6 +8,7 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-db-test-'));
 process.env.CODEUP_DB_PATH = path.join(tmpDir, 'test-workbench.db');
 
 const db = await import('../dist/db/index.js');
+const storage = await import('../dist/storage/service.js');
 
 after(() => {
   try {
@@ -160,9 +161,28 @@ test('listRunEventsWindow keeps all key conversation/cross-review events and pag
   assert.equal(expandedAll.meta.omittedCount, 0);
   assert.equal(expandedAll.events.length, 550);
 
+  // Edge case: beforeSeq === 1 should return empty list with hasMore=false
+  const atBeginning = db.listRunEventsWindow('evrun1', { beforeSeq: 1, limit: 100 });
+  assert.equal(atBeginning.events.length, 0);
+  assert.equal(atBeginning.meta.hasMore, false);
+  assert.equal(atBeginning.meta.omittedCount, 0);
+
   // DB stats + VACUUM smoke test
   const stats = db.getDbStats();
   assert.ok(stats.runCount >= 1);
   assert.ok(stats.eventCount >= totalToCreate);
   db.vacuumDatabase();
+});
+
+test('extractPiSessionRunId accurately extracts runId from multi-hyphen Pi session filenames', () => {
+  assert.equal(
+    storage.extractPiSessionRunId('codeup-2972a7c1c50549f4-t3-1730000000.jsonl'),
+    '2972a7c1c50549f4'
+  );
+  assert.equal(
+    storage.extractPiSessionRunId('codeup-run_abc-123-t12-deadbeef.jsonl'),
+    'run_abc-123'
+  );
+  assert.equal(storage.extractPiSessionRunId('codeup-simpleid.jsonl'), 'simpleid');
+  assert.equal(storage.extractPiSessionRunId('unrelated-session.jsonl'), null);
 });

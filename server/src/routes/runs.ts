@@ -12,6 +12,7 @@ import {
   commitAndPushWorktree,
   getWorktreeDiff,
   isManagedWorktreePath,
+  isSafeBranchName,
   mergeBranchesLocal,
   openWorktreeExternally,
   revertWorktreeFile,
@@ -472,6 +473,15 @@ runsRouter.post('/:id/commit-push', async (req, res, next) => {
       res.status(400).json({ error: 'AI 正在运行中，请等待本轮完成或先中止后再提交/推送' });
       return;
     }
+    if (run.workspace_mode === 'direct') {
+      const busyDirect = hasActiveDirectRunOnRepo(run.repo_id, run.id);
+      if (busyDirect) {
+        res.status(409).json({
+          error: `主仓库当前有直连任务 [${busyDirect.workitem_serial}] 正在运行，禁止在运行期间执行提交/推送`,
+        });
+        return;
+      }
+    }
     const commitMessage =
       typeof req.body?.commitMessage === 'string' ? req.body.commitMessage.trim() : '';
     const push = req.body?.push !== false;
@@ -565,6 +575,10 @@ runsRouter.post('/:id/create-mr', async (req, res, next) => {
       res.status(404).json({ error: '未找到执行记录' });
       return;
     }
+    if (isRunActive(run.id)) {
+      res.status(400).json({ error: 'AI 正在运行中，请等待本轮完成或先中止后再创建 MR' });
+      return;
+    }
     const repo = getRepoById(run.repo_id);
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
     const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
@@ -576,6 +590,10 @@ runsRouter.post('/:id/create-mr', async (req, res, next) => {
       typeof req.body?.targetBranch === 'string' && req.body.targetBranch.trim()
         ? req.body.targetBranch.trim()
         : run.base_branch;
+    if (!sourceBranch || !isSafeBranchName(sourceBranch) || !targetBranch || !isSafeBranchName(targetBranch)) {
+      res.status(400).json({ error: '源分支或目标分支名称无效' });
+      return;
+    }
     const codeupRepoId =
       (typeof req.body?.codeupRepoId === 'string' && req.body.codeupRepoId.trim()) ||
       repo?.codeup_repo_id ||
@@ -659,6 +677,15 @@ runsRouter.post('/:id/revert-file', async (req, res, next) => {
     if (isRunActive(run.id)) {
       res.status(400).json({ error: 'AI 正在运行中，请等待完成或中止后再撤销文件' });
       return;
+    }
+    if (run.workspace_mode === 'direct') {
+      const busyDirect = hasActiveDirectRunOnRepo(run.repo_id, run.id);
+      if (busyDirect) {
+        res.status(409).json({
+          error: `主仓库当前有直连任务 [${busyDirect.workitem_serial}] 正在运行，禁止在运行期间撤销文件`,
+        });
+        return;
+      }
     }
     const filePath = typeof req.body?.filePath === 'string' ? req.body.filePath.trim() : '';
     if (!filePath) {
@@ -779,7 +806,11 @@ runsRouter.delete('/:id', async (req, res, next) => {
         run.worktree_path &&
         isManagedWorktreePath(run.worktree_path, repo?.local_path)
       ) {
-        await cleanupWorktree(repo?.local_path || '', run.worktree_path, run.branch_name, false);
+        try {
+          await cleanupWorktree(repo?.local_path || '', run.worktree_path, run.branch_name, false);
+        } catch {
+          // Do not block deleting DB record when Windows holds a lock (e.g. VS Code open); storage cleanup will reclaim it later
+        }
       }
       cleanupRunDiskAssets(run.id);
       deleteRunRecord(run.id);

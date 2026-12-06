@@ -27,8 +27,10 @@ import {
   TerminalSquare,
   Trash2,
   Upload,
+  Wrench,
 } from 'lucide-react';
 import { api } from '../api';
+import { MarkdownView } from './MarkdownView';
 import {
   clearRunDeliveryDraft,
   deliveryDraftsByRun,
@@ -68,6 +70,7 @@ interface DiffDeliveryPaneProps {
   crossStreamingLabel: string | null;
   crossCheckpoint?: CrossReviewCheckpoint | null;
   diffRefreshSeq: number;
+  visible?: boolean;
   clis: CliInfo[];
   modelsCatalog: RunnerModelsCatalog | null;
   onSaveReviewPrefs: (workitemId: string, patch: Partial<WorkitemPrefs>) => void;
@@ -78,6 +81,7 @@ interface DiffDeliveryPaneProps {
   onAbort: () => Promise<void>;
   onGoToStream: () => void;
   onSendReviewToFix: (reviewMarkdown: string, customPrompt?: string) => Promise<void>;
+  onSendCheckErrorToFix?: (command: string, exitCode: number, output: string) => Promise<void>;
 }
 
 export const DiffDeliveryPane = memo(function DiffDeliveryPane({
@@ -89,6 +93,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   crossStreamingLabel,
   crossCheckpoint = null,
   diffRefreshSeq,
+  visible = true,
   clis,
   modelsCatalog,
   onSaveReviewPrefs,
@@ -99,6 +104,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   onAbort,
   onGoToStream,
   onSendReviewToFix,
+  onSendCheckErrorToFix,
 }: DiffDeliveryPaneProps) {
   const [diff, setDiff] = useState<WorktreeDiffResult | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
@@ -122,6 +128,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const [startingReview, setStartingReview] = useState(false);
   const [copiedReview, setCopiedReview] = useState(false);
   const [sendingFix, setSendingFix] = useState(false);
+  const [showReviewPreview, setShowReviewPreview] = useState(false);
+  const [sendingCheckFix, setSendingCheckFix] = useState(false);
+  const [commentSynced, setCommentSynced] = useState(false);
   const reviewPromptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingReviewPromptRef = useRef<{ wid: string; val: string } | null>(null);
   const onSaveReviewPrefsRef = useRef(onSaveReviewPrefs);
@@ -174,24 +183,31 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const diffReqSeqRef = useRef(0);
   const branchReqSeqRef = useRef(0);
   const lastHandledDiffSeqRef = useRef(diffRefreshSeq);
-  const latestDraftFieldsRef = useRef<{ runId: string; entry: DeliveryDraftCacheEntry }>({
-    runId: run?.id || '',
-    entry: { commitMsg, mrTitle, commentBody, draftHint },
+  const loadedDiffRunIdRef = useRef<string>('');
+  const loadedBranchesRepoIdRef = useRef<string>('');
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const savedScrollTopRef = useRef(0);
+  const draftOwnerRunIdRef = useRef<string>(run?.id || '');
+  const latestDraftEntryRef = useRef<DeliveryDraftCacheEntry>({
+    commitMsg,
+    mrTitle,
+    commentBody,
+    draftHint,
   });
-  latestDraftFieldsRef.current = {
-    runId: run?.id || '',
-    entry: { commitMsg, mrTitle, commentBody, draftHint },
-  };
+  // Only mirror form fields into ref when state belongs to the currently active run
+  if (run?.id && draftOwnerRunIdRef.current === run.id) {
+    latestDraftEntryRef.current = { commitMsg, mrTitle, commentBody, draftHint };
+  }
 
-  // Persist user-edited Commit / MR / Comment drafts per run across tab switches
+  // Persist user-edited Commit / MR / Comment drafts on unmount
   useEffect(() => {
     return () => {
-      const cur = latestDraftFieldsRef.current;
-      if (cur.runId) {
-        saveDeliveryDraft(cur.runId, cur.entry);
+      const ownerId = draftOwnerRunIdRef.current;
+      if (ownerId) {
+        saveDeliveryDraft(ownerId, latestDraftEntryRef.current);
       }
     };
-  }, [run?.id]);
+  }, []);
 
   const loadRepoBranches = useCallback(async (repoId: string, refresh = false) => {
     const seq = ++branchReqSeqRef.current;
@@ -234,15 +250,23 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   }, [repo?.id, repo?.check_command]);
 
   useEffect(() => {
-    const targetRepoId = repo?.id || run?.repo_id;
-    if (targetRepoId) {
-      setRecentMergeTargets(loadRecentMergeTargets(targetRepoId));
-      void loadRepoBranches(targetRepoId, false);
-    } else {
+    const targetRepoId = repo?.id || run?.repo_id || '';
+    if (!targetRepoId) {
+      loadedBranchesRepoIdRef.current = '';
       setRepoBranches([]);
       setRecentMergeTargets([]);
+      return;
     }
-  }, [repo?.id, run?.repo_id, loadRepoBranches]);
+    setRecentMergeTargets(loadRecentMergeTargets(targetRepoId));
+    if (loadedBranchesRepoIdRef.current !== targetRepoId) {
+      setRepoBranches([]);
+      setBranchRefreshNote(null);
+    }
+    if (!visible) return;
+    if (loadedBranchesRepoIdRef.current === targetRepoId) return;
+    loadedBranchesRepoIdRef.current = targetRepoId;
+    void loadRepoBranches(targetRepoId, false);
+  }, [repo?.id, run?.repo_id, visible, loadRepoBranches]);
 
   const loadDiff = useCallback(async (runId: string) => {
     const seq = ++diffReqSeqRef.current;
@@ -262,13 +286,27 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   }, []);
 
   useEffect(() => {
+    // Save previous run's draft BEFORE switching draftOwnerRunIdRef & hydrating the next run
+    const prevOwner = draftOwnerRunIdRef.current;
+    if (prevOwner && prevOwner !== (run?.id || '')) {
+      saveDeliveryDraft(prevOwner, latestDraftEntryRef.current);
+    }
+    draftOwnerRunIdRef.current = run?.id || '';
+
+    setDiff(null);
     setCheckResult(null);
     setFeedback(null);
     setMergeResult(null);
+    setShowReviewPreview(false);
+    setCommentSynced(false);
     setNextStatusId('');
     setPushBaseOnMerge(false);
     setTargetDropdownOpen(false);
     setTargetQuery('');
+    savedScrollTopRef.current = 0;
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0;
+    }
     hydratedHistoryRunRef.current = '';
     lastHandledDiffSeqRef.current = diffRefreshSeq;
     if (run) {
@@ -312,24 +350,52 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         setMrTitle(cachedDraft.mrTitle);
         setCommentBody(cachedDraft.commentBody);
         setDraftHint(cachedDraft.draftHint);
+        latestDraftEntryRef.current = cachedDraft;
       } else {
         const prefix =
           workitem.category === 'Bug' || workitem.workitemTypeName.includes('缺陷') ? 'fix' : 'feat';
-        setCommitMsg(`${prefix}(${run.workitem_serial}): ${run.workitem_subject}`);
-        setMrTitle(`[${run.workitem_serial}] ${run.workitem_subject}`);
-        setCommentBody(
-          run.summary
+        const nextEntry: DeliveryDraftCacheEntry = {
+          commitMsg: `${prefix}(${run.workitem_serial}): ${run.workitem_subject}`,
+          mrTitle: `[${run.workitem_serial}] ${run.workitem_subject}`,
+          commentBody: run.summary
             ? `已完成 **${run.workitem_serial}** 修改（分支 \`${run.branch_name}\`）：\n\n${run.summary.slice(0, 600)}`
-            : `已完成 **${run.workitem_serial}** 修改（分支 \`${run.branch_name}\`）。`
-        );
-        setDraftHint({});
+            : `已完成 **${run.workitem_serial}** 修改（分支 \`${run.branch_name}\`）。`,
+          draftHint: {},
+        };
+        setCommitMsg(nextEntry.commitMsg);
+        setMrTitle(nextEntry.mrTitle);
+        setCommentBody(nextEntry.commentBody);
+        setDraftHint(nextEntry.draftHint);
+        latestDraftEntryRef.current = nextEntry;
       }
-      void loadDiff(run.id);
+      loadedDiffRunIdRef.current = '';
     } else {
+      loadedDiffRunIdRef.current = '';
       setDiff(null);
       setDraftHint({});
     }
   }, [run?.id, workitem.id]);
+
+  // Restore Tab 03 scrollTop when returning from CSS hidden (`display: none`)
+  useEffect(() => {
+    if (!visible) return;
+    requestAnimationFrame(() => {
+      const el = scrollContainerRef.current;
+      if (el && savedScrollTopRef.current > 0) {
+        el.scrollTop = savedScrollTopRef.current;
+      }
+    });
+  }, [visible]);
+
+  // Lazy-fetch diff when Tab 03 becomes visible (kept mounted via CSS hidden so tab switches preserve state)
+  useEffect(() => {
+    if (!visible || !run) return;
+    if (loadedDiffRunIdRef.current !== run.id || diffRefreshSeq !== lastHandledDiffSeqRef.current) {
+      loadedDiffRunIdRef.current = run.id;
+      lastHandledDiffSeqRef.current = diffRefreshSeq;
+      void loadDiff(run.id);
+    }
+  }, [visible, run?.id, diffRefreshSeq, loadDiff]);
 
   // Fallback hydration from legacy cross-review banner if no saved review_runner in SQLite yet
   useEffect(() => {
@@ -355,19 +421,14 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     }
   }, [run?.id, events, workitemPrefs?.review_runner]);
 
-  // Auto-refresh Git diff whenever Coder finishes a fix round during dual-AI dialogue
-  useEffect(() => {
-    if (run && diffRefreshSeq > 0 && diffRefreshSeq !== lastHandledDiffSeqRef.current) {
-      lastHandledDiffSeqRef.current = diffRefreshSeq;
-      void loadDiff(run.id);
-    }
-  }, [diffRefreshSeq, run?.id, loadDiff]);
-
   // Featherweight cross-review summary (zero duplicate timeline/Markdown rendering in Tab 03!)
   const crossSummary = useMemo(() => {
     const sessionIds = new Set<string>();
     let latestReviewerMarkdown = '';
     let lastCrossKind: RunEventRecord['kind'] | null = null;
+    let latestVerdict: 'PASS' | 'NEEDS_FIX' | null = null;
+    let latestRound = 0;
+    let latestStagnated = false;
 
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
@@ -378,8 +439,17 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         sessionIds.add(m.crossSessionId);
       }
       lastCrossKind = ev.kind;
+      if (typeof m.round === 'number' && m.round > 0) {
+        latestRound = m.round;
+      }
       if (ev.kind === 'message' && m.actor === 'reviewer' && ev.content.trim()) {
         latestReviewerMarkdown = ev.content;
+      }
+      if (ev.kind === 'done') {
+        if (m.verdict === 'PASS' || m.verdict === 'NEEDS_FIX') {
+          latestVerdict = m.verdict;
+        }
+        latestStagnated = m.stagnated === true;
       }
     }
 
@@ -396,6 +466,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       latestReviewerMarkdown,
       lastCrossKind,
       latestEventIsCross,
+      latestVerdict,
+      latestRound,
+      latestStagnated,
     };
   }, [events]);
 
@@ -459,11 +532,13 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
   const filteredTargetBranches = useMemo(() => {
     const q = targetQuery.trim().toLowerCase();
-    const list = q
-      ? selectableTargetBranches.filter((b) => b.name.toLowerCase().includes(q))
+    // When input holds the currently selected branch verbatim, show all choices so user can pick another easily
+    const effectiveQ = q && q !== mergeTargetBranch.trim().toLowerCase() ? q : '';
+    const list = effectiveQ
+      ? selectableTargetBranches.filter((b) => b.name.toLowerCase().includes(effectiveQ))
       : selectableTargetBranches;
     return list.slice(0, 60);
-  }, [selectableTargetBranches, targetQuery]);
+  }, [selectableTargetBranches, targetQuery, mergeTargetBranch]);
 
   const quickTargetBranches = useMemo(() => {
     const picked: string[] = [];
@@ -550,16 +625,33 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
   const handleRunCheck = async () => {
     if (!checkCmd.trim()) return;
+    const requestRunId = run.id;
     setChecking(true);
     setFeedback(null);
     try {
-      const res = await api.runCheck(run.id, checkCmd.trim());
+      const res = await api.runCheck(requestRunId, checkCmd.trim());
+      if (activeRunIdRef.current !== requestRunId) return;
       setCheckResult(res);
     } catch (e) {
+      if (activeRunIdRef.current !== requestRunId) return;
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
-      void loadDiff(run.id);
     } finally {
-      setChecking(false);
+      if (activeRunIdRef.current === requestRunId) {
+        setChecking(false);
+      }
+    }
+  };
+
+  const handleSendCheckErrorFix = async () => {
+    if (!checkResult || checkResult.exitCode === 0 || !onSendCheckErrorToFix) return;
+    setSendingCheckFix(true);
+    setFeedback(null);
+    try {
+      await onSendCheckErrorToFix(checkCmd.trim(), checkResult.exitCode, checkResult.output || '');
+    } catch (e) {
+      setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setSendingCheckFix(false);
     }
   };
 
@@ -619,19 +711,24 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   };
 
   const handleCommitPush = async (push: boolean) => {
+    const requestRunId = run.id;
     setSubmitting(push ? 'push' : 'commit');
     setFeedback(null);
     try {
-      const res = await api.commitPush(run.id, commitMsg, push);
-      setFeedback({
-        type: 'ok',
-        text: `${push ? '提交并推送分支成功' : '本地提交成功'} (${res.commitHash})：${res.output.slice(0, 180)}`,
-      });
-      await loadDiff(run.id);
+      const res = await api.commitPush(requestRunId, commitMsg, push);
+      if (activeRunIdRef.current === requestRunId) {
+        setFeedback({
+          type: 'ok',
+          text: `${push ? '提交并推送分支成功' : '本地提交成功'} (${res.commitHash})：${res.output.slice(0, 180)}`,
+        });
+        await loadDiff(requestRunId);
+      }
       await onRunUpdated();
     } catch (e) {
-      setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
-      void loadDiff(run.id);
+      if (activeRunIdRef.current === requestRunId) {
+        setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+        void loadDiff(requestRunId);
+      }
     } finally {
       setSubmitting(null);
     }
@@ -670,36 +767,44 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     const ok = window.confirm(confirmMsg);
     if (!ok) return;
 
+    const requestRunId = run.id;
+    const requestBranchName = run.branch_name;
+    const requestBaseBranch = run.base_branch;
+    const targetRepoId = repo?.id || run.repo_id;
     setSubmitting('merge');
     setFeedback(null);
     setMergeResult(null);
     try {
-      const res = await api.mergeLocal(run.id, {
+      const res = await api.mergeLocal(requestRunId, {
         sourceBranch: source,
         targetBranch: target,
         pushTarget: pushBaseOnMerge,
         allowReleaseTarget: isRelease,
       });
-      const targetRepoId = repo?.id || run.repo_id;
-      setRecentMergeTargets(rememberMergeTarget(targetRepoId, res.targetBranch));
-      const summaryText = `已将 ${res.sourceBranch} 合并到 ${res.targetBranch}${
-        res.pushed ? ` 并推送 origin/${res.targetBranch}` : ''
-      }${res.restoredBranch ? `（主仓库已切回 ${res.restoredBranch}）` : ''}`;
-      setFeedback({ type: 'ok', text: `${summaryText}\n${res.output}` });
-      setMergeResult({
-        type: 'ok',
-        text: summaryText,
-        canPromoteFromBase:
-          res.sourceBranch === run.branch_name && res.targetBranch === run.base_branch,
-      });
-      if (targetRepoId) {
-        void loadRepoBranches(targetRepoId, false);
+      const updatedRecents = rememberMergeTarget(targetRepoId, res.targetBranch);
+      if (activeRunIdRef.current === requestRunId) {
+        setRecentMergeTargets(updatedRecents);
+        const summaryText = `已将 ${res.sourceBranch} 合并到 ${res.targetBranch}${
+          res.pushed ? ` 并推送 origin/${res.targetBranch}` : ''
+        }${res.restoredBranch ? `（主仓库已切回 ${res.restoredBranch}）` : ''}`;
+        setFeedback({ type: 'ok', text: `${summaryText}\n${res.output}` });
+        setMergeResult({
+          type: 'ok',
+          text: summaryText,
+          canPromoteFromBase:
+            res.sourceBranch === requestBranchName && res.targetBranch === requestBaseBranch,
+        });
+        if (targetRepoId) {
+          void loadRepoBranches(targetRepoId, false);
+        }
       }
       await onRunUpdated();
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      setFeedback({ type: 'err', text: msg });
-      setMergeResult({ type: 'err', text: msg });
+      if (activeRunIdRef.current === requestRunId) {
+        const msg = e instanceof Error ? e.message : String(e);
+        setFeedback({ type: 'err', text: msg });
+        setMergeResult({ type: 'err', text: msg });
+      }
     } finally {
       setSubmitting(null);
     }
@@ -726,6 +831,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       const doneNotes: string[] = [];
       if (commentBody.trim() && !workitem.isLocal) {
         await api.postWorkitemComment(workitem.id, commentBody.trim());
+        setCommentSynced(true);
         doneNotes.push('已发表云效评论');
       }
       if (nextStatusId && !workitem.isLocal) {
@@ -740,13 +846,16 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       }
     } catch (e) {
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
-      void loadDiff(run.id);
     } finally {
       setSubmitting(null);
     }
   };
 
   const handleCreateMr = async () => {
+    if (!mrTitle.trim()) {
+      setFeedback({ type: 'err', text: '请先填写 MR 标题' });
+      return;
+    }
     setSubmitting('mr');
     setFeedback(null);
     try {
@@ -756,7 +865,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           ? effectiveTargetBranch
           : run.base_branch;
       const { mr } = await api.createMr(run.id, {
-        title: mrTitle,
+        title: mrTitle.trim(),
         description: commentBody,
         sourceBranch: mrSource,
         targetBranch: mrTarget,
@@ -770,7 +879,6 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       await onRunUpdated();
     } catch (e) {
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
-      void loadDiff(run.id);
     } finally {
       setSubmitting(null);
     }
@@ -790,7 +898,6 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       setDiff(null);
     } catch (e) {
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
-      void loadDiff(run.id);
     } finally {
       setSubmitting(null);
     }
@@ -813,7 +920,6 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       });
     } catch (e) {
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
-      void loadDiff(run.id);
     } finally {
       setOpeningTarget(null);
     }
@@ -874,7 +980,6 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       onGoToStream();
     } catch (e) {
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
-      void loadDiff(run.id);
     } finally {
       setStartingReview(false);
     }
@@ -890,7 +995,6 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       await onSendReviewToFix(crossSummary.latestReviewerMarkdown, trimmedPrompt || undefined);
     } catch (e) {
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
-      void loadDiff(run.id);
     } finally {
       setSendingFix(false);
     }
@@ -1018,7 +1122,16 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       </div>
 
       {/* Full-Width Rail JDIX Delivery Scroll Body */}
-      <div className="flex-1 overflow-y-auto px-6 py-4">
+      <div
+        ref={scrollContainerRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          if (el.clientHeight > 0) {
+            savedScrollTopRef.current = el.scrollTop;
+          }
+        }}
+        className="flex-1 overflow-y-auto px-6 py-4"
+      >
         <div className="w-full space-y-4 animate-panel-enter">
           {feedback && (
             <div
@@ -1043,7 +1156,20 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 type="text"
                 value={checkCmd}
                 onChange={(e) => setCheckCmd(e.target.value)}
-                placeholder="例如：pnpm typecheck && pnpm build"
+                onKeyDown={(e) => {
+                  if (
+                    e.key === 'Enter' &&
+                    !e.nativeEvent.isComposing &&
+                    !checking &&
+                    checkCmd.trim() &&
+                    run.worktree_path &&
+                    run.status !== 'running'
+                  ) {
+                    e.preventDefault();
+                    void handleRunCheck();
+                  }
+                }}
+                placeholder="例如：pnpm typecheck && pnpm build（回车运行）"
                 className="flex-1 min-w-[220px] bg-[#F8FAFC] border border-[#E5E7EB] rounded-lg px-3.5 py-1.5 text-xs font-mono text-[#171717] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0757F3] focus:bg-white transition"
               />
               <button
@@ -1068,9 +1194,26 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     : 'border-rose-200 bg-rose-50/80 text-rose-900'
                 }`}
               >
-                <div className="font-sans font-semibold mb-1">
-                  {checkResult.exitCode === 0 ? '校验通过' : `校验失败 (exit ${checkResult.exitCode})`} ·{' '}
-                  {(checkResult.durationMs / 1000).toFixed(1)}s
+                <div className="font-sans font-semibold mb-1.5 flex items-center justify-between gap-2 flex-wrap">
+                  <span>
+                    {checkResult.exitCode === 0 ? '校验通过' : `校验失败 (exit ${checkResult.exitCode})`} ·{' '}
+                    {(checkResult.durationMs / 1000).toFixed(1)}s
+                  </span>
+                  {checkResult.exitCode !== 0 && onSendCheckErrorToFix && (
+                    <button
+                      type="button"
+                      disabled={sendingCheckFix || run.status === 'running'}
+                      onClick={() => void handleSendCheckErrorFix()}
+                      className="btn-jdix-primary px-3 py-1 text-[11px] font-medium"
+                    >
+                      {sendingCheckFix ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Wrench className="w-3 h-3" />
+                      )}
+                      <span>{sendingCheckFix ? '发送中...' : '发给 AI 自动修复报错'}</span>
+                    </button>
+                  )}
                 </div>
                 <pre className="whitespace-pre-wrap max-h-48 overflow-y-auto text-[#3F3F46]">
                   {checkResult.output || '(无输出)'}
@@ -1082,6 +1225,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           {/* Sub-step 2: Default-Collapsed & On-Demand Memoized Diff Viewer */}
           <DiffViewerSection
             runId={run.id}
+            visible={visible}
             diff={diff}
             totalStats={totalStats}
             loadingDiff={loadingDiff}
@@ -1337,9 +1481,28 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                         </span>
                       </span>
                     ) : (
-                      <span className="inline-flex items-center gap-1.5 text-[#171717] font-medium">
+                      <span className="inline-flex items-center gap-1.5 text-[#171717] font-medium flex-wrap">
                         <ArrowLeftRight className="w-3.5 h-3.5 text-[#0757F3]" />
                         <span>已完成 {crossSummary.sessionCount} 次交叉验证</span>
+                        {crossSummary.latestRound > 0 && (
+                          <span className="text-[10.5px] font-mono text-[#71717A]">
+                            (第 {crossSummary.latestRound} 轮)
+                          </span>
+                        )}
+                        {crossSummary.latestVerdict === 'PASS' && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10.5px] font-semibold">
+                            <CheckCircle2 className="w-3 h-3" />
+                            <span>PASS · 可提交</span>
+                          </span>
+                        )}
+                        {crossSummary.latestVerdict === 'NEEDS_FIX' && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[10.5px] font-semibold">
+                            <AlertTriangle className="w-3 h-3" />
+                            <span>
+                              {crossSummary.latestStagnated ? 'NEEDS_FIX · 分歧熔断' : 'NEEDS_FIX · 待处理'}
+                            </span>
+                          </span>
+                        )}
                       </span>
                     )}
                     <span className="text-[11px] text-[#71717A] hidden sm:inline">
@@ -1388,6 +1551,18 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       <>
                         <button
                           type="button"
+                          onClick={() => setShowReviewPreview((v) => !v)}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-medium cursor-pointer transition ${
+                            showReviewPreview
+                              ? 'border-[#DCE8FF] bg-[#EEF4FF] text-[#052563]'
+                              : 'border-[#E5E7EB] bg-white hover:bg-[#F4F5F7] text-[#52525B] hover:text-[#171717]'
+                          }`}
+                        >
+                          <span>{showReviewPreview ? '收起结论' : '预览最新结论'}</span>
+                        </button>
+
+                        <button
+                          type="button"
                           onClick={() => {
                             void navigator.clipboard
                               .writeText(crossSummary.latestReviewerMarkdown)
@@ -1433,6 +1608,11 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     )}
                   </div>
                 </div>
+                {showReviewPreview && crossSummary.latestReviewerMarkdown && (
+                  <div className="mt-3 pt-3 border-t border-[#E5E7EB] max-h-72 overflow-y-auto rounded-xl bg-white px-4 py-3 border">
+                    <MarkdownView content={crossSummary.latestReviewerMarkdown} />
+                  </div>
+                )}
               </div>
             )}
           </section>
@@ -1609,14 +1789,11 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       <input
                         type="text"
                         value={targetDropdownOpen ? targetQuery : mergeTargetBranch}
-                        placeholder={
-                          targetDropdownOpen && mergeTargetBranch
-                            ? `当前: ${mergeTargetBranch}（输入关键字筛选，或直接输入新分支名）`
-                            : '选择或输入目标分支，如 develop / uat / release/...'
-                        }
-                        onFocus={() => {
-                          setTargetQuery('');
+                        placeholder="选择或输入目标分支，如 develop / uat / release/..."
+                        onFocus={(e) => {
+                          setTargetQuery(mergeTargetBranch);
                           setTargetDropdownOpen(true);
+                          e.currentTarget.select();
                         }}
                         onChange={(e) => {
                           setTargetQuery(e.target.value);
@@ -1884,7 +2061,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     />
                     <button
                       type="button"
-                      disabled={Boolean(submitting) || run.status === 'running'}
+                      disabled={Boolean(submitting) || run.status === 'running' || !mrTitle.trim()}
                       onClick={() => void handleCreateMr()}
                       className="btn-jdix-secondary px-3.5 py-1.5 text-xs shrink-0"
                     >
@@ -1923,10 +2100,32 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
               </div>
 
               <div>
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <label className="block text-[11px] font-medium text-[#52525B]">
-                    评论内容（Markdown）
-                  </label>
+                <div className="flex items-center justify-between gap-2 mb-1 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <label className="block text-[11px] font-medium text-[#52525B]">
+                      评论内容（Markdown）
+                    </label>
+                    {commentSynced && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10.5px] font-medium">
+                        <Check className="w-3 h-3" />
+                        <span>已发表</span>
+                      </span>
+                    )}
+                    {run.mr_url && !commentBody.includes(run.mr_url) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCommentBody((prev) =>
+                            prev.trim() ? `${prev.trim()}\n\nMR 链接：${run.mr_url}` : `MR 链接：${run.mr_url}`
+                          );
+                          setCommentSynced(false);
+                        }}
+                        className="text-[10.5px] text-[#0757F3] hover:text-[#052563] hover:underline cursor-pointer"
+                      >
+                        + 附带 MR 链接
+                      </button>
+                    )}
+                  </div>
                   {draftHint.comment && (
                     <span
                       className={`text-[11px] px-2 py-0.5 rounded-full border ${
@@ -1941,7 +2140,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 </div>
                 <textarea
                   value={commentBody}
-                  onChange={(e) => setCommentBody(e.target.value)}
+                  onChange={(e) => {
+                    setCommentBody(e.target.value);
+                    if (commentSynced) setCommentSynced(false);
+                  }}
                   rows={4}
                   className="w-full bg-[#F8FAFC] border border-[#E5E7EB] rounded-lg px-3.5 py-2.5 text-xs text-[#171717] focus:outline-none focus:border-[#0757F3] focus:bg-white resize-y transition"
                 />

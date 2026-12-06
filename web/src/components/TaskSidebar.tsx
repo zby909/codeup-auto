@@ -133,7 +133,21 @@ export const TaskSidebar = memo(function TaskSidebar({
   onResetWidth,
 }: TaskSidebarProps) {
   const [statusMenuOpen, setStatusMenuOpen] = useState(false);
+  const [onlyActiveRuns, setOnlyActiveRuns] = useState(false);
   const statusMenuRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  // Listen for Ctrl+K / Cmd+K focus-search event dispatched by App
+  useEffect(() => {
+    const onFocusSearch = () => {
+      setTimeout(() => {
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }, 30);
+    };
+    window.addEventListener('codeup:focus-search', onFocusSearch);
+    return () => window.removeEventListener('codeup:focus-search', onFocusSearch);
+  }, []);
 
   useEffect(() => {
     if (!statusMenuOpen) return;
@@ -195,16 +209,31 @@ export const TaskSidebar = memo(function TaskSidebar({
     return statusFilters.filter((st) => validNames.has(st));
   }, [statusFilters, statusOptions]);
 
+  const activeRunItemCount = useMemo(
+    () =>
+      items.filter(
+        (item) =>
+          item.latestRun?.status === 'running' || item.latestRun?.status === 'waiting_review'
+      ).length,
+    [items]
+  );
+
   const filtered = useMemo(() => {
+    let list = baseMatched;
     if (activeStatusFilters.length > 0) {
       const allowed = new Set(activeStatusFilters);
-      return baseMatched.filter((item) => allowed.has(item.statusName));
+      list = list.filter((item) => allowed.has(item.statusName));
+    } else if (hideClosed && !onlyActiveRuns) {
+      list = list.filter((item) => !isClosedStatus(item.statusName));
     }
-    if (hideClosed) {
-      return baseMatched.filter((item) => !isClosedStatus(item.statusName));
+    if (onlyActiveRuns) {
+      list = list.filter(
+        (item) =>
+          item.latestRun?.status === 'running' || item.latestRun?.status === 'waiting_review'
+      );
     }
-    return baseMatched;
-  }, [baseMatched, activeStatusFilters, hideClosed]);
+    return list;
+  }, [baseMatched, activeStatusFilters, hideClosed, onlyActiveRuns]);
 
   const toggleStatus = (name: string) => {
     if (activeStatusFilters.includes(name)) {
@@ -250,14 +279,29 @@ export const TaskSidebar = memo(function TaskSidebar({
       <div className="p-3 pb-2.5 border-b border-[#F1F5F9] space-y-2 shrink-0">
         <div className="flex items-center gap-1.5">
           <div className="relative flex-1 min-w-0">
-            <Search className="w-3.5 h-3.5 text-[#94A3B8] absolute left-3 top-1/2 -translate-y-1/2" />
+            <Search className="w-3.5 h-3.5 text-[#94A3B8] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
+              ref={searchInputRef}
               type="text"
               value={search}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="搜索编号、标题、负责人或验证人..."
-              className="w-full h-8 bg-[#F8FAFC] focus:bg-white border border-[#E5E7EB] focus:border-[#0757F3] rounded-full pl-8 pr-3 text-xs text-[#171717] placeholder:text-[#94A3B8] focus:outline-none transition"
+              placeholder="搜索编号、标题、负责人... (Ctrl+K)"
+              className="w-full h-8 bg-[#F8FAFC] focus:bg-white border border-[#E5E7EB] focus:border-[#0757F3] rounded-full pl-8 pr-7 text-xs text-[#171717] placeholder:text-[#94A3B8] focus:outline-none transition"
             />
+            {search && (
+              <button
+                type="button"
+                onClick={() => {
+                  onSearchChange('');
+                  searchInputRef.current?.focus();
+                }}
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded-full text-[#94A3B8] hover:text-[#171717] hover:bg-[#EAECEF] transition cursor-pointer"
+                title="清空搜索词"
+                aria-label="清空搜索词"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
           </div>
           <button
             type="button"
@@ -286,8 +330,8 @@ export const TaskSidebar = memo(function TaskSidebar({
             <button
               type="button"
               onClick={() => onHideClosedChange(!hideClosed)}
-              className={`inline-flex h-6 items-center px-2.5 rounded-full border text-[11px] font-medium transition cursor-pointer ${
-                hideClosed && activeStatusFilters.length === 0
+              className={`inline-flex h-6 items-center px-2 rounded-full border text-[11px] font-medium transition cursor-pointer ${
+                hideClosed && activeStatusFilters.length === 0 && !onlyActiveRuns
                   ? 'border-[#CBD5E1] bg-[#F1F5F9] text-[#171717]'
                   : 'border-[#E5E7EB] bg-white text-[#71717A] hover:bg-[#F8FAFC] hover:text-[#171717]'
               }`}
@@ -298,6 +342,29 @@ export const TaskSidebar = memo(function TaskSidebar({
               }
             >
               隐藏已关闭
+            </button>
+            <button
+              type="button"
+              onClick={() => setOnlyActiveRuns((v) => !v)}
+              className={`inline-flex h-6 items-center gap-1 px-2 rounded-full border text-[11px] font-medium transition cursor-pointer ${
+                onlyActiveRuns
+                  ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
+                  : 'border-[#E5E7EB] bg-white text-[#52525B] hover:bg-[#F8FAFC] hover:text-[#171717]'
+              }`}
+              title="仅显示 AI 正在运行中或待验收的任务"
+            >
+              <span>运行中/待验收</span>
+              {activeRunItemCount > 0 && (
+                <span
+                  className={`px-1 rounded-full text-[10px] font-mono tabular-nums ${
+                    onlyActiveRuns
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-[#EEF4FF] text-[#0757F3]'
+                  }`}
+                >
+                  {activeRunItemCount}
+                </span>
+              )}
             </button>
           </div>
 

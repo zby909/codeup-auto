@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Eraser,
@@ -20,6 +21,7 @@ import { MarkdownView } from './MarkdownView';
 
 interface TaskDetailPaneProps {
   detail: WorkitemDetail;
+  visible?: boolean;
   userNotes: string;
   userImages: UploadedImage[];
   userAttachments: UploadedAttachment[];
@@ -265,6 +267,7 @@ const CommentsSection = memo(function CommentsSection({
 
 export const TaskDetailPane = memo(function TaskDetailPane({
   detail,
+  visible = true,
   userNotes,
   userImages,
   userAttachments,
@@ -298,6 +301,8 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   const [dragOver, setDragOver] = useState(false);
   const imgInputRef = useRef<HTMLInputElement>(null);
   const docInputRef = useRef<HTMLInputElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const savedScrollTopRef = useRef(0);
 
   // Sync draft when switching workitem or when parent hydrates notes (without overwriting active pending edits for the same item)
   useEffect(() => {
@@ -311,6 +316,10 @@ export const TaskDetailPane = memo(function TaskDetailPane({
     setDragOver(false);
     setPreviewImg(null);
     setPreviewDoc(null);
+    savedScrollTopRef.current = 0;
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0;
+    }
     return () => {
       if (notesSyncTimerRef.current) {
         clearTimeout(notesSyncTimerRef.current);
@@ -323,6 +332,21 @@ export const TaskDetailPane = memo(function TaskDetailPane({
       }
     };
   }, [detail.id]);
+
+  // Close portaled overlays when tab is hidden & restore scroll position when returning to Tab 01
+  useEffect(() => {
+    if (!visible) {
+      setPreviewImg(null);
+      setPreviewDoc(null);
+      return;
+    }
+    requestAnimationFrame(() => {
+      const el = scrollContainerRef.current;
+      if (el && savedScrollTopRef.current > 0) {
+        el.scrollTop = savedScrollTopRef.current;
+      }
+    });
+  }, [visible]);
 
   // Close lightbox / document preview modal on Escape
   useEffect(() => {
@@ -430,7 +454,16 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   };
 
   return (
-    <div className="flex-1 overflow-y-auto px-6 py-4 bg-[#F8FAFC]/55">
+    <div
+      ref={scrollContainerRef}
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        if (el.clientHeight > 0) {
+          savedScrollTopRef.current = el.scrollTop;
+        }
+      }}
+      className="flex-1 overflow-y-auto px-6 py-4 bg-[#F8FAFC]/55"
+    >
       <div className="w-full space-y-4 animate-panel-enter">
         {/* Human extra notes + pasted screenshots + uploaded HTML/MHTML/MD docs for AI */}
         <section
@@ -701,62 +734,68 @@ export const TaskDetailPane = memo(function TaskDetailPane({
           onPostComment={onPostComment}
         />
 
-        {/* Extracted Document Preview Modal */}
-        {previewDoc && (
-          <div
-            className="fixed inset-0 z-50 bg-slate-950/35 backdrop-blur-[2px] flex items-center justify-center p-6"
-            onClick={() => setPreviewDoc(null)}
-          >
+        {/* Extracted Document Preview Modal (portaled to body to escape scroll/transform ancestors) */}
+        {previewDoc &&
+          typeof document !== 'undefined' &&
+          createPortal(
             <div
-              className="w-full max-w-3xl max-h-[82vh] rounded-2xl border border-[#E5E7EB] bg-white shadow-2xl flex flex-col overflow-hidden"
-              onClick={(e) => e.stopPropagation()}
+              className="fixed inset-0 z-50 bg-slate-950/35 backdrop-blur-[2px] flex items-center justify-center p-6"
+              onClick={() => setPreviewDoc(null)}
             >
-              <div className="px-5 py-3.5 border-b border-[#E5E7EB] bg-[#F8FAFC] flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-[#171717] truncate">
-                    清洗后的文档内容：{previewDoc.name}
+              <div
+                className="w-full max-w-3xl max-h-[82vh] rounded-2xl border border-[#E5E7EB] bg-white shadow-2xl flex flex-col overflow-hidden"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="px-5 py-3.5 border-b border-[#E5E7EB] bg-[#F8FAFC] flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[#171717] truncate">
+                      清洗后的文档内容：{previewDoc.name}
+                    </div>
+                    <div className="text-[11px] text-[#71717A]">
+                      共提取 {previewDoc.charCount} 字（以下即为发给 AI 的结构化文本）
+                      {previewDoc.truncated ? ' · 预览已截断至前 80k 字' : ''}
+                    </div>
                   </div>
-                  <div className="text-[11px] text-[#71717A]">
-                    共提取 {previewDoc.charCount} 字（以下即为发给 AI 的结构化文本）
-                    {previewDoc.truncated ? ' · 预览已截断至前 80k 字' : ''}
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewDoc(null)}
+                    className="p-1.5 rounded-full text-[#94A3B8] hover:text-[#171717] hover:bg-[#F1F5F9] cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setPreviewDoc(null)}
-                  className="p-1.5 rounded-full text-[#94A3B8] hover:text-[#171717] hover:bg-[#F1F5F9] cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
+                <pre className="flex-1 overflow-y-auto p-5 text-xs font-mono text-[#27272A] whitespace-pre-wrap break-words leading-relaxed bg-white">
+                  {previewDoc.content || '（未提取到可读文本内容）'}
+                </pre>
               </div>
-              <pre className="flex-1 overflow-y-auto p-5 text-xs font-mono text-[#27272A] whitespace-pre-wrap break-words leading-relaxed bg-white">
-                {previewDoc.content || '（未提取到可读文本内容）'}
-              </pre>
-            </div>
-          </div>
-        )}
+            </div>,
+            document.body
+          )}
 
-        {/* Image lightbox */}
-        {previewImg && (
-          <div
-            className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-6"
-            onClick={() => setPreviewImg(null)}
-          >
-            <button
-              type="button"
+        {/* Image lightbox (portaled to body so scroll position never clips the image or close button) */}
+        {previewImg &&
+          typeof document !== 'undefined' &&
+          createPortal(
+            <div
+              className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-6"
               onClick={() => setPreviewImg(null)}
-              className="absolute top-4 right-4 p-2 rounded-full bg-white text-[#171717] hover:bg-[#F4F5F7] shadow-lg cursor-pointer"
             >
-              <X className="w-5 h-5" />
-            </button>
-            <img
-              src={previewImg}
-              alt="preview"
-              className="max-w-full max-h-full rounded-xl shadow-2xl border border-[#E5E7EB] bg-white"
-              onClick={(e) => e.stopPropagation()}
-            />
-          </div>
-        )}
+              <button
+                type="button"
+                onClick={() => setPreviewImg(null)}
+                className="absolute top-4 right-4 p-2 rounded-full bg-white text-[#171717] hover:bg-[#F4F5F7] shadow-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+              <img
+                src={previewImg}
+                alt="preview"
+                className="max-w-full max-h-full rounded-xl shadow-2xl border border-[#E5E7EB] bg-white"
+                onClick={(e) => e.stopPropagation()}
+              />
+            </div>,
+            document.body
+          )}
       </div>
     </div>
   );

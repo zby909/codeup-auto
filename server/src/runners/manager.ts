@@ -56,6 +56,7 @@ import {
   hasActiveDirectRunOnRepo,
   hasActiveRunForRepo,
   isRunActive,
+  pendingDirectRepos,
   sleepMs,
   steeredAbortHandles,
   steeringRuns,
@@ -152,78 +153,101 @@ export async function startNewTaskRun(input: {
 
   const workspaceMode: WorkspaceMode = input.workspaceMode === 'direct' ? 'direct' : 'worktree';
 
-  if (workspaceMode === 'direct') {
-    const busyDirect = hasActiveDirectRunOnRepo(repo.id);
-    if (busyDirect) {
-      throw new Error(
-        `仓库 "${repo.name}" 当前已有主目录直连任务 [${busyDirect.workitem_serial}] 正在运行，请等待其完成/中止，或切换为「隔离 Worktree」并行执行。`
-      );
+  let acquiredDirectLock = false;
+  let initialRun!: RunRecord;
+  let workitem!: Awaited<ReturnType<typeof getWorkitemDetail>>;
+  let runId = '';
+  let model = '';
+  let provider: string | undefined;
+  let effort = '';
+  let permissionMode: PermissionMode = 'workspace';
+  let pending!: PendingRunGuard;
+
+  try {
+    if (workspaceMode === 'direct') {
+      const busyDirect = hasActiveDirectRunOnRepo(repo.id);
+      if (busyDirect) {
+        throw new Error(
+          `仓库 "${repo.name}" 当前已有主目录直连任务 [${busyDirect.workitem_serial}] 正在运行，请等待其完成/中止，或切换为「隔离 Worktree」并行执行。`
+        );
+      }
+      // Synchronously reserve direct-repo lock before async workspace/HTTP awaits to prevent TOCTOU concurrency
+      pendingDirectRepos.set(repo.id, input.workitemId || '初始化中');
+      acquiredDirectLock = true;
+      // Fail fast if user is on a protected branch and requested execute mode
+      await prepareDirectWorkspace(repo, input.mode, input.baseBranch);
     }
-    // Fail fast synchronously if user is on a protected branch and requested execute mode
-    await prepareDirectWorkspace(repo, input.mode, input.baseBranch);
+
+    workitem = await getWorkitemDetail(input.workitemId);
+    if (acquiredDirectLock) {
+      pendingDirectRepos.set(repo.id, workitem.serialNumber || workitem.id);
+    }
+    runId = crypto.randomUUID().replace(/-/g, '').slice(0, 16);
+    const resolvedModel = resolveModelAndProvider(input.runner, input.model);
+    model = resolvedModel.model;
+    provider = resolvedModel.provider;
+    effort = (input.effort || '').trim();
+    const settings = getSettings();
+    permissionMode = input.permissionMode || settings.default_permission_mode || 'workspace';
+    const baseBranch = (input.baseBranch || repo.base_branch || 'develop').trim();
+    const now = Date.now();
+
+    upsertWorkitemPrefs(workitem.id, {
+      repo_id: repo.id,
+      base_branch: baseBranch,
+      workspace_mode: workspaceMode,
+      runner: input.runner,
+      model,
+      effort,
+      permission_mode: permissionMode,
+      user_notes: input.userNotes ?? '',
+    });
+    saveSettings({
+      last_used_repo_id: repo.id,
+      last_used_runner: input.runner,
+      last_used_model: model,
+      last_used_effort: effort,
+      last_used_permission_mode: permissionMode,
+    });
+
+    initialRun = createRunRecord({
+      id: runId,
+      workitem_id: workitem.id,
+      workitem_serial: workitem.serialNumber,
+      workitem_subject: workitem.subject,
+      workitem_type: workitem.workitemTypeName,
+      repo_id: repo.id,
+      runner: input.runner,
+      model,
+      effort,
+      actual_model: model,
+      actual_effort: effort,
+      last_usage: '{}',
+      permission_mode: permissionMode,
+      workspace_mode: workspaceMode,
+      mode: input.mode,
+      status: 'running',
+      branch_name: '',
+      base_branch: baseBranch,
+      worktree_path: '',
+      session_id: '',
+      user_notes: input.userNotes || '',
+      synced_user_notes: input.userNotes || '',
+      synced_user_images: JSON.stringify(input.userImageFiles || []),
+      synced_user_attachments: JSON.stringify(input.userAttachmentFiles || []),
+      summary: '',
+      error_message: '',
+      mr_url: '',
+      created_at: now,
+      updated_at: now,
+    });
+
+    pending = createPendingHandle(runId);
+  } finally {
+    if (acquiredDirectLock) {
+      pendingDirectRepos.delete(repo.id);
+    }
   }
-
-  const workitem = await getWorkitemDetail(input.workitemId);
-  const runId = crypto.randomUUID().replace(/-/g, '').slice(0, 16);
-  const { model, provider } = resolveModelAndProvider(input.runner, input.model);
-  const effort = (input.effort || '').trim();
-  const settings = getSettings();
-  const permissionMode: PermissionMode =
-    input.permissionMode || settings.default_permission_mode || 'workspace';
-  const baseBranch = (input.baseBranch || repo.base_branch || 'develop').trim();
-  const now = Date.now();
-
-  upsertWorkitemPrefs(workitem.id, {
-    repo_id: repo.id,
-    base_branch: baseBranch,
-    workspace_mode: workspaceMode,
-    runner: input.runner,
-    model,
-    effort,
-    permission_mode: permissionMode,
-    user_notes: input.userNotes ?? '',
-  });
-  saveSettings({
-    last_used_repo_id: repo.id,
-    last_used_runner: input.runner,
-    last_used_model: model,
-    last_used_effort: effort,
-    last_used_permission_mode: permissionMode,
-  });
-
-  const initialRun = createRunRecord({
-    id: runId,
-    workitem_id: workitem.id,
-    workitem_serial: workitem.serialNumber,
-    workitem_subject: workitem.subject,
-    workitem_type: workitem.workitemTypeName,
-    repo_id: repo.id,
-    runner: input.runner,
-    model,
-    effort,
-    actual_model: model,
-    actual_effort: effort,
-    last_usage: '{}',
-    permission_mode: permissionMode,
-    workspace_mode: workspaceMode,
-    mode: input.mode,
-    status: 'running',
-    branch_name: '',
-    base_branch: baseBranch,
-    worktree_path: '',
-    session_id: '',
-    user_notes: input.userNotes || '',
-    synced_user_notes: input.userNotes || '',
-    synced_user_images: JSON.stringify(input.userImageFiles || []),
-    synced_user_attachments: JSON.stringify(input.userAttachmentFiles || []),
-    summary: '',
-    error_message: '',
-    mr_url: '',
-    created_at: now,
-    updated_at: now,
-  });
-
-  const pending = createPendingHandle(runId);
 
   void (async () => {
     try {
@@ -454,6 +478,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
     permission_mode: nextPerm,
     actual_model: model || (switchingRunner ? '' : existing.actual_model),
     actual_effort: nextEffort || (switchingRunner ? '' : existing.actual_effort),
+    ...(switchingRunner ? { session_id: '' } : {}),
     user_notes: delta.latestNotes,
     synced_user_notes: delta.latestNotes,
     synced_user_images: JSON.stringify(delta.allImageFilenames),
@@ -538,6 +563,14 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
           getWorkitemDetail(existing.workitem_id).catch(() => null),
           getWorktreeDiff(existing.worktree_path, existing.base_branch).catch(() => null),
         ]);
+        if (pending.isAborted()) {
+          pending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
+          if (!steeredAbortHandles.has(pending.handle)) {
+            recordAndEmit(existing.id, { kind: 'done', title: '已中止', content: '跨引擎交接期间已中止' });
+            updateAndBroadcastRun(existing.id, { status: 'aborted', error_message: '已手动中止执行' });
+          }
+          return;
+        }
         const repo = getRepoById(existing.repo_id) || null;
         const ctxImagePaths = copyUserImagesForRun(
           delta.allImageFilenames,
@@ -614,6 +647,9 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
         });
       } catch (err: unknown) {
         pending.finish({ exitCode: 1, summary: '' });
+        if (pending.isAborted() && steeredAbortHandles.has(pending.handle)) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         recordAndEmit(existing.id, { kind: 'error', title: '跨引擎交接启动失败', content: msg });
         updateAndBroadcastRun(existing.id, { status: 'failed', error_message: msg });
@@ -679,6 +715,11 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       attachmentPaths: allAttachments.map((a) => a.localPath),
       resumeSessionId: existing.session_id || undefined,
       expectedPending: pending,
+    }).catch((err: unknown) => {
+      pending.finish({ exitCode: 1, summary: '' });
+      const msg = err instanceof Error ? err.message : String(err);
+      recordAndEmit(existing.id, { kind: 'error', title: '续跑启动失败', content: msg });
+      updateAndBroadcastRun(existing.id, { status: 'failed', error_message: msg });
     });
   }
 
@@ -714,57 +755,70 @@ async function executeTurn(opts: {
   const effectiveTurnModel =
     opts.model || (opts.runner === 'pi' ? getPreferredPiDefaultModel() : '');
   const resolvedEffort = resolveEffectiveEffort(opts.runner, effectiveTurnModel, opts.effort);
-  if (resolvedEffort) {
-    updateAndBroadcastRun(opts.runId, { actual_effort: resolvedEffort });
-  }
-  const handle = launchRunnerProcess(opts.runner, {
-    runId: opts.runId,
-    turnIndex: opts.turnIndex,
-    worktreePath: opts.worktreePath,
-    mode: opts.mode,
-    prompt: opts.prompt,
-    imagePaths: opts.imagePaths,
-    attachmentPaths: opts.attachmentPaths,
-    model: effectiveTurnModel || undefined,
-    effort: resolvedEffort || undefined,
-    permissionMode: opts.permissionMode,
-    provider: opts.provider || undefined,
-    resumeSessionId: opts.resumeSessionId,
-    extraEnv: buildExtraEnv(opts.runner),
-    onSessionId: (sid) => {
-      updateAndBroadcastRun(opts.runId, { session_id: sid });
-    },
-    onEvent: (ev) => {
-      recordAndEmit(opts.runId, ev);
-    },
-    onSummary: (summary) => {
-      updateAndBroadcastRun(opts.runId, { summary });
-    },
-    onTelemetry: (telemetry) => {
-      const curr = getRunById(opts.runId);
-      if (!curr) return;
-      const patch: Partial<RunRecord> = {};
-      if (telemetry.actualModel) patch.actual_model = telemetry.actualModel;
-      if (telemetry.actualEffort) patch.actual_effort = telemetry.actualEffort;
-      if (telemetry.usage) {
-        let prevUsage: Record<string, unknown> = {};
-        try {
-          prevUsage = JSON.parse(curr.last_usage || '{}') as Record<string, unknown>;
-        } catch {
-          prevUsage = {};
-        }
-        patch.last_usage = JSON.stringify({ ...prevUsage, ...telemetry.usage });
-      }
-      if (Object.keys(patch).length > 0) {
-        updateAndBroadcastRun(opts.runId, patch);
-      }
-    },
-    onStreamDelta: (chunk) => {
-      broadcastToRun(opts.runId, 'stream_delta', chunk);
-    },
+  // Reset previous turn's usage snapshot so switching runners never leaks stale metrics
+  updateAndBroadcastRun(opts.runId, {
+    last_usage: '{}',
+    ...(resolvedEffort ? { actual_effort: resolvedEffort } : {}),
   });
 
+  let handle: ReturnType<typeof launchRunnerProcess>;
+  try {
+    handle = launchRunnerProcess(opts.runner, {
+      runId: opts.runId,
+      turnIndex: opts.turnIndex,
+      worktreePath: opts.worktreePath,
+      mode: opts.mode,
+      prompt: opts.prompt,
+      imagePaths: opts.imagePaths,
+      attachmentPaths: opts.attachmentPaths,
+      model: effectiveTurnModel || undefined,
+      effort: resolvedEffort || undefined,
+      permissionMode: opts.permissionMode,
+      provider: opts.provider || undefined,
+      resumeSessionId: opts.resumeSessionId,
+      extraEnv: buildExtraEnv(opts.runner),
+      onSessionId: (sid) => {
+        updateAndBroadcastRun(opts.runId, { session_id: sid });
+      },
+      onEvent: (ev) => {
+        recordAndEmit(opts.runId, ev);
+      },
+      onSummary: (summary) => {
+        updateAndBroadcastRun(opts.runId, { summary });
+      },
+      onTelemetry: (telemetry) => {
+        const curr = getRunById(opts.runId);
+        if (!curr) return;
+        const patch: Partial<RunRecord> = {};
+        if (telemetry.actualModel) patch.actual_model = telemetry.actualModel;
+        if (telemetry.actualEffort) patch.actual_effort = telemetry.actualEffort;
+        if (telemetry.usage) {
+          let prevUsage: Record<string, unknown> = {};
+          try {
+            prevUsage = JSON.parse(curr.last_usage || '{}') as Record<string, unknown>;
+          } catch {
+            prevUsage = {};
+          }
+          patch.last_usage = JSON.stringify({ ...prevUsage, ...telemetry.usage });
+        }
+        if (Object.keys(patch).length > 0) {
+          updateAndBroadcastRun(opts.runId, patch);
+        }
+      },
+      onStreamDelta: (chunk) => {
+        broadcastToRun(opts.runId, 'stream_delta', chunk);
+      },
+    });
+  } catch (err: unknown) {
+    opts.expectedPending?.finish({ exitCode: 1, summary: '' });
+    const msg = err instanceof Error ? err.message : String(err);
+    recordAndEmit(opts.runId, { kind: 'error', title: '启动 CLI 失败', content: msg });
+    updateAndBroadcastRun(opts.runId, { status: 'failed', error_message: msg });
+    return;
+  }
+
   activeHandles.set(opts.runId, handle);
+  opts.expectedPending?.finish();
   try {
     const result = await handle.done;
     const wasSteeredAbort = steeredAbortHandles.has(handle);

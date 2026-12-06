@@ -10,6 +10,7 @@ import {
 import {
   getDbStats,
   getRepoById,
+  getRunById,
   listAllRunFollowupQueueItems,
   listAllRuns,
   listAllWorkitemPrefs,
@@ -201,6 +202,18 @@ interface ScannedEntry {
   name: string;
   bytes: number;
   protected: boolean;
+  runId?: string;
+}
+
+/**
+ * Extracts the runId from a Pi session entry name such as
+ * `codeup-<runId>-t1-<ts>.jsonl` or `codeup-<runId>` without greedily swallowing `-t1-...`.
+ */
+export function extractPiSessionRunId(entryName: string): string | null {
+  const turnScoped = entryName.match(/codeup-([a-zA-Z0-9_-]+?)-t\d+(?:[-_.]|$)/);
+  if (turnScoped) return turnScoped[1];
+  const legacy = entryName.match(/codeup-([a-zA-Z0-9_-]+?)(?:\.[^.]+|$)/);
+  return legacy ? legacy[1] : null;
 }
 
 async function scanStorageInternals() {
@@ -235,7 +248,23 @@ async function scanStorageInternals() {
     for (const ent of entries) {
       const fullPath = path.join(WORKTREES_DIR, ent.name);
       const matchedRun = runByWorktreePath.get(normPath(fullPath));
-      const isProtected = matchedRun ? isRunProtected(matchedRun, activeSet) : false;
+      let isProtected = matchedRun ? isRunProtected(matchedRun, activeSet) : false;
+      if (!isProtected && !matchedRun) {
+        // Protect freshly created or in-flight worktrees whose worktree_path has not yet been written to SQLite
+        const matchesActiveSuffix = activeIds.some((aid) => ent.name.endsWith(`-${aid.slice(0, 6)}`));
+        if (matchesActiveSuffix) {
+          isProtected = true;
+        } else {
+          try {
+            const st = fs.statSync(fullPath);
+            if (now - st.mtimeMs < UPLOAD_GRACE_MS) {
+              isProtected = true;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
       const bytes = await calcEntryBytesSafe(fullPath);
       worktrees.push({ fullPath, bytes, protected: isProtected, run: matchedRun });
     }
@@ -254,9 +283,8 @@ async function scanStorageInternals() {
       const fullPath = path.join(PI_SESSIONS_DIR, ent.name);
       const bytes = await calcEntryBytesSafe(fullPath);
       let isProtected = false;
-      const match = ent.name.match(/codeup-([a-zA-Z0-9_-]+)/);
-      if (match) {
-        const rid = match[1];
+      const rid = extractPiSessionRunId(ent.name);
+      if (rid) {
         if (protectedRunIds.has(rid)) {
           isProtected = true;
         }
@@ -270,7 +298,7 @@ async function scanStorageInternals() {
           isProtected = true;
         }
       }
-      piSessions.push({ fullPath, name: ent.name, bytes, protected: isProtected });
+      piSessions.push({ fullPath, name: ent.name, bytes, protected: isProtected, runId: rid || undefined });
     }
   }
 
@@ -326,7 +354,7 @@ async function scanStorageInternals() {
           isProtected = false;
         }
       }
-      runAssets.push({ fullPath, name: ent.name, bytes, protected: isProtected });
+      runAssets.push({ fullPath, name: ent.name, bytes, protected: isProtected, runId: ent.name });
     }
   }
 
@@ -379,8 +407,9 @@ function summarizeCategory(items: Array<{ bytes: number; protected: boolean }>):
   };
 }
 
-export async function getStorageOverview(): Promise<StorageOverview> {
-  const scanned = await scanStorageInternals();
+function buildOverviewFromScanned(
+  scanned: Awaited<ReturnType<typeof scanStorageInternals>>
+): StorageOverview {
   const worktrees = summarizeCategory(scanned.worktrees);
   const piSessions = summarizeCategory(scanned.piSessions);
   const uploads = summarizeCategory(scanned.uploads);
@@ -411,11 +440,16 @@ export async function getStorageOverview(): Promise<StorageOverview> {
   };
 }
 
+export async function getStorageOverview(): Promise<StorageOverview> {
+  const scanned = await scanStorageInternals();
+  return buildOverviewFromScanned(scanned);
+}
+
 export async function cleanupStorage(
   options: StorageCleanupOptions
 ): Promise<StorageCleanupResult> {
-  const before = await getStorageOverview();
   const scanned = await scanStorageInternals();
+  const before = buildOverviewFromScanned(scanned);
   const warnings: string[] = [];
 
   let removedWorktrees = 0;
@@ -427,8 +461,15 @@ export async function cleanupStorage(
   if (options.worktrees) {
     for (const item of scanned.worktrees) {
       if (item.protected) continue;
-      if (item.run && (isRunActive(item.run.id) || item.run.status === 'waiting_review')) {
-        continue;
+      if (item.run) {
+        const latestRun = getRunById(item.run.id);
+        if (
+          isRunActive(item.run.id) ||
+          latestRun?.status === 'running' ||
+          latestRun?.status === 'waiting_review'
+        ) {
+          continue;
+        }
       }
       const repo = item.run ? getRepoById(item.run.repo_id) : undefined;
       if (!isManagedWorktreePath(item.fullPath, repo?.local_path)) {
@@ -453,6 +494,7 @@ export async function cleanupStorage(
   if (options.piSessions) {
     for (const item of scanned.piSessions) {
       if (item.protected) continue;
+      if (item.runId && isRunActive(item.runId)) continue;
       try {
         fs.rmSync(item.fullPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 });
         removedPiSessions++;
@@ -477,6 +519,7 @@ export async function cleanupStorage(
   if (options.runAssets) {
     for (const item of scanned.runAssets) {
       if (item.protected) continue;
+      if (item.runId && isRunActive(item.runId)) continue;
       try {
         fs.rmSync(item.fullPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 });
         removedRunAssets++;

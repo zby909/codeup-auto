@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowDown,
   ArrowLeftRight,
   ArrowRight,
@@ -81,6 +82,7 @@ interface RunStreamPaneProps {
   onResumeCrossReview?: () => Promise<void>;
   onAbort: () => Promise<void>;
   onGoToDiff: () => void;
+  visible?: boolean;
 }
 
 /**
@@ -131,7 +133,9 @@ const RunComposer = memo(function RunComposer({
     text: followup,
     images: followupImages,
   });
-  latestDraftRef.current = { text: followup, images: followupImages };
+  if (activeDraftRunIdRef.current === run.id) {
+    latestDraftRef.current = { text: followup, images: followupImages };
+  }
   const [uploadingImg, setUploadingImg] = useState(false);
   const [nextMode, setNextMode] = useState<RunMode>(run.mode || 'execute');
   const [nextRunner, setNextRunner] = useState<RunnerType>(run.runner || 'agy');
@@ -161,8 +165,11 @@ const RunComposer = memo(function RunComposer({
       saveComposerDraft(activeDraftRunIdRef.current, latestDraftRef.current);
       activeDraftRunIdRef.current = run.id;
       const saved = composerDraftsByRun.get(run.id);
-      setFollowup(saved?.text || '');
-      setFollowupImages(saved?.images || []);
+      const nextText = saved?.text || '';
+      const nextImages = saved?.images || [];
+      latestDraftRef.current = { text: nextText, images: nextImages };
+      setFollowup(nextText);
+      setFollowupImages(nextImages);
       setErr('');
     }
   }, [run.id]);
@@ -174,13 +181,24 @@ const RunComposer = memo(function RunComposer({
     };
   }, []);
 
+  const userTouchedConfigRef = useRef(false);
   useEffect(() => {
+    userTouchedConfigRef.current = false;
     setNextMode(run.mode);
     setNextRunner(run.runner);
     setNextModel(run.model || '');
     setNextEffort(run.effort || '');
     setNextPerm(run.permission_mode || 'workspace');
-  }, [run.id, run.mode, run.runner, run.model, run.effort, run.permission_mode]);
+  }, [run.id]);
+
+  useEffect(() => {
+    if (userTouchedConfigRef.current) return;
+    setNextMode(run.mode);
+    setNextRunner(run.runner);
+    setNextModel(run.model || '');
+    setNextEffort(run.effort || '');
+    setNextPerm(run.permission_mode || 'workspace');
+  }, [run.mode, run.runner, run.model, run.effort, run.permission_mode]);
 
   useEffect(() => {
     try {
@@ -314,6 +332,7 @@ const RunComposer = memo(function RunComposer({
   const clearComposerDraft = (targetRunId: string) => {
     composerDraftsByRun.delete(targetRunId);
     if (activeDraftRunIdRef.current === targetRunId) {
+      latestDraftRef.current = { text: '', images: [] };
       setFollowup('');
       setFollowupImages([]);
     }
@@ -327,6 +346,7 @@ const RunComposer = memo(function RunComposer({
     setErr('');
     try {
       await onContinue(payload);
+      userTouchedConfigRef.current = false;
       if (!customMessage) clearComposerDraft(reqRunId);
       onAfterSend();
     } catch (e) {
@@ -372,6 +392,7 @@ const RunComposer = memo(function RunComposer({
       } else {
         await onContinue(payload);
       }
+      userTouchedConfigRef.current = false;
       clearComposerDraft(reqRunId);
       onAfterSend();
     } catch (e) {
@@ -421,6 +442,15 @@ const RunComposer = memo(function RunComposer({
           }
           return [...restored, ...prev];
         });
+      }
+      if (
+        removed.mode ||
+        removed.runner ||
+        removed.model !== undefined ||
+        removed.effort !== undefined ||
+        removed.permissionMode
+      ) {
+        userTouchedConfigRef.current = true;
       }
       if (removed.mode) setNextMode(removed.mode);
       if (removed.runner) setNextRunner(removed.runner);
@@ -475,6 +505,16 @@ const RunComposer = memo(function RunComposer({
               <Play className="w-3.5 h-3.5 fill-current" />
               <span>确认方案 → 开始编码</span>
             </button>
+          </div>
+        )}
+
+        {!isRunning && run.status === 'failed' && run.error_message && (
+          <div className="flex items-start gap-2 rounded-2xl border border-rose-200 bg-rose-50/90 px-4 py-2.5 text-xs text-rose-800">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <div className="min-w-0 whitespace-pre-wrap break-words leading-relaxed max-h-28 overflow-y-auto">
+              <span className="font-semibold">执行失败原因：</span>
+              {run.error_message}
+            </div>
           </div>
         )}
 
@@ -785,7 +825,9 @@ const RunComposer = memo(function RunComposer({
             }}
             placeholder={
               !run.worktree_path
-                ? '该任务 Worktree 已清理，请重新启动新运行'
+                ? run.status === 'failed'
+                  ? '该任务初始化失败（未生成工作目录），请返回「01 需求与补充」调整配置后重新启动'
+                  : '该任务 Worktree 已清理，请重新启动新运行'
                 : isRunning
                   ? 'AI 正在回复中：可随时输入追问（Enter 加入排队 · Ctrl+Enter 立即打断执行 · Shift+Enter 换行）...'
                   : '继续追问、指出细节调整，或 Ctrl+V 粘贴截图（Enter 发送，Shift+Enter 换行，顶部横条可拖动调高）...'
@@ -828,6 +870,7 @@ const RunComposer = memo(function RunComposer({
                 value={nextRunner}
                 onChange={(e) => {
                   const r = e.target.value as RunnerType;
+                  userTouchedConfigRef.current = true;
                   setNextRunner(r);
                   setNextModel('');
                   setNextEffort('');
@@ -847,6 +890,7 @@ const RunComposer = memo(function RunComposer({
               <select
                 value={nextModel}
                 onChange={(e) => {
+                  userTouchedConfigRef.current = true;
                   setNextModel(e.target.value);
                   setNextEffort('');
                 }}
@@ -867,7 +911,10 @@ const RunComposer = memo(function RunComposer({
               {runnerEfforts.length > 0 && (
                 <select
                   value={nextEffort}
-                  onChange={(e) => setNextEffort(e.target.value)}
+                  onChange={(e) => {
+                    userTouchedConfigRef.current = true;
+                    setNextEffort(e.target.value);
+                  }}
                   disabled={Boolean(sending)}
                   className="bg-transparent hover:bg-[#F4F5F7] focus:bg-[#F4F5F7] rounded-lg px-2 py-1 text-[11px] font-medium text-[#52525B] focus:outline-none cursor-pointer transition"
                   title="默认使用该模型真实支持的最高思考/推理档位"
@@ -887,7 +934,10 @@ const RunComposer = memo(function RunComposer({
               <PermissionSelect
                 runner={nextRunner}
                 value={nextPerm}
-                onChange={setNextPerm}
+                onChange={(val) => {
+                  userTouchedConfigRef.current = true;
+                  setNextPerm(val);
+                }}
                 disabled={Boolean(sending)}
                 size="xs"
                 popoverDirection="up"
@@ -896,7 +946,10 @@ const RunComposer = memo(function RunComposer({
 
               <select
                 value={nextMode}
-                onChange={(e) => setNextMode(e.target.value as RunMode)}
+                onChange={(e) => {
+                  userTouchedConfigRef.current = true;
+                  setNextMode(e.target.value as RunMode);
+                }}
                 disabled={Boolean(sending)}
                 className="bg-transparent hover:bg-[#F4F5F7] focus:bg-[#F4F5F7] rounded-lg px-2 py-1 text-[11px] font-medium text-[#52525B] focus:outline-none cursor-pointer transition"
                 title="本轮/下轮追问模式"
@@ -992,6 +1045,7 @@ export const RunStreamPane = memo(function RunStreamPane({
   onResumeCrossReview,
   onAbort,
   onGoToDiff,
+  visible = true,
 }: RunStreamPaneProps) {
   const streamingText = streamingDelta?.text || '';
   const [openingTarget, setOpeningTarget] = useState<OpenWorktreeTarget | null>(null);
@@ -1001,6 +1055,8 @@ export const RunStreamPane = memo(function RunStreamPane({
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const autoScrollRef = useRef(true);
+  const savedScrollTopRef = useRef(0);
+  const programmaticScrollUntilRef = useRef(0);
   const openToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const scrollToBottom = useCallback((smooth = false) => {
@@ -1009,14 +1065,16 @@ export const RunStreamPane = memo(function RunStreamPane({
     autoScrollRef.current = true;
     setShowJumpToBottom(false);
     if (smooth) {
+      programmaticScrollUntilRef.current = Date.now() + 700;
       el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
     } else {
+      programmaticScrollUntilRef.current = Date.now() + 120;
       el.scrollTop = el.scrollHeight;
     }
   }, []);
 
   const handleAfterSend = useCallback(() => {
-    scrollToBottom(true);
+    scrollToBottom(false);
   }, [scrollToBottom]);
 
   const handleLoadOlderWithAnchor = useCallback(
@@ -1042,9 +1100,17 @@ export const RunStreamPane = memo(function RunStreamPane({
 
   const handleScroll = useCallback(() => {
     const el = scrollContainerRef.current;
-    if (!el) return;
+    if (!el || el.clientHeight === 0 || el.scrollHeight === 0) return;
+    savedScrollTopRef.current = el.scrollTop;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const atBottom = distanceFromBottom <= 72;
+    if (Date.now() < programmaticScrollUntilRef.current && autoScrollRef.current) {
+      if (atBottom) {
+        programmaticScrollUntilRef.current = 0;
+        setShowJumpToBottom(false);
+      }
+      return;
+    }
     autoScrollRef.current = atBottom;
     setShowJumpToBottom((prev) => (prev === !atBottom ? prev : !atBottom));
   }, []);
@@ -1055,13 +1121,17 @@ export const RunStreamPane = memo(function RunStreamPane({
       openToastTimerRef.current = null;
     }
     autoScrollRef.current = true;
+    savedScrollTopRef.current = 0;
     setShowJumpToBottom(false);
     setOpenErr('');
     setOpenToast('');
     setExpandAllProcess(false);
     requestAnimationFrame(() => {
       const el = scrollContainerRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
+      if (el && el.scrollHeight > 0) {
+        programmaticScrollUntilRef.current = Date.now() + 120;
+        el.scrollTop = el.scrollHeight;
+      }
     });
     return () => {
       if (openToastTimerRef.current) {
@@ -1072,12 +1142,28 @@ export const RunStreamPane = memo(function RunStreamPane({
   }, [run?.id]);
 
   useEffect(() => {
-    if (!autoScrollRef.current) return;
+    if (!visible || !autoScrollRef.current) return;
     const el = scrollContainerRef.current;
-    if (el) {
+    if (el && el.scrollHeight > 0) {
+      programmaticScrollUntilRef.current = Date.now() + 120;
       el.scrollTop = el.scrollHeight;
     }
   }, [events.length, streamingText.length]);
+
+  // Restore scrollTop across CSS hidden (`display: none`) tab switches, or snap to bottom if following live output
+  useEffect(() => {
+    if (!visible) return;
+    requestAnimationFrame(() => {
+      const el = scrollContainerRef.current;
+      if (!el || el.scrollHeight === 0) return;
+      if (autoScrollRef.current) {
+        programmaticScrollUntilRef.current = Date.now() + 120;
+        el.scrollTop = el.scrollHeight;
+      } else if (savedScrollTopRef.current > 0) {
+        el.scrollTop = savedScrollTopRef.current;
+      }
+    });
+  }, [visible]);
 
   const usage = useMemo(() => parseUsage(run?.last_usage), [run?.last_usage]);
 
@@ -1387,6 +1473,7 @@ export const RunStreamPane = memo(function RunStreamPane({
           onScroll={handleScroll}
           onWheel={(e) => {
             if (e.deltaY < 0) {
+              programmaticScrollUntilRef.current = 0;
               autoScrollRef.current = false;
             }
           }}
@@ -1432,6 +1519,7 @@ export const RunStreamPane = memo(function RunStreamPane({
             <EventsTimelineList
               events={events}
               runId={run.id}
+              windowStartSeq={eventsMeta?.windowStartSeq ?? 0}
               serialNumber={run.workitem_serial}
               canPostYunxiao={canPostYunxiao}
               onPostYunxiao={onPostPlanToYunxiao}
@@ -1492,7 +1580,7 @@ export const RunStreamPane = memo(function RunStreamPane({
         {showJumpToBottom && (
           <button
             type="button"
-            onClick={() => scrollToBottom(true)}
+            onClick={() => scrollToBottom(!isRunning)}
             className="animate-msg-enter absolute bottom-3 right-6 z-10 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/95 backdrop-blur-xs hover:bg-white border border-[#E5E7EB] shadow-[0_8px_24px_-6px_rgba(15,23,42,0.14)] text-xs font-medium text-[#171717] transition cursor-pointer"
           >
             {isRunning && <span className="w-1.5 h-1.5 rounded-full bg-[#0757F3] animate-pulse" />}

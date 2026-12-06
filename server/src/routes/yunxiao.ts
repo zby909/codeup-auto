@@ -193,11 +193,36 @@ yunxiaoRouter.put('/workitems/:workitemId/prefs', (req, res) => {
   res.json({ ok: true, updated_at: saved.updated_at });
 });
 
+const SAFE_INLINE_IMAGE_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/gif',
+  'image/webp',
+  'image/bmp',
+]);
+
 yunxiaoRouter.get('/workitems/:workitemId/files/:fileId', async (req, res, next) => {
   try {
     const file = await downloadWorkitemFile(req.params.workitemId, req.params.fileId);
-    res.setHeader('Content-Type', file.contentType);
+    const normalizedType = (file.contentType || '').split(';')[0].trim().toLowerCase();
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, max-age=600');
+    if (SAFE_INLINE_IMAGE_TYPES.has(normalizedType)) {
+      res.setHeader('Content-Type', normalizedType);
+    } else {
+      const rawName = (file.fileName || 'download').replace(/[\r\n]/g, ' ').trim() || 'download';
+      const asciiFallback = rawName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'download';
+      const encodedName = encodeURIComponent(rawName).replace(
+        /['()*]/g,
+        (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+      );
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`
+      );
+    }
     res.send(file.buffer);
   } catch (err) {
     next(err);

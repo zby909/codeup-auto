@@ -78,8 +78,11 @@ export function RunsDrawer({
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   useEffect(() => {
+    if (open) setToast(null);
+  }, [open]);
+
+  useEffect(() => {
     if (!open) return;
-    setToast(null);
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };

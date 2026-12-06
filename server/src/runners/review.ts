@@ -14,13 +14,16 @@ export function parseReviewVerdict(markdown: string): ReviewVerdict {
     return tagMatch[1].toUpperCase() === 'PASS' ? 'PASS' : 'NEEDS_FIX';
   }
 
-  // Fallback heuristics from section 1 summary
+  // Fallback heuristics from section 1 summary (guard against negations like "不可直接提交" / "未复核通过")
   const head = text.slice(0, 800);
-  if (
-    (head.includes('可直接提交') || head.includes('复核通过')) &&
-    !head.includes('阻塞问题（Must Fix）\n-') &&
-    !head.includes('❌')
-  ) {
+  const hasPositiveSummary = /(?<![不未非无否])(?:可直接提交|复核通过)/.test(head);
+  const hasNegativeMarker =
+    /(?:不可直接提交|不能直接提交|不建议直接提交|暂不可提交|未复核通过|未能复核通过|存在阻塞问题)/.test(
+      head
+    ) ||
+    head.includes('阻塞问题（Must Fix）\n-') ||
+    head.includes('❌');
+  if (hasPositiveSummary && !hasNegativeMarker) {
     return 'PASS';
   }
   return 'NEEDS_FIX';
@@ -84,7 +87,7 @@ ${formatFilesSummary(diff)}
 
 ## Git Diff 详情
 \`\`\`diff
-${diff.patch.slice(0, 45_000)}
+${diff.patch.slice(0, 45_000)}${diff.patch.length > 45_000 ? '\n... [Diff 超出 45,000 字符已截断，其余文件请只读查看工作区源码]' : ''}
 \`\`\`
 
 ## 审查要求（请用中文 Markdown 输出）
@@ -227,7 +230,7 @@ ${formatFilesSummary(diff)}
 
 ## 最新 Git Diff
 \`\`\`diff
-${diff.patch.slice(0, 45_000)}
+${diff.patch.slice(0, 45_000)}${diff.patch.length > 45_000 ? '\n... [Diff 超出 45,000 字符已截断，其余文件请只读查看工作区源码]' : ''}
 \`\`\`
 
 ## 复核要求（中文 Markdown）

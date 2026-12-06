@@ -743,6 +743,16 @@ function syncDirectoryTree(srcDir: string, dstDir: string, pruneStale: boolean):
       syncDirectoryTree(srcPath, dstPath, pruneStale);
     } else if (entry.isFile()) {
       fs.copyFileSync(srcPath, dstPath);
+      if (
+        process.platform !== 'win32' &&
+        (entry.name.endsWith('.command') || entry.name.endsWith('.sh'))
+      ) {
+        try {
+          fs.chmodSync(dstPath, 0o755);
+        } catch {
+          // ignore chmod errors on exotic filesystems
+        }
+      }
     }
   }
 }
@@ -775,6 +785,16 @@ function applyArchiveDirectory(extractedRoot: string, includeDist = false): void
       }
     } else if (entry.isFile()) {
       fs.copyFileSync(srcPath, dstPath);
+      if (
+        process.platform !== 'win32' &&
+        (entry.name.endsWith('.command') || entry.name.endsWith('.sh'))
+      ) {
+        try {
+          fs.chmodSync(dstPath, 0o755);
+        } catch {
+          // ignore chmod errors on exotic filesystems
+        }
+      }
     }
   }
 }
@@ -864,24 +884,6 @@ async function applyPrebuiltReleaseZip(
         throw new Error('预编译包校验失败：缺少核心 package.json 文件');
       }
       applyArchiveDirectory(extractedRoot, true);
-      fs.writeFileSync(
-        RELEASE_META_FILE,
-        JSON.stringify(
-          {
-            version: check.latestVersion,
-            commitSha: check.latestCommit,
-            commitShort: check.latestCommitShort,
-            commitMessage: check.latestCommitMessage,
-            commitDate: check.latestCommitDate,
-            githubRepo: check.githubRepo,
-            branch: check.branch,
-            updatedAt: new Date().toISOString(),
-          } satisfies ReleaseMetaFile,
-          null,
-          2
-        ),
-        'utf8'
-      );
     } else {
       syncDirectoryTree(serverDist, path.join(ROOT_DIR, 'server', 'dist'), true);
       syncDirectoryTree(webDist, path.join(ROOT_DIR, 'web', 'dist'), true);
@@ -919,25 +921,6 @@ async function applyArchiveUpdate(check: UpdateCheckResult): Promise<void> {
     }
 
     applyArchiveDirectory(extractedRoot, false);
-
-    fs.writeFileSync(
-      RELEASE_META_FILE,
-      JSON.stringify(
-        {
-          version: check.latestVersion,
-          commitSha: check.latestCommit,
-          commitShort: check.latestCommitShort,
-          commitMessage: check.latestCommitMessage,
-          commitDate: check.latestCommitDate,
-          githubRepo: check.githubRepo,
-          branch: check.branch,
-          updatedAt: new Date().toISOString(),
-        } satisfies ReleaseMetaFile,
-        null,
-        2
-      ),
-      'utf8'
-    );
   } finally {
     try {
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1031,13 +1014,16 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
 
       if (check.installMode === 'git') {
         await applyGitUpdate(check);
-        if (check.prebuiltReady) {
+        const pulledHead = runGitSyncQuiet(['rev-parse', 'HEAD']);
+        if (check.prebuiltReady && pulledHead && pulledHead === check.latestCommit) {
           try {
             prebuiltApplied = await applyPrebuiltReleaseZip(check, 'dist-only');
           } catch (prebuiltErr) {
             const detail = prebuiltErr instanceof Error ? prebuiltErr.message : String(prebuiltErr);
             appendLog(`预编译包下载/校验失败（${detail}），自动回退为本机 pnpm build...`);
           }
+        } else if (check.prebuiltReady && pulledHead && pulledHead !== check.latestCommit) {
+          appendLog('检测到远端存在比预编译包更新的提交，将直接执行本机 pnpm build 以确保产物一致...');
         }
       } else if (check.prebuiltReady) {
         try {
@@ -1077,6 +1063,28 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
           env: getProxyAwareEnv(),
           timeoutMs: 240_000,
         });
+      }
+
+      // Only persist .codeup-release.json AFTER install & build succeed so failed updates can always be retried
+      if (check.installMode === 'archive') {
+        fs.writeFileSync(
+          RELEASE_META_FILE,
+          JSON.stringify(
+            {
+              version: check.latestVersion,
+              commitSha: check.latestCommit,
+              commitShort: check.latestCommitShort,
+              commitMessage: check.latestCommitMessage,
+              commitDate: check.latestCommitDate,
+              githubRepo: check.githubRepo,
+              branch: check.branch,
+              updatedAt: new Date().toISOString(),
+            } satisfies ReleaseMetaFile,
+            null,
+            2
+          ),
+          'utf8'
+        );
       }
 
       cachedCheck = null;

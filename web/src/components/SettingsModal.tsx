@@ -50,6 +50,7 @@ interface SettingsModalProps {
   onOpenUpdateModal: () => void;
   onClose: () => void;
   onSaved: () => Promise<void>;
+  onStorageCleaned?: () => Promise<void>;
 }
 
 const INPUT_CLS =
@@ -69,6 +70,7 @@ export function SettingsModal({
   onOpenUpdateModal,
   onClose,
   onSaved,
+  onStorageCleaned,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<'repos' | 'yunxiao' | 'ai' | 'storage'>(initialTab);
   const [cliList, setCliList] = useState<CliInfo[]>(clis);
@@ -1325,7 +1327,7 @@ export function SettingsModal({
             </div>
           )}
 
-          {tab === 'storage' && <StorageCleanupTab onCleaned={onSaved} />}
+          {tab === 'storage' && <StorageCleanupTab onCleaned={onStorageCleaned || onSaved} />}
         </div>
       </div>
     </div>

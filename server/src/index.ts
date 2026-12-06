@@ -29,6 +29,40 @@ const ALLOWED_ORIGINS = new Set([
 ]);
 
 const app = express();
+app.use((req, res, next) => {
+  // DNS-rebinding & CSRF guard: only allow loopback Host headers and trusted localhost Origins
+  const host = (req.headers.host || '').trim().toLowerCase();
+  const isLoopbackHost =
+    !host ||
+    host === 'localhost' ||
+    host.startsWith('localhost:') ||
+    host === '127.0.0.1' ||
+    host.startsWith('127.0.0.1:') ||
+    host === '[::1]' ||
+    host.startsWith('[::1]:');
+  if (!isLoopbackHost) {
+    res.status(403).json({ error: '禁止非本机 Host 访问工作台服务' });
+    return;
+  }
+
+  const isMutating = !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
+  if (isMutating && req.path.startsWith('/api')) {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const fetchSite =
+      typeof req.headers['sec-fetch-site'] === 'string'
+        ? req.headers['sec-fetch-site'].trim().toLowerCase()
+        : '';
+    if (origin && !ALLOWED_ORIGINS.has(origin)) {
+      res.status(403).json({ error: '禁止跨站 Origin 调用本机写操作接口' });
+      return;
+    }
+    if (fetchSite === 'cross-site') {
+      res.status(403).json({ error: '禁止跨站请求调用本机写操作接口' });
+      return;
+    }
+  }
+  next();
+});
 app.use(
   cors({
     origin(origin, callback) {
@@ -144,6 +178,8 @@ function handleShutdown(signal: string, exitCode = 0): void {
   server.close(() => {
     process.exit(exitCode);
   });
+  // Drop open SSE keep-alive sockets immediately so restart never hits EADDRINUSE
+  server.closeAllConnections?.();
   const forceExit = setTimeout(() => process.exit(exitCode), 2_000);
   forceExit.unref();
 }

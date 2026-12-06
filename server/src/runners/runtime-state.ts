@@ -2,6 +2,7 @@ import { getRunById, type RunRecord } from '../db/index.js';
 import type { RunningHandle } from './types.js';
 
 export const activeHandles = new Map<string, RunningHandle>();
+export const pendingDirectRepos = new Map<string, string>();
 export const steeringRuns = new Set<string>();
 export const steeredAbortHandles = new WeakSet<RunningHandle>();
 
@@ -49,6 +50,7 @@ export function sleepMs(ms: number): Promise<void> {
 }
 
 export function hasActiveRunForRepo(repoId: string): boolean {
+  if (pendingDirectRepos.has(repoId)) return true;
   for (const activeId of activeHandles.keys()) {
     const r = getRunById(activeId);
     if (r && r.repo_id === repoId) {
@@ -62,6 +64,15 @@ export function hasActiveDirectRunOnRepo(
   repoId: string,
   excludeRunId?: string
 ): RunRecord | undefined {
+  const pendingSerial = pendingDirectRepos.get(repoId);
+  if (pendingSerial) {
+    return {
+      id: '__pending__',
+      repo_id: repoId,
+      workspace_mode: 'direct',
+      workitem_serial: pendingSerial,
+    } as RunRecord;
+  }
   for (const activeId of activeHandles.keys()) {
     if (excludeRunId && activeId === excludeRunId) continue;
     const r = getRunById(activeId);

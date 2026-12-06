@@ -230,6 +230,8 @@ async function runCodexDraftLlm(prompt: string): Promise<Partial<DraftDeliveryOu
         '-s',
         'read-only',
         '-c',
+        'mcp_servers={}',
+        '-c',
         'model_reasoning_effort="low"',
         '-o',
         tmpOut,

@@ -65,16 +65,45 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
       (optUploads ? overview.uploads.cleanableBytes : 0)
     : 0;
 
+  const canVacuumDb = optVacuumDb && (overview?.activeRunCount ?? 0) === 0;
+
   const hasSelectedAction =
     Boolean(overview) &&
     ((optWorktrees && (overview?.worktrees.cleanableCount ?? 0) > 0) ||
       (optPiSessions && (overview?.piSessions.cleanableCount ?? 0) > 0) ||
       (optRunAssets && (overview?.runAssets.cleanableCount ?? 0) > 0) ||
       (optUploads && (overview?.uploads.cleanableCount ?? 0) > 0) ||
-      optVacuumDb);
+      canVacuumDb);
 
   const handleCleanup = async () => {
     if (!overview || cleaning || !hasSelectedAction) return;
+    const summaryParts: string[] = [];
+    if (optWorktrees && overview.worktrees.cleanableCount > 0) {
+      summaryParts.push(
+        `Worktree 目录 ${overview.worktrees.cleanableCount} 项（${formatBytes(overview.worktrees.cleanableBytes)}）`
+      );
+    }
+    if (optPiSessions && overview.piSessions.cleanableCount > 0) {
+      summaryParts.push(
+        `Pi 会话日志 ${overview.piSessions.cleanableCount} 项（${formatBytes(overview.piSessions.cleanableBytes)}）`
+      );
+    }
+    if (optRunAssets && overview.runAssets.cleanableCount > 0) {
+      summaryParts.push(
+        `临时素材 ${overview.runAssets.cleanableCount} 项（${formatBytes(overview.runAssets.cleanableBytes)}）`
+      );
+    }
+    if (optUploads && overview.uploads.cleanableCount > 0) {
+      summaryParts.push(
+        `孤立上传文件 ${overview.uploads.cleanableCount} 项（${formatBytes(overview.uploads.cleanableBytes)}）`
+      );
+    }
+    if (canVacuumDb) {
+      summaryParts.push('SQLite 数据库压缩 (VACUUM)');
+    }
+    const confirmText = `确认清理以下本地缓存数据吗？\n\n- ${summaryParts.join('\n- ')}\n\n预计释放：${formatBytes(selectedBytes)}\n（运行中与待验收任务对应的数据会自动保留，且绝不会影响你的主代码仓库）`;
+    if (!window.confirm(confirmText)) return;
+
     setCleaning(true);
     setError('');
     setLastResult(null);
@@ -84,7 +113,7 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
         piSessions: optPiSessions,
         runAssets: optRunAssets,
         uploads: optUploads,
-        vacuumDb: optVacuumDb,
+        vacuumDb: canVacuumDb,
       });
       setOverview(res.overview);
       setLastResult(res);

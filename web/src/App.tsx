@@ -160,12 +160,45 @@ export default function App() {
     }
   }, [sidebarWidth, sidebarCollapsed]);
 
-  // Ctrl+B shortcut to toggle sidebar
+  const hasOpenOverlayRef = useRef(false);
+
+  // Global keyboard shortcuts: Ctrl+B (sidebar), Ctrl+K (focus search), Alt+1/2/3 (workspace tabs)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
-        e.preventDefault();
-        setSidebarCollapsed((v) => !v);
+      if (hasOpenOverlayRef.current) return;
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+        const key = e.key.toLowerCase();
+        if (key === 'b') {
+          e.preventDefault();
+          setSidebarCollapsed((v) => !v);
+          return;
+        }
+        if (key === 'k') {
+          e.preventDefault();
+          setSidebarCollapsed(false);
+          window.dispatchEvent(new CustomEvent('codeup:focus-search'));
+          return;
+        }
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        const target = e.target as HTMLElement | null;
+        const isEditable =
+          target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable);
+        if (isEditable) return;
+        if (e.key === '1' || e.code === 'Digit1') {
+          e.preventDefault();
+          setWorkspaceTab('context');
+        } else if (e.key === '2' || e.code === 'Digit2') {
+          e.preventDefault();
+          setWorkspaceTab('stream');
+        } else if (e.key === '3' || e.code === 'Digit3') {
+          e.preventDefault();
+          setWorkspaceTab('diff');
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -261,6 +294,7 @@ export default function App() {
     cp: CrossReviewCheckpoint | null;
   } | null>(null);
   const [runEvents, setRunEvents] = useState<RunEventRecord[]>([]);
+  const runEventsRef = useRef<RunEventRecord[]>([]);
   const [runEventsMeta, setRunEventsMeta] = useState<RunEventsMeta | null>(null);
   const [loadingOlderEvents, setLoadingOlderEvents] = useState(false);
   const [runQueue, setRunQueue] = useState<QueuedFollowupItem[]>([]);
@@ -319,8 +353,14 @@ export default function App() {
   const [onboardingDismissed, setOnboardingDismissed] = useState(() =>
     readStoredBool('codeup_onboardingDismissed', false)
   );
+  hasOpenOverlayRef.current =
+    settingsOpen || helpOpen || updateModalOpen || localTaskOpen || runsDrawerOpen;
 
-  // Keep refs to latest settings/repos for clean hydration without re-triggering effects
+  // Keep refs to latest settings/repos/filters for clean hydration & stable callbacks
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
+  const sprintIdRef = useRef(sprintId);
+  sprintIdRef.current = sprintId;
   const settingsRef = useRef<SafeSettings | null>(null);
   const reposRef = useRef<RepoRecord[]>([]);
   const userImagesMapRef = useRef<Record<string, UploadedImage[]>>(userImagesMap);
@@ -624,6 +664,7 @@ export default function App() {
         setTaskRuns((prev) =>
           prev.map((r) => (r.id === updated.id ? updated : r))
         );
+        setActiveRun((prev) => (prev?.id === updated.id ? updated : prev));
         setGlobalRunningIds((prev) => {
           const set = new Set(prev);
           if (updated.status === 'running') set.add(updated.id);
@@ -789,11 +830,149 @@ export default function App() {
     }
   }, [selectedWorkitemId, loadWorkitemDetail]);
 
-  // Load selected run events & subscribe to SSE (throttled stream_delta + O(1) batched event dedup)
+  const resyncInFlightRef = useRef<Set<string>>(new Set());
+  const resyncPendingRef = useRef<Set<string>>(new Set());
+  const prevStreamingRunIdRef = useRef<string | null>(null);
+
+  const mergeEventsBySeq = useCallback(
+    (runId: string, base: RunEventRecord[], incoming: RunEventRecord[]): RunEventRecord[] => {
+      if (base.length === 0) return incoming;
+      if (incoming.length === 0) return base;
+      const bySeq = new Map<number, RunEventRecord>();
+      for (const ev of base) {
+        if (ev.run_id === runId) bySeq.set(ev.seq, ev);
+      }
+      for (const ev of incoming) {
+        bySeq.set(ev.seq, ev);
+      }
+      return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+    },
+    []
+  );
+
+  const syncRunSnapshotToLists = useCallback((updated: RunRecord) => {
+    runStatusMapRef.current[updated.id] = updated.status;
+    setAllRuns((prev) =>
+      prev.some((r) => r.id === updated.id)
+        ? prev.map((r) => (r.id === updated.id ? updated : r))
+        : [updated, ...prev]
+    );
+    setTaskRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+    setWorkitems((prev) =>
+      prev.map((item) =>
+        item.id === updated.workitem_id ? { ...item, latestRun: updated } : item
+      )
+    );
+    setGlobalRunningIds((prev) => {
+      const set = new Set(prev);
+      if (updated.status === 'running') set.add(updated.id);
+      else set.delete(updated.id);
+      return Array.from(set);
+    });
+  }, []);
+
+  const resyncActiveRun = useCallback(
+    async (
+      reqRunId: string,
+      opts?: {
+        seenSeqs?: Set<number>;
+        drainPending?: () => RunEventRecord[];
+        onSnapshot?: (run: RunRecord) => void;
+      }
+    ) => {
+      if (!reqRunId) return;
+      if (resyncInFlightRef.current.has(reqRunId)) {
+        // Coalesce trailing resync so completion/onopen snapshots are never dropped while an earlier fetch is in-flight
+        resyncPendingRef.current.add(reqRunId);
+        return;
+      }
+      resyncInFlightRef.current.add(reqRunId);
+      resyncPendingRef.current.delete(reqRunId);
+      try {
+        const res = await api.getRun(reqRunId);
+        if (activeRunIdRef.current !== reqRunId) return;
+        opts?.onSnapshot?.(res.run);
+        if (opts?.seenSeqs) {
+          for (const ev of res.events) opts.seenSeqs.add(ev.seq);
+        }
+        setActiveRun(res.run);
+        setServerCrossCheckpoint({ runId: res.run.id, cp: res.crossCheckpoint ?? null });
+        setRunQueue(Array.isArray(res.queue) ? res.queue : []);
+        syncRunSnapshotToLists(res.run);
+        if (res.run.status !== 'running') {
+          setStreamingDelta(null);
+        }
+        const pending = opts?.drainPending ? opts.drainPending() : [];
+        const incoming = pending.length > 0 ? [...res.events, ...pending] : res.events;
+        const sameRunPrev = runEventsRef.current.filter((e) => e.run_id === reqRunId);
+        const merged = mergeEventsBySeq(reqRunId, sameRunPrev, incoming);
+        const mergedLen = merged.length;
+        const unchanged =
+          runEventsRef.current.length === mergedLen &&
+          runEventsRef.current[0]?.seq === merged[0]?.seq &&
+          runEventsRef.current[runEventsRef.current.length - 1]?.seq ===
+            merged[mergedLen - 1]?.seq;
+        if (!unchanged) {
+          runEventsRef.current = merged;
+          setRunEvents(merged);
+        }
+        if (res.eventsMeta) {
+          const serverMeta = res.eventsMeta;
+          setRunEventsMeta((prevMeta) => {
+            const total = Math.max(prevMeta?.total || 0, serverMeta.total, mergedLen);
+            if (mergedLen >= total) {
+              return {
+                total: mergedLen,
+                loaded: mergedLen,
+                hasMore: false,
+                omittedCount: 0,
+                windowStartSeq: merged[0]?.seq ?? 0,
+              };
+            }
+            if (
+              prevMeta &&
+              prevMeta.windowStartSeq > 0 &&
+              prevMeta.windowStartSeq < serverMeta.windowStartSeq
+            ) {
+              return {
+                ...prevMeta,
+                total,
+                loaded: mergedLen,
+                omittedCount: Math.max(0, total - mergedLen),
+                hasMore: total > mergedLen && prevMeta.hasMore,
+              };
+            }
+            return {
+              ...serverMeta,
+              total,
+              loaded: mergedLen,
+              omittedCount: Math.max(0, total - mergedLen),
+              hasMore: total > mergedLen && serverMeta.hasMore,
+            };
+          });
+        }
+      } catch {
+        // ignore transient resync errors; next watchdog tick or SSE reconnect will retry
+      } finally {
+        resyncInFlightRef.current.delete(reqRunId);
+        if (resyncPendingRef.current.has(reqRunId)) {
+          resyncPendingRef.current.delete(reqRunId);
+          if (activeRunIdRef.current === reqRunId) {
+            void resyncActiveRun(reqRunId);
+          }
+        }
+      }
+    },
+    [mergeEventsBySeq, syncRunSnapshotToLists]
+  );
+
+  // Effect 1: Load initial snapshot when activeRunId changes
   useEffect(() => {
     if (!activeRunId) {
+      prevStreamingRunIdRef.current = null;
       setActiveRun(null);
       setServerCrossCheckpoint(null);
+      runEventsRef.current = [];
       setRunEvents([]);
       setRunEventsMeta(null);
       setLoadingOlderEvents(false);
@@ -801,50 +980,69 @@ export default function App() {
       setStreamingDelta(null);
       return;
     }
+    setActiveRun((prev) => (prev?.id === activeRunId ? prev : null));
+    setServerCrossCheckpoint(null);
+    runEventsRef.current = [];
+    setRunEvents([]);
+    setRunEventsMeta(null);
+    setLoadingOlderEvents(false);
+    setRunQueue([]);
+    setStreamingDelta(null);
+    void resyncActiveRun(activeRunId);
+  }, [activeRunId, resyncActiveRun]);
+
+  // Only keep per-run SSE open while the selected run is actually running/queued;
+  // idle runs rely on the single global /api/runs/stream to avoid exhausting browser HTTP/1.1 6-connection pools.
+  const isActiveRunStreaming = Boolean(
+    activeRunId &&
+      (activeRun?.status === 'running' ||
+        activeRun?.status === 'queued' ||
+        globalRunningIds.includes(activeRunId))
+  );
+
+  // Effect 2: Subscribe to per-run SSE strictly while streaming (throttled stream_delta + O(1) batched event dedup)
+  useEffect(() => {
+    if (!activeRunId) return;
+    if (!isActiveRunStreaming) {
+      if (prevStreamingRunIdRef.current === activeRunId) {
+        prevStreamingRunIdRef.current = null;
+        setStreamingDelta(null);
+        setDiffRefreshSeq((n) => n + 1);
+        void resyncActiveRun(activeRunId);
+      }
+      return;
+    }
+
+    prevStreamingRunIdRef.current = activeRunId;
     let cancelled = false;
-    const seenSeqs = new Set<number>();
+    const seenSeqs = new Set<number>(
+      runEventsRef.current.filter((e) => e.run_id === activeRunId).map((e) => e.seq)
+    );
     let pendingEvents: RunEventRecord[] = [];
     let eventsFlushTimer: ReturnType<typeof setTimeout> | null = null;
     let pendingDelta: StreamDeltaState | null | undefined = undefined;
     let deltaFlushTimer: ReturnType<typeof setTimeout> | null = null;
-    let hasOpenedOnce = false;
     let currentRunStatus: RunStatus = 'running';
     let lastActivityAt = Date.now();
-    let resyncInFlight = false;
-
-    const mergeBySeq = (base: RunEventRecord[], incoming: RunEventRecord[]): RunEventRecord[] => {
-      if (base.length === 0) return incoming;
-      if (incoming.length === 0) return base;
-      const bySeq = new Map<number, RunEventRecord>();
-      for (const ev of base) {
-        if (ev.run_id === activeRunId) bySeq.set(ev.seq, ev);
-      }
-      for (const ev of incoming) {
-        bySeq.set(ev.seq, ev);
-      }
-      return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
-    };
 
     const flushPendingEvents = () => {
       eventsFlushTimer = null;
       if (cancelled || pendingEvents.length === 0) return;
       const batch = pendingEvents;
       pendingEvents = [];
-      let addedCount = 0;
-      let nextLen = 0;
-      setRunEvents((prev) => {
-        const merged = mergeBySeq(prev, batch);
-        addedCount = Math.max(0, merged.length - prev.length);
-        nextLen = merged.length;
-        return merged;
-      });
+      const prev = runEventsRef.current.filter((e) => e.run_id === activeRunId);
+      const merged = mergeEventsBySeq(activeRunId, prev, batch);
+      const addedCount = Math.max(0, merged.length - prev.length);
+      runEventsRef.current = merged;
+      setRunEvents(merged);
       if (addedCount > 0) {
         setRunEventsMeta((prevMeta) =>
           prevMeta
             ? {
                 ...prevMeta,
-                total: Math.max(prevMeta.total + addedCount, nextLen),
-                loaded: nextLen,
+                total: Math.max(prevMeta.total + addedCount, merged.length),
+                loaded: merged.length,
+                windowStartSeq: prevMeta.windowStartSeq || merged[0]?.seq || 0,
               }
             : null
         );
@@ -859,109 +1057,34 @@ export default function App() {
       setStreamingDelta(next);
     };
 
-    const syncRunSnapshotToLists = (updated: RunRecord) => {
-      runStatusMapRef.current[updated.id] = updated.status;
-      setAllRuns((prev) =>
-        prev.some((r) => r.id === updated.id)
-          ? prev.map((r) => (r.id === updated.id ? updated : r))
-          : [updated, ...prev]
-      );
-      setTaskRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
-      setWorkitems((prev) =>
-        prev.map((item) =>
-          item.id === updated.workitem_id ? { ...item, latestRun: updated } : item
-        )
-      );
-      setGlobalRunningIds((prev) => {
-        const set = new Set(prev);
-        if (updated.status === 'running') set.add(updated.id);
-        else set.delete(updated.id);
-        return Array.from(set);
-      });
-    };
-
-    const resyncFromServer = async () => {
-      if (cancelled || resyncInFlight) return;
-      resyncInFlight = true;
-      try {
-        const res = await api.getRun(activeRunId);
-        if (cancelled) return;
-        lastActivityAt = Date.now();
-        currentRunStatus = res.run.status;
-        if (eventsFlushTimer) {
-          clearTimeout(eventsFlushTimer);
-          eventsFlushTimer = null;
-        }
-        for (const ev of res.events) seenSeqs.add(ev.seq);
-        setActiveRun(res.run);
-        setServerCrossCheckpoint({ runId: res.run.id, cp: res.crossCheckpoint ?? null });
-        setRunQueue(Array.isArray(res.queue) ? res.queue : []);
-        syncRunSnapshotToLists(res.run);
-        if (res.run.status !== 'running') {
-          if (deltaFlushTimer) {
+    const triggerResync = () =>
+      void resyncActiveRun(activeRunId, {
+        seenSeqs,
+        drainPending: () => {
+          if (eventsFlushTimer) {
+            clearTimeout(eventsFlushTimer);
+            eventsFlushTimer = null;
+          }
+          const drained = pendingEvents;
+          pendingEvents = [];
+          return drained;
+        },
+        onSnapshot: (run) => {
+          lastActivityAt = Date.now();
+          currentRunStatus = run.status;
+          if (run.status !== 'running' && deltaFlushTimer) {
             clearTimeout(deltaFlushTimer);
             deltaFlushTimer = null;
+            pendingDelta = undefined;
           }
-          pendingDelta = undefined;
-          setStreamingDelta(null);
-        }
-        const incoming = pendingEvents.length > 0 ? [...res.events, ...pendingEvents] : res.events;
-        pendingEvents = [];
-        let mergedLen = incoming.length;
-        setRunEvents((prev) => {
-          const sameRunPrev = prev.filter((e) => e.run_id === activeRunId);
-          const merged = mergeBySeq(sameRunPrev, incoming);
-          mergedLen = merged.length;
-          if (
-            prev.length === merged.length &&
-            prev[0]?.seq === merged[0]?.seq &&
-            prev[prev.length - 1]?.seq === merged[merged.length - 1]?.seq
-          ) {
-            return prev;
-          }
-          return merged;
-        });
-        if (res.eventsMeta) {
-          const serverMeta = res.eventsMeta;
-          setRunEventsMeta((prevMeta) => {
-            if (prevMeta && prevMeta.windowStartSeq > 0 && prevMeta.windowStartSeq < serverMeta.windowStartSeq) {
-              return {
-                ...prevMeta,
-                total: Math.max(prevMeta.total, serverMeta.total, mergedLen),
-                loaded: mergedLen,
-              };
-            }
-            return {
-              ...serverMeta,
-              total: Math.max(serverMeta.total, mergedLen),
-              loaded: mergedLen,
-            };
-          });
-        }
-      } catch {
-        // ignore transient resync errors; next watchdog tick or SSE reconnect will retry
-      } finally {
-        resyncInFlight = false;
-      }
-    };
-
-    setActiveRun((prev) => (prev?.id === activeRunId ? prev : null));
-    setServerCrossCheckpoint(null);
-    setRunEvents([]);
-    setRunEventsMeta(null);
-    setLoadingOlderEvents(false);
-    setRunQueue([]);
-    setStreamingDelta(null);
-    void resyncFromServer();
+        },
+      });
 
     const es = new EventSource(`/api/runs/${encodeURIComponent(activeRunId)}/stream`);
     es.onopen = () => {
       lastActivityAt = Date.now();
-      if (hasOpenedOnce) {
-        // Reconnected after a network hiccup, OS sleep, or server restart: catch up any missed events
-        void resyncFromServer();
-      }
-      hasOpenedOnce = true;
+      // Always resync after subscribe (safely coalesced) to eliminate any subscribe-before-snapshot event gap
+      triggerResync();
     };
     es.addEventListener('event', (e) => {
       try {
@@ -1066,16 +1189,16 @@ export default function App() {
       }
     });
 
-    // Self-healing watchdog: while a run is active, if SSE goes quiet for >12s or tab wakes up, resync
+    // Self-healing watchdog while a run is active: if SSE goes quiet for >12s or tab wakes up, resync
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible' && (currentRunStatus === 'running' || Date.now() - lastActivityAt > 8_000)) {
-        void resyncFromServer();
+        triggerResync();
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     const watchdogTimer = setInterval(() => {
       if (currentRunStatus === 'running' && Date.now() - lastActivityAt >= 12_000) {
-        void resyncFromServer();
+        triggerResync();
       }
     }, 6_000);
 
@@ -1087,7 +1210,7 @@ export default function App() {
       if (deltaFlushTimer) clearTimeout(deltaFlushTimer);
       es.close();
     };
-  }, [activeRunId]);
+  }, [activeRunId, isActiveRunStreaming, mergeEventsBySeq, resyncActiveRun]);
 
   const handleSwitchYunxiaoProfile = async (profileId: string) => {
     setListError('');
@@ -1184,24 +1307,37 @@ export default function App() {
     }
   };
 
-  const handleRefreshWorkitems = async (reloadDetail = true) => {
-    const seq = ++listReqSeqRef.current;
-    setLoadingList(true);
-    setListError('');
-    try {
-      const wiRes = await api.listWorkitems(projectId, sprintId);
-      if (seq !== listReqSeqRef.current) return;
-      setWorkitems(wiRes.items);
-      if (reloadDetail && selectedWorkitemId) {
-        await loadWorkitemDetail(selectedWorkitemId);
+  const handleRefreshWorkitems = useCallback(
+    async (reloadDetail = true) => {
+      const seq = ++listReqSeqRef.current;
+      setLoadingList(true);
+      setListError('');
+      try {
+        const wiRes = await api.listWorkitems(projectIdRef.current, sprintIdRef.current);
+        if (seq !== listReqSeqRef.current) return;
+        setWorkitems(wiRes.items);
+        if (reloadDetail && selectedWorkitemIdRef.current) {
+          await loadWorkitemDetail(selectedWorkitemIdRef.current);
+        }
+      } catch (e) {
+        if (seq !== listReqSeqRef.current) return;
+        setListError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (seq === listReqSeqRef.current) setLoadingList(false);
       }
-    } catch (e) {
-      if (seq !== listReqSeqRef.current) return;
-      setListError(e instanceof Error ? e.message : String(e));
-    } finally {
-      if (seq === listReqSeqRef.current) setLoadingList(false);
-    }
-  };
+    },
+    [loadWorkitemDetail]
+  );
+
+  const handleCloseRunsDrawer = useCallback(() => setRunsDrawerOpen(false), []);
+  const handleCloseSettings = useCallback(() => setSettingsOpen(false), []);
+  const handleCloseUpdateModal = useCallback(() => setUpdateModalOpen(false), []);
+  const handleCloseHelp = useCallback(() => setHelpOpen(false), []);
+  const handleCloseLocalTask = useCallback(() => setLocalTaskOpen(false), []);
+  const handleRefreshRunsDrawer = useCallback(async () => {
+    await refreshAllRuns();
+    await handleRefreshWorkitems();
+  }, [refreshAllRuns, handleRefreshWorkitems]);
 
   const flushPendingNotesSave = useCallback(async () => {
     if (notesTimerRef.current) {
@@ -1482,22 +1618,19 @@ export default function App() {
         all,
       });
       if (activeRunIdRef.current !== reqRunId) return;
-      let nextLoaded = 0;
-      setRunEvents((prev) => {
-        const bySeq = new Map<number, RunEventRecord>();
-        for (const ev of prev) {
-          if (ev.run_id === reqRunId) bySeq.set(ev.seq, ev);
-        }
-        for (const ev of res.events) {
-          bySeq.set(ev.seq, ev);
-        }
-        const merged = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
-        nextLoaded = merged.length;
-        return merged;
-      });
+      const bySeq = new Map<number, RunEventRecord>();
+      for (const ev of runEventsRef.current) {
+        if (ev.run_id === reqRunId) bySeq.set(ev.seq, ev);
+      }
+      for (const ev of res.events) {
+        bySeq.set(ev.seq, ev);
+      }
+      const merged = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+      runEventsRef.current = merged;
+      setRunEvents(merged);
       setRunEventsMeta((prevMeta) => ({
-        total: Math.max(prevMeta?.total || 0, res.eventsMeta.total, nextLoaded),
-        loaded: nextLoaded,
+        total: Math.max(prevMeta?.total || 0, res.eventsMeta.total, merged.length),
+        loaded: merged.length,
         hasMore: res.eventsMeta.hasMore,
         omittedCount: res.eventsMeta.omittedCount,
         windowStartSeq: res.eventsMeta.windowStartSeq,
@@ -1510,6 +1643,105 @@ export default function App() {
       }
     }
   }, []);
+
+  const handleDeleteLocalTask = async (task: WorkitemDetail) => {
+    if (!task.isLocal) return;
+    if (
+      !window.confirm(
+        `确认删除本地任务「${task.subject}」吗？\n（若该任务已有运行记录，请先在运行记录中按需清理；主代码仓库不受影响）`
+      )
+    ) {
+      return;
+    }
+    try {
+      await api.deleteLocalTask(task.id);
+      if (selectedWorkitemId === task.id) {
+        setSelectedWorkitemId(null);
+      }
+      await refreshAllRuns();
+      await handleRefreshWorkitems(false);
+    } catch (e) {
+      setBannerError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleStorageCleaned = useCallback(async () => {
+    await refreshAllRuns();
+    const curRunId = activeRunIdRef.current;
+    if (curRunId) {
+      await resyncActiveRun(curRunId);
+    }
+  }, [refreshAllRuns, resyncActiveRun]);
+
+  const handleDiffRunUpdated = useCallback(async () => {
+    const curRunId = activeRunIdRef.current;
+    if (curRunId) {
+      await resyncActiveRun(curRunId);
+    }
+    await refreshAllRuns();
+    await handleRefreshWorkitems(false);
+  }, [resyncActiveRun, refreshAllRuns, handleRefreshWorkitems]);
+
+  const handleDiffWorkitemUpdated = useCallback(async () => {
+    if (selectedWorkitemId) {
+      await loadWorkitemDetail(selectedWorkitemId);
+    }
+    await handleRefreshWorkitems(false);
+  }, [selectedWorkitemId, loadWorkitemDetail, handleRefreshWorkitems]);
+
+  const handleSendReviewToFix = useCallback(
+    async (reviewMarkdown: string, customPrompt?: string) => {
+      const curRunId = activeRunIdRef.current;
+      if (!curRunId) return;
+      await flushPendingNotesSave();
+      const trimmedCustom = (customPrompt || '').trim();
+      const prompt = trimmedCustom
+        ? [
+            '## 用户补充要求 / 意见（最高优先级）',
+            trimmedCustom,
+            '',
+            '请务必优先遵守并落实上述用户意见，再结合以下交叉 Code Review 报告中的「阻塞问题」与「修复清单」，逐项核实并在当前工作分支直接完成代码修复与校验；若 Review 建议与用户意见冲突或不适用，以用户意见为准并在回复中简短说明原因：',
+            '',
+            '---',
+            reviewMarkdown,
+          ].join('\n')
+        : [
+            '请根据以下交叉 Code Review 报告中的「阻塞问题」与「修复清单」，逐项核实并在当前工作分支直接完成代码修复与校验；若某条建议不适用，请在回复中简短说明原因：',
+            '',
+            reviewMarkdown,
+          ].join('\n');
+      const { run } = await api.continueRun(curRunId, {
+        message: prompt,
+        mode: 'execute',
+      });
+      setActiveRun(run);
+      setWorkspaceTab('stream');
+    },
+    [flushPendingNotesSave]
+  );
+
+  const handleSendCheckErrorToFix = useCallback(
+    async (cmd: string, exitCode: number, output: string) => {
+      const curRunId = activeRunIdRef.current;
+      if (!curRunId) return;
+      await flushPendingNotesSave();
+      const clipped = output.length > 12000 ? `${output.slice(0, 12000)}\n...(已截断，完整日志共 ${output.length} 字符)` : output;
+      const prompt = [
+        `本地校验命令 \`${cmd}\` 执行失败（退出码 ${exitCode}），请定位原因、修复代码并重新运行该校验命令直至通过：`,
+        '',
+        '```text',
+        clipped,
+        '```',
+      ].join('\n');
+      const { run } = await api.continueRun(curRunId, {
+        message: prompt,
+        mode: 'execute',
+      });
+      setActiveRun(run);
+      setWorkspaceTab('stream');
+    },
+    [flushPendingNotesSave]
+  );
 
   const handleDeleteRun = async (runId: string) => {
     const targetRun = taskRuns.find((r) => r.id === runId) || allRuns.find((r) => r.id === runId);
@@ -2002,6 +2234,18 @@ export default function App() {
 
                   {/* Right Actions: Status + Config Toggle + JDIX Secondary + JDIX Primary Gradient */}
                   <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                    {detail.isLocal && (
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteLocalTask(detail)}
+                        className="inline-flex h-7 items-center gap-1 px-2.5 rounded-full border border-[#E5E7EB] bg-white hover:bg-rose-50 hover:border-rose-200 text-[11.5px] font-medium text-[#71717A] hover:text-rose-700 transition cursor-pointer"
+                        title="删除此本地自建任务"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span className="hidden sm:inline">删除任务</span>
+                      </button>
+                    )}
+
                     {!detail.isLocal && detail.workflowStatuses.length > 0 && (
                       <select
                         value={detail.statusId}
@@ -2451,10 +2695,17 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Tab Content */}
-              {workspaceTab === 'context' && (
+              {/* Tab Content (keep mounted via CSS hidden so switching 01/02/03 preserves scroll, Diff selection, & check results) */}
+              <div
+                className={
+                  workspaceTab === 'context'
+                    ? 'flex-1 flex flex-col min-h-0 overflow-hidden'
+                    : 'hidden'
+                }
+              >
                 <TaskDetailPane
                   detail={detail}
+                  visible={workspaceTab === 'context'}
                   userNotes={userNotesMap[detail.id] || ''}
                   userImages={userImagesMap[detail.id] || []}
                   userAttachments={userAttachmentsMap[detail.id] || []}
@@ -2466,11 +2717,18 @@ export default function App() {
                   onRemoveUserAttachment={handleRemoveUserAttachment}
                   onPostComment={handlePostComment}
                 />
-              )}
+              </div>
 
-              {workspaceTab === 'stream' && (
+              <div
+                className={
+                  workspaceTab === 'stream'
+                    ? 'flex-1 flex flex-col min-h-0 overflow-hidden'
+                    : 'hidden'
+                }
+              >
                 <RunStreamPane
                   run={activeRun}
+                  visible={workspaceTab === 'stream'}
                   events={runEvents}
                   eventsMeta={runEventsMeta}
                   loadingOlderEvents={loadingOlderEvents}
@@ -2493,11 +2751,18 @@ export default function App() {
                   onAbort={handleAbortRun}
                   onGoToDiff={handleGoToDiff}
                 />
-              )}
+              </div>
 
-              {workspaceTab === 'diff' && (
+              <div
+                className={
+                  workspaceTab === 'diff'
+                    ? 'flex-1 flex flex-col min-h-0 overflow-hidden'
+                    : 'hidden'
+                }
+              >
                 <DiffDeliveryPane
                   run={activeRun}
+                  visible={workspaceTab === 'diff'}
                   repo={activeRepo}
                   workitem={detail}
                   workitemPrefs={workitemPrefs}
@@ -2514,66 +2779,14 @@ export default function App() {
                   onSaveReviewPrefs={persistPrefs}
                   onBeforeCrossReview={flushPendingNotesSave}
                   onResumeCrossReview={handleResumeCrossReview}
-                  onRunUpdated={async () => {
-                    if (activeRunId) {
-                      const res = await api.getRun(activeRunId);
-                      setActiveRun(res.run);
-                      setRunEvents((prev) => {
-                        const bySeq = new Map<number, RunEventRecord>();
-                        for (const ev of prev) {
-                          if (ev.run_id === activeRunId) bySeq.set(ev.seq, ev);
-                        }
-                        for (const ev of res.events) bySeq.set(ev.seq, ev);
-                        return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
-                      });
-                      if (res.eventsMeta) {
-                        const serverMeta = res.eventsMeta;
-                        setRunEventsMeta((prevMeta) =>
-                          prevMeta &&
-                          prevMeta.windowStartSeq > 0 &&
-                          prevMeta.windowStartSeq < serverMeta.windowStartSeq
-                            ? { ...prevMeta, total: Math.max(prevMeta.total, serverMeta.total) }
-                            : serverMeta
-                        );
-                      }
-                    }
-                    await refreshAllRuns();
-                    await handleRefreshWorkitems(false);
-                  }}
-                  onWorkitemUpdated={async () => {
-                    if (selectedWorkitemId) await loadWorkitemDetail(selectedWorkitemId);
-                    await handleRefreshWorkitems(false);
-                  }}
+                  onRunUpdated={handleDiffRunUpdated}
+                  onWorkitemUpdated={handleDiffWorkitemUpdated}
                   onAbort={handleAbortRun}
                   onGoToStream={handleGoToStream}
-                  onSendReviewToFix={async (reviewMarkdown, customPrompt) => {
-                    if (!activeRunId) return;
-                    await flushPendingNotesSave();
-                    const trimmedCustom = (customPrompt || '').trim();
-                    const prompt = trimmedCustom
-                      ? [
-                          '## 用户补充要求 / 意见（最高优先级）',
-                          trimmedCustom,
-                          '',
-                          '请务必优先遵守并落实上述用户意见，再结合以下交叉 Code Review 报告中的「阻塞问题」与「修复清单」，逐项核实并在当前工作分支直接完成代码修复与校验；若 Review 建议与用户意见冲突或不适用，以用户意见为准并在回复中简短说明原因：',
-                          '',
-                          '---',
-                          reviewMarkdown,
-                        ].join('\n')
-                      : [
-                          '请根据以下交叉 Code Review 报告中的「阻塞问题」与「修复清单」，逐项核实并在当前工作分支直接完成代码修复与校验；若某条建议不适用，请在回复中简短说明原因：',
-                          '',
-                          reviewMarkdown,
-                        ].join('\n');
-                    const { run } = await api.continueRun(activeRunId, {
-                      message: prompt,
-                      mode: 'execute',
-                    });
-                    setActiveRun(run);
-                    setWorkspaceTab('stream');
-                  }}
+                  onSendReviewToFix={handleSendReviewToFix}
+                  onSendCheckErrorToFix={handleSendCheckErrorToFix}
                 />
-              )}
+              </div>
             </>
           )}
         </main>
@@ -2584,29 +2797,29 @@ export default function App() {
         runs={allRuns}
         repos={repos}
         activeRunId={activeRunId}
-        onClose={() => setRunsDrawerOpen(false)}
-        onRefresh={async () => {
-          await refreshAllRuns();
-          await handleRefreshWorkitems();
-        }}
+        onClose={handleCloseRunsDrawer}
+        onRefresh={handleRefreshRunsDrawer}
         onSelectRun={handleSelectRunFromDrawer}
       />
 
-      <SettingsModal
-        open={settingsOpen}
-        initialTab={settingsTab}
-        settings={settings}
-        yunxiaoProfiles={yunxiaoProfiles}
-        clis={clis}
-        repos={repos}
-        themeMode={themeMode}
-        hasUpdate={Boolean(updateInfo?.hasUpdate)}
-        onChangeThemeMode={setThemeMode}
-        onOpenHelp={handleOpenHelp}
-        onOpenUpdateModal={onTopBarOpenUpdateModal}
-        onClose={() => setSettingsOpen(false)}
-        onSaved={loadBootstrap}
-      />
+      {settingsOpen && (
+        <SettingsModal
+          open={settingsOpen}
+          initialTab={settingsTab}
+          settings={settings}
+          yunxiaoProfiles={yunxiaoProfiles}
+          clis={clis}
+          repos={repos}
+          themeMode={themeMode}
+          hasUpdate={Boolean(updateInfo?.hasUpdate)}
+          onChangeThemeMode={setThemeMode}
+          onOpenHelp={handleOpenHelp}
+          onOpenUpdateModal={onTopBarOpenUpdateModal}
+          onClose={handleCloseSettings}
+          onSaved={loadBootstrap}
+          onStorageCleaned={handleStorageCleaned}
+        />
+      )}
 
       <UpdateModal
         open={updateModalOpen}
@@ -2614,19 +2827,19 @@ export default function App() {
         updateJob={updateJob}
         activeRunCount={globalRunningIds.length}
         onUpdateState={handleUpdateState}
-        onClose={() => setUpdateModalOpen(false)}
+        onClose={handleCloseUpdateModal}
       />
 
       <HelpGuideModal
         open={helpOpen}
         initialSection={helpSection}
-        onClose={() => setHelpOpen(false)}
+        onClose={handleCloseHelp}
         onOpenSettings={onTopBarOpenSettings}
       />
 
       <LocalTaskModal
         open={localTaskOpen}
-        onClose={() => setLocalTaskOpen(false)}
+        onClose={handleCloseLocalTask}
         onCreate={handleCreateLocalTask}
       />
     </div>

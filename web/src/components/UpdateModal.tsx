@@ -101,32 +101,63 @@ export function UpdateModal({
     };
   }, [open]);
 
-  // Poll update status while job is running; once restarting, wait for server restart & reload
+  const sawServerDownRef = useRef(false);
+  const updateInfoRef = useRef(updateInfo);
+  updateInfoRef.current = updateInfo;
+  const updateJobRef = useRef(updateJob);
+  updateJobRef.current = updateJob;
+
+  // Reset transient reconnecting lock whenever modal closes
   useEffect(() => {
-    if (!open || !updateJob) return;
-    if (!BUSY_PHASES.includes(updateJob.phase)) return;
+    if (!open) {
+      sawServerDownRef.current = false;
+      setReconnecting(false);
+    }
+  }, [open]);
+
+  // Refresh version metadata once manual-restart update transitions to completed (not cancelled by phase change)
+  useEffect(() => {
+    if (!open || updateJob?.phase !== 'completed') return;
+    let cancelled = false;
+    void api
+      .checkUpdates(true)
+      .then((c) => {
+        if (!cancelled) onUpdateState(c.update, updateJobRef.current);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open, updateJob?.phase, onUpdateState]);
+
+  // Poll update status while job is running; once restarting or server drops, wait for real server restart & reload
+  const isPollingPhase = Boolean(updateJob && BUSY_PHASES.includes(updateJob.phase));
+  useEffect(() => {
+    if (!open || !isPollingPhase) return;
 
     let cancelled = false;
-    let sawServerDown = false;
     let restartAttempts = 0;
 
     const timer = setInterval(() => {
       if (cancelled) return;
-      if (updateJob.phase === 'restarting') {
+      const curPhase = updateJobRef.current?.phase;
+      if (curPhase === 'restarting' || sawServerDownRef.current) {
         setReconnecting(true);
         restartAttempts += 1;
         void api
           .healthCheck()
           .then(() => {
             if (cancelled) return;
-            // After a brief drop (or 3s after restarting phase began), reload into the new build
-            if (sawServerDown || restartAttempts >= 3) {
+            // Wait until the server actually dropped and came back (or >= 5s fallback if restart completed between ticks)
+            if (sawServerDownRef.current || restartAttempts >= 5) {
               clearInterval(timer);
+              sawServerDownRef.current = false;
+              setReconnecting(false);
               window.location.reload();
             }
           })
           .catch(() => {
-            sawServerDown = true;
+            sawServerDownRef.current = true;
           });
         return;
       }
@@ -135,19 +166,22 @@ export function UpdateModal({
         .getUpdateStatus()
         .then((res) => {
           if (cancelled) return;
-          onUpdateState(updateInfo, res.job);
-          if (res.job.phase === 'completed') {
-            void api
-              .checkUpdates(true)
-              .then((c) => {
-                if (!cancelled) onUpdateState(c.update, res.job);
-              })
-              .catch(() => {});
+          if (sawServerDownRef.current) {
+            clearInterval(timer);
+            sawServerDownRef.current = false;
+            setReconnecting(false);
+            window.location.reload();
+            return;
+          }
+          onUpdateState(updateInfoRef.current, res.job);
+          if (res.job.phase === 'completed' || res.job.phase === 'failed') {
+            sawServerDownRef.current = false;
+            setReconnecting(false);
           }
         })
         .catch(() => {
-          // Server may already have started restarting
-          sawServerDown = true;
+          // Server has started shutting down for restart
+          sawServerDownRef.current = true;
           setReconnecting(true);
         });
     }, 1000);
@@ -156,7 +190,7 @@ export function UpdateModal({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [open, updateJob?.phase, updateInfo, onUpdateState]);
+  }, [open, isPollingPhase, onUpdateState]);
 
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ block: 'nearest' });
@@ -182,6 +216,8 @@ export function UpdateModal({
     if (starting || isBusy || activeRunCount > 0) return;
     setStarting(true);
     setLocalError('');
+    sawServerDownRef.current = false;
+    setReconnecting(false);
     try {
       const res = await api.applyUpdate();
       onUpdateState(updateInfo, res.job);

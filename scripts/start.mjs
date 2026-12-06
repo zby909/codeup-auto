@@ -84,14 +84,14 @@ function freeListeningPort(port) {
       }
     }
     for (const pid of pids) {
-      console.log(`      发现旧服务进程 PID=${pid}，正在停止...`);
-      spawnSync('taskkill.exe', ['/F', '/PID', String(pid)], {
+      console.log(`      发现旧服务进程 PID=${pid}，正在停止进程树...`);
+      spawnSync('taskkill.exe', ['/F', '/T', '/PID', String(pid)], {
         stdio: 'ignore',
         windowsHide: true,
       });
     }
   } else {
-    const res = spawnSync('lsof', ['-ti', `tcp:${port}`], { encoding: 'utf8' });
+    const res = spawnSync('lsof', ['-ti', `tcp:${port}`, '-sTCP:LISTEN'], { encoding: 'utf8' });
     for (const raw of (res.stdout || '').split(/\r?\n/)) {
       const pid = Number(raw.trim());
       if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {

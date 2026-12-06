@@ -32,14 +32,13 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
     sessionId,
   ];
 
-  // If model already uses "provider/model" syntax (e.g. "q2-gpt/Flux"), pass --model directly
+  // If model already uses "provider/model" syntax (e.g. "q2-gpt/Flux"), pass --model directly.
+  // Never pass --provider without --model, as Pi CLI rejects standalone --provider.
   if (params.model) {
     if (params.provider && !params.model.includes('/')) {
       args.push('--provider', params.provider);
     }
     args.push('--model', params.model);
-  } else if (params.provider) {
-    args.push('--provider', params.provider);
   }
 
   if (params.effort) {
@@ -47,7 +46,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   }
 
   if (params.mode !== 'execute' || params.permissionMode === 'readonly') {
-    args.push('--tools', 'read,grep,find,ls');
+    args.push('--tools', 'read,grep,find,ls', '--no-mcp');
   }
 
   args.push('--');
@@ -86,6 +85,11 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   let aborted = false;
   let terminalError = '';
   let streamingAcc = '';
+  let turnInputTokens = 0;
+  let turnOutputTokens = 0;
+  let turnCacheReadTokens = 0;
+  let turnTotalTokens = 0;
+  let hasTurnUsage = false;
 
   const extractContentBlocks = (content: unknown): { text: string; thinking: string } => {
     if (typeof content === 'string') return { text: content, thinking: '' };
@@ -137,14 +141,21 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
       const usage = msg.usage as Record<string, unknown> | undefined;
       if (msgModel || usage) {
         const confirmed = msgProvider && msgModel ? `${msgProvider}/${msgModel}` : msgModel || params.model || 'Pi 默认';
+        if (usage) {
+          hasTurnUsage = true;
+          if (typeof usage.input === 'number') turnInputTokens += usage.input;
+          if (typeof usage.output === 'number') turnOutputTokens += usage.output;
+          if (typeof usage.cacheRead === 'number') turnCacheReadTokens += usage.cacheRead;
+          if (typeof usage.totalTokens === 'number') turnTotalTokens += usage.totalTokens;
+        }
         params.onTelemetry?.({
           actualModel: confirmed,
           actualEffort: params.effort || 'default',
           usage: {
-            input_tokens: typeof usage?.input === 'number' ? usage.input : undefined,
-            output_tokens: typeof usage?.output === 'number' ? usage.output : undefined,
-            cache_read_tokens: typeof usage?.cacheRead === 'number' ? usage.cacheRead : undefined,
-            total_tokens: typeof usage?.totalTokens === 'number' ? usage.totalTokens : undefined,
+            input_tokens: hasTurnUsage ? turnInputTokens : undefined,
+            output_tokens: hasTurnUsage ? turnOutputTokens : undefined,
+            cache_read_tokens: hasTurnUsage ? turnCacheReadTokens : undefined,
+            total_tokens: hasTurnUsage ? turnTotalTokens : undefined,
             duration_seconds: (Date.now() - startedAt) / 1000,
             verified: Boolean(msgModel),
           },
@@ -204,8 +215,11 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
     }
   };
 
-  child.stdout.on('data', (chunk: Buffer) => {
-    buffer += chunk.toString('utf8');
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+
+  child.stdout.on('data', (chunk: string) => {
+    buffer += chunk;
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? '';
     for (const line of lines) handleJsonLine(line);
@@ -214,10 +228,11 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   const HARMLESS_PI_STDERR_RE =
     /Warning:\s*No project session found with id|creating a new session with that id|ExperimentalWarning:|DeprecationWarning:/i;
 
-  child.stderr.on('data', (chunk: Buffer) => {
-    const text = chunk.toString('utf8');
-    const meaningfulLines = text
-      .split(/\r?\n/)
+  let stderrBuf = '';
+  const flushStderrLines = (flushRemainder = false) => {
+    const parts = stderrBuf.split(/\r?\n/);
+    stderrBuf = flushRemainder ? '' : (parts.pop() ?? '');
+    const meaningfulLines = parts
       .map((l) => l.trim())
       .filter((l) => l && !HARMLESS_PI_STDERR_RE.test(l));
     if (meaningfulLines.length === 0) return;
@@ -231,11 +246,17 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
       content: filtered.slice(0, 2000),
       meta: { isStderr: true, isToolError: true },
     });
+  };
+
+  child.stderr.on('data', (chunk: string) => {
+    stderrBuf += chunk;
+    flushStderrLines(false);
   });
 
   const done = new Promise<{ exitCode: number; summary: string; error?: string }>((resolve) => {
     child.on('close', (code) => {
       if (buffer.trim()) handleJsonLine(buffer);
+      if (stderrBuf.trim()) flushStderrLines(true);
       const exitCode = code ?? 1;
       if (aborted) {
         resolve({ exitCode: 130, summary: lastSummary, error: '已手动中止执行' });

@@ -33,6 +33,7 @@ function summarizeToolTarget(parameters: unknown): string {
 
 export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
   const isWin = process.platform === 'win32';
+  const startedAt = Date.now();
   const spec = resolveCliSpawnSpec('agy');
   const assetsDir = path.join(RUN_ASSETS_DIR, params.runId);
   fs.mkdirSync(assetsDir, { recursive: true });
@@ -51,15 +52,15 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
   if (!isReadOnly) {
     args.push('--dangerously-skip-permissions');
   } else {
-    // In headless plan/readonly mode, grant read_file(*) + command(*) while strictly denying write_file(*).
+    // In headless plan/readonly mode, only allow read_file(*) and explicitly deny write_file(*) & command(*)
     const planSettingsPath = path.join(assetsDir, 'agy-plan-settings.json');
     fs.writeFileSync(
       planSettingsPath,
       JSON.stringify(
         {
           permissions: {
-            allow: ['read_file(*)', 'command(*)'],
-            deny: ['write_file(*)'],
+            allow: ['read_file(*)'],
+            deny: ['write_file(*)', 'command(*)'],
           },
         },
         null,
@@ -85,10 +86,7 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
     args.push('--conversation', params.resumeSessionId);
   }
 
-  if (
-    (params.imagePaths.length > 0 || (params.attachmentPaths && params.attachmentPaths.length > 0)) &&
-    fs.existsSync(assetsDir)
-  ) {
+  if (fs.existsSync(assetsDir)) {
     args.push('--add-dir', assetsDir);
   }
 
@@ -284,34 +282,40 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
       if (resObj.status && resObj.status !== 'SUCCESS') {
         terminalError = resObj.error || `Antigravity 状态异常: ${resObj.status}`;
         params.onEvent({ kind: 'error', title: 'Antigravity 错误', content: terminalError });
-      } else if (resObj.usage) {
+      } else {
+        // Measure real per-turn wall-clock duration instead of agy's cumulative conversation age
+        const turnDurationSec = Math.max(0, (Date.now() - startedAt) / 1000);
         const u = resObj.usage;
         params.onTelemetry?.({
           usage: {
-            input_tokens: typeof u.input_tokens === 'number' ? u.input_tokens : undefined,
+            input_tokens: typeof u?.input_tokens === 'number' ? u.input_tokens : undefined,
             cache_read_tokens:
-              typeof u.cache_read_tokens === 'number' ? u.cache_read_tokens : undefined,
+              typeof u?.cache_read_tokens === 'number' ? u.cache_read_tokens : undefined,
             thinking_tokens:
-              typeof u.thinking_tokens === 'number' ? u.thinking_tokens : undefined,
-            output_tokens: typeof u.output_tokens === 'number' ? u.output_tokens : undefined,
-            total_tokens: typeof u.total_tokens === 'number' ? u.total_tokens : undefined,
-            duration_seconds:
-              typeof resObj.duration_seconds === 'number' ? resObj.duration_seconds : undefined,
+              typeof u?.thinking_tokens === 'number' ? u.thinking_tokens : undefined,
+            output_tokens: typeof u?.output_tokens === 'number' ? u.output_tokens : undefined,
+            total_tokens: typeof u?.total_tokens === 'number' ? u.total_tokens : undefined,
+            duration_seconds: turnDurationSec,
             verified: true,
           },
         });
         params.onEvent({
           kind: 'system',
           title: '本轮完成',
-          content: `耗时 ${resObj.duration_seconds ? `${resObj.duration_seconds.toFixed(1)}s` : '-'} | Tokens — input: ${u.input_tokens ?? '-'}, cache: ${u.cache_read_tokens ?? '-'}, thinking: ${u.thinking_tokens ?? '-'}, output: ${u.output_tokens ?? '-'}`,
-          meta: { usage: u },
+          content: u
+            ? `本轮耗时 ${turnDurationSec.toFixed(1)}s | 会话累计 Tokens — input: ${u.input_tokens ?? '-'}, cache: ${u.cache_read_tokens ?? '-'}, thinking: ${u.thinking_tokens ?? '-'}, output: ${u.output_tokens ?? '-'}`
+            : `本轮耗时 ${turnDurationSec.toFixed(1)}s`,
+          meta: u ? { usage: u, turnDurationSec } : { turnDurationSec },
         });
       }
     }
   };
 
-  child.stdout.on('data', (chunk: Buffer) => {
-    buffer += chunk.toString('utf8');
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+
+  child.stdout.on('data', (chunk: string) => {
+    buffer += chunk;
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? '';
     for (const line of lines) handleJsonLine(line);
@@ -320,10 +324,11 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
   const HARMLESS_STDERR_LINE_RE =
     /http:\s*TLS handshake error from 127\.0\.0\.1|client sent an HTTP request to an HTTPS server|ExperimentalWarning:|DeprecationWarning:/i;
 
-  child.stderr.on('data', (chunk: Buffer) => {
-    const text = chunk.toString('utf8');
-    const meaningfulLines = text
-      .split(/\r?\n/)
+  let stderrBuf = '';
+  const flushStderrLines = (flushRemainder = false) => {
+    const parts = stderrBuf.split(/\r?\n/);
+    stderrBuf = flushRemainder ? '' : (parts.pop() ?? '');
+    const meaningfulLines = parts
       .map((l) => l.trim())
       .filter((l) => l && !HARMLESS_STDERR_LINE_RE.test(l));
     if (meaningfulLines.length === 0) return;
@@ -339,11 +344,17 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
         meta: { isStderr: true, isToolError: true },
       });
     }
+  };
+
+  child.stderr.on('data', (chunk: string) => {
+    stderrBuf += chunk;
+    flushStderrLines(false);
   });
 
   const done = new Promise<{ exitCode: number; summary: string; error?: string }>((resolve) => {
     child.on('close', (code) => {
       if (buffer.trim()) handleJsonLine(buffer);
+      if (stderrBuf.trim()) flushStderrLines(true);
       const exitCode = code ?? 1;
       const deniedOrEmpty =
         !lastSummary.trim() &&

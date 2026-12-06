@@ -117,6 +117,19 @@ export function resolveYunxiaoAuth(): {
   }
 
   const domain = (settings.yunxiao_domain || 'https://openapi-rdc.aliyuncs.com').replace(/\/+$/, '');
+  if (settings.yunxiao_default_local_deleted === 'true') {
+    return {
+      token: '',
+      source: 'none',
+      domain,
+      orgId: '',
+      projectId: '',
+      sprintId: '',
+      profileId: '',
+      profileName: '',
+      useMock: true,
+    };
+  }
   if (settings.yunxiao_token.trim()) {
     return {
       token: settings.yunxiao_token.trim(),
@@ -804,12 +817,20 @@ export async function downloadWorkitemFile(
     throw new Error('未获取到文件下载链接');
   }
 
+  const MAX_REMOTE_FILE_BYTES = 25 * 1024 * 1024;
   const binRes = await fetch(data.url, { signal: AbortSignal.timeout(30_000) });
   if (!binRes.ok) {
     throw new Error(`下载云效附件失败 (${binRes.status})`);
   }
+  const declaredLen = Number(binRes.headers.get('content-length') || 0);
+  if (declaredLen > MAX_REMOTE_FILE_BYTES) {
+    throw new Error('云效附件体积超过 25MB 上限，已跳过代理下载');
+  }
 
   const arr = await binRes.arrayBuffer();
+  if (arr.byteLength > MAX_REMOTE_FILE_BYTES) {
+    throw new Error('云效附件体积超过 25MB 上限，已跳过代理下载');
+  }
   const suffix = (data.suffix || 'png').toLowerCase();
   const contentType =
     binRes.headers.get('content-type') ||

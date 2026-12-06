@@ -282,7 +282,8 @@ async function launchCrossReviewLoop(
     existing.model
   );
   const coderEffort = (existing.effort || '').trim();
-  const coderPerm: PermissionMode = existing.permission_mode || 'workspace';
+  // Auto-fix mode requires write access even if the run's last manual turn used readonly permission
+  const coderPerm: PermissionMode = existing.permission_mode === 'full' ? 'full' : 'workspace';
 
   const crossSessionId = initialCheckpoint.crossSessionId;
   const reviewerTag = `${initialCheckpoint.reviewerRunner.toUpperCase()}${revModel ? `/${revModel}` : ''}`;
@@ -444,6 +445,15 @@ async function launchCrossReviewLoop(
       durationMs: number;
     }> => {
       await getRunnerModelsCatalog().catch(() => {});
+      if (aborted) {
+        return {
+          exitCode: 130,
+          summary: '',
+          error: '已手动中止执行',
+          actualModel: cfg.model || cfg.runner.toUpperCase(),
+          durationMs: 0,
+        };
+      }
       const effectiveTurnModel =
         cfg.model || (cfg.runner === 'pi' ? getPreferredPiDefaultModel() : '');
       const resolvedTurnEffort = resolveEffectiveEffort(cfg.runner, effectiveTurnModel, cfg.effort);
@@ -603,11 +613,12 @@ async function launchCrossReviewLoop(
               ? initialDiff
               : await getWorktreeDiff(existing.worktree_path, existing.base_branch);
           if (aborted) break;
-          const curDiffHash = hashDiffPatch(curDiff.patch);
+          const curDiffHash = curDiff.truncated ? '' : hashDiffPatch(curDiff.patch);
           const unchangedSinceLastReview =
-            pass >= 2 && Boolean(lastReviewDiffHash) && curDiffHash === lastReviewDiffHash;
-          lastReviewDiffHash = curDiffHash;
-          persistCheckpoint({ lastDiffHash: curDiffHash });
+            !curDiff.truncated &&
+            pass >= 2 &&
+            Boolean(lastReviewDiffHash) &&
+            curDiffHash === lastReviewDiffHash;
 
           const isFinalCheck = autoFix && pass === maxReviewPasses;
           const reviewPhaseLabel =
@@ -700,6 +711,8 @@ async function launchCrossReviewLoop(
 
           lastSummary = revRes.summary;
           lastReviewerActualModel = revRes.actualModel;
+          lastReviewDiffHash = curDiffHash;
+          persistCheckpoint({ lastDiffHash: curDiffHash });
           const verdict = parseReviewVerdict(revRes.summary);
 
           if (!autoFix) {

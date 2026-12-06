@@ -181,7 +181,7 @@
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: none;
   }
 }
 
@@ -192,7 +192,7 @@
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: none;
   }
 }
 
@@ -660,6 +660,9 @@ html.dark .yunxiao-html code {
   :where(html.dark) .bg-slate-950\/35 {
     background-color: rgba(2, 6, 23, 0.68);
   }
+  :where(html.dark) .bg-slate-950\/45 {
+    background-color: rgba(2, 6, 23, 0.74);
+  }
   :where(html.dark) .bg-slate-950\/75 {
     background-color: rgba(2, 6, 23, 0.88);
   }
@@ -712,14 +715,22 @@ html.dark .yunxiao-html code {
   }
   :where(html.dark) .bg-amber-50,
   :where(html.dark) .bg-amber-50\/90,
+  :where(html.dark) .bg-amber-50\/85,
   :where(html.dark) .bg-amber-50\/80,
   :where(html.dark) .bg-amber-50\/75 {
     background-color: rgba(245, 158, 11, 0.14);
   }
+  :where(html.dark) .bg-amber-100 {
+    background-color: rgba(245, 158, 11, 0.22);
+  }
   :where(html.dark) .bg-rose-50,
+  :where(html.dark) .bg-rose-50\/90,
   :where(html.dark) .bg-rose-50\/80,
   :where(html.dark) .bg-rose-50\/75 {
     background-color: rgba(244, 63, 94, 0.14);
+  }
+  :where(html.dark) .bg-violet-50 {
+    background-color: rgba(139, 92, 246, 0.16);
   }
 
   /* --- Interactive Hover & Focus Backgrounds --- */
@@ -831,6 +842,12 @@ html.dark .yunxiao-html code {
   :where(html.dark) .border-rose-200 {
     border-color: rgba(244, 63, 94, 0.34);
   }
+  :where(html.dark) .border-violet-200 {
+    border-color: rgba(139, 92, 246, 0.36);
+  }
+  :where(html.dark) .hover\:border-rose-200:hover {
+    border-color: rgba(244, 63, 94, 0.42);
+  }
   :where(html.dark) .hover\:border-\[\#E5E7EB\]\/80:hover,
   :where(html.dark) .hover\:border-\[\#D6DCE6\]:hover,
   :where(html.dark) .hover\:border-\[\#CBD5E1\]:hover,
@@ -914,6 +931,16 @@ html.dark .yunxiao-html code {
   :where(html.dark) .text-rose-900 {
     color: #fda4af;
   }
+  :where(html.dark) .text-violet-600,
+  :where(html.dark) .text-violet-700 {
+    color: #c4b5fd;
+  }
+  :where(html.dark) .text-teal-600 {
+    color: #2dd4bf;
+  }
+  :where(html.dark) .text-slate-600 {
+    color: #94a3b8;
+  }
   :where(html.dark) .hover\:text-\[\#171717\]:hover {
     color: #f8fafc;
   }
@@ -921,7 +948,8 @@ html.dark .yunxiao-html code {
   :where(html.dark) .hover\:text-\[\#0757F3\]:hover {
     color: #bfdbfe;
   }
-  :where(html.dark) .hover\:text-rose-600:hover {
+  :where(html.dark) .hover\:text-rose-600:hover,
+  :where(html.dark) .hover\:text-rose-700:hover {
     color: #fda4af;
   }
   :where(html.dark) .placeholder\:text-\[\#94A3B8\]::placeholder {
