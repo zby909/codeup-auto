@@ -18,8 +18,14 @@ import {
   vacuumDatabase,
   type RunRecord,
 } from '../db/index.js';
-import { cleanupWorktree, isManagedWorktreePath } from '../git/service.js';
-import { getActiveRunIds, isRunActive, updateAndBroadcastRun } from '../runners/manager.js';
+import { cleanupWorktree, hasDirtyWorktree, isManagedWorktreePath } from '../git/service.js';
+import {
+  getActiveRunIds,
+  getResumableCrossCheckpoint,
+  getRunQueue,
+  isRunActive,
+  updateAndBroadcastRun,
+} from '../runners/manager.js';
 
 export interface StorageCategoryStats {
   bytes: number;
@@ -202,7 +208,14 @@ function getBaseUploadFilename(name: string): string {
 }
 
 function isRunProtected(run: RunRecord, activeSet: Set<string>): boolean {
-  return activeSet.has(run.id) || run.status === 'running' || run.status === 'waiting_review';
+  if (activeSet.has(run.id) || run.status === 'running' || run.status === 'waiting_review') {
+    return true;
+  }
+  if (run.status !== 'completed') {
+    if (run.cross_state && run.cross_state.trim()) return true;
+    if (getRunQueue(run.id).length > 0) return true;
+  }
+  return false;
 }
 
 interface ScannedWorktree {
@@ -266,7 +279,9 @@ async function scanStorageInternals() {
       let isProtected = matchedRun ? isRunProtected(matchedRun, activeSet) : false;
       if (!isProtected && !matchedRun) {
         // Protect freshly created or in-flight worktrees whose worktree_path has not yet been written to SQLite
-        const matchesActiveSuffix = activeIds.some((aid) => ent.name.endsWith(`-${aid.slice(0, 6)}`));
+        const matchesActiveSuffix = activeIds.some(
+          (aid) => ent.name.endsWith(`-${aid}`) || ent.name.endsWith(`-${aid.slice(0, 6)}`)
+        );
         if (matchesActiveSuffix) {
           isProtected = true;
         } else {
@@ -278,6 +293,14 @@ async function scanStorageInternals() {
           } catch {
             // ignore
           }
+        }
+      }
+      // Never auto-delete a non-completed (failed/aborted/untracked) worktree that still has uncommitted changes
+      if (!isProtected && matchedRun?.status !== 'completed') {
+        if (matchedRun && getResumableCrossCheckpoint(matchedRun)) {
+          isProtected = true;
+        } else if (await hasDirtyWorktree(fullPath)) {
+          isProtected = true;
         }
       }
       const bytes = await calcEntryBytesSafe(fullPath);
@@ -485,6 +508,17 @@ export async function cleanupStorage(
         ) {
           continue;
         }
+        if (
+          latestRun &&
+          latestRun.status !== 'completed' &&
+          (Boolean(getResumableCrossCheckpoint(latestRun)) ||
+            getRunQueue(latestRun.id).length > 0 ||
+            (await hasDirtyWorktree(item.fullPath)))
+        ) {
+          continue;
+        }
+      } else if (await hasDirtyWorktree(item.fullPath)) {
+        continue;
       }
       const repo = item.run ? getRepoById(item.run.repo_id) : undefined;
       if (!isManagedWorktreePath(item.fullPath, repo?.local_path)) {

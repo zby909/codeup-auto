@@ -295,6 +295,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
     setDiff(null);
     setCheckResult(null);
+    setChecking(false);
+    setSubmitting(null);
+    setSendingCheckFix(false);
+    setDraftingTarget(null);
+    setStartingReview(false);
+    setRevertingPath(null);
     setFeedback(null);
     setMergeResult(null);
     setShowReviewPreview(false);
@@ -584,32 +590,44 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   );
 
   const handleRevertFile = useCallback(
-    async (filePath: string, status: string) => {
+    async (filePath: string, status: string, oldPath?: string) => {
       if (!run) return;
-      const isUntracked = status === '?' || status === '??' || status === 'A';
+      const requestRunId = run.id;
+      const isRename = status === 'R' && Boolean(oldPath);
+      const isUntracked = !isRename && (status === '?' || status === '??' || status === 'A');
       const ok = window.confirm(
-        `确认撤销文件 ${filePath} 的改动吗？${
-          isUntracked ? '（如果是未提交的新增文件，该文件将被删除）' : '（将还原为当前分支 HEAD 版本）'
-        }`
+        isRename
+          ? `确认撤销文件重命名（${oldPath} → ${filePath}）吗？（将移除新路径并还原原文件 ${oldPath}）`
+          : `确认撤销文件 ${filePath} 的改动吗？${
+              isUntracked ? '（如果是未提交的新增文件，该文件将被删除）' : '（将还原为当前分支 HEAD 版本）'
+            }`
       );
       if (!ok) return;
       setRevertingPath(filePath);
       setFeedback(null);
       try {
-        const res = await api.revertRunFile(run.id, filePath);
-        setFeedback({
-          type: 'ok',
-          text:
-            res.action === 'deleted'
-              ? `已删除新增文件：${res.filePath}`
-              : `已撤销文件改动：${res.filePath}`,
-        });
-        await loadDiff(run.id);
+        const res = await api.revertRunFile(requestRunId, filePath, oldPath);
+        if (activeRunIdRef.current === requestRunId) {
+          setFeedback({
+            type: 'ok',
+            text:
+              res.action === 'deleted'
+                ? `已删除新增文件：${res.filePath}`
+                : isRename && oldPath
+                  ? `已撤销重命名并还原：${oldPath}`
+                  : `已撤销文件改动：${res.filePath}`,
+          });
+          await loadDiff(requestRunId);
+        }
         await onRunUpdated();
       } catch (e) {
-        setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+        if (activeRunIdRef.current === requestRunId) {
+          setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+        }
       } finally {
-        setRevertingPath(null);
+        if (activeRunIdRef.current === requestRunId) {
+          setRevertingPath(null);
+        }
       }
     },
     [run, loadDiff, onRunUpdated]
@@ -644,14 +662,19 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
   const handleSendCheckErrorFix = async () => {
     if (!checkResult || checkResult.exitCode === 0 || !onSendCheckErrorToFix) return;
+    const requestRunId = run.id;
     setSendingCheckFix(true);
     setFeedback(null);
     try {
       await onSendCheckErrorToFix(checkCmd.trim(), checkResult.exitCode, checkResult.output || '');
     } catch (e) {
-      setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      if (activeRunIdRef.current === requestRunId) {
+        setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      }
     } finally {
-      setSendingCheckFix(false);
+      if (activeRunIdRef.current === requestRunId) {
+        setSendingCheckFix(false);
+      }
     }
   };
 
@@ -730,7 +753,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         void loadDiff(requestRunId);
       }
     } finally {
-      setSubmitting(null);
+      if (activeRunIdRef.current === requestRunId) {
+        setSubmitting(null);
+      }
     }
   };
 
@@ -806,7 +831,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         setMergeResult({ type: 'err', text: msg });
       }
     } finally {
-      setSubmitting(null);
+      if (activeRunIdRef.current === requestRunId) {
+        setSubmitting(null);
+      }
     }
   };
 
@@ -825,29 +852,41 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   };
 
   const handleSyncYunxiao = async () => {
+    const requestRunId = run.id;
+    const targetWorkitemId = workitem.id;
     setSubmitting('yunxiao');
     setFeedback(null);
     try {
       const doneNotes: string[] = [];
       if (commentBody.trim() && !workitem.isLocal) {
-        await api.postWorkitemComment(workitem.id, commentBody.trim());
-        setCommentSynced(true);
+        await api.postWorkitemComment(targetWorkitemId, commentBody.trim());
+        if (activeRunIdRef.current === requestRunId) {
+          setCommentSynced(true);
+        }
         doneNotes.push('已发表云效评论');
       }
       if (nextStatusId && !workitem.isLocal) {
-        await api.updateWorkitemStatus(workitem.id, nextStatusId);
+        await api.updateWorkitemStatus(targetWorkitemId, nextStatusId);
         doneNotes.push('已更新云效任务状态');
       }
-      if (doneNotes.length === 0) {
-        setFeedback({ type: 'err', text: '请填写评论内容或选择目标状态' });
-      } else {
-        setFeedback({ type: 'ok', text: doneNotes.join('，') });
+      if (activeRunIdRef.current === requestRunId) {
+        if (doneNotes.length === 0) {
+          setFeedback({ type: 'err', text: '请填写评论内容或选择目标状态' });
+        } else {
+          setFeedback({ type: 'ok', text: doneNotes.join('，') });
+        }
+      }
+      if (doneNotes.length > 0) {
         await onWorkitemUpdated();
       }
     } catch (e) {
-      setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      if (activeRunIdRef.current === requestRunId) {
+        setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      }
     } finally {
-      setSubmitting(null);
+      if (activeRunIdRef.current === requestRunId) {
+        setSubmitting(null);
+      }
     }
   };
 
@@ -856,6 +895,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       setFeedback({ type: 'err', text: '请先填写 MR 标题' });
       return;
     }
+    const requestRunId = run.id;
     setSubmitting('mr');
     setFeedback(null);
     try {
@@ -864,23 +904,29 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         effectiveTargetBranch && effectiveTargetBranch !== mrSource
           ? effectiveTargetBranch
           : run.base_branch;
-      const { mr } = await api.createMr(run.id, {
+      const { mr } = await api.createMr(requestRunId, {
         title: mrTitle.trim(),
         description: commentBody,
         sourceBranch: mrSource,
         targetBranch: mrTarget,
       });
-      setFeedback({
-        type: 'ok',
-        text: mr.webUrl
-          ? `Codeup MR (${mrSource} → ${mrTarget}) 已创建：${mr.webUrl}`
-          : `Codeup MR (${mrSource} → ${mrTarget}) 已创建`,
-      });
+      if (activeRunIdRef.current === requestRunId) {
+        setFeedback({
+          type: 'ok',
+          text: mr.webUrl
+            ? `Codeup MR (${mrSource} → ${mrTarget}) 已创建：${mr.webUrl}`
+            : `Codeup MR (${mrSource} → ${mrTarget}) 已创建`,
+        });
+      }
       await onRunUpdated();
     } catch (e) {
-      setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      if (activeRunIdRef.current === requestRunId) {
+        setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      }
     } finally {
-      setSubmitting(null);
+      if (activeRunIdRef.current === requestRunId) {
+        setSubmitting(null);
+      }
     }
   };
 
@@ -889,17 +935,24 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       `确认清理隔离目录 ${run.worktree_path} 吗？（保留本地分支 ${run.branch_name}，未提交的改动会丢失）`
     );
     if (!ok) return;
+    const requestRunId = run.id;
     setSubmitting('cleanup');
     setFeedback(null);
     try {
-      await api.cleanupRun(run.id, false);
-      setFeedback({ type: 'ok', text: 'Worktree 隔离目录已清理' });
+      await api.cleanupRun(requestRunId, false);
+      if (activeRunIdRef.current === requestRunId) {
+        setFeedback({ type: 'ok', text: 'Worktree 隔离目录已清理' });
+        setDiff(null);
+      }
       await onRunUpdated();
-      setDiff(null);
     } catch (e) {
-      setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      if (activeRunIdRef.current === requestRunId) {
+        setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      }
     } finally {
-      setSubmitting(null);
+      if (activeRunIdRef.current === requestRunId) {
+        setSubmitting(null);
+      }
     }
   };
 

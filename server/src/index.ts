@@ -14,10 +14,6 @@ import { abortAllActiveRuns } from './runners/manager.js';
 import { RESTART_EXIT_CODE, setUpdaterRestartHandler } from './updater/service.js';
 
 ensureDataDirs();
-const recoveredCount = recoverStaleRunningRuns();
-if (recoveredCount > 0) {
-  console.log(`[codeup-auto] Recovered ${recoveredCount} stale running task(s) from previous session.`);
-}
 
 const ALLOWED_ORIGINS = new Set([
   `http://127.0.0.1:${PORT}`,
@@ -46,7 +42,7 @@ app.use((req, res, next) => {
   }
 
   const isMutating = !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
-  if (isMutating && req.path.startsWith('/api')) {
+  if (isMutating) {
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
     const fetchSite =
       typeof req.headers['sec-fetch-site'] === 'string'
@@ -91,7 +87,7 @@ app.use('/api/updater', updaterRouter);
 if (fs.existsSync(WEB_DIST_DIR)) {
   app.use(express.static(WEB_DIST_DIR));
   app.get('/{*splat}', (req, res, next) => {
-    if (req.path.startsWith('/api')) {
+    if (req.path.toLowerCase().startsWith('/api')) {
       next();
       return;
     }
@@ -144,6 +140,12 @@ const shouldOpenBrowser =
   process.argv.includes('--open') || process.env.OPEN_BROWSER === '1' || process.env.OPEN_BROWSER === 'true';
 
 const server = app.listen(PORT, '127.0.0.1', () => {
+  // Recover stale running tasks ONLY after successfully binding PORT so a duplicate
+  // launch hitting EADDRINUSE never aborts active tasks of the primary instance.
+  const recoveredCount = recoverStaleRunningRuns();
+  if (recoveredCount > 0) {
+    console.log(`[codeup-auto] Recovered ${recoveredCount} stale running task(s) from previous session.`);
+  }
   const url = `http://127.0.0.1:${PORT}`;
   console.log(`[codeup-auto] Server running at ${url}`);
   if (shouldOpenBrowser) {

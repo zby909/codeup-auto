@@ -136,20 +136,28 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
   const handleJsonLine = (line: string) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    let obj: Record<string, unknown>;
+    let rawParsed: unknown;
     try {
-      obj = JSON.parse(trimmed) as Record<string, unknown>;
+      rawParsed = JSON.parse(trimmed);
     } catch {
       params.onEvent({ kind: 'system', title: 'agy', content: trimmed });
       return;
     }
+    if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
+      params.onEvent({ kind: 'system', title: 'agy', content: trimmed });
+      return;
+    }
+    const obj = rawParsed as Record<string, unknown>;
 
     const eventType = String(obj.event || '');
 
     if (eventType === 'init') {
       const convId = typeof obj.conversation_id === 'string' ? obj.conversation_id : '';
       if (convId) params.onSessionId(convId);
-      const initObj = (obj.init || {}) as Record<string, unknown>;
+      const initObj =
+        obj.init && typeof obj.init === 'object' && !Array.isArray(obj.init)
+          ? (obj.init as Record<string, unknown>)
+          : {};
       const confirmedModel =
         typeof initObj.model === 'string' && initObj.model.trim() ? initObj.model.trim() : '';
       const resolvedModel =
@@ -172,7 +180,10 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
     }
 
     if (eventType === 'step_update') {
-      const su = (obj.step_update || {}) as Record<string, unknown>;
+      const su =
+        obj.step_update && typeof obj.step_update === 'object' && !Array.isArray(obj.step_update)
+          ? (obj.step_update as Record<string, unknown>)
+          : {};
       if (typeof su.conversation_id === 'string' && su.conversation_id) {
         params.onSessionId(su.conversation_id);
       }
@@ -264,14 +275,17 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
     }
 
     if (eventType === 'result') {
-      const resObj = (obj.result || {}) as {
-        conversation_id?: string;
-        status?: string;
-        response?: string;
-        error?: string;
-        duration_seconds?: number;
-        usage?: Record<string, unknown>;
-      };
+      const resObj =
+        obj.result && typeof obj.result === 'object' && !Array.isArray(obj.result)
+          ? (obj.result as {
+              conversation_id?: string;
+              status?: string;
+              response?: string;
+              error?: string;
+              duration_seconds?: number;
+              usage?: Record<string, unknown>;
+            })
+          : {};
       if (resObj.conversation_id) params.onSessionId(resObj.conversation_id);
       if (resObj.response && resObj.response.trim()) {
         const text = resObj.response.trim();
@@ -313,6 +327,19 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
     }
   };
 
+  const safeHandleJsonLine = (line: string) => {
+    try {
+      handleJsonLine(line);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      params.onEvent({
+        kind: 'system',
+        title: 'Antigravity 输出解析异常（已忽略单行）',
+        content: `${msg}\n${line.slice(0, 400)}`,
+      });
+    }
+  };
+
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
 
@@ -320,7 +347,7 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
     buffer += chunk;
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? '';
-    for (const line of lines) handleJsonLine(line);
+    for (const line of lines) safeHandleJsonLine(line);
   });
 
   const HARMLESS_STDERR_LINE_RE =
@@ -355,7 +382,7 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
 
   const done = new Promise<{ exitCode: number; summary: string; error?: string }>((resolve) => {
     child.on('close', (code) => {
-      if (buffer.trim()) handleJsonLine(buffer);
+      if (buffer.trim()) safeHandleJsonLine(buffer);
       if (stderrBuf.trim()) flushStderrLines(true);
       const exitCode = code ?? 1;
       const deniedOrEmpty =

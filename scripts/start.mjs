@@ -19,11 +19,16 @@ function checkNodeVersion() {
   const [maj, min] = process.versions.node.split('.').map(Number);
   if (maj < 22 || (maj === 22 && min < 5)) {
     console.error(
-      `[错误] 当前 Node.js 版本为 v${process.versions.node}，内置 SQLite 需要 Node.js >= 22.5.0（推荐 22 LTS 或 24 LTS）。`
+      `[错误] 当前 Node.js 版本为 v${process.versions.node}，内置 SQLite 需要 Node.js >= 22.5.0（推荐 22.13+ 或 24 LTS）。`
     );
     console.error('       下载地址：https://nodejs.org/');
     process.exit(1);
   }
+}
+
+function needsExperimentalSqliteFlag() {
+  const [maj, min] = process.versions.node.split('.').map(Number);
+  return (maj === 22 && min >= 5 && min < 13) || (maj === 23 && min < 4);
 }
 
 function commandExists(cmd) {
@@ -67,6 +72,31 @@ function sleepSync(ms) {
   Atomics.wait(view, 0, 0, ms);
 }
 
+function getHandoffMarkerPath(port) {
+  return path.join(ROOT_DIR, '.data', `.starter-handoff-${port}`);
+}
+
+function markStarterHandoff(port) {
+  try {
+    const marker = getHandoffMarkerPath(port);
+    fs.mkdirSync(path.dirname(marker), { recursive: true });
+    fs.writeFileSync(marker, String(Date.now()), 'utf8');
+  } catch {
+    // ignore
+  }
+}
+
+function wasRecentlyReplacedByStarter(port) {
+  try {
+    const marker = getHandoffMarkerPath(port);
+    if (!fs.existsSync(marker)) return false;
+    const ts = Number(fs.readFileSync(marker, 'utf8').trim());
+    return Number.isFinite(ts) && Date.now() - ts >= 0 && Date.now() - ts < 5_000;
+  } catch {
+    return false;
+  }
+}
+
 function freeListeningPort(port) {
   console.log(`[3/3] 检查端口 ${port} 占用状态...`);
   const pids = new Set();
@@ -83,6 +113,9 @@ function freeListeningPort(port) {
         pids.add(pid);
       }
     }
+    if (pids.size > 0) {
+      markStarterHandoff(port);
+    }
     for (const pid of pids) {
       console.log(`      发现旧服务进程 PID=${pid}，正在停止进程树...`);
       spawnSync('taskkill.exe', ['/F', '/T', '/PID', String(pid)], {
@@ -97,6 +130,9 @@ function freeListeningPort(port) {
       if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
         pids.add(pid);
       }
+    }
+    if (pids.size > 0) {
+      markStarterHandoff(port);
     }
     for (const pid of pids) {
       console.log(`      发现旧服务进程 PID=${pid}，正在停止...`);
@@ -157,9 +193,14 @@ function main() {
   process.on('SIGTERM', () => forwardSignal('SIGTERM'));
 
   const launchServer = (openBrowser) => {
-    const startedAt = Date.now();
-    const serverArgs =
-      !openBrowser || process.env.OPEN_BROWSER === '0' ? [serverEntry] : [serverEntry, '--open'];
+    const serverArgs = [];
+    if (needsExperimentalSqliteFlag()) {
+      serverArgs.push('--experimental-sqlite');
+    }
+    serverArgs.push(serverEntry);
+    if (openBrowser && process.env.OPEN_BROWSER !== '0') {
+      serverArgs.push('--open');
+    }
     const child = spawn(process.execPath, serverArgs, {
       cwd: ROOT_DIR,
       stdio: 'inherit',
@@ -180,9 +221,8 @@ function main() {
         return;
       }
 
-      const ranLongEnough = Date.now() - startedAt > 5_000;
-      if (userSignaled || (ranLongEnough && isWin && code === 1)) {
-        // Terminated intentionally (Ctrl+C or replaced by a newer 启动工作台.cmd):
+      if (userSignaled || (isWin && code === 1 && wasRecentlyReplacedByStarter(PORT))) {
+        // Terminated intentionally (Ctrl+C or explicitly replaced by a newer 启动工作台.cmd):
         // exit 0 so old cmd windows close cleanly instead of lingering on `pause`.
         process.exit(0);
       }

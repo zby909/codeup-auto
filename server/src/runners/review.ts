@@ -14,11 +14,11 @@ export function parseReviewVerdict(markdown: string): ReviewVerdict {
     return tagMatch[1].toUpperCase() === 'PASS' ? 'PASS' : 'NEEDS_FIX';
   }
 
-  // Fallback heuristics from section 1 summary (guard against negations like "不可直接提交" / "未复核通过")
+  // Fallback heuristics from section 1 summary (guard against negations & conditional-fix phrasings like "修复后可直接提交")
   const head = text.slice(0, 800);
   const hasPositiveSummary = /(?<![不未非无否])(?:可直接提交|复核通过)/.test(head);
   const hasNegativeMarker =
-    /(?:不可直接提交|不能直接提交|不建议直接提交|暂不可提交|未复核通过|未能复核通过|存在阻塞问题)/.test(
+    /(?:不可直接提交|不能直接提交|不建议直接提交|暂不可提交|未复核通过|未能复核通过|存在阻塞问题|待修复|需先修复|需要先修复|需修复后再|建议修复后再|修改后再提交|修复后再提交|(?:修复|修改|处理|解决|调整|完善|补齐)[^\n。；，,]{0,24}后(?:即可|就可|才可|方可|可以|可|再)?(?:直接)?(?:提交|复核通过))/.test(
       head
     ) ||
     head.includes('阻塞问题（Must Fix）\n-') ||

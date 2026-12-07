@@ -133,13 +133,18 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
   const handleJsonLine = (line: string) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    let obj: Record<string, unknown>;
+    let rawParsed: unknown;
     try {
-      obj = JSON.parse(trimmed) as Record<string, unknown>;
+      rawParsed = JSON.parse(trimmed);
     } catch {
       params.onEvent({ kind: 'system', title: 'codex', content: trimmed });
       return;
     }
+    if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
+      params.onEvent({ kind: 'system', title: 'codex', content: trimmed });
+      return;
+    }
+    const obj = rawParsed as Record<string, unknown>;
 
     const type = String(obj.type || '');
     if (type === 'thread.started' && typeof obj.thread_id === 'string') {
@@ -153,8 +158,9 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
     }
 
     if (type === 'item.completed' || type === 'item.started') {
-      const item = obj.item as Record<string, unknown> | undefined;
-      if (!item) return;
+      const rawItem = obj.item;
+      if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) return;
+      const item = rawItem as Record<string, unknown>;
       const itemType = String(item.type || '');
 
       if (itemType === 'reasoning' && type === 'item.completed') {
@@ -213,7 +219,10 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
     }
 
     if (type === 'turn.completed') {
-      const usage = obj.usage as Record<string, unknown> | undefined;
+      const usage =
+        obj.usage && typeof obj.usage === 'object' && !Array.isArray(obj.usage)
+          ? (obj.usage as Record<string, unknown>)
+          : undefined;
       if (usage) {
         const dur = (Date.now() - startedAt) / 1000;
         params.onTelemetry?.({
@@ -246,6 +255,19 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
     }
   };
 
+  const safeHandleJsonLine = (line: string) => {
+    try {
+      handleJsonLine(line);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      params.onEvent({
+        kind: 'system',
+        title: 'Codex 输出解析异常（已忽略单行）',
+        content: `${msg}\n${line.slice(0, 400)}`,
+      });
+    }
+  };
+
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
 
@@ -253,7 +275,7 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
     buffer += chunk;
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? '';
-    for (const line of lines) handleJsonLine(line);
+    for (const line of lines) safeHandleJsonLine(line);
   });
 
   const HARMLESS_CODEX_STDERR_RE =
@@ -288,7 +310,7 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
 
   const done = new Promise<{ exitCode: number; summary: string; error?: string }>((resolve) => {
     child.on('close', (code) => {
-      if (buffer.trim()) handleJsonLine(buffer);
+      if (buffer.trim()) safeHandleJsonLine(buffer);
       if (stderrBuf.trim()) flushStderrLines(true);
       const exitCode = code ?? 1;
       if (!aborted && exitCode === 0 && fs.existsSync(lastMsgFile)) {

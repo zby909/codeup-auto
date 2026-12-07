@@ -116,11 +116,10 @@ export const api = {
     request<{ sprints: YunxiaoSprint[] }>(
       `/api/yunxiao/projects/${encodeURIComponent(projectId)}/sprints`
     ),
-  listWorkitems: (projectId: string, sprintId?: string, remember = false) => {
+  listWorkitems: (projectId: string, sprintId?: string) => {
     const q = new URLSearchParams();
     if (projectId) q.set('projectId', projectId);
     if (sprintId !== undefined) q.set('sprintId', sprintId);
-    if (remember) q.set('remember', '1');
     return request<{ items: WorkitemSummary[]; total: number; mode: 'live' | 'mock' }>(
       `/api/yunxiao/workitems?${q.toString()}`
     );
@@ -394,9 +393,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ deleteBranch }),
     }),
-  cleanupCompletedRuns: () =>
-    request<{ ok: boolean; cleaned: number }>('/api/runs/cleanup-completed', {
+  cleanupCompletedRuns: (runIds?: string[]) =>
+    request<{ ok: boolean; cleaned: number; skippedProtected?: number }>('/api/runs/cleanup-completed', {
       method: 'POST',
+      body: JSON.stringify(runIds ? { runIds } : {}),
     }),
   openRunWorktree: (runId: string, target: OpenWorktreeTarget) =>
     request<{ ok: boolean; target: OpenWorktreeTarget; launched: string; path: string }>(
@@ -406,12 +406,12 @@ export const api = {
         body: JSON.stringify({ target }),
       }
     ),
-  revertRunFile: (runId: string, filePath: string) =>
+  revertRunFile: (runId: string, filePath: string, oldPath?: string) =>
     request<{ ok: boolean; action: 'reverted' | 'deleted'; filePath: string }>(
       `/api/runs/${encodeURIComponent(runId)}/revert-file`,
       {
         method: 'POST',
-        body: JSON.stringify({ filePath }),
+        body: JSON.stringify({ filePath, ...(oldPath ? { oldPath } : {}) }),
       }
     ),
   reviewRunDiff: (

@@ -37,19 +37,37 @@ function cleanInlineHtml(html: string): string {
     .trim();
 }
 
+const MAX_TABLE_ROWS = 400;
+const MAX_TABLE_COLS = 40;
+const MAX_TABLE_CELL_CHARS = 2_000;
+const MAX_TABLE_OUTPUT_CHARS = 200_000;
+
 function convertTableToMarkdown(tableHtml: string): string {
   const rows: string[][] = [];
   const rowMatches = tableHtml.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi) || [];
+  let truncated = false;
 
   for (const rowHtml of rowMatches) {
+    if (rows.length >= MAX_TABLE_ROWS) {
+      truncated = true;
+      break;
+    }
     const cells: string[] = [];
     const cellRegex = /<(?:td|th)\b[^>]*>([\s\S]*?)<\/(?:td|th)>/gi;
     let m: RegExpExecArray | null;
     while ((m = cellRegex.exec(rowHtml)) !== null) {
-      const text = cleanInlineHtml(m[1])
+      if (cells.length >= MAX_TABLE_COLS) {
+        truncated = true;
+        break;
+      }
+      let text = cleanInlineHtml(m[1])
         .replace(/\|/g, '\\|')
         .replace(/\r?\n/g, ' %%CELL_BR%% ')
         .trim();
+      if (text.length > MAX_TABLE_CELL_CHARS) {
+        text = `${text.slice(0, MAX_TABLE_CELL_CHARS)}…`;
+        truncated = true;
+      }
       cells.push(text);
     }
     if (cells.some((c) => c.length > 0)) {
@@ -58,22 +76,34 @@ function convertTableToMarkdown(tableHtml: string): string {
   }
 
   if (rows.length === 0) return '';
-  const colCount = Math.max(...rows.map((r) => r.length));
+  const colCount = Math.min(MAX_TABLE_COLS, Math.max(...rows.map((r) => r.length)));
   if (colCount === 0) return '';
 
   const padRow = (r: string[]) => {
-    const out = [...r];
+    const out = r.slice(0, colCount);
     while (out.length < colCount) out.push('');
     return `| ${out.join(' | ')} |`;
   };
 
   const lines: string[] = [];
-  lines.push(padRow(rows[0]));
-  lines.push(`| ${Array.from({ length: colCount }, () => '---').join(' | ')} |`);
+  let totalChars = 0;
+  const pushLine = (line: string): boolean => {
+    if (totalChars + line.length > MAX_TABLE_OUTPUT_CHARS && lines.length >= 2) {
+      truncated = true;
+      return false;
+    }
+    lines.push(line);
+    totalChars += line.length + 1;
+    return true;
+  };
+
+  pushLine(padRow(rows[0]));
+  pushLine(`| ${Array.from({ length: colCount }, () => '---').join(' | ')} |`);
   for (let i = 1; i < rows.length; i++) {
-    lines.push(padRow(rows[i]));
+    if (!pushLine(padRow(rows[i]))) break;
   }
-  return `\n\n${lines.join('\n')}\n\n`;
+  const suffix = truncated ? '\n\n（注：原 HTML 表格体积较大，已按安全上限截断多余行列）\n\n' : '\n\n';
+  return `\n\n${lines.join('\n')}${suffix}`;
 }
 
 function extractTextFromHtml(html: string): string {

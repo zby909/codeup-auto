@@ -31,7 +31,7 @@ interface TaskDetailPaneProps {
   onRemoveUserImage: (workitemId: string, filename: string) => void;
   onAddUserAttachments: (workitemId: string, files: UploadedAttachment[]) => void;
   onRemoveUserAttachment: (workitemId: string, filename: string) => void;
-  onPostComment: (content: string) => Promise<void>;
+  onPostComment: (workitemId: string, content: string) => Promise<void>;
 }
 
 const DOC_ACCEPT = '.html,.htm,.mhtml,.mht,.md,.txt,.json,.yaml,.yml,.csv,.sql,.xml,.log';
@@ -119,52 +119,49 @@ const DescriptionSection = memo(function DescriptionSection({
         </div>
       </div>
 
-      {detail.descriptionHtml ? (
-        <div
-          className="yunxiao-html text-[13.5px] text-[#27272A] leading-relaxed break-words"
-          onClick={(e) => {
-            const target = e.target as HTMLElement;
-            if (target.tagName === 'IMG') {
-              onPreviewImg((target as HTMLImageElement).src);
-            }
-          }}
-          dangerouslySetInnerHTML={{ __html: detail.descriptionHtml }}
-        />
-      ) : detail.descriptionMarkdown ? (
-        <MarkdownView content={detail.descriptionMarkdown} />
+      {detail.descriptionMarkdown ? (
+        <MarkdownView content={detail.descriptionMarkdown} onPreviewImg={onPreviewImg} />
       ) : (
         <div className="text-xs text-[#94A3B8] italic">
           该工作项正文为空，可查看下方评论或在上方「人工补充要求」中补充说明、粘贴截图或上传蓝湖导出的 HTML 文档。
         </div>
       )}
 
-      {detail.images.length > 0 && !detail.descriptionHtml && (
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 pt-2">
-          {detail.images.map((img) => (
-            <img
-              key={img.fileId}
-              src={img.proxyUrl}
-              alt={img.name}
-              onClick={() => onPreviewImg(img.proxyUrl)}
-              className="rounded-xl border border-[#E5E7EB] max-h-40 object-contain bg-[#F8FAFC] cursor-zoom-in"
-            />
-          ))}
-        </div>
-      )}
+      {(() => {
+        const extraImages = detail.images.filter(
+          (img) => !detail.descriptionMarkdown || !detail.descriptionMarkdown.includes(img.proxyUrl)
+        );
+        if (extraImages.length === 0) return null;
+        return (
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 pt-2">
+            {extraImages.map((img) => (
+              <img
+                key={img.fileId}
+                src={img.proxyUrl}
+                alt={img.name}
+                onClick={() => onPreviewImg(img.proxyUrl)}
+                className="rounded-xl border border-[#E5E7EB] max-h-40 object-contain bg-[#F8FAFC] cursor-zoom-in"
+              />
+            ))}
+          </div>
+        );
+      })()}
     </section>
   );
 });
 
 const CommentsSection = memo(function CommentsSection({
+  workitemId,
   comments,
   isLocal,
   onPreviewImg,
   onPostComment,
 }: {
+  workitemId: string;
   comments: WorkitemDetail['comments'];
   isLocal?: boolean;
   onPreviewImg: (url: string) => void;
-  onPostComment: (content: string) => Promise<void>;
+  onPostComment: (workitemId: string, content: string) => Promise<void>;
 }) {
   const [commentInput, setCommentInput] = useState('');
   const [posting, setPosting] = useState(false);
@@ -175,7 +172,7 @@ const CommentsSection = memo(function CommentsSection({
     setPosting(true);
     setCommentErr('');
     try {
-      await onPostComment(commentInput.trim());
+      await onPostComment(workitemId, commentInput.trim());
       setCommentInput('');
     } catch (e) {
       setCommentErr(e instanceof Error ? e.message : String(e));
@@ -728,6 +725,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
         {/* Comments */}
         <CommentsSection
           key={detail.id}
+          workitemId={detail.id}
           comments={detail.comments}
           isLocal={detail.isLocal}
           onPreviewImg={setPreviewImg}
@@ -739,6 +737,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
           typeof document !== 'undefined' &&
           createPortal(
             <div
+              data-codeup-overlay="true"
               className="fixed inset-0 z-50 bg-slate-950/35 backdrop-blur-[2px] flex items-center justify-center p-6"
               onClick={() => setPreviewDoc(null)}
             >
@@ -777,6 +776,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
           typeof document !== 'undefined' &&
           createPortal(
             <div
+              data-codeup-overlay="true"
               className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-6"
               onClick={() => setPreviewImg(null)}
             >

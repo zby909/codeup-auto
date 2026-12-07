@@ -165,7 +165,9 @@ export default function App() {
   // Global keyboard shortcuts: Ctrl+B (sidebar), Ctrl+K (focus search), Alt+1/2/3 (workspace tabs)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (hasOpenOverlayRef.current) return;
+      if (hasOpenOverlayRef.current || document.querySelector('[data-codeup-overlay="true"]')) {
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
         const key = e.key.toLowerCase();
         if (key === 'b') {
@@ -1241,7 +1243,12 @@ export default function App() {
       setSprints(sprRes.sprints);
       const nextSprint = sprRes.sprints[0]?.id || '';
       setSprintId(nextSprint);
-      const wiRes = await api.listWorkitems(nextProjId, nextSprint, true);
+      if (nextProjId) {
+        void api
+          .saveSettings({ yunxiao_project_id: nextProjId, yunxiao_sprint_id: nextSprint })
+          .catch(() => {});
+      }
+      const wiRes = await api.listWorkitems(nextProjId, nextSprint);
       if (seq !== listReqSeqRef.current) return;
       setWorkitems(wiRes.items);
       setSelectedWorkitemId(wiRes.items[0]?.id || null);
@@ -1259,7 +1266,12 @@ export default function App() {
     setLoadingList(true);
     setListError('');
     try {
-      const wiRes = await api.listWorkitems(projectId, nextSprintId, true);
+      if (projectId) {
+        void api
+          .saveSettings({ yunxiao_project_id: projectId, yunxiao_sprint_id: nextSprintId })
+          .catch(() => {});
+      }
+      const wiRes = await api.listWorkitems(projectId, nextSprintId);
       if (seq !== listReqSeqRef.current) return;
       setWorkitems(wiRes.items);
       setSelectedWorkitemId(wiRes.items[0]?.id || null);
@@ -1294,7 +1306,12 @@ export default function App() {
             ''
           : sprintId);
       setSprintId(resolvedSprint);
-      const wiRes = await api.listWorkitems(nextProj, resolvedSprint, true);
+      if (nextProj) {
+        void api
+          .saveSettings({ yunxiao_project_id: nextProj, yunxiao_sprint_id: resolvedSprint })
+          .catch(() => {});
+      }
+      const wiRes = await api.listWorkitems(nextProj, resolvedSprint);
       if (seq !== listReqSeqRef.current) return;
       setWorkitems(wiRes.items);
       if (parsed.workitemId && wiRes.items.some((i) => i.id === parsed.workitemId)) {
@@ -1359,17 +1376,19 @@ export default function App() {
 
   const handleLaunchRun = async (mode: RunMode) => {
     if (!detail) return;
+    if (selectedWorkitemId && detail.id !== selectedWorkitemId) return;
     if (!selectedRepoId) {
       setSettingsTab('repos');
       setSettingsOpen(true);
       return;
     }
+    const launchWid = detail.id;
     setLaunching(true);
     setBannerError('');
     try {
       await flushPendingNotesSave();
       const { run } = await api.startRun({
-        workitemId: detail.id,
+        workitemId: launchWid,
         repoId: selectedRepoId,
         runner: selectedRunner,
         model: selectedModel || undefined,
@@ -1378,22 +1397,26 @@ export default function App() {
         workspaceMode: selectedWorkspaceMode,
         mode,
         baseBranch: baseBranchOverride,
-        userNotes: userNotesMap[detail.id] || '',
-        userImageFiles: (userImagesMap[detail.id] || []).map((i) => i.filename),
-        userAttachmentFiles: (userAttachmentsMap[detail.id] || []).map((a) => a.filename),
+        userNotes: userNotesMap[launchWid] || '',
+        userImageFiles: (userImagesMap[launchWid] || []).map((i) => i.filename),
+        userAttachmentFiles: (userAttachmentsMap[launchWid] || []).map((a) => a.filename),
       });
-      setTaskRuns((prev) => [run, ...prev]);
       setAllRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
       runStatusMapRef.current[run.id] = run.status;
-      setActiveRunId(run.id);
-      setActiveRun(run);
-      setServerCrossCheckpoint(null);
-      setRunEvents([]);
-      setRunQueue([]);
-      setStreamingDelta(null);
-      setWorkspaceTab('stream');
+      if (selectedWorkitemIdRef.current === launchWid) {
+        setTaskRuns((prev) => [run, ...prev]);
+        setActiveRunId(run.id);
+        setActiveRun(run);
+        setServerCrossCheckpoint(null);
+        setRunEvents([]);
+        setRunQueue([]);
+        setStreamingDelta(null);
+        setWorkspaceTab('stream');
+      }
     } catch (e) {
-      setBannerError(e instanceof Error ? e.message : String(e));
+      if (selectedWorkitemIdRef.current === launchWid) {
+        setBannerError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
       setLaunching(false);
     }
@@ -1411,12 +1434,23 @@ export default function App() {
   };
 
   const handlePostComment = useCallback(
-    async (content: string) => {
-      if (!selectedWorkitemId) return;
-      await api.postWorkitemComment(selectedWorkitemId, content);
-      await loadWorkitemDetail(selectedWorkitemId);
+    async (targetWorkitemId: string, content: string) => {
+      if (!targetWorkitemId) return;
+      await api.postWorkitemComment(targetWorkitemId, content);
+      if (selectedWorkitemIdRef.current === targetWorkitemId) {
+        await loadWorkitemDetail(targetWorkitemId);
+      }
     },
-    [selectedWorkitemId, loadWorkitemDetail]
+    [loadWorkitemDetail]
+  );
+
+  const handlePostPlanToYunxiao = useCallback(
+    async (content: string) => {
+      const targetWid = activeRun?.workitem_id || detail?.id;
+      if (!targetWid) return;
+      await handlePostComment(targetWid, content);
+    },
+    [activeRun?.workitem_id, detail?.id, handlePostComment]
   );
 
   const handleContinueRun = useCallback(
@@ -2288,7 +2322,7 @@ export default function App() {
 
                     <button
                       type="button"
-                      disabled={launching}
+                      disabled={launching || loadingDetail || Boolean(selectedWorkitemId && detail.id !== selectedWorkitemId)}
                       onClick={() => void handleLaunchRun('plan')}
                       className="btn-jdix-secondary px-3 py-1 text-xs"
                       title="只读分析代码并输出改造方案，不会修改任何文件"
@@ -2299,7 +2333,7 @@ export default function App() {
 
                     <button
                       type="button"
-                      disabled={launching}
+                      disabled={launching || loadingDetail || Boolean(selectedWorkitemId && detail.id !== selectedWorkitemId)}
                       onClick={() => void handleLaunchRun('execute')}
                       className="btn-jdix-primary px-3.5 py-1 text-xs"
                       title="立即让 AI 编写代码并自动执行校验"
@@ -2740,7 +2774,7 @@ export default function App() {
                   hasPendingContextSync={hasPendingContextSync}
                   crossCheckpoint={activeCrossCheckpoint}
                   queuedFollowups={runQueue}
-                  onPostPlanToYunxiao={handlePostComment}
+                  onPostPlanToYunxiao={handlePostPlanToYunxiao}
                   onContinue={handleContinueRun}
                   onEnqueue={handleEnqueueFollowup}
                   onSteer={handleSteerRun}

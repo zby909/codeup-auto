@@ -44,6 +44,16 @@ function simpleHash(str: string): string {
   return String(h);
 }
 
+const DEFAULT_YUNXIAO_ORIGIN = 'https://openapi-rdc.aliyuncs.com';
+
+export function isDefaultYunxiaoOrigin(domain: string): boolean {
+  try {
+    return new URL(domain).origin.toLowerCase() === DEFAULT_YUNXIAO_ORIGIN;
+  } catch {
+    return false;
+  }
+}
+
 export function ensureDefaultYunxiaoProfile(): YunxiaoProfileRecord[] {
   const existing = listYunxiaoProfiles();
   if (existing.length > 0) return existing;
@@ -96,9 +106,15 @@ export function resolveYunxiaoAuth(): {
       : undefined) || profiles[0];
 
   if (activeProfile) {
-    const domain = (activeProfile.domain || 'https://openapi-rdc.aliyuncs.com').replace(/\/+$/, '');
+    const domain = (activeProfile.domain || DEFAULT_YUNXIAO_ORIGIN).replace(/\/+$/, '');
     const explicitToken = activeProfile.token.trim();
-    const fallbackLocal = !explicitToken && activeProfile.id === 'default-local' ? local : null;
+    const fallbackLocal =
+      !explicitToken &&
+      activeProfile.id === 'default-local' &&
+      settings.yunxiao_default_local_deleted !== 'true' &&
+      isDefaultYunxiaoOrigin(domain)
+        ? local
+        : null;
     const token = explicitToken || fallbackLocal?.token || '';
     const source = explicitToken
       ? `主体: ${activeProfile.name}`
@@ -143,7 +159,7 @@ export function resolveYunxiaoAuth(): {
       useMock,
     };
   }
-  if (local?.token) {
+  if (local?.token && isDefaultYunxiaoOrigin(domain)) {
     return {
       token: local.token,
       source: local.source,
@@ -824,12 +840,38 @@ export async function downloadWorkitemFile(
   }
   const declaredLen = Number(binRes.headers.get('content-length') || 0);
   if (declaredLen > MAX_REMOTE_FILE_BYTES) {
+    await binRes.body?.cancel().catch(() => {});
     throw new Error('云效附件体积超过 25MB 上限，已跳过代理下载');
   }
 
-  const arr = await binRes.arrayBuffer();
-  if (arr.byteLength > MAX_REMOTE_FILE_BYTES) {
-    throw new Error('云效附件体积超过 25MB 上限，已跳过代理下载');
+  let buffer: Buffer;
+  if (binRes.body) {
+    const reader = binRes.body.getReader();
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_REMOTE_FILE_BYTES) {
+            await reader.cancel().catch(() => {});
+            throw new Error('云效附件体积超过 25MB 上限，已跳过代理下载');
+          }
+          chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    buffer = Buffer.concat(chunks, totalBytes);
+  } else {
+    const arr = await binRes.arrayBuffer();
+    if (arr.byteLength > MAX_REMOTE_FILE_BYTES) {
+      throw new Error('云效附件体积超过 25MB 上限，已跳过代理下载');
+    }
+    buffer = Buffer.from(arr);
   }
   const suffix = (data.suffix || 'png').toLowerCase();
   const contentType =
@@ -843,7 +885,7 @@ export async function downloadWorkitemFile(
           : 'image/png');
 
   return {
-    buffer: Buffer.from(arr),
+    buffer,
     contentType,
     fileName: data.name || `${fileId}.${suffix}`,
   };

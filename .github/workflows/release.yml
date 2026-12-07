@@ -12,8 +12,8 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: true
+  group: release-${{ github.ref_type == 'tag' && github.ref_name || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   release:
@@ -63,6 +63,8 @@ jobs:
             const sha = process.env.GITHUB_SHA || "";
             const shortSha = sha.slice(0, 7);
             const isTag = ref.startsWith("refs/tags/v");
+            const isMain = ref === "refs/heads/main";
+            const shouldPublish = isTag || isMain;
             const tag = isTag ? ref.slice("refs/tags/".length) : "latest";
             const title = isTag ? `Codeup Auto ${tag}` : `Codeup Auto v${pkg.version} (${shortSha})`;
             const commitMsg = execFileSync("git", ["log", "-1", "--pretty=%s"], { encoding: "utf8" }).trim();
@@ -72,6 +74,8 @@ jobs:
             fs.appendFileSync(out, `tag=${tag}\n`);
             fs.appendFileSync(out, `title=${title}\n`);
             fs.appendFileSync(out, `is_tag=${isTag}\n`);
+            fs.appendFileSync(out, `is_main=${isMain}\n`);
+            fs.appendFileSync(out, `should_publish=${shouldPublish}\n`);
 
             const notes = [
               `## ${title}`,
@@ -89,7 +93,7 @@ jobs:
           '
 
       - name: Update rolling tag for main branch builds
-        if: steps.meta.outputs.is_tag == 'false'
+        if: steps.meta.outputs.is_main == 'true'
         shell: bash
         run: |
           git config user.name "github-actions[bot]"
@@ -98,6 +102,7 @@ jobs:
           git push -f origin refs/tags/latest
 
       - name: Publish GitHub Release
+        if: steps.meta.outputs.should_publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}

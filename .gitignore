@@ -7,6 +7,7 @@ release/
 *.log
 *.tsbuildinfo
 .codeup-release.json
+.codeup-update-pending.json
 .env
 .env.local
 .DS_Store

@@ -196,10 +196,10 @@ const PatchLinesView = memo(function PatchLinesView({
           }
           return (
             <div key={idx} className={`${rowCls} flex`}>
-              <span className="w-10 shrink-0 select-none text-right pr-2 text-[10px] text-[#94A3B8] border-r border-[#F1F5F9] tabular-nums">
+              <span className="w-10 shrink-0 select-none text-right pr-2 text-[10px] text-[#52647A] border-r border-[#F1F5F9] tabular-nums">
                 {row.oldNum}
               </span>
-              <span className="w-10 shrink-0 select-none text-right pr-2 text-[10px] text-[#94A3B8] border-r border-[#F1F5F9] tabular-nums">
+              <span className="w-10 shrink-0 select-none text-right pr-2 text-[10px] text-[#52647A] border-r border-[#F1F5F9] tabular-nums">
                 {row.newNum}
               </span>
               <span className="px-3 whitespace-pre flex-1">{row.text || ' '}</span>
@@ -251,7 +251,7 @@ export const DiffViewerSection = memo(function DiffViewerSection({
   loadingDiff: boolean;
   canRevert: boolean;
   revertingPath: string | null;
-  onRevertFile: (filePath: string, status: string) => void;
+  onRevertFile: (filePath: string, status: string, oldPath?: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
@@ -517,7 +517,7 @@ export const DiffViewerSection = memo(function DiffViewerSection({
                     value={fileFilter}
                     onChange={(e) => setFileFilter(e.target.value)}
                     placeholder="过滤文件名或路径..."
-                    className="w-full bg-white border border-[#E5E7EB] rounded-lg pl-8 pr-7 py-1 text-[11px] font-mono text-[#171717] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0757F3]"
+                    className="w-full bg-white border border-[#E5E7EB] rounded-lg pl-8 pr-7 py-1 text-[11px] font-mono text-[#171717] placeholder:text-[#52647A] focus:outline-none focus:border-[#0757F3]"
                   />
                   {fileFilter && (
                     <button
@@ -591,7 +591,7 @@ export const DiffViewerSection = memo(function DiffViewerSection({
                                 disabled={revertingPath === f.path}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  onRevertFile(f.path, f.status);
+                                  onRevertFile(f.path, f.status, f.oldPath);
                                 }}
                                 className="p-1 rounded-md text-[#94A3B8] hover:text-rose-600 hover:bg-white opacity-70 group-hover:opacity-100 transition cursor-pointer disabled:opacity-40"
                                 title={`撤销此文件改动 (${f.path})`}
@@ -668,6 +668,7 @@ export const DiffViewerSection = memo(function DiffViewerSection({
   if (fullscreen && typeof document !== 'undefined') {
     return createPortal(
       <div
+        data-codeup-overlay="true"
         className="fixed inset-0 z-50 bg-slate-950/45 backdrop-blur-[2px] p-4 sm:p-6 flex items-center justify-center"
         onClick={() => setFullscreen(false)}
       >

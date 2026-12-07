@@ -17,6 +17,7 @@ import { cleanupStorage, getStorageOverview } from '../storage/service.js';
 import {
   clearYunxiaoCache,
   ensureDefaultYunxiaoProfile,
+  isDefaultYunxiaoOrigin,
   parseYunxiaoUrl,
   resolveYunxiaoAuth,
   testYunxiaoConnection,
@@ -50,7 +51,12 @@ function getOriginSafe(urlStr: string): string {
 }
 
 function toSafeProfile(p: YunxiaoProfileRecord, activeProfileId: string) {
-  const local = !p.token.trim() && p.id === 'default-local' ? readLocalYunxiaoToken() : null;
+  const local =
+    !p.token.trim() &&
+    p.id === 'default-local' &&
+    isDefaultYunxiaoOrigin(p.domain || 'https://openapi-rdc.aliyuncs.com')
+      ? readLocalYunxiaoToken()
+      : null;
   const effectiveToken = p.token.trim() || local?.token || '';
   return {
     id: p.id,
@@ -147,7 +153,9 @@ settingsRouter.post('/yunxiao-profiles', (req, res) => {
 
   const nextToken = clearToken ? '' : rawToken || existing?.token || '';
   const localFallbackAllowed =
-    existing?.id === 'default-local' && Boolean(readLocalYunxiaoToken()?.token);
+    existing?.id === 'default-local' &&
+    isDefaultYunxiaoOrigin(domain) &&
+    Boolean(readLocalYunxiaoToken()?.token);
   if (!nextToken && !localFallbackAllowed) {
     res.status(400).json({ error: '请填写该主体的云效个人访问令牌（Token）' });
     return;
@@ -210,11 +218,6 @@ settingsRouter.post('/yunxiao-profiles/test', async (req, res, next) => {
     const profileId = typeof body.id === 'string' ? body.id.trim() : '';
     const existing = profileId ? getYunxiaoProfileById(profileId) : undefined;
     const rawToken = typeof body.token === 'string' ? body.token.trim() : '';
-    const fallbackLocal =
-      !rawToken && !existing?.token && existing?.id === 'default-local'
-        ? readLocalYunxiaoToken()?.token || ''
-        : '';
-    const token = rawToken || existing?.token || fallbackLocal;
     const rawDomain =
       (typeof body.domain === 'string' && body.domain.trim()) ||
       existing?.domain ||
@@ -226,6 +229,15 @@ settingsRouter.post('/yunxiao-profiles/test', async (req, res, next) => {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
       return;
     }
+
+    const fallbackLocal =
+      !rawToken &&
+      !existing?.token &&
+      existing?.id === 'default-local' &&
+      isDefaultYunxiaoOrigin(domain)
+        ? readLocalYunxiaoToken()?.token || ''
+        : '';
+    const token = rawToken || existing?.token || fallbackLocal;
 
     // Never forward a stored/local secret token to a different origin than the profile's saved domain
     if (!rawToken && existing) {
@@ -317,21 +329,25 @@ settingsRouter.put('/', async (req, res, next) => {
       res.status(400).json({ error: `无效的默认权限模式：${patch.default_permission_mode}` });
       return;
     }
-    if (patch.yunxiao_domain) {
-      try {
-        patch.yunxiao_domain = assertSafeYunxiaoDomain(patch.yunxiao_domain);
-      } catch (err) {
-        res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
-        return;
-      }
+    if (patch.yunxiao_domain !== undefined) {
       const currentAuth = resolveYunxiaoAuth();
       const newTokenProvided =
         typeof body.yunxiao_token === 'string' && Boolean(body.yunxiao_token.trim());
+      if (patch.yunxiao_domain) {
+        try {
+          patch.yunxiao_domain = assertSafeYunxiaoDomain(patch.yunxiao_domain);
+        } catch (err) {
+          res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+          return;
+        }
+      }
+      const nextOrigin = getOriginSafe(patch.yunxiao_domain || 'https://openapi-rdc.aliyuncs.com');
+      const prevOrigin = getOriginSafe(currentAuth.domain || 'https://openapi-rdc.aliyuncs.com');
       if (
         currentAuth.token &&
         !newTokenProvided &&
         body.clear_yunxiao_token !== true &&
-        getOriginSafe(patch.yunxiao_domain) !== getOriginSafe(currentAuth.domain)
+        nextOrigin !== prevOrigin
       ) {
         res.status(400).json({
           error: '修改云效 API 域名时请重新输入 Token（或勾选清除），防止旧令牌误发往新域名',
@@ -339,29 +355,35 @@ settingsRouter.put('/', async (req, res, next) => {
         return;
       }
     }
-    if (patch.openai_base_url) {
-      let parsedUrl: URL;
-      try {
-        parsedUrl = new URL(patch.openai_base_url);
-      } catch {
-        res.status(400).json({ error: 'OpenAI API Base URL 格式无效，请填写 http:// 或 https:// 地址' });
-        return;
-      }
-      if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
-        res.status(400).json({ error: 'OpenAI API Base URL 仅允许 http:// 或 https:// 协议' });
-        return;
+    if (patch.openai_base_url !== undefined) {
+      if (patch.openai_base_url) {
+        let parsedUrl: URL;
+        try {
+          parsedUrl = new URL(patch.openai_base_url);
+        } catch {
+          res.status(400).json({ error: 'OpenAI API Base URL 格式无效，请填写 http:// 或 https:// 地址' });
+          return;
+        }
+        if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+          res.status(400).json({ error: 'OpenAI API Base URL 仅允许 http:// 或 https:// 协议' });
+          return;
+        }
       }
       const prevSettings = getSettings();
-      const newKeyProvided = typeof body.openai_api_key === 'string' && Boolean(body.openai_api_key.trim());
+      const newKeyProvided =
+        typeof body.openai_api_key === 'string' && Boolean(body.openai_api_key.trim());
+      const prevOrigin = prevSettings.openai_base_url.trim()
+        ? getOriginSafe(prevSettings.openai_base_url)
+        : '';
+      const nextOrigin = patch.openai_base_url ? getOriginSafe(patch.openai_base_url) : '';
       if (
         prevSettings.openai_api_key.trim() &&
-        prevSettings.openai_base_url.trim() &&
         !newKeyProvided &&
         body.clear_openai_key !== true &&
-        getOriginSafe(patch.openai_base_url) !== getOriginSafe(prevSettings.openai_base_url)
+        nextOrigin !== prevOrigin
       ) {
         res.status(400).json({
-          error: '修改 OpenAI API 域名时请重新输入 API Key（或勾选清除），防止旧 Key 误发往新域名',
+          error: '修改或清空 OpenAI API 域名时请重新输入 API Key（或勾选清除），防止旧 Key 误发往其他域名',
         });
         return;
       }

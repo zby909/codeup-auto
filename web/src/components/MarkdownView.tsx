@@ -144,9 +144,30 @@ const MARKDOWN_COMPONENTS: Components = {
   ),
 };
 
-export const MarkdownView = memo(function MarkdownView({ content }: { content: string }) {
+export const MarkdownView = memo(function MarkdownView({
+  content,
+  onPreviewImg,
+}: {
+  content: string;
+  onPreviewImg?: (url: string) => void;
+}) {
   return (
-    <div className="text-[13px] text-[#27272A] leading-[1.72] space-y-2 break-words">
+    <div
+      onClick={
+        onPreviewImg
+          ? (e) => {
+              const target = e.target as HTMLElement;
+              if (target.tagName === 'IMG') {
+                const src = (target as HTMLImageElement).src;
+                if (src) onPreviewImg(src);
+              }
+            }
+          : undefined
+      }
+      className={`text-[13px] text-[#27272A] leading-[1.72] space-y-2 break-words${
+        onPreviewImg ? ' [&_img]:cursor-zoom-in' : ''
+      }`}
+    >
       <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
         {content}
       </ReactMarkdown>

@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { isProtectedBranch } from '../config.js';
 import {
   deleteRunRecord,
   getRepoById,
@@ -11,6 +12,8 @@ import {
   cleanupWorktree,
   commitAndPushWorktree,
   getWorktreeDiff,
+  hasDirtyWorktree,
+  inspectGitRepo,
   isManagedWorktreePath,
   isSafeBranchName,
   mergeBranchesLocal,
@@ -621,15 +624,35 @@ runsRouter.post('/:id/create-mr', async (req, res, next) => {
   }
 });
 
-runsRouter.post('/cleanup-completed', async (_req, res, next) => {
+runsRouter.post('/cleanup-completed', async (req, res, next) => {
   try {
+    const requestedIds = Array.isArray(req.body?.runIds)
+      ? new Set(
+          (req.body.runIds as unknown[]).filter(
+            (id): id is string => typeof id === 'string' && id.trim().length > 0
+          )
+        )
+      : null;
+
     const runs = listRunsWithWorktree();
     let cleaned = 0;
+    let skippedProtected = 0;
     for (const run of runs) {
+      if (requestedIds && !requestedIds.has(run.id)) continue;
       if (!run.worktree_path) continue;
       if (run.workspace_mode === 'direct') continue;
       if (isRunActive(run.id) || run.status === 'running' || run.status === 'waiting_review') {
         continue;
+      }
+      // Protect non-completed runs (failed/aborted) that still hold uncommitted changes,
+      // resumable cross-review checkpoints, or queued followups from silent batch deletion.
+      if (run.status !== 'completed') {
+        const hasResumableState =
+          Boolean(getResumableCrossCheckpoint(run)) || getRunQueue(run.id).length > 0;
+        if (hasResumableState || (await hasDirtyWorktree(run.worktree_path))) {
+          skippedProtected++;
+          continue;
+        }
       }
       const repo = getRepoById(run.repo_id);
       if (isManagedWorktreePath(run.worktree_path, repo?.local_path)) {
@@ -642,7 +665,7 @@ runsRouter.post('/cleanup-completed', async (_req, res, next) => {
         }
       }
     }
-    res.json({ ok: true, cleaned });
+    res.json({ ok: true, cleaned, skippedProtected });
   } catch (err) {
     next(err);
   }
@@ -686,13 +709,32 @@ runsRouter.post('/:id/revert-file', async (req, res, next) => {
         });
         return;
       }
+      const insp = await inspectGitRepo(run.worktree_path);
+      if (!insp.valid) {
+        res.status(400).json({ error: `主目录仓库不可用：${insp.error}` });
+        return;
+      }
+      const curBranch = (insp.currentBranch || '').trim();
+      if (isProtectedBranch(curBranch)) {
+        res.status(400).json({
+          error: `硬护栏拦截：主目录当前位于受保护分支 "${curBranch}"，禁止执行单文件撤销`,
+        });
+        return;
+      }
+      if (run.branch_name && curBranch && curBranch !== run.branch_name) {
+        res.status(400).json({
+          error: `硬护栏拦截：主目录当前已切到分支 "${curBranch}"，与任务记录分支 "${run.branch_name}" 不一致，已阻止单文件撤销`,
+        });
+        return;
+      }
     }
     const filePath = typeof req.body?.filePath === 'string' ? req.body.filePath.trim() : '';
+    const oldPath = typeof req.body?.oldPath === 'string' ? req.body.oldPath.trim() : '';
     if (!filePath) {
       res.status(400).json({ error: '缺少 filePath' });
       return;
     }
-    const result = await revertWorktreeFile(run.worktree_path, filePath);
+    const result = await revertWorktreeFile(run.worktree_path, filePath, oldPath || undefined);
     recordAndEmit(run.id, {
       kind: 'system',
       title: result.action === 'deleted' ? `已删除新增文件 ${result.filePath}` : `已撤销文件改动 ${result.filePath}`,

@@ -879,7 +879,8 @@ html.dark .yunxiao-html code {
   :where(html.dark) .text-\[\#3F3F46\] {
     color: #cbd5e1;
   }
-  :where(html.dark) .text-\[\#52525B\] {
+  :where(html.dark) .text-\[\#52525B\],
+  :where(html.dark) .text-\[\#52647A\] {
     color: #94a3b8;
   }
   :where(html.dark) .text-\[\#64748B\],
@@ -954,6 +955,9 @@ html.dark .yunxiao-html code {
   }
   :where(html.dark) .placeholder\:text-\[\#94A3B8\]::placeholder {
     color: #64748b;
+  }
+  :where(html.dark) .placeholder\:text-\[\#52647A\]::placeholder {
+    color: #94a3b8;
   }
   :where(html.dark) .decoration-\[\#0757F3\]\/35 {
     text-decoration-color: rgba(96, 165, 250, 0.45);

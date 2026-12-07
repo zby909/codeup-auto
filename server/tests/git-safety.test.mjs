@@ -10,8 +10,11 @@ import {
   isReleaseBranch,
 } from '../dist/config.js';
 import {
+  cleanupWorktree,
   commitAndPushWorktree,
+  createTaskWorktree,
   getWorktreeDiff,
+  hasDirtyWorktree,
   isSafeBranchName,
   mergeBranchesLocal,
   revertWorktreeFile,
@@ -276,5 +279,116 @@ test('mergeBranchesLocal allows push-only retry when local target is already mer
   } finally {
     fs.rmSync(cloneDir, { recursive: true, force: true });
     fs.rmSync(bareOrigin, { recursive: true, force: true });
+  }
+});
+
+test('commitAndPushWorktree blocks branch mismatch when HEAD was switched to a different branch', async () => {
+  git(tmpRepo, ['checkout', 'main']);
+  git(tmpRepo, ['checkout', '-B', 'ai/branch-actual']);
+  fs.writeFileSync(path.join(tmpRepo, 'README.md'), 'wrong branch edit\n', 'utf8');
+  try {
+    await assert.rejects(
+      () => commitAndPushWorktree(tmpRepo, 'ai/branch-expected', 'feat: mismatch', false),
+      /不一致|已阻止提交/
+    );
+    assert.ok(await hasDirtyWorktree(tmpRepo), 'changes must remain uncommitted when blocked');
+  } finally {
+    git(tmpRepo, ['checkout', '--', 'README.md']);
+  }
+});
+
+test('revertWorktreeFile rejects directories, uses literal pathspecs for [id].tsx, and restores staged renames', async () => {
+  git(tmpRepo, ['checkout', 'main']);
+  git(tmpRepo, ['checkout', '-B', 'ai/test-revert-hardening']);
+
+  // Create untracked directory -> must be rejected (never recursively deleted!)
+  const dirPath = path.join(tmpRepo, 'untracked-dir');
+  fs.mkdirSync(dirPath, { recursive: true });
+  fs.writeFileSync(path.join(dirPath, 'keep.txt'), 'do not delete\n', 'utf8');
+  await assert.rejects(
+    () => revertWorktreeFile(tmpRepo, 'untracked-dir'),
+    /不支持目录/
+  );
+  assert.equal(fs.existsSync(path.join(dirPath, 'keep.txt')), true);
+  fs.rmSync(dirPath, { recursive: true, force: true });
+
+  // Literal pathspec test: [id].tsx must NOT glob-match i.tsx
+  fs.mkdirSync(path.join(tmpRepo, 'pages'), { recursive: true });
+  fs.writeFileSync(path.join(tmpRepo, 'pages', '[id].tsx'), 'v1\n', 'utf8');
+  fs.writeFileSync(path.join(tmpRepo, 'pages', 'i.tsx'), 'i-v1\n', 'utf8');
+  git(tmpRepo, ['add', 'pages']);
+  git(tmpRepo, ['commit', '-m', 'add bracketed route']);
+
+  fs.writeFileSync(path.join(tmpRepo, 'pages', '[id].tsx'), 'v2\n', 'utf8');
+  fs.writeFileSync(path.join(tmpRepo, 'pages', 'i.tsx'), 'i-v2\n', 'utf8');
+  const litRes = await revertWorktreeFile(tmpRepo, 'pages/[id].tsx');
+  assert.equal(litRes.action, 'reverted');
+  assert.equal(fs.readFileSync(path.join(tmpRepo, 'pages', '[id].tsx'), 'utf8'), 'v1\n');
+  assert.equal(
+    fs.readFileSync(path.join(tmpRepo, 'pages', 'i.tsx'), 'utf8'),
+    'i-v2\n',
+    'reverting pages/[id].tsx must NOT touch pages/i.tsx'
+  );
+  await revertWorktreeFile(tmpRepo, 'pages/i.tsx');
+
+  // Staged rename (`git mv`) -> reverting with oldPath must restore original file AND remove new path
+  git(tmpRepo, ['mv', 'alpha.ts', 'alpha-renamed.ts']);
+  assert.equal(fs.existsSync(path.join(tmpRepo, 'alpha.ts')), false);
+  const renRes = await revertWorktreeFile(tmpRepo, 'alpha-renamed.ts', 'alpha.ts');
+  assert.equal(renRes.action, 'reverted');
+  assert.equal(fs.existsSync(path.join(tmpRepo, 'alpha-renamed.ts')), false);
+  assert.equal(fs.existsSync(path.join(tmpRepo, 'alpha.ts')), true);
+  assert.equal(git(tmpRepo, ['status', '--porcelain']), '');
+});
+
+test('createTaskWorktree skips copying ignored files not ignored on target branch and avoids 6-char collisions', async () => {
+  const isoRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-wt-ignore-'));
+  let wt1Path = '';
+  let wt2Path = '';
+  try {
+    git(isoRepo, ['init', '-b', 'develop']);
+    git(isoRepo, ['config', 'user.name', 'Test Bot']);
+    git(isoRepo, ['config', 'user.email', 'test@example.com']);
+    fs.writeFileSync(path.join(isoRepo, '.gitignore'), '.env.shared\n', 'utf8');
+    fs.writeFileSync(path.join(isoRepo, 'index.ts'), 'export const ok = true;\n', 'utf8');
+    git(isoRepo, ['add', '.']);
+    git(isoRepo, ['commit', '-m', 'init develop']);
+
+    // Main repo switches to a local branch that ALSO ignores .env.secret (unlike develop!)
+    git(isoRepo, ['checkout', '-b', 'local-dev']);
+    fs.writeFileSync(path.join(isoRepo, '.gitignore'), '.env.shared\n.env.secret\n', 'utf8');
+    git(isoRepo, ['add', '.gitignore']);
+    git(isoRepo, ['commit', '-m', 'ignore secret on local-dev only']);
+    fs.writeFileSync(path.join(isoRepo, '.env.shared'), 'SHARED=1\n', 'utf8');
+    fs.writeFileSync(path.join(isoRepo, '.env.secret'), 'SECRET=TOPSECRET\n', 'utf8');
+
+    const fakeRepo = {
+      id: 'repo-test',
+      name: 'iso',
+      local_path: isoRepo,
+      codeup_repo_id: '',
+      base_branch: 'develop',
+      branch_prefix: 'ai/',
+      check_command: '',
+      extra_rules: '',
+      created_at: Date.now(),
+    };
+
+    const wt1 = await createTaskWorktree(fakeRepo, 'TEST-1', 'abcdef1111111111', 'develop');
+    wt1Path = wt1.worktreePath;
+    assert.equal(fs.existsSync(path.join(wt1Path, '.env.shared')), true, '.env.shared is ignored on develop and should be copied');
+    assert.equal(fs.existsSync(path.join(wt1Path, '.env.secret')), false, '.env.secret is NOT ignored on develop and must NOT be copied');
+    assert.equal(git(wt1Path, ['status', '--porcelain']), '', 'new worktree must stay completely clean (no leaked untracked secrets)');
+
+    // Second run sharing the same 6-char prefix must NOT collide with or delete wt1
+    const wt2 = await createTaskWorktree(fakeRepo, 'TEST-1', 'abcdef2222222222', 'develop');
+    wt2Path = wt2.worktreePath;
+    assert.notEqual(wt1Path, wt2Path);
+    assert.notEqual(wt1.branchName, wt2.branchName);
+    assert.equal(fs.existsSync(wt1Path), true, 'wt1 must remain intact when wt2 shares 6-char prefix');
+  } finally {
+    if (wt1Path) await cleanupWorktree(isoRepo, wt1Path, undefined, false).catch(() => {});
+    if (wt2Path) await cleanupWorktree(isoRepo, wt2Path, undefined, false).catch(() => {});
+    fs.rmSync(isoRepo, { recursive: true, force: true });
   }
 });

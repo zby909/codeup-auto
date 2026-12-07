@@ -102,6 +102,7 @@ export function RunsDrawer({
     let completed = 0;
     let failed = 0;
     let cleanableWorktrees = 0;
+    const cleanableRunIds: string[] = [];
     for (const r of runs) {
       if (r.status === 'running') running++;
       else if (r.status === 'waiting_review') waiting++;
@@ -115,9 +116,10 @@ export function RunsDrawer({
         r.status !== 'waiting_review'
       ) {
         cleanableWorktrees++;
+        cleanableRunIds.push(r.id);
       }
     }
-    return { running, waiting, completed, failed, cleanableWorktrees };
+    return { running, waiting, completed, failed, cleanableWorktrees, cleanableRunIds };
   }, [runs]);
 
   const filtered = useMemo(() => {
@@ -157,10 +159,14 @@ export function RunsDrawer({
     setBatchCleaning(true);
     setToast(null);
     try {
-      const res = await api.cleanupCompletedRuns();
+      const res = await api.cleanupCompletedRuns(counts.cleanableRunIds);
+      const skippedMsg =
+        res.skippedProtected && res.skippedProtected > 0
+          ? `（已自动保护 ${res.skippedProtected} 个含未提交改动或可续跑断点的失败/中止目录）`
+          : '';
       setToast({
         type: 'ok',
-        text: `已清理 ${res.cleaned} 个已完成/失败任务的 Worktree 隔离目录`,
+        text: `已清理 ${res.cleaned} 个已完成/失败任务的 Worktree 隔离目录${skippedMsg}`,
       });
       await onRefresh();
     } catch (e) {

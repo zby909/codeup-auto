@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -322,17 +323,82 @@ function copyIgnoredFileSafe(
   }
 }
 
-function copyIgnoredDirSafe(
+export async function hasDirtyWorktree(worktreePath: string): Promise<boolean> {
+  if (!worktreePath || !fs.existsSync(worktreePath)) return false;
+  const res = await runGit(worktreePath, ['status', '--porcelain'], 10_000);
+  if (res.exitCode !== 0) return true;
+  return res.stdout.trim().length > 0;
+}
+
+function filterPathsIgnoredInWorktree(
+  worktreePath: string,
+  relPosixPaths: string[]
+): Promise<Set<string>> {
+  if (relPosixPaths.length === 0) return Promise.resolve(new Set());
+  return new Promise((resolve) => {
+    const child = spawn('git', ['check-ignore', '--stdin', '-z'], {
+      cwd: worktreePath,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const finish = (set: Set<string>) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(set);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      finish(new Set());
+    }, 15_000);
+
+    child.stdout.on('data', (d: Buffer) => chunks.push(d));
+    child.on('error', () => finish(new Set()));
+    child.on('close', (code) => {
+      // git check-ignore exits 0 when >=1 path is ignored, 1 when none are ignored, 128 on error
+      if (code !== 0 && code !== 1) {
+        finish(new Set());
+        return;
+      }
+      const out = Buffer.concat(chunks).toString('utf8');
+      const ignored = new Set<string>();
+      for (const raw of out.split('\0')) {
+        const norm = raw.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+        if (norm) ignored.add(norm);
+      }
+      finish(ignored);
+    });
+    child.stdin.on('error', () => {
+      // ignore EPIPE
+    });
+    child.stdin.write(`${relPosixPaths.join('\0')}\0`, 'utf8');
+    child.stdin.end();
+  });
+}
+
+interface CopyCandidate {
+  srcFile: string;
+  dstFile: string;
+  relPosix: string;
+  displayLabel: string;
+}
+
+function collectIgnoredDirCandidates(
   srcDir: string,
   dstDir: string,
+  relDirPosix: string,
   displayLabel: string,
-  budget: CopyBudget,
+  out: CopyCandidate[],
+  maxCandidates: number,
   depth = 0
 ): void {
-  if (depth > 8) return;
-  if (budget.filesCopied >= budget.maxFiles || budget.bytesCopied >= budget.maxTotalBytes) {
-    return;
-  }
+  if (depth > 8 || out.length >= maxCandidates) return;
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(srcDir, { withFileTypes: true });
@@ -340,15 +406,25 @@ function copyIgnoredDirSafe(
     return;
   }
   for (const ent of entries) {
+    if (out.length >= maxCandidates) break;
     if (ent.isSymbolicLink()) continue;
     const srcChild = path.join(srcDir, ent.name);
     const dstChild = path.join(dstDir, ent.name);
+    const childRelPosix = relDirPosix ? `${relDirPosix}/${ent.name}` : ent.name;
     if (ent.isDirectory()) {
       if (SKIP_IGNORED_DIR_NAMES.has(ent.name)) continue;
-      copyIgnoredDirSafe(srcChild, dstChild, displayLabel, budget, depth + 1);
+      collectIgnoredDirCandidates(
+        srcChild,
+        dstChild,
+        childRelPosix,
+        displayLabel,
+        out,
+        maxCandidates,
+        depth + 1
+      );
     } else if (ent.isFile()) {
       if (isSkippedIgnoredFile(ent.name)) continue;
-      copyIgnoredFileSafe(srcChild, dstChild, displayLabel, budget);
+      out.push({ srcFile: srcChild, dstFile: dstChild, relPosix: childRelPosix, displayLabel });
     }
   }
 }
@@ -388,18 +464,13 @@ async function syncGitIgnoredToWorktree(
     nodeModulesRelPaths.add('node_modules');
   }
 
-  // 1. Copy non-cache git-ignored files & directories (independent copies so main repo stays untouched)
-  const budget: CopyBudget = {
-    filesCopied: 0,
-    bytesCopied: 0,
-    skippedCount: 0,
-    maxFiles: 600,
-    maxTotalBytes: 80 * 1024 * 1024,
-    maxSingleFileBytes: 20 * 1024 * 1024,
-    topCopiedNames: new Set<string>(),
-  };
+  // 1. Collect non-cache git-ignored candidates and verify each is ALSO ignored on the target branch
+  //    (prevents copying .env/local secrets into a worktree whose .gitignore does not ignore them!)
+  const candidates: CopyCandidate[] = [];
+  const MAX_CANDIDATES = 1200;
 
   for (const rel of nonNmEntries) {
+    if (candidates.length >= MAX_CANDIDATES) break;
     const isDirHint = rel.endsWith('/');
     const clean = rel.replace(/\\/g, '/').replace(/\/+$/, '');
     const parts = clean.split('/');
@@ -416,15 +487,39 @@ async function syncGitIgnoredToWorktree(
     if (stat.isSymbolicLink()) continue;
 
     if (stat.isDirectory() || isDirHint) {
-      copyIgnoredDirSafe(src, dst, `${clean}/`, budget);
+      collectIgnoredDirCandidates(src, dst, clean, `${clean}/`, candidates, MAX_CANDIDATES);
     } else if (stat.isFile()) {
       if (isSkippedIgnoredFile(path.posix.basename(clean))) continue;
       // Only copy nested ignored files if their parent directory exists in the worktree (or is root)
       const parentDir = path.dirname(dst);
       if (fs.existsSync(parentDir)) {
-        copyIgnoredFileSafe(src, dst, clean, budget);
+        candidates.push({ srcFile: src, dstFile: dst, relPosix: clean, displayLabel: clean });
       }
     }
+  }
+
+  const ignoredInTarget = await filterPathsIgnoredInWorktree(
+    worktreePath,
+    candidates.map((c) => c.relPosix)
+  );
+
+  const budget: CopyBudget = {
+    filesCopied: 0,
+    bytesCopied: 0,
+    skippedCount: 0,
+    maxFiles: 600,
+    maxTotalBytes: 80 * 1024 * 1024,
+    maxSingleFileBytes: 20 * 1024 * 1024,
+    topCopiedNames: new Set<string>(),
+  };
+
+  let skippedUnignoredCount = 0;
+  for (const cand of candidates) {
+    if (!ignoredInTarget.has(cand.relPosix)) {
+      skippedUnignoredCount++;
+      continue;
+    }
+    copyIgnoredFileSafe(cand.srcFile, cand.dstFile, cand.displayLabel, budget);
   }
 
   // 2. Link all **/node_modules via zero-copy NTFS junctions (only where parent dir exists in worktree)
@@ -456,6 +551,9 @@ async function syncGitIgnoredToWorktree(
   }
   if (budget.skippedCount > 0) {
     notes.push(`跳过 ${budget.skippedCount} 个超大忽略文件`);
+  }
+  if (skippedUnignoredCount > 0) {
+    notes.push(`跳过 ${skippedUnignoredCount} 个目标分支未忽略的本地文件`);
   }
   return notes.join(' · ');
 }
@@ -540,17 +638,34 @@ export async function createTaskWorktree(
         : cleanPrefixBase
       : 'ai/';
   const safeSerial = slugifyBranchPart(workitemSerial);
-  const shortId = runId.slice(0, 6);
-  const branchName = `${prefix}${safeSerial}-${shortId}`;
+  const safeFullId = slugifyBranchPart(runId) || crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+  const shortId = safeFullId.slice(0, 6);
+  let branchName = `${prefix}${safeSerial}-${shortId}`;
+  const branchExists = await runGit(repo.local_path, ['rev-parse', '--verify', `refs/heads/${branchName}`]);
+  if (branchExists.exitCode === 0) {
+    branchName = `${prefix}${safeSerial}-${safeFullId}`;
+    const fullExists = await runGit(repo.local_path, ['rev-parse', '--verify', `refs/heads/${branchName}`]);
+    if (fullExists.exitCode === 0) {
+      branchName = `${prefix}${safeSerial}-${safeFullId}-${crypto.randomBytes(3).toString('hex')}`;
+    }
+  }
   if (!isSafeBranchName(branchName) || isProtectedBranch(branchName)) {
     throw new Error(`生成的目标分支 "${branchName}" 无效或命中保护规则`);
   }
 
   fs.mkdirSync(WORKTREES_DIR, { recursive: true });
-  const worktreePath = path.join(WORKTREES_DIR, `${safeSerial}-${shortId}`);
-  if (fs.existsSync(worktreePath)) {
-    unlinkAllSymlinksInside(worktreePath);
-    fs.rmSync(worktreePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  // Use full runId and NEVER destructively pre-delete an existing worktree directory
+  let worktreePath = path.join(WORKTREES_DIR, `${safeSerial}-${safeFullId}`);
+  let collisionAttempt = 0;
+  while (fs.existsSync(worktreePath)) {
+    collisionAttempt++;
+    if (collisionAttempt > 8) {
+      throw new Error(`创建隔离 Worktree 目录失败：目录 ${worktreePath} 持续冲突`);
+    }
+    worktreePath = path.join(
+      WORKTREES_DIR,
+      `${safeSerial}-${safeFullId}-${crypto.randomBytes(3).toString('hex')}`
+    );
   }
 
   const addRes = await runGit(
@@ -935,6 +1050,11 @@ export async function commitAndPushWorktree(
   if (isProtectedBranch(actualBranch)) {
     throw new Error(`硬护栏拦截：工作目录当前实际位于受保护分支 "${actualBranch}"，禁止自动提交或推送`);
   }
+  if (requestedBranch && actualBranch !== requestedBranch) {
+    throw new Error(
+      `硬护栏拦截：工作目录当前实际位于分支 "${actualBranch}"，与任务记录分支 "${requestedBranch}" 不一致，已阻止提交/推送以防误推错分支。请先切回 "${requestedBranch}" 或新建任务。`
+    );
+  }
 
   const logs: string[] = [];
   let committed = false;
@@ -1293,13 +1413,10 @@ async function mergeBranchesLocalImpl(
   };
 }
 
-export async function revertWorktreeFile(
+function normalizeSafeWorktreeRelPath(
   worktreePath: string,
   relFilePath: string
-): Promise<{ action: 'reverted' | 'deleted'; filePath: string }> {
-  if (!worktreePath || !fs.existsSync(worktreePath)) {
-    throw new Error('Worktree 目录不存在');
-  }
+): { cleanRel: string; resolvedTarget: string } {
   const cleanRel = relFilePath.replace(/\\/g, '/').trim().replace(/^\.\//, '');
   const segments = cleanRel.split('/').filter((s) => s.length > 0);
   if (
@@ -1323,7 +1440,7 @@ export async function revertWorktreeFile(
     throw new Error('路径越界拦截');
   }
 
-  // Guard against symlinks/junctions (e.g., mounted node_modules) escaping worktree
+  // Guard against symlinks/junctions (e.g., mounted node_modules) escaping worktree and reject directories
   try {
     const realRoot = fs.realpathSync(resolvedRoot);
     const parentDir = path.dirname(resolvedTarget);
@@ -1344,42 +1461,88 @@ export async function revertWorktreeFile(
       if (st.isSymbolicLink()) {
         throw new Error('禁止通过单文件撤销操作符号链接或挂载目录');
       }
+      if (st.isDirectory()) {
+        throw new Error('单文件撤销不支持目录路径');
+      }
     }
   } catch (err) {
-    if (err instanceof Error && (err.message.includes('越界') || err.message.includes('禁止'))) {
+    if (
+      err instanceof Error &&
+      (err.message.includes('越界') || err.message.includes('禁止') || err.message.includes('不支持目录'))
+    ) {
       throw err;
     }
   }
 
+  return { cleanRel, resolvedTarget };
+}
+
+export async function revertWorktreeFile(
+  worktreePath: string,
+  relFilePath: string,
+  oldRelFilePath?: string
+): Promise<{ action: 'reverted' | 'deleted'; filePath: string }> {
+  if (!worktreePath || !fs.existsSync(worktreePath)) {
+    throw new Error('Worktree 目录不存在');
+  }
+
+  const { cleanRel, resolvedTarget } = normalizeSafeWorktreeRelPath(worktreePath, relFilePath);
+  const cleanOld =
+    oldRelFilePath && oldRelFilePath.trim()
+      ? normalizeSafeWorktreeRelPath(worktreePath, oldRelFilePath).cleanRel
+      : '';
+
+  // Always use Git literal pathspec so paths containing glob chars like `[id].tsx` never match other files
+  const lit = (p: string) => `:(literal)${p}`;
+
+  const restoreOldPathIfNeeded = async (): Promise<boolean> => {
+    if (!cleanOld || cleanOld === cleanRel) return false;
+    const oldInHead = await runGit(worktreePath, ['cat-file', '-e', `HEAD:${cleanOld}`]);
+    if (oldInHead.exitCode !== 0) return false;
+    await runGit(worktreePath, ['reset', 'HEAD', '--', lit(cleanOld)]);
+    const oldCo = await runGit(worktreePath, ['checkout', '--', lit(cleanOld)]);
+    if (oldCo.exitCode !== 0) {
+      throw new Error(`还原重命名原文件 ${cleanOld} 失败：${oldCo.stderr || oldCo.stdout}`);
+    }
+    return true;
+  };
+
   // Check HEAD first so staged deletions (`git rm`) are still recognized and restorable from HEAD
   const inHead = await runGit(worktreePath, ['cat-file', '-e', `HEAD:${cleanRel}`]);
   if (inHead.exitCode === 0) {
-    const fileStatus = await runGit(worktreePath, ['status', '--porcelain', '--', cleanRel]);
+    const fileStatus = await runGit(worktreePath, ['status', '--porcelain', '--', lit(cleanRel)]);
     if (!fileStatus.stdout.trim()) {
       throw new Error('该文件改动已 Commit 到当前分支，单文件撤销仅支持未提交的工作区/暂存区改动');
     }
-    await runGit(worktreePath, ['reset', 'HEAD', '--', cleanRel]);
-    const coRes = await runGit(worktreePath, ['checkout', '--', cleanRel]);
+    await runGit(worktreePath, ['reset', 'HEAD', '--', lit(cleanRel)]);
+    const coRes = await runGit(worktreePath, ['checkout', '--', lit(cleanRel)]);
     if (coRes.exitCode !== 0) {
       throw new Error(`撤销文件改动失败：${coRes.stderr || coRes.stdout}`);
     }
+    await restoreOldPathIfNeeded();
     return { action: 'reverted', filePath: cleanRel };
   }
 
-  // Newly added & staged file (not present in HEAD) -> remove from index and working tree
-  const lsRes = await runGit(worktreePath, ['ls-files', '--error-unmatch', '--', cleanRel]);
+  // Newly added & staged file (or rename destination not present in HEAD) -> remove from index & working tree
+  const lsRes = await runGit(worktreePath, ['ls-files', '--error-unmatch', '--', lit(cleanRel)]);
   if (lsRes.exitCode === 0) {
-    const rmRes = await runGit(worktreePath, ['rm', '-f', '--', cleanRel]);
+    const rmRes = await runGit(worktreePath, ['rm', '-f', '--', lit(cleanRel)]);
     if (rmRes.exitCode !== 0) {
       throw new Error(`移除新增暂存文件失败：${rmRes.stderr || rmRes.stdout}`);
     }
-    return { action: 'deleted', filePath: cleanRel };
+    const restoredOld = await restoreOldPathIfNeeded();
+    return { action: restoredOld ? 'reverted' : 'deleted', filePath: cleanRel };
   }
 
-  // Untracked file -> delete safely
+  // Untracked regular file -> delete single file safely (never recursive directory deletion)
   if (fs.existsSync(resolvedTarget)) {
-    fs.rmSync(resolvedTarget, { recursive: true, force: true });
-    return { action: 'deleted', filePath: cleanRel };
+    const st = fs.lstatSync(resolvedTarget);
+    if (!st.isFile()) {
+      throw new Error('单文件撤销不支持目录或特殊文件');
+    }
+    fs.unlinkSync(resolvedTarget);
+    const restoredOld = await restoreOldPathIfNeeded();
+    return { action: restoredOld ? 'reverted' : 'deleted', filePath: cleanRel };
   }
   throw new Error('文件不存在或已还原');
 }

@@ -286,7 +286,7 @@ export const TaskSidebar = memo(function TaskSidebar({
               value={search}
               onChange={(e) => onSearchChange(e.target.value)}
               placeholder="搜索编号、标题、负责人... (Ctrl+K)"
-              className="w-full h-8 bg-[#F8FAFC] focus:bg-white border border-[#E5E7EB] focus:border-[#0757F3] rounded-full pl-8 pr-7 text-xs text-[#171717] placeholder:text-[#94A3B8] focus:outline-none transition"
+              className="w-full h-8 bg-[#F8FAFC] focus:bg-white border border-[#E5E7EB] focus:border-[#0757F3] rounded-full pl-8 pr-7 text-xs text-[#171717] placeholder:text-[#52647A] focus:outline-none transition"
             />
             {search && (
               <button

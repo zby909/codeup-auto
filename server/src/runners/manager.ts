@@ -18,6 +18,7 @@ import {
   inspectGitRepo,
   prepareDirectWorkspace,
 } from '../git/service.js';
+import { isUpdateInProgress } from '../updater/service.js';
 import { getWorkitemDetail, saveWorkitemImagesForRun } from '../yunxiao/client.js';
 import {
   buildExtraEnv,
@@ -147,6 +148,12 @@ export async function startNewTaskRun(input: {
   userImageFiles?: string[];
   userAttachmentFiles?: string[];
 }): Promise<RunRecord> {
+  if (isUpdateInProgress()) {
+    throw Object.assign(
+      new Error('工作台正在执行自动更新，请等待更新完成后再启动新任务'),
+      { status: 409 }
+    );
+  }
   const repo = getRepoById(input.repoId);
   if (!repo) {
     throw new Error('所选本地代码仓库不存在，请先在设置中配置仓库');
@@ -406,6 +413,12 @@ export async function startNewTaskRun(input: {
 }
 
 export async function continueTaskRun(input: ContinueTaskInput): Promise<RunRecord> {
+  if (isUpdateInProgress()) {
+    throw Object.assign(
+      new Error('工作台正在执行自动更新，请等待更新完成后再续跑任务'),
+      { status: 409 }
+    );
+  }
   const existing = getRunById(input.runId);
   if (!existing) throw new Error('执行记录不存在');
   if (activeHandles.has(input.runId) || (!input.steeredFromAbort && steeringRuns.has(input.runId))) {
@@ -419,6 +432,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
   let refreshedBranchName = existing.branch_name;
 
   const pending = createPendingHandle(existing.id);
+  let markedRunning = false;
 
   try {
     if (existing.workspace_mode === 'direct') {
@@ -440,298 +454,304 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       }
       refreshedBranchName = curBranch;
     }
-  } catch (err) {
-    pending.finish({ exitCode: 1, summary: '' });
-    throw err;
-  }
 
-  const nextRunner = input.runner || existing.runner;
-  const switchingRunner = nextRunner !== existing.runner;
-  const requestedModel =
-    input.model !== undefined ? input.model.trim() : switchingRunner ? '' : existing.model;
-  const { model, provider } = resolveModelAndProvider(nextRunner, requestedModel);
-  const nextEffort = input.effort !== undefined ? input.effort.trim() : existing.effort || '';
-  const nextPerm: PermissionMode =
-    input.permissionMode || existing.permission_mode || 'workspace';
+    const nextRunner = input.runner || existing.runner;
+    const switchingRunner = nextRunner !== existing.runner;
+    const requestedModel =
+      input.model !== undefined ? input.model.trim() : switchingRunner ? '' : existing.model;
+    const { model, provider } = resolveModelAndProvider(nextRunner, requestedModel);
+    const nextEffort = input.effort !== undefined ? input.effort.trim() : existing.effort || '';
+    const nextPerm: PermissionMode =
+      input.permissionMode || existing.permission_mode || 'workspace';
 
-  const prevRunnerLabel = existing.runner.toUpperCase();
-  const prevModelLabel = existing.actual_model || existing.model || '默认';
-  const prevEffortLabel = existing.actual_effort || existing.effort || '默认';
-  const normalizePerm = (r: RunnerType, p?: PermissionMode): PermissionMode =>
-    r === 'codex' ? p || 'workspace' : p === 'readonly' ? 'readonly' : 'workspace';
-  const prevPermLabel = normalizePerm(existing.runner, existing.permission_mode);
-  const effectiveNextPerm = normalizePerm(nextRunner, nextPerm);
-  const nextRunnerLabel = nextRunner.toUpperCase();
-  const nextModelLabel = model || '默认';
-  const nextEffortLabel = nextEffort || '默认';
+    const prevRunnerLabel = existing.runner.toUpperCase();
+    const prevModelLabel = existing.actual_model || existing.model || '默认';
+    const prevEffortLabel = existing.actual_effort || existing.effort || '默认';
+    const normalizePerm = (r: RunnerType, p?: PermissionMode): PermissionMode =>
+      r === 'codex' ? p || 'workspace' : p === 'readonly' ? 'readonly' : 'workspace';
+    const prevPermLabel = normalizePerm(existing.runner, existing.permission_mode);
+    const effectiveNextPerm = normalizePerm(nextRunner, nextPerm);
+    const nextRunnerLabel = nextRunner.toUpperCase();
+    const nextModelLabel = model || '默认';
+    const nextEffortLabel = nextEffort || '默认';
 
-  const configChanged =
-    nextRunner !== existing.runner ||
-    model !== existing.model ||
-    nextEffort !== (existing.effort || '') ||
-    effectiveNextPerm !== prevPermLabel;
+    const configChanged =
+      nextRunner !== existing.runner ||
+      model !== existing.model ||
+      nextEffort !== (existing.effort || '') ||
+      effectiveNextPerm !== prevPermLabel;
 
-  const latestPrefs = getWorkitemPrefs(existing.workitem_id);
-  const delta = computeWorkitemContextDelta(existing, latestPrefs);
-  const needsHandoff = switchingRunner || !existing.session_id;
+    const latestPrefs = getWorkitemPrefs(existing.workitem_id);
+    const delta = computeWorkitemContextDelta(existing, latestPrefs);
+    const needsHandoff = switchingRunner || !existing.session_id;
 
-  const updated = updateAndBroadcastRun(existing.id, {
-    mode: nextMode,
-    branch_name: refreshedBranchName,
-    runner: nextRunner,
-    model,
-    effort: nextEffort,
-    permission_mode: nextPerm,
-    actual_model: model || (switchingRunner ? '' : existing.actual_model),
-    actual_effort: nextEffort || (switchingRunner ? '' : existing.actual_effort),
-    ...(switchingRunner ? { session_id: '' } : {}),
-    user_notes: delta.latestNotes,
-    synced_user_notes: delta.latestNotes,
-    synced_user_images: JSON.stringify(delta.allImageFilenames),
-    synced_user_attachments: JSON.stringify(delta.allAttachmentFilenames),
-    cross_state: '',
-    status: 'running',
-    error_message: '',
-  })!;
-
-  if (configChanged) {
-    const diffs: string[] = [];
-    if (nextRunner !== existing.runner) {
-      diffs.push(`引擎：${prevRunnerLabel} → ${nextRunnerLabel}`);
-    }
-    if (model !== existing.model) {
-      diffs.push(`模型：${prevModelLabel} → ${nextModelLabel}`);
-    }
-    if (nextEffort !== (existing.effort || '')) {
-      diffs.push(`思考强度：${prevEffortLabel} → ${nextEffortLabel}`);
-    }
-    if (effectiveNextPerm !== prevPermLabel) {
-      diffs.push(`权限：${prevPermLabel} → ${effectiveNextPerm}`);
-    }
-    recordAndEmit(existing.id, {
-      kind: 'system',
-      title: '模型 / 思考强度 / 权限已切换（等待 CLI 运行时回传确认）',
-      content: diffs.join('  |  '),
-      meta: {
-        isConfigSwitch: true,
-        from: {
-          runner: existing.runner,
-          model: prevModelLabel,
-          effort: prevEffortLabel,
-          permissionMode: prevPermLabel,
-        },
-        to: {
-          runner: nextRunner,
-          model: nextModelLabel,
-          effort: nextEffortLabel,
-          permissionMode: effectiveNextPerm,
-        },
-      },
-    });
-  }
-
-  const prevEvents = listRunEvents(existing.id);
-  const turnIndex = prevEvents.filter((e) => e.kind === 'user').length + 1;
-  const validComposerImages = resolveValidUploadImageFilenames(input.userImageFiles);
-  const composerImagePaths = copyUserImagesForRun(
-    validComposerImages,
-    existing.id,
-    `user-t${turnIndex}`
-  );
-  const composerAttachments = copyUserAttachmentsForRun(
-    input.userAttachmentFiles,
-    existing.id,
-    `doc-t${turnIndex}`
-  );
-
-  const badges: string[] = [];
-  if (composerImagePaths.length > 0) badges.push(`附带 ${composerImagePaths.length} 张截图`);
-  if (composerAttachments.length > 0) badges.push(`附带 ${composerAttachments.length} 份文档`);
-
-  recordAndEmit(existing.id, {
-    kind: 'user',
-    title: input.steeredFromAbort
-      ? '立即插队追问（已中止上一轮）'
-      : input.fromQueue
-        ? '排队追问（自动出队执行）'
-        : nextMode === 'execute' && existing.mode === 'plan'
-          ? '确认方案 → 开始编码执行'
-          : '人工追问 / 补充指令',
-    content:
-      badges.length > 0
-        ? `${input.message.trim()}\n\n[${badges.join(' · ')}]`
-        : input.message.trim(),
-    meta: validComposerImages.length > 0 ? { userImageFiles: validComposerImages } : undefined,
-  });
-
-  if (needsHandoff) {
-    void (async () => {
-      try {
-        const [workitem, diff] = await Promise.all([
-          getWorkitemDetail(existing.workitem_id).catch(() => null),
-          getWorktreeDiff(existing.worktree_path, existing.base_branch).catch(() => null),
-        ]);
-        if (pending.isAborted()) {
-          pending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
-          if (!steeredAbortHandles.has(pending.handle)) {
-            recordAndEmit(existing.id, { kind: 'done', title: '已中止', content: '跨引擎交接期间已中止' });
-            updateAndBroadcastRun(existing.id, { status: 'aborted', error_message: '已手动中止执行' });
-          }
-          return;
-        }
-        const repo = getRepoById(existing.repo_id) || null;
-        const ctxImagePaths = copyUserImagesForRun(
-          delta.allImageFilenames,
-          existing.id,
-          `handoff-img-t${turnIndex}`
-        );
-        const ctxAttachments = copyUserAttachmentsForRun(
-          delta.allAttachmentFilenames,
-          existing.id,
-          `handoff-doc-t${turnIndex}`
-        );
-        const allImagePaths = [...ctxImagePaths, ...composerImagePaths];
-        const allAttachments = [...ctxAttachments, ...composerAttachments];
-        const changedFilesSummary =
-          diff && diff.files.length > 0
-            ? diff.files
-                .slice(0, 40)
-                .map((f) => `- [${f.status}] \`${f.path}\` (+${f.additions}/-${f.deletions})`)
-                .join('\n')
-            : '';
-
-        const handoffParts = [
-          workitem?.descriptionMarkdown ? '原单需求描述' : '',
-          delta.latestNotes.trim() ? `最新人工补充要求 (${delta.latestNotes.trim().length} 字)` : '',
-          ctxAttachments.length > 0 ? `${ctxAttachments.length} 份需求附件` : '',
-          ctxImagePaths.length > 0 ? `${ctxImagePaths.length} 张补充截图` : '',
-          existing.summary.trim() ? '上一轮进展摘要' : '',
-          diff && diff.files.length > 0 ? `${diff.files.length} 个已改动文件清单` : '',
-        ].filter(Boolean);
-
-        recordAndEmit(existing.id, {
-          kind: 'system',
-          title: switchingRunner
-            ? `跨引擎上下文自动交接（${prevRunnerLabel} → ${nextRunnerLabel}）`
-            : '已自动补全任务上下文（新会话接力）',
-          content:
-            handoffParts.length > 0
-              ? `已向新会话注入：${handoffParts.join(' · ')}`
-              : '已注入任务标题与当前分支状态。',
-        });
-
-        const prompt = buildFollowupPrompt(input.message, nextMode, allAttachments, {
-          workspaceMode: existing.workspace_mode,
-          steeredFromAbort: input.steeredFromAbort,
-          handoff: {
-            workitemSerial: existing.workitem_serial,
-            workitemSubject: existing.workitem_subject,
-            workitemType: existing.workitem_type,
-            workitemDescription: workitem?.descriptionMarkdown || '',
-            repoExtraRules: repo?.extra_rules || '',
-            latestUserNotes: delta.latestNotes,
-            previousRunner: prevRunnerLabel,
-            previousSummary: existing.summary || '',
-            changedFilesSummary,
-            imageCount: allImagePaths.length,
-          },
-        });
-
-        await executeTurn({
-          runId: existing.id,
-          turnIndex,
-          runner: nextRunner,
-          model,
-          effort: nextEffort,
-          permissionMode: nextPerm,
-          provider,
-          mode: nextMode,
-          worktreePath: existing.worktree_path,
-          prompt,
-          imagePaths: allImagePaths,
-          attachmentPaths: allAttachments.map((a) => a.localPath),
-          resumeSessionId: undefined,
-          expectedPending: pending,
-        });
-      } catch (err: unknown) {
-        pending.finish({ exitCode: 1, summary: '' });
-        if (pending.isAborted() && steeredAbortHandles.has(pending.handle)) {
-          return;
-        }
-        const msg = err instanceof Error ? err.message : String(err);
-        recordAndEmit(existing.id, { kind: 'error', title: '跨引擎交接启动失败', content: msg });
-        updateAndBroadcastRun(existing.id, { status: 'failed', error_message: msg });
-      }
-    })();
-  } else {
-    const deltaImagePaths = copyUserImagesForRun(
-      delta.newImageFilenames,
-      existing.id,
-      `ctx-img-t${turnIndex}`
-    );
-    const deltaAttachments = copyUserAttachmentsForRun(
-      delta.newAttachmentFilenames,
-      existing.id,
-      `ctx-doc-t${turnIndex}`
-    );
-
-    const hasContextDelta =
-      delta.notesChanged || deltaImagePaths.length > 0 || deltaAttachments.length > 0;
-    if (hasContextDelta) {
-      const syncParts: string[] = [];
-      if (delta.notesChanged) {
-        syncParts.push(
-          delta.latestNotes.trim()
-            ? `人工补充要求已更新（${delta.latestNotes.trim().length} 字）`
-            : '人工补充要求已清空'
-        );
-      }
-      if (deltaImagePaths.length > 0) syncParts.push(`新增 ${deltaImagePaths.length} 张补充截图`);
-      if (deltaAttachments.length > 0) {
-        syncParts.push(
-          `新增 ${deltaAttachments.length} 份附件（${deltaAttachments.map((a) => a.name).join('、')}）`
-        );
-      }
-      recordAndEmit(existing.id, {
-        kind: 'system',
-        title: '已自动同步「需求与补充」最新变更给 AI',
-        content: syncParts.join(' · '),
-      });
-    }
-
-    const allImagePaths = [...deltaImagePaths, ...composerImagePaths];
-    const allAttachments = [...deltaAttachments, ...composerAttachments];
-    const prompt = buildFollowupPrompt(input.message, nextMode, allAttachments, {
-      workspaceMode: existing.workspace_mode,
-      updatedUserNotes: delta.notesChanged ? delta.latestNotes : undefined,
-      newUserImagesCount: deltaImagePaths.length,
-      steeredFromAbort: input.steeredFromAbort,
-    });
-
-    void executeTurn({
-      runId: existing.id,
-      turnIndex,
+    const updated = updateAndBroadcastRun(existing.id, {
+      mode: nextMode,
+      branch_name: refreshedBranchName,
       runner: nextRunner,
       model,
       effort: nextEffort,
-      permissionMode: nextPerm,
-      provider,
-      mode: nextMode,
-      worktreePath: existing.worktree_path,
-      prompt,
-      imagePaths: allImagePaths,
-      attachmentPaths: allAttachments.map((a) => a.localPath),
-      resumeSessionId: existing.session_id || undefined,
-      expectedPending: pending,
-    }).catch((err: unknown) => {
-      pending.finish({ exitCode: 1, summary: '' });
-      const msg = err instanceof Error ? err.message : String(err);
-      recordAndEmit(existing.id, { kind: 'error', title: '续跑启动失败', content: msg });
-      updateAndBroadcastRun(existing.id, { status: 'failed', error_message: msg });
-    });
-  }
+      permission_mode: nextPerm,
+      actual_model: model || (switchingRunner ? '' : existing.actual_model),
+      actual_effort: nextEffort || (switchingRunner ? '' : existing.actual_effort),
+      ...(switchingRunner ? { session_id: '' } : {}),
+      user_notes: delta.latestNotes,
+      synced_user_notes: delta.latestNotes,
+      synced_user_images: JSON.stringify(delta.allImageFilenames),
+      synced_user_attachments: JSON.stringify(delta.allAttachmentFilenames),
+      cross_state: '',
+      status: 'running',
+      error_message: '',
+    })!;
+    markedRunning = true;
 
-  return updated;
+    if (configChanged) {
+      const diffs: string[] = [];
+      if (nextRunner !== existing.runner) {
+        diffs.push(`引擎：${prevRunnerLabel} → ${nextRunnerLabel}`);
+      }
+      if (model !== existing.model) {
+        diffs.push(`模型：${prevModelLabel} → ${nextModelLabel}`);
+      }
+      if (nextEffort !== (existing.effort || '')) {
+        diffs.push(`思考强度：${prevEffortLabel} → ${nextEffortLabel}`);
+      }
+      if (effectiveNextPerm !== prevPermLabel) {
+        diffs.push(`权限：${prevPermLabel} → ${effectiveNextPerm}`);
+      }
+      recordAndEmit(existing.id, {
+        kind: 'system',
+        title: '模型 / 思考强度 / 权限已切换（等待 CLI 运行时回传确认）',
+        content: diffs.join('  |  '),
+        meta: {
+          isConfigSwitch: true,
+          from: {
+            runner: existing.runner,
+            model: prevModelLabel,
+            effort: prevEffortLabel,
+            permissionMode: prevPermLabel,
+          },
+          to: {
+            runner: nextRunner,
+            model: nextModelLabel,
+            effort: nextEffortLabel,
+            permissionMode: effectiveNextPerm,
+          },
+        },
+      });
+    }
+
+    const prevEvents = listRunEvents(existing.id);
+    const turnIndex = prevEvents.filter((e) => e.kind === 'user').length + 1;
+    const validComposerImages = resolveValidUploadImageFilenames(input.userImageFiles);
+    const composerImagePaths = copyUserImagesForRun(
+      validComposerImages,
+      existing.id,
+      `user-t${turnIndex}`
+    );
+    const composerAttachments = copyUserAttachmentsForRun(
+      input.userAttachmentFiles,
+      existing.id,
+      `doc-t${turnIndex}`
+    );
+
+    const badges: string[] = [];
+    if (composerImagePaths.length > 0) badges.push(`附带 ${composerImagePaths.length} 张截图`);
+    if (composerAttachments.length > 0) badges.push(`附带 ${composerAttachments.length} 份文档`);
+
+    recordAndEmit(existing.id, {
+      kind: 'user',
+      title: input.steeredFromAbort
+        ? '立即插队追问（已中止上一轮）'
+        : input.fromQueue
+          ? '排队追问（自动出队执行）'
+          : nextMode === 'execute' && existing.mode === 'plan'
+            ? '确认方案 → 开始编码执行'
+            : '人工追问 / 补充指令',
+      content:
+        badges.length > 0
+          ? `${input.message.trim()}\n\n[${badges.join(' · ')}]`
+          : input.message.trim(),
+      meta: validComposerImages.length > 0 ? { userImageFiles: validComposerImages } : undefined,
+    });
+
+    if (needsHandoff) {
+      void (async () => {
+        try {
+          const [workitem, diff] = await Promise.all([
+            getWorkitemDetail(existing.workitem_id).catch(() => null),
+            getWorktreeDiff(existing.worktree_path, existing.base_branch).catch(() => null),
+          ]);
+          if (pending.isAborted()) {
+            pending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
+            if (!steeredAbortHandles.has(pending.handle)) {
+              recordAndEmit(existing.id, { kind: 'done', title: '已中止', content: '跨引擎交接期间已中止' });
+              updateAndBroadcastRun(existing.id, { status: 'aborted', error_message: '已手动中止执行' });
+            }
+            return;
+          }
+          const repo = getRepoById(existing.repo_id) || null;
+          const ctxImagePaths = copyUserImagesForRun(
+            delta.allImageFilenames,
+            existing.id,
+            `handoff-img-t${turnIndex}`
+          );
+          const ctxAttachments = copyUserAttachmentsForRun(
+            delta.allAttachmentFilenames,
+            existing.id,
+            `handoff-doc-t${turnIndex}`
+          );
+          const allImagePaths = [...ctxImagePaths, ...composerImagePaths];
+          const allAttachments = [...ctxAttachments, ...composerAttachments];
+          const changedFilesSummary =
+            diff && diff.files.length > 0
+              ? diff.files
+                  .slice(0, 40)
+                  .map((f) => `- [${f.status}] \`${f.path}\` (+${f.additions}/-${f.deletions})`)
+                  .join('\n')
+              : '';
+
+          const handoffParts = [
+            workitem?.descriptionMarkdown ? '原单需求描述' : '',
+            delta.latestNotes.trim() ? `最新人工补充要求 (${delta.latestNotes.trim().length} 字)` : '',
+            ctxAttachments.length > 0 ? `${ctxAttachments.length} 份需求附件` : '',
+            ctxImagePaths.length > 0 ? `${ctxImagePaths.length} 张补充截图` : '',
+            existing.summary.trim() ? '上一轮进展摘要' : '',
+            diff && diff.files.length > 0 ? `${diff.files.length} 个已改动文件清单` : '',
+          ].filter(Boolean);
+
+          recordAndEmit(existing.id, {
+            kind: 'system',
+            title: switchingRunner
+              ? `跨引擎上下文自动交接（${prevRunnerLabel} → ${nextRunnerLabel}）`
+              : '已自动补全任务上下文（新会话接力）',
+            content:
+              handoffParts.length > 0
+                ? `已向新会话注入：${handoffParts.join(' · ')}`
+                : '已注入任务标题与当前分支状态。',
+          });
+
+          const prompt = buildFollowupPrompt(input.message, nextMode, allAttachments, {
+            workspaceMode: existing.workspace_mode,
+            steeredFromAbort: input.steeredFromAbort,
+            handoff: {
+              workitemSerial: existing.workitem_serial,
+              workitemSubject: existing.workitem_subject,
+              workitemType: existing.workitem_type,
+              workitemDescription: workitem?.descriptionMarkdown || '',
+              repoExtraRules: repo?.extra_rules || '',
+              latestUserNotes: delta.latestNotes,
+              previousRunner: prevRunnerLabel,
+              previousSummary: existing.summary || '',
+              changedFilesSummary,
+              imageCount: allImagePaths.length,
+            },
+          });
+
+          await executeTurn({
+            runId: existing.id,
+            turnIndex,
+            runner: nextRunner,
+            model,
+            effort: nextEffort,
+            permissionMode: nextPerm,
+            provider,
+            mode: nextMode,
+            worktreePath: existing.worktree_path,
+            prompt,
+            imagePaths: allImagePaths,
+            attachmentPaths: allAttachments.map((a) => a.localPath),
+            resumeSessionId: undefined,
+            expectedPending: pending,
+          });
+        } catch (err: unknown) {
+          pending.finish({ exitCode: 1, summary: '' });
+          if (pending.isAborted() && steeredAbortHandles.has(pending.handle)) {
+            return;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          recordAndEmit(existing.id, { kind: 'error', title: '跨引擎交接启动失败', content: msg });
+          updateAndBroadcastRun(existing.id, { status: 'failed', error_message: msg });
+        }
+      })();
+    } else {
+      const deltaImagePaths = copyUserImagesForRun(
+        delta.newImageFilenames,
+        existing.id,
+        `ctx-img-t${turnIndex}`
+      );
+      const deltaAttachments = copyUserAttachmentsForRun(
+        delta.newAttachmentFilenames,
+        existing.id,
+        `ctx-doc-t${turnIndex}`
+      );
+
+      const hasContextDelta =
+        delta.notesChanged || deltaImagePaths.length > 0 || deltaAttachments.length > 0;
+      if (hasContextDelta) {
+        const syncParts: string[] = [];
+        if (delta.notesChanged) {
+          syncParts.push(
+            delta.latestNotes.trim()
+              ? `人工补充要求已更新（${delta.latestNotes.trim().length} 字）`
+              : '人工补充要求已清空'
+          );
+        }
+        if (deltaImagePaths.length > 0) syncParts.push(`新增 ${deltaImagePaths.length} 张补充截图`);
+        if (deltaAttachments.length > 0) {
+          syncParts.push(
+            `新增 ${deltaAttachments.length} 份附件（${deltaAttachments.map((a) => a.name).join('、')}）`
+          );
+        }
+        recordAndEmit(existing.id, {
+          kind: 'system',
+          title: '已自动同步「需求与补充」最新变更给 AI',
+          content: syncParts.join(' · '),
+        });
+      }
+
+      const allImagePaths = [...deltaImagePaths, ...composerImagePaths];
+      const allAttachments = [...deltaAttachments, ...composerAttachments];
+      const prompt = buildFollowupPrompt(input.message, nextMode, allAttachments, {
+        workspaceMode: existing.workspace_mode,
+        updatedUserNotes: delta.notesChanged ? delta.latestNotes : undefined,
+        newUserImagesCount: deltaImagePaths.length,
+        steeredFromAbort: input.steeredFromAbort,
+      });
+
+      void executeTurn({
+        runId: existing.id,
+        turnIndex,
+        runner: nextRunner,
+        model,
+        effort: nextEffort,
+        permissionMode: nextPerm,
+        provider,
+        mode: nextMode,
+        worktreePath: existing.worktree_path,
+        prompt,
+        imagePaths: allImagePaths,
+        attachmentPaths: allAttachments.map((a) => a.localPath),
+        resumeSessionId: existing.session_id || undefined,
+        expectedPending: pending,
+      }).catch((err: unknown) => {
+        pending.finish({ exitCode: 1, summary: '' });
+        const msg = err instanceof Error ? err.message : String(err);
+        recordAndEmit(existing.id, { kind: 'error', title: '续跑启动失败', content: msg });
+        updateAndBroadcastRun(existing.id, { status: 'failed', error_message: msg });
+      });
+    }
+
+    return updated;
+  } catch (err) {
+    pending.finish({ exitCode: 1, summary: '' });
+    if (markedRunning) {
+      const msg = err instanceof Error ? err.message : String(err);
+      recordAndEmit(existing.id, { kind: 'error', title: '续跑准备失败', content: msg });
+      updateAndBroadcastRun(existing.id, { status: 'failed', error_message: msg });
+    }
+    throw err;
+  }
 }
 
 async function executeTurn(opts: {

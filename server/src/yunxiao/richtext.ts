@@ -37,6 +37,51 @@ const DANGEROUS_CONTAINER_TAG_RE =
   /<(script|style|iframe|object|embed|applet|form|svg|math|meta|link|base|template|noscript|portal|frameset|frame)\b[^>]*>[\s\S]*?<\/\1>/gi;
 const DANGEROUS_SINGLE_TAG_RE =
   /<\/?(script|style|iframe|object|embed|applet|form|svg|math|meta|link|base|template|noscript|portal|frameset|frame|input|button|textarea|select|option)\b[^>]*\/?>/gi;
+const ALLOWED_HTML_TAGS = new Set([
+  'p',
+  'br',
+  'hr',
+  'wbr',
+  'div',
+  'span',
+  'strong',
+  'b',
+  'em',
+  'i',
+  'u',
+  's',
+  'del',
+  'ins',
+  'sub',
+  'sup',
+  'mark',
+  'small',
+  'code',
+  'pre',
+  'blockquote',
+  'ul',
+  'ol',
+  'li',
+  'dl',
+  'dt',
+  'dd',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'table',
+  'thead',
+  'tbody',
+  'tfoot',
+  'tr',
+  'th',
+  'td',
+  'caption',
+  'a',
+  'img',
+]);
 const VOID_TAGS = new Set(['br', 'hr', 'img', 'wbr']);
 const SAFE_CLASS_RE = /^[a-zA-Z0-9 _:/.\-[\]]+$/;
 const SAFE_DIM_RE = /^\d{1,5}(?:px|%)?$/i;
@@ -100,8 +145,8 @@ function parseTagAttributes(rawAttrs: string): Array<{ name: string; value: stri
 }
 
 function sanitizeRichHtml(input: string): string {
-  // Loop stripping dangerous container/single tags & comments until stable to defeat nested tag smuggling
-  let out = input;
+  // Strip NUL bytes (used below for safe tag placeholders) and loop stripping dangerous tags/comments until stable
+  let out = input.replace(/\u0000/g, '');
   for (let pass = 0; pass < 6; pass++) {
     const next = out
       .replace(/<!--[\s\S]*?-->/g, '')
@@ -111,11 +156,18 @@ function sanitizeRichHtml(input: string): string {
     out = next;
   }
 
-  // Rebuild every HTML tag with an explicit attribute allowlist so no event handler (e.g. "onerror=...) can ever pass
-  out = out.replace(/<(\/?)([a-z][a-z0-9]*)\b([^>]*)>/gi, (_full, slash: string, rawTag: string, rawAttrs: string) => {
+  // Rebuild ONLY explicitly allowlisted HTML tags (including custom tags with _/-/: stripped completely)
+  // and tokenize emitted safe tags so any stray/unclosed `<` or `>` is entity-escaped afterwards.
+  const safeTags: string[] = [];
+  out = out.replace(/<(\/?)([a-z][a-z0-9:_-]*)(?=[\s/>]|$)([^>]*)>/gi, (_full, slash: string, rawTag: string, rawAttrs: string) => {
     const tag = rawTag.toLowerCase();
+    if (!ALLOWED_HTML_TAGS.has(tag)) {
+      return '';
+    }
     if (slash) {
-      return VOID_TAGS.has(tag) ? '' : `</${tag}>`;
+      if (VOID_TAGS.has(tag)) return '';
+      const idx = safeTags.push(`</${tag}>`) - 1;
+      return `\u0000T${idx}\u0000`;
     }
 
     const parsedAttrs = parseTagAttributes(rawAttrs);
@@ -163,8 +215,14 @@ function sanitizeRichHtml(input: string): string {
     }
 
     const attrOut = safePairs.length > 0 ? ` ${safePairs.join(' ')}` : '';
-    return VOID_TAGS.has(tag) ? `<${tag}${attrOut} />` : `<${tag}${attrOut}>`;
+    const rebuilt = VOID_TAGS.has(tag) ? `<${tag}${attrOut} />` : `<${tag}${attrOut}>`;
+    const idx = safeTags.push(rebuilt) - 1;
+    return `\u0000T${idx}\u0000`;
   });
+
+  // Escape any unclosed/malformed raw angle brackets left in text nodes before restoring safe tags
+  out = out.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  out = out.replace(/\u0000T(\d+)\u0000/g, (_m, idxStr: string) => safeTags[Number(idxStr)] || '');
 
   return out;
 }
@@ -252,6 +310,7 @@ export function parseYunxiaoRichText(
         const ref = imagesMap.get(fid)!;
         return `\n![${ref.name}](${ref.proxyUrl})\n`;
       }
+      if (!isSafeUrl(src, true)) return '';
       return `\n![${alt || 'image'}](${src})\n`;
     });
 
@@ -312,6 +371,7 @@ function htmlToMarkdown(
   });
   out = out.replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_m, href, text) => {
     const clean = text.replace(/<[^>]+>/g, '').trim();
+    if (!isSafeUrl(href, false)) return clean;
     return clean ? `[${clean}](${href})` : href;
   });
   out = out.replace(/<br\s*\/?>/gi, '\n');

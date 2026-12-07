@@ -8,7 +8,6 @@ import {
   listAllWorkitemPrefs,
   listRuns,
   saveSettings,
-  updateYunxiaoProfilePartial,
   upsertWorkitemPrefs,
 } from '../db/index.js';
 import { resolveSafeUploadPath } from './uploads.js';
@@ -65,16 +64,6 @@ yunxiaoRouter.get('/workitems', async (req, res, next) => {
       typeof req.query.sprintId === 'string'
         ? req.query.sprintId.trim()
         : auth.sprintId;
-
-    if (req.query.remember === '1' && projectId) {
-      saveSettings({ yunxiao_project_id: projectId, yunxiao_sprint_id: sprintId });
-      if (auth.profileId) {
-        updateYunxiaoProfilePartial(auth.profileId, {
-          project_id: projectId,
-          sprint_id: sprintId,
-        });
-      }
-    }
 
     const result = await listWorkitems(projectId, sprintId || undefined);
     const latestRunByWorkitem = getLatestRunsByWorkitem();

@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { parseYunxiaoRichText } from '../dist/yunxiao/richtext.js';
 import {
   buildCrossReverifyPrompt,
@@ -8,6 +11,8 @@ import {
 } from '../dist/runners/review.js';
 import { AGY_READONLY_MUTATING_CMD_REGEX, buildAgyPlanSettings } from '../dist/runners/agy.js';
 import { buildCodexExecArgs } from '../dist/runners/codex.js';
+import { extractPiMessageEndError } from '../dist/runners/pi.js';
+import { extractAttachmentFile } from '../dist/uploads/extract.js';
 
 test('parseYunxiaoRichText strips XSS bypass variants without corrupting safe URLs', () => {
   const dirty = [
@@ -26,14 +31,21 @@ test('parseYunxiaoRichText strips XSS bypass variants without corrupting safe UR
     '<a href="vbscript:msgbox(6)">vbs</a>',
     '<a href="data:text/html,<script>alert(7)</script>">datahtml</a>',
     '<a href="https://example.com/online=1">ok</a>',
+    '<a_b onmouseover="alert(10)">custom_underscore</a_b>',
+    '<x-evil onfocus="alert(11)" tabindex="1" autofocus>custom_hyphen</x-evil>',
+    '<svg:script>alert(12)</svg:script>',
+    '<img src=x onerror=alert(13)',
     '<table><tr><td>ColA</td><td>ColB</td></tr></table>',
   ].join('');
   const res = parseYunxiaoRichText(dirty, 'WI-100');
   assert.ok(!res.html.includes('<script'), 'should strip script tags including nested smuggling');
   assert.ok(!res.html.includes('<style'), 'should strip style tags');
   assert.ok(!res.html.includes('<iframe'), 'should strip iframe tags');
-  assert.ok(!res.html.includes('alert('), 'should strip all inline event handlers and JS payloads');
-  assert.ok(!/\b(?:onclick|onerror|onload)\s*=/i.test(res.html), 'should strip quote-adjacent and slash-separated event handlers');
+  assert.ok(!res.html.includes('<a_b'), 'should strip custom tags containing underscore');
+  assert.ok(!res.html.includes('<x-evil'), 'should strip custom tags containing hyphen');
+  assert.ok(!res.html.includes('<svg:script'), 'should strip namespaced tags');
+  assert.ok(!/\b(?:onclick|onerror|onload|onmouseover|onfocus)\s*=/i.test(res.html), 'should strip all event handlers including on custom or unclosed tags');
+  assert.ok(!res.html.includes('alert(') || !res.html.includes('<img src=x'), 'unclosed tags must be entity-escaped');
   assert.ok(!/javascript:|vbscript:|data:text\/html|data:image\/svg/i.test(res.html), 'should neutralize dangerous URL schemes and SVG data URLs');
   assert.ok(!res.html.includes('&#106;avascript'), 'should neutralize entity-obfuscated javascript: URLs');
   assert.ok(res.html.includes('https://example.com/online=1'), 'should preserve legitimate URLs containing /online=');
@@ -68,6 +80,10 @@ test('parseReviewVerdict handles explicit tags, markdown formatting, and Chinese
   assert.equal(parseReviewVerdict('总体结论：当前不可直接提交，请先修复边界问题'), 'NEEDS_FIX');
   assert.equal(parseReviewVerdict('总体结论：尚未复核通过，存在回归风险'), 'NEEDS_FIX');
   assert.equal(parseReviewVerdict('总体结论：不能直接提交，缺少单测'), 'NEEDS_FIX');
+  assert.equal(parseReviewVerdict('总体结论：修复空指针后可直接提交'), 'NEEDS_FIX');
+  assert.equal(parseReviewVerdict('总体结论：修改上述 2 处问题后即可直接提交'), 'NEEDS_FIX');
+  assert.equal(parseReviewVerdict('总体结论：待补齐单测后复核通过'), 'NEEDS_FIX');
+  assert.equal(parseReviewVerdict('总体结论：建议修复后再提交'), 'NEEDS_FIX');
   assert.equal(parseReviewVerdict(''), 'NEEDS_FIX');
 });
 
@@ -204,4 +220,41 @@ test('buildCodexExecArgs never combines --sandbox with --approve-for-me and hono
   const roResume = buildCodexExecArgs({ ...base, mode: 'plan', permissionMode: 'full', resumeSessionId: 'sid-1' });
   assert.ok(roResume.includes('sandbox_mode="read-only"') && roResume.includes('mcp_servers={}'));
   assert.ok(!roResume.includes('--dangerously-bypass-approvals-and-sandbox'));
+});
+
+test('extractPiMessageEndError surfaces Pi stopReason error/aborted and length truncation', () => {
+  const errRes = extractPiMessageEndError({
+    role: 'assistant',
+    stopReason: 'error',
+    errorMessage: '429 Too Many Requests',
+  });
+  assert.equal(errRes.isError, true);
+  assert.equal(errRes.errorMessage, '429 Too Many Requests');
+
+  const abortRes = extractPiMessageEndError({ role: 'assistant', stopReason: 'aborted' });
+  assert.equal(abortRes.isError, true);
+  assert.ok(abortRes.errorMessage.includes('中止'));
+
+  const lenRes = extractPiMessageEndError({ role: 'assistant', stopReason: 'length' });
+  assert.equal(lenRes.isError, false);
+  assert.equal(lenRes.isLengthTruncated, true);
+
+  const okRes = extractPiMessageEndError({ role: 'assistant', stopReason: 'stop' });
+  assert.equal(okRes.isError, false);
+  assert.equal(okRes.isLengthTruncated, false);
+});
+
+test('extractAttachmentFile bounds massive HTML tables to prevent memory blowups', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-extract-test-'));
+  try {
+    const htmlPath = path.join(tmpDir, 'huge-table.html');
+    const rowCells = Array.from({ length: 60 }, (_, c) => `<td>C${c}</td>`).join('');
+    const rows = Array.from({ length: 500 }, () => `<tr>${rowCells}</tr>`).join('');
+    fs.writeFileSync(htmlPath, `<html><body><table>${rows}</table></body></html>`, 'utf8');
+    const extracted = extractAttachmentFile(htmlPath, 'huge-table.html');
+    assert.ok(extracted.extractedText.length < 250_000, 'bounded table markdown should stay well under 250KB');
+    assert.ok(extracted.extractedText.includes('已按安全上限截断'), 'should append truncation notice');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

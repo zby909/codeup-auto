@@ -6,7 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { ROOT_DIR } from '../config.js';
 import { resolveCliSpawnSpec } from '../runners/detect.js';
-import { getActiveRunIds } from '../runners/manager.js';
+import { getActiveRunIds } from '../runners/runtime-state.js';
 import { resolveSystemProxyEnv } from '../runners/proxy.js';
 
 const execFileAsync = promisify(execFile);
@@ -16,6 +16,7 @@ export const RESTART_EXIT_CODE = 75;
 const SAFE_GITHUB_REPO_RE = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
 const SAFE_BRANCH_RE = /^[a-zA-Z0-9._/-]+$/;
 const RELEASE_META_FILE = path.join(ROOT_DIR, '.codeup-release.json');
+const UPDATE_PENDING_FILE = path.join(ROOT_DIR, '.codeup-update-pending.json');
 
 const PROTECTED_TOP_ENTRIES = new Set([
   '.data',
@@ -28,6 +29,7 @@ const PROTECTED_TOP_ENTRIES = new Set([
   '.env.production',
   '.env.development',
   '.codeup-release.json',
+  '.codeup-update-pending.json',
 ]);
 
 const PROTECTED_NESTED_NAMES = new Set([
@@ -143,6 +145,19 @@ const updateJob: UpdateJobState = {
   startedAt: null,
   finishedAt: null,
 };
+
+const BUSY_UPDATE_PHASES: ReadonlySet<UpdatePhase> = new Set([
+  'checking',
+  'downloading',
+  'applying',
+  'installing',
+  'building',
+  'restarting',
+]);
+
+export function isUpdateInProgress(): boolean {
+  return BUSY_UPDATE_PHASES.has(updateJob.phase);
+}
 
 export function setUpdaterRestartHandler(fn: () => void): void {
   restartHandler = fn;
@@ -571,6 +586,11 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
         ];
       }
 
+      const hasPendingRetry = fs.existsSync(UPDATE_PENDING_FILE);
+      if (hasPendingRetry) {
+        hasUpdate = true;
+      }
+
       const result: UpdateCheckResult = {
         ...baseResult,
         prebuiltReady,
@@ -959,15 +979,7 @@ async function applyGitUpdate(check: UpdateCheckResult): Promise<void> {
 }
 
 export async function startApplyUpdate(): Promise<UpdateJobState> {
-  const busyPhases: UpdatePhase[] = [
-    'checking',
-    'downloading',
-    'applying',
-    'installing',
-    'building',
-    'restarting',
-  ];
-  if (busyPhases.includes(updateJob.phase)) {
+  if (isUpdateInProgress()) {
     throw Object.assign(new Error('已有更新任务正在进行中，请稍候...'), { status: 409 });
   }
 
@@ -1009,8 +1021,29 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
   // Execute heavy download/build asynchronously so HTTP POST returns immediately and UI polls status
   void (async () => {
     try {
+      const hadPendingIncompleteUpdate = fs.existsSync(UPDATE_PENDING_FILE);
       const depsBefore = hashDependencyManifests();
       let prebuiltApplied = false;
+
+      // Mark update transaction pending BEFORE modifying files so if install/build fails mid-way,
+      // retries always know to re-run dependency installation and never skip pnpm install.
+      try {
+        fs.writeFileSync(
+          UPDATE_PENDING_FILE,
+          JSON.stringify(
+            {
+              startedAt: new Date().toISOString(),
+              targetCommit: check.latestCommit,
+              installMode: check.installMode,
+            },
+            null,
+            2
+          ),
+          'utf8'
+        );
+      } catch {
+        // best-effort marker
+      }
 
       if (check.installMode === 'git') {
         await applyGitUpdate(check);
@@ -1040,13 +1073,19 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
       const depsAfter = hashDependencyManifests();
       const pnpm = resolvePnpmExec();
       const needsInstall =
+        hadPendingIncompleteUpdate ||
         depsBefore !== depsAfter ||
         !fs.existsSync(path.join(ROOT_DIR, 'node_modules')) ||
         !fs.existsSync(path.join(ROOT_DIR, 'server', 'node_modules')) ||
         !fs.existsSync(path.join(ROOT_DIR, 'web', 'node_modules'));
 
       if (needsInstall) {
-        setPhase('installing', '检测到依赖变更，正在执行 pnpm install...');
+        setPhase(
+          'installing',
+          hadPendingIncompleteUpdate
+            ? '检测到上次更新未完整结束，正在执行 pnpm install 确保依赖一致...'
+            : '检测到依赖变更，正在执行 pnpm install...'
+        );
         await runCommandStreaming(pnpm.command, [...pnpm.prefixArgs, 'install'], {
           cwd: ROOT_DIR,
           shell: pnpm.shell,
@@ -1065,7 +1104,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
         });
       }
 
-      // Only persist .codeup-release.json AFTER install & build succeed so failed updates can always be retried
+      // Only persist .codeup-release.json & clear pending marker AFTER install & build succeed
       if (check.installMode === 'archive') {
         fs.writeFileSync(
           RELEASE_META_FILE,
@@ -1086,10 +1125,24 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
           'utf8'
         );
       }
+      try {
+        fs.rmSync(UPDATE_PENDING_FILE, { force: true });
+      } catch {
+        // ignore cleanup error
+      }
 
       cachedCheck = null;
 
       if (process.env.CODEUP_MANAGED_BY_STARTER === '1' && restartHandler) {
+        if (getActiveRunIds().length > 0) {
+          updateJob.needsManualRestart = true;
+          setPhase(
+            'completed',
+            '代码与产物已更新完成，但检测到仍有运行中的 AI 任务，为防中断已跳过自动重启，请待任务结束后手动重启服务。'
+          );
+          updateJob.finishedAt = Date.now();
+          return;
+        }
         setPhase(
           'restarting',
           prebuiltApplied

@@ -12,6 +12,7 @@ import {
   type RunRecord,
 } from '../db/index.js';
 import { getWorktreeDiff, inspectGitRepo } from '../git/service.js';
+import { isUpdateInProgress } from '../updater/service.js';
 import { getWorkitemDetail } from '../yunxiao/client.js';
 import {
   buildExtraEnv,
@@ -242,7 +243,37 @@ async function launchCrossReviewLoop(
   // Reserve slot before async diff/inspect checks so concurrent clicks cannot launch two cross-reviews
   const pending = createPendingHandle(existing.id);
 
-  let initialDiff: Awaited<ReturnType<typeof getWorktreeDiff>>;
+  let initialDiff!: Awaited<ReturnType<typeof getWorktreeDiff>>;
+  let revModel = '';
+  let revProvider = '';
+  let revEffort = '';
+  let coderModel = '';
+  let coderProvider = '';
+  let coderEffort = '';
+  let coderPerm: PermissionMode = 'workspace';
+  let crossSessionId = initialCheckpoint.crossSessionId;
+  let reviewerTag = '';
+  let coderTag = '';
+  let customPrompt = '';
+  let checkpoint!: CrossReviewCheckpoint;
+  let updated!: RunRecord;
+  let aborted = false;
+  let currentChild: RunningHandle | null = null;
+  let resolveLoopDone!: (r: { exitCode: number; summary: string; error?: string }) => void;
+  let compositeHandle!: RunningHandle;
+  let markedRunning = false;
+
+  const persistCheckpoint = (
+    patch: Partial<CrossReviewCheckpoint>,
+    runPatch?: Partial<RunRecord>
+  ) => {
+    checkpoint = { ...checkpoint, ...patch, updatedAt: Date.now() };
+    return updateAndBroadcastRun(existing.id, {
+      ...(runPatch || {}),
+      cross_state: JSON.stringify(checkpoint),
+    });
+  };
+
   try {
     if (autoFix && existing.workspace_mode === 'direct') {
       const busyDirect = hasActiveDirectRunOnRepo(existing.repo_id, existing.id);
@@ -261,86 +292,82 @@ async function launchCrossReviewLoop(
           `硬护栏拦截：主目录当前位于受保护分支 "${curBranch}"，禁止自动修复写入！请先切回开发分支或关闭自动修复仅做只读 Review。`
         );
       }
+      if (existing.branch_name && curBranch && curBranch !== existing.branch_name) {
+        throw new Error(
+          `硬护栏拦截：主目录当前已切到分支 "${curBranch}"，与任务记录分支 "${existing.branch_name}" 不一致，禁止自动修复写入！请切回 "${existing.branch_name}" 后再试。`
+        );
+      }
     }
 
     initialDiff = await getWorktreeDiff(existing.worktree_path, existing.base_branch);
     if (!isResume && initialDiff.files.length === 0 && !initialDiff.patch.trim()) {
       throw new Error('当前工作目录尚无代码变更，无需交叉验证');
     }
+
+    const resolvedRev = resolveModelAndProvider(
+      initialCheckpoint.reviewerRunner,
+      initialCheckpoint.reviewerModel
+    );
+    revModel = resolvedRev.model;
+    revProvider = resolvedRev.provider;
+    revEffort = (initialCheckpoint.reviewerEffort || '').trim();
+    const resolvedCoder = resolveModelAndProvider(existing.runner, existing.model);
+    coderModel = resolvedCoder.model;
+    coderProvider = resolvedCoder.provider;
+    coderEffort = (existing.effort || '').trim();
+    // Auto-fix mode requires write access even if the run's last manual turn used readonly permission
+    coderPerm = existing.permission_mode === 'full' ? 'full' : 'workspace';
+
+    crossSessionId = initialCheckpoint.crossSessionId;
+    reviewerTag = `${initialCheckpoint.reviewerRunner.toUpperCase()}${revModel ? `/${revModel}` : ''}`;
+    coderTag = `${existing.runner.toUpperCase()}${existing.actual_model || coderModel ? `/${existing.actual_model || coderModel}` : ''}`;
+    customPrompt = (initialCheckpoint.customPrompt || '').trim();
+
+    checkpoint = {
+      ...initialCheckpoint,
+      reviewerModel: revModel || initialCheckpoint.reviewerModel,
+      reviewerEffort: revEffort,
+      autoFix,
+      untilPass,
+      maxFixRounds,
+      customPrompt,
+      status: 'running',
+      interruptedReason: '',
+      updatedAt: Date.now(),
+    };
+
+    if (pending.isAborted()) {
+      throw new Error('交叉验证在启动前已被中止');
+    }
+
+    updated = updateAndBroadcastRun(existing.id, {
+      status: 'running',
+      error_message: '',
+      cross_state: JSON.stringify(checkpoint),
+    })!;
+    markedRunning = true;
+
+    const loopDone = new Promise<{ exitCode: number; summary: string; error?: string }>((r) => {
+      resolveLoopDone = r;
+    });
+
+    compositeHandle = {
+      abort: () => {
+        aborted = true;
+        currentChild?.abort();
+      },
+      done: loopDone,
+    };
+    activeHandles.set(existing.id, compositeHandle);
+    pending.finish();
   } catch (err) {
     pending.finish({ exitCode: 1, summary: '' });
+    if (markedRunning) {
+      const msg = err instanceof Error ? err.message : String(err);
+      updateAndBroadcastRun(existing.id, { status: 'failed', error_message: msg });
+    }
     throw err;
   }
-
-  const { model: revModel, provider: revProvider } = resolveModelAndProvider(
-    initialCheckpoint.reviewerRunner,
-    initialCheckpoint.reviewerModel
-  );
-  const revEffort = (initialCheckpoint.reviewerEffort || '').trim();
-  const { model: coderModel, provider: coderProvider } = resolveModelAndProvider(
-    existing.runner,
-    existing.model
-  );
-  const coderEffort = (existing.effort || '').trim();
-  // Auto-fix mode requires write access even if the run's last manual turn used readonly permission
-  const coderPerm: PermissionMode = existing.permission_mode === 'full' ? 'full' : 'workspace';
-
-  const crossSessionId = initialCheckpoint.crossSessionId;
-  const reviewerTag = `${initialCheckpoint.reviewerRunner.toUpperCase()}${revModel ? `/${revModel}` : ''}`;
-  const coderTag = `${existing.runner.toUpperCase()}${existing.actual_model || coderModel ? `/${existing.actual_model || coderModel}` : ''}`;
-  const customPrompt = (initialCheckpoint.customPrompt || '').trim();
-
-  let checkpoint: CrossReviewCheckpoint = {
-    ...initialCheckpoint,
-    reviewerModel: revModel || initialCheckpoint.reviewerModel,
-    reviewerEffort: revEffort,
-    autoFix,
-    untilPass,
-    maxFixRounds,
-    customPrompt,
-    status: 'running',
-    interruptedReason: '',
-    updatedAt: Date.now(),
-  };
-
-  const persistCheckpoint = (
-    patch: Partial<CrossReviewCheckpoint>,
-    runPatch?: Partial<RunRecord>
-  ) => {
-    checkpoint = { ...checkpoint, ...patch, updatedAt: Date.now() };
-    return updateAndBroadcastRun(existing.id, {
-      ...(runPatch || {}),
-      cross_state: JSON.stringify(checkpoint),
-    });
-  };
-
-  if (pending.isAborted()) {
-    pending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
-    throw new Error('交叉验证在启动前已被中止');
-  }
-
-  const updated = updateAndBroadcastRun(existing.id, {
-    status: 'running',
-    error_message: '',
-    cross_state: JSON.stringify(checkpoint),
-  })!;
-
-  let aborted = false;
-  let currentChild: RunningHandle | null = null;
-  let resolveLoopDone!: (r: { exitCode: number; summary: string; error?: string }) => void;
-  const loopDone = new Promise<{ exitCode: number; summary: string; error?: string }>((r) => {
-    resolveLoopDone = r;
-  });
-
-  const compositeHandle: RunningHandle = {
-    abort: () => {
-      aborted = true;
-      currentChild?.abort();
-    },
-    done: loopDone,
-  };
-  activeHandles.set(existing.id, compositeHandle);
-  pending.finish();
 
   if (!isResume) {
     const dialogueModeStr = !autoFix ? 'single' : untilPass ? 'until-pass' : 'loop-2';
@@ -875,6 +902,24 @@ async function launchCrossReviewLoop(
               newImagesCount: coderDeltaImages.length,
             });
 
+        if (existing.workspace_mode === 'direct') {
+          const insp = await inspectGitRepo(existing.worktree_path);
+          if (!insp.valid) {
+            throw new Error(`主目录仓库不可用：${insp.error}`);
+          }
+          const curBranch = (insp.currentBranch || '').trim();
+          if (isProtectedBranch(curBranch)) {
+            throw new Error(
+              `硬护栏拦截：主目录已切到受保护分支 "${curBranch}"，已中止第 ${pass} 轮 Coder 自动修复写入。`
+            );
+          }
+          if (existing.branch_name && curBranch && curBranch !== existing.branch_name) {
+            throw new Error(
+              `硬护栏拦截：主目录已切到分支 "${curBranch}"（与任务分支 "${existing.branch_name}" 不一致），已中止第 ${pass} 轮 Coder 自动修复写入。`
+            );
+          }
+        }
+
         const coderRes = await runActorTurn({
           actor: 'coder',
           round: pass,
@@ -1014,6 +1059,12 @@ export async function startCrossReviewLoopSession(
   },
   onDrainQueue?: (runId: string) => void
 ): Promise<{ run: RunRecord; crossSessionId: string }> {
+  if (isUpdateInProgress()) {
+    throw Object.assign(
+      new Error('工作台正在执行自动更新，请等待更新完成后再启动交叉验证'),
+      { status: 409 }
+    );
+  }
   const existing = getRunById(input.runId);
   if (!existing) throw new Error('执行记录不存在');
   if (activeHandles.has(input.runId) || steeringRuns.has(input.runId)) {
@@ -1058,6 +1109,12 @@ export async function resumeCrossReviewLoopSession(
   runId: string,
   onDrainQueue?: (runId: string) => void
 ): Promise<{ run: RunRecord; crossSessionId: string }> {
+  if (isUpdateInProgress()) {
+    throw Object.assign(
+      new Error('工作台正在执行自动更新，请等待更新完成后再续跑交叉验证'),
+      { status: 409 }
+    );
+  }
   const existing = getRunById(runId);
   if (!existing) throw new Error('执行记录不存在');
   if (activeHandles.has(runId) || steeringRuns.has(runId)) {

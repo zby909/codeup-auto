@@ -1665,6 +1665,7 @@ export const RunStreamPane = memo(function RunStreamPane({
         typeof document !== 'undefined' &&
         createPortal(
           <div
+            data-codeup-overlay="true"
             className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-6"
             onClick={() => setPreviewImg(null)}
           >

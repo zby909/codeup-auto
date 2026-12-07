@@ -5,6 +5,31 @@ import { PI_SESSIONS_DIR, RUN_ASSETS_DIR } from '../config.js';
 import { resolveCliSpawnSpec } from './detect.js';
 import type { RunnerExecutionParams, RunningHandle } from './types.js';
 
+export function extractPiMessageEndError(msg: Record<string, unknown>): {
+  isError: boolean;
+  isLengthTruncated: boolean;
+  errorMessage: string;
+} {
+  const stopReason = typeof msg.stopReason === 'string' ? msg.stopReason.trim().toLowerCase() : '';
+  const rawErr = typeof msg.errorMessage === 'string' ? msg.errorMessage.trim() : '';
+  if (stopReason === 'error' || stopReason === 'aborted') {
+    return {
+      isError: true,
+      isLengthTruncated: false,
+      errorMessage:
+        rawErr ||
+        (stopReason === 'aborted'
+          ? 'Pi 模型请求已中止'
+          : 'Pi 模型请求失败（stopReason=error）'),
+    };
+  }
+  return {
+    isError: false,
+    isLengthTruncated: stopReason === 'length',
+    errorMessage: '',
+  };
+}
+
 export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   const isWin = process.platform === 'win32';
   const assetsDir = path.join(RUN_ASSETS_DIR, params.runId);
@@ -108,13 +133,18 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   const handleJsonLine = (line: string) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    let obj: Record<string, unknown>;
+    let rawParsed: unknown;
     try {
-      obj = JSON.parse(trimmed) as Record<string, unknown>;
+      rawParsed = JSON.parse(trimmed);
     } catch {
       params.onEvent({ kind: 'system', title: 'pi', content: trimmed });
       return;
     }
+    if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
+      params.onEvent({ kind: 'system', title: 'pi', content: trimmed });
+      return;
+    }
+    const obj = rawParsed as Record<string, unknown>;
 
     const type = String(obj.type || '');
     if (type === 'session' && typeof obj.id === 'string') {
@@ -123,7 +153,10 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
     }
 
     if (type === 'message_update') {
-      const ame = obj.assistantMessageEvent as { type?: string; delta?: string } | undefined;
+      const ame =
+        obj.assistantMessageEvent && typeof obj.assistantMessageEvent === 'object'
+          ? (obj.assistantMessageEvent as { type?: string; delta?: string })
+          : undefined;
       if (ame?.type === 'text_delta' && typeof ame.delta === 'string') {
         streamingAcc += ame.delta;
         params.onStreamDelta?.({ stepKey: `pi-${params.turnIndex}`, text: streamingAcc, done: false });
@@ -132,13 +165,39 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
     }
 
     if (type === 'message_end') {
-      const msg = obj.message as Record<string, unknown> | undefined;
-      if (!msg || msg.role !== 'assistant') return;
+      const rawMsg = obj.message;
+      if (!rawMsg || typeof rawMsg !== 'object' || Array.isArray(rawMsg)) return;
+      const msg = rawMsg as Record<string, unknown>;
+      if (msg.role !== 'assistant') return;
       streamingAcc = '';
       params.onStreamDelta?.({ stepKey: `pi-${params.turnIndex}`, text: '', done: true });
+
+      const endState = extractPiMessageEndError(msg);
+      if (endState.isError) {
+        terminalError = endState.errorMessage;
+        params.onEvent({
+          kind: 'error',
+          title: 'Pi 模型请求失败',
+          content: endState.errorMessage,
+        });
+      } else {
+        // Clear any transient error from an earlier failed attempt if Pi auto-retry succeeded
+        terminalError = '';
+        if (endState.isLengthTruncated) {
+          params.onEvent({
+            kind: 'system',
+            title: 'Pi 输出达到最大长度上限',
+            content: '模型因达到最大输出长度限制提前截断，如需继续请追问「继续完成」。',
+          });
+        }
+      }
+
       const msgModel = typeof msg.model === 'string' ? msg.model : '';
       const msgProvider = typeof msg.provider === 'string' ? msg.provider : '';
-      const usage = msg.usage as Record<string, unknown> | undefined;
+      const usage =
+        msg.usage && typeof msg.usage === 'object' && !Array.isArray(msg.usage)
+          ? (msg.usage as Record<string, unknown>)
+          : undefined;
       if (msgModel || usage) {
         const confirmed = msgProvider && msgModel ? `${msgProvider}/${msgModel}` : msgModel || params.model || 'Pi 默认';
         if (usage) {
@@ -215,6 +274,19 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
     }
   };
 
+  const safeHandleJsonLine = (line: string) => {
+    try {
+      handleJsonLine(line);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      params.onEvent({
+        kind: 'system',
+        title: 'Pi 输出解析异常（已忽略单行）',
+        content: `${msg}\n${line.slice(0, 400)}`,
+      });
+    }
+  };
+
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
 
@@ -222,7 +294,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
     buffer += chunk;
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? '';
-    for (const line of lines) handleJsonLine(line);
+    for (const line of lines) safeHandleJsonLine(line);
   });
 
   const HARMLESS_PI_STDERR_RE =
@@ -255,7 +327,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
 
   const done = new Promise<{ exitCode: number; summary: string; error?: string }>((resolve) => {
     child.on('close', (code) => {
-      if (buffer.trim()) handleJsonLine(buffer);
+      if (buffer.trim()) safeHandleJsonLine(buffer);
       if (stderrBuf.trim()) flushStderrLines(true);
       const exitCode = code ?? 1;
       if (aborted) {
