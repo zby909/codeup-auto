@@ -14,6 +14,7 @@ import {
   listAllRunFollowupQueueItems,
   listAllRuns,
   listAllWorkitemPrefs,
+  listUserEventMetaStrings,
   vacuumDatabase,
   type RunRecord,
 } from '../db/index.js';
@@ -175,6 +176,20 @@ function collectReferencedUploadFilenames(runs: RunRecord[]): Set<string> {
     }
     for (const fn of q.userAttachmentFiles || []) {
       if (fn) referenced.add(path.basename(fn));
+    }
+  }
+  for (const rawMeta of listUserEventMetaStrings()) {
+    try {
+      const parsed = JSON.parse(rawMeta) as { userImageFiles?: unknown };
+      if (Array.isArray(parsed?.userImageFiles)) {
+        for (const fn of parsed.userImageFiles) {
+          if (typeof fn === 'string' && fn.trim()) {
+            referenced.add(path.basename(fn.trim()));
+          }
+        }
+      }
+    } catch {
+      // ignore malformed meta
     }
   }
   return referenced;

@@ -51,6 +51,20 @@ export function launchRunnerProcess(
   return startAgyRun(execParams);
 }
 
+export function resolveValidUploadImageFilenames(
+  userImageFiles: string[] | undefined
+): string[] {
+  if (!Array.isArray(userImageFiles) || userImageFiles.length === 0) return [];
+  const valid: string[] = [];
+  for (const filename of userImageFiles) {
+    if (valid.length >= 8) break;
+    const src = resolveSafeUploadPath(String(filename || ''));
+    if (!src) continue;
+    valid.push(path.basename(src));
+  }
+  return valid;
+}
+
 export function copyUserImagesForRun(
   userImageFiles: string[] | undefined,
   runId: string,

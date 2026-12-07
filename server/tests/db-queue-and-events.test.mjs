@@ -186,3 +186,38 @@ test('extractPiSessionRunId accurately extracts runId from multi-hyphen Pi sessi
   assert.equal(storage.extractPiSessionRunId('codeup-simpleid.jsonl'), 'simpleid');
   assert.equal(storage.extractPiSessionRunId('unrelated-session.jsonl'), null);
 });
+
+test('listUserEventMetaStrings returns only user event metas containing userImageFiles', () => {
+  makeRun('imgrun1');
+  db.appendRunEvent({
+    run_id: 'imgrun1',
+    kind: 'user',
+    title: '追问带图',
+    content: '看截图',
+    meta: JSON.stringify({ userImageFiles: ['abc123.png', 'def456.jpg'] }),
+    created_at: Date.now(),
+  });
+  db.appendRunEvent({
+    run_id: 'imgrun1',
+    kind: 'user',
+    title: '纯文本追问',
+    content: '无图',
+    meta: '{}',
+    created_at: Date.now() + 1,
+  });
+  db.appendRunEvent({
+    run_id: 'imgrun1',
+    kind: 'system',
+    title: '系统事件',
+    content: 'ignored',
+    meta: JSON.stringify({ userImageFiles: ['should-ignore.png'] }),
+    created_at: Date.now() + 2,
+  });
+
+  const metas = db.listUserEventMetaStrings();
+  assert.equal(metas.length, 1);
+  assert.deepEqual(JSON.parse(metas[0]).userImageFiles, ['abc123.png', 'def456.jpg']);
+
+  db.deleteRunRecord('imgrun1');
+  assert.equal(db.listUserEventMetaStrings().length, 0);
+});

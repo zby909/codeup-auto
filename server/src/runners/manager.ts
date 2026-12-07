@@ -27,6 +27,7 @@ import {
   copyUserImagesForRun,
   launchRunnerProcess,
   resolveModelAndProvider,
+  resolveValidUploadImageFilenames,
 } from './context-sync.js';
 import {
   getResumableCrossCheckpoint,
@@ -319,7 +320,8 @@ export async function startNewTaskRun(input: {
         }
         return;
       }
-      const userImagePaths = copyUserImagesForRun(input.userImageFiles, runId, 'user-t1');
+      const validUserImageFiles = resolveValidUploadImageFilenames(input.userImageFiles);
+      const userImagePaths = copyUserImagesForRun(validUserImageFiles, runId, 'user-t1');
       const imagePaths = [...yunxiaoImagePaths, ...userImagePaths];
       const attachments = copyUserAttachmentsForRun(input.userAttachmentFiles, runId, 'doc-t1');
 
@@ -370,6 +372,7 @@ export async function startNewTaskRun(input: {
         kind: 'user',
         title: input.mode === 'plan' ? '下发只读规划任务' : '下发编码执行任务',
         content: userSummaryLines.join(''),
+        meta: validUserImageFiles.length > 0 ? { userImageFiles: validUserImageFiles } : undefined,
       });
 
       await executeTurn({
@@ -529,8 +532,9 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
 
   const prevEvents = listRunEvents(existing.id);
   const turnIndex = prevEvents.filter((e) => e.kind === 'user').length + 1;
+  const validComposerImages = resolveValidUploadImageFilenames(input.userImageFiles);
   const composerImagePaths = copyUserImagesForRun(
-    input.userImageFiles,
+    validComposerImages,
     existing.id,
     `user-t${turnIndex}`
   );
@@ -557,6 +561,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       badges.length > 0
         ? `${input.message.trim()}\n\n[${badges.join(' · ')}]`
         : input.message.trim(),
+    meta: validComposerImages.length > 0 ? { userImageFiles: validComposerImages } : undefined,
   });
 
   if (needsHandoff) {

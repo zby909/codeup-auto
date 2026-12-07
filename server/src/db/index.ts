@@ -913,6 +913,13 @@ export function clearRunFollowupQueue(runId: string): PersistedQueuedFollowupIte
   return existing;
 }
 
+export function listUserEventMetaStrings(): string[] {
+  const rows = db
+    .prepare("SELECT meta FROM run_events WHERE kind = 'user' AND meta LIKE '%userImageFiles%'")
+    .all() as Array<{ meta: string }>;
+  return rows.map((r) => r.meta);
+}
+
 export function getDbStats(): {
   dbPath: string;
   runCount: number;

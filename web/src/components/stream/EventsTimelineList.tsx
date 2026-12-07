@@ -12,6 +12,7 @@ import {
   Code2,
   Copy,
   Download,
+  Image as ImageIcon,
   Loader2,
   MessageSquarePlus,
   ScanSearch,
@@ -29,6 +30,56 @@ import {
   parseMeta,
   summarizeActivityGroup,
 } from './streamHelpers';
+
+const UserMessageImageStrip = memo(function UserMessageImageStrip({
+  filenames,
+  onPreviewImage,
+}: {
+  filenames: string[];
+  onPreviewImage?: (url: string) => void;
+}) {
+  const [brokenSet, setBrokenSet] = useState<Record<string, true>>({});
+  if (filenames.length === 0) return null;
+
+  return (
+    <div className="flex flex-wrap gap-2 pt-1">
+      {filenames.map((fn) => {
+        const url = `/api/uploads/${encodeURIComponent(fn)}`;
+        if (brokenSet[fn]) {
+          return (
+            <span
+              key={fn}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#E5E7EB] bg-white text-[10.5px] text-[#71717A]"
+              title={`图片文件 ${fn} 已被清理或不存在`}
+            >
+              <ImageIcon className="w-3 h-3 opacity-70" />
+              <span>图片已清理</span>
+            </span>
+          );
+        }
+        return (
+          <button
+            key={fn}
+            type="button"
+            onClick={() => onPreviewImage?.(url)}
+            className="group relative rounded-xl border border-[#C7DAFE] hover:border-[#0757F3] bg-white p-0.5 overflow-hidden shadow-[0_1px_3px_rgba(15,23,42,0.06)] transition cursor-zoom-in"
+            title="点击查看大图"
+          >
+            <img
+              src={url}
+              alt={fn}
+              loading="lazy"
+              onError={() =>
+                setBrokenSet((prev) => (prev[fn] ? prev : { ...prev, [fn]: true }))
+              }
+              className="h-20 max-w-[168px] min-w-[56px] object-cover rounded-[10px] bg-white group-hover:opacity-95 transition"
+            />
+          </button>
+        );
+      })}
+    </div>
+  );
+});
 
 const AssistantMessageCard = memo(function AssistantMessageCard({
   ev,
@@ -423,6 +474,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
   serialNumber,
   canPostYunxiao,
   onPostYunxiao,
+  onPreviewImage,
   isRunning = false,
   expandAllProcess = false,
 }: {
@@ -432,6 +484,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
   serialNumber: string;
   canPostYunxiao: boolean;
   onPostYunxiao?: (markdown: string) => Promise<void>;
+  onPreviewImage?: (url: string) => void;
   isRunning?: boolean;
   expandAllProcess?: boolean;
 }) {
@@ -609,6 +662,11 @@ export const EventsTimelineList = memo(function EventsTimelineList({
         }
 
         if (ev.kind === 'user') {
+          const userImageFiles = Array.isArray(meta.userImageFiles)
+            ? (meta.userImageFiles as unknown[]).filter(
+                (x): x is string => typeof x === 'string' && x.trim().length > 0
+              )
+            : [];
           return (
             <div key={ev.seq} className="flex justify-end w-full">
               <div className="jdix-cv-auto animate-msg-enter w-fit max-w-[78%] min-w-[240px] rounded-2xl rounded-tr-[6px] border border-[#C7DAFE] bg-[#EEF4FF]/95 text-[#171717] px-4 py-3 space-y-1.5 shadow-[0_2px_10px_-4px_rgba(7,87,243,0.14)]">
@@ -626,6 +684,12 @@ export const EventsTimelineList = memo(function EventsTimelineList({
                 <div className="text-[13px] text-[#171717] whitespace-pre-wrap break-words leading-[1.68]">
                   {ev.content}
                 </div>
+                {userImageFiles.length > 0 && (
+                  <UserMessageImageStrip
+                    filenames={userImageFiles}
+                    onPreviewImage={onPreviewImage}
+                  />
+                )}
               </div>
             </div>
           );

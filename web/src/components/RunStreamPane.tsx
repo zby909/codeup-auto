@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   ArrowDown,
@@ -106,6 +107,7 @@ const RunComposer = memo(function RunComposer({
   onResumeCrossReview,
   onAfterSend,
   onGoToDiff,
+  onPreviewImage,
 }: {
   run: RunRecord;
   clis: CliInfo[];
@@ -123,6 +125,7 @@ const RunComposer = memo(function RunComposer({
   onResumeCrossReview?: () => Promise<void>;
   onAfterSend: () => void;
   onGoToDiff: () => void;
+  onPreviewImage?: (url: string) => void;
 }) {
   const [followup, setFollowup] = useState(() => composerDraftsByRun.get(run.id)?.text || '');
   const [followupImages, setFollowupImages] = useState<UploadedImage[]>(
@@ -712,9 +715,31 @@ const RunComposer = memo(function RunComposer({
                           </span>
                         )}
                         {item.userImageFiles && item.userImageFiles.length > 0 && (
-                          <span className="px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] shrink-0">
-                            {item.userImageFiles.length}张图
-                          </span>
+                          <div className="inline-flex items-center gap-1 shrink-0">
+                            {item.userImageFiles.slice(0, 3).map((fn) => {
+                              const url = `/api/uploads/${encodeURIComponent(fn)}`;
+                              return (
+                                <button
+                                  key={fn}
+                                  type="button"
+                                  onClick={() => onPreviewImage?.(url)}
+                                  className="rounded border border-emerald-200 hover:border-[#0757F3] overflow-hidden cursor-zoom-in transition"
+                                  title="点击查看大图"
+                                >
+                                  <img
+                                    src={url}
+                                    alt={fn}
+                                    className="h-5 w-7 object-cover bg-white"
+                                  />
+                                </button>
+                              );
+                            })}
+                            {item.userImageFiles.length > 3 && (
+                              <span className="px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px]">
+                                +{item.userImageFiles.length - 3}
+                              </span>
+                            )}
+                          </div>
                         )}
                       </div>
 
@@ -770,11 +795,18 @@ const RunComposer = memo(function RunComposer({
                   key={img.filename}
                   className="relative rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] p-0.5"
                 >
-                  <img
-                    src={img.url}
-                    alt={img.name}
-                    className="h-12 w-16 object-cover rounded-lg bg-white"
-                  />
+                  <button
+                    type="button"
+                    onClick={() => onPreviewImage?.(img.url)}
+                    className="block rounded-lg overflow-hidden cursor-zoom-in"
+                    title={`点击查看大图 (${img.name})`}
+                  >
+                    <img
+                      src={img.url}
+                      alt={img.name}
+                      className="h-12 w-16 object-cover rounded-lg bg-white hover:opacity-90 transition"
+                    />
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -1055,6 +1087,7 @@ export const RunStreamPane = memo(function RunStreamPane({
   const [openErr, setOpenErr] = useState('');
   const [expandAllProcess, setExpandAllProcess] = useState(false);
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+  const [previewImg, setPreviewImg] = useState<string | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const autoScrollRef = useRef(true);
   const savedScrollTopRef = useRef(0);
@@ -1128,6 +1161,7 @@ export const RunStreamPane = memo(function RunStreamPane({
     setOpenErr('');
     setOpenToast('');
     setExpandAllProcess(false);
+    setPreviewImg(null);
     requestAnimationFrame(() => {
       const el = scrollContainerRef.current;
       if (el && el.scrollHeight > 0) {
@@ -1154,7 +1188,10 @@ export const RunStreamPane = memo(function RunStreamPane({
 
   // Restore scrollTop across CSS hidden (`display: none`) tab switches, or snap to bottom if following live output
   useEffect(() => {
-    if (!visible) return;
+    if (!visible) {
+      setPreviewImg(null);
+      return;
+    }
     requestAnimationFrame(() => {
       const el = scrollContainerRef.current;
       if (!el || el.scrollHeight === 0) return;
@@ -1166,6 +1203,15 @@ export const RunStreamPane = memo(function RunStreamPane({
       }
     });
   }, [visible]);
+
+  useEffect(() => {
+    if (!previewImg) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPreviewImg(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [previewImg]);
 
   const usage = useMemo(() => parseUsage(run?.last_usage), [run?.last_usage]);
 
@@ -1525,6 +1571,7 @@ export const RunStreamPane = memo(function RunStreamPane({
               serialNumber={run.workitem_serial}
               canPostYunxiao={canPostYunxiao}
               onPostYunxiao={onPostPlanToYunxiao}
+              onPreviewImage={setPreviewImg}
               isRunning={isRunning}
               expandAllProcess={expandAllProcess}
             />
@@ -1610,7 +1657,34 @@ export const RunStreamPane = memo(function RunStreamPane({
         onResumeCrossReview={onResumeCrossReview}
         onAfterSend={handleAfterSend}
         onGoToDiff={onGoToDiff}
+        onPreviewImage={setPreviewImg}
       />
+
+      {/* Portaled Image Lightbox for Tab 02 conversation, queue & composer images */}
+      {previewImg &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-6"
+            onClick={() => setPreviewImg(null)}
+          >
+            <button
+              type="button"
+              onClick={() => setPreviewImg(null)}
+              className="absolute top-4 right-4 p-2 rounded-full bg-white text-[#171717] hover:bg-[#F4F5F7] shadow-lg cursor-pointer"
+              aria-label="关闭大图预览"
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <img
+              src={previewImg}
+              alt="preview"
+              className="max-w-full max-h-full rounded-xl shadow-2xl border border-[#E5E7EB] bg-white"
+              onClick={(e) => e.stopPropagation()}
+            />
+          </div>,
+          document.body
+        )}
     </div>
   );
 });
