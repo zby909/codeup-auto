@@ -6,22 +6,24 @@ import { resolveCliSpawnSpec } from './detect.js';
 import { readCodexConfigDefaults } from './models.js';
 import type { RunnerExecutionParams, RunningHandle } from './types.js';
 
-export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
-  const isWin = process.platform === 'win32';
-  const assetsDir = path.join(RUN_ASSETS_DIR, params.runId);
-  fs.mkdirSync(assetsDir, { recursive: true });
-  const startedAt = Date.now();
-  const lastMsgFile = path.join(assetsDir, `codex-last-${params.turnIndex}-${startedAt}.txt`);
-  const codexDefaultModel = readCodexConfigDefaults().model;
-  const effectiveModel = params.model || codexDefaultModel || 'Codex 默认';
-
+export function buildCodexExecArgs(opts: {
+  mode: RunnerExecutionParams['mode'];
+  permissionMode: RunnerExecutionParams['permissionMode'];
+  worktreePath: string;
+  lastMsgFile: string;
+  assetsDir?: string;
+  resumeSessionId?: string;
+  model?: string;
+  effort?: string;
+  imagePaths?: string[];
+}): string[] {
   const args: string[] = ['exec'];
-  const isReadOnly = params.mode !== 'execute' || params.permissionMode === 'readonly';
-  const isFullBypass = !isReadOnly && params.permissionMode === 'full';
+  const isReadOnly = opts.mode !== 'execute' || opts.permissionMode === 'readonly';
+  const isFullBypass = !isReadOnly && opts.permissionMode === 'full';
   const sandboxMode = isReadOnly ? 'read-only' : 'workspace-write';
 
-  if (params.resumeSessionId) {
-    args.push('resume', '--json', '-o', lastMsgFile);
+  if (opts.resumeSessionId) {
+    args.push('resume', '--json', '-o', opts.lastMsgFile);
     if (isFullBypass) {
       args.push('--dangerously-bypass-approvals-and-sandbox');
     } else {
@@ -32,38 +34,71 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
         args.push('-c', 'approval_policy="never"');
       }
     }
-    if (params.model) args.push('-m', params.model);
-    if (params.effort) args.push('-c', `model_reasoning_effort="${params.effort}"`);
-    for (const img of params.imagePaths) {
+    if (opts.model) args.push('-m', opts.model);
+    if (opts.effort) args.push('-c', `model_reasoning_effort="${opts.effort}"`);
+    for (const img of opts.imagePaths || []) {
       args.push('-i', img);
     }
-    args.push(params.resumeSessionId, '-');
-  } else {
-    args.push('--json', '-C', params.worktreePath, '-o', lastMsgFile);
-    if (isFullBypass) {
-      args.push('--dangerously-bypass-approvals-and-sandbox');
-    } else if (isReadOnly) {
-      args.push(
-        '-s',
-        'read-only',
-        '-c',
-        'sandbox_permissions=["disk-full-read-access"]',
-        '-c',
-        'mcp_servers={}'
-      );
-    } else {
-      args.push('-s', 'workspace-write', '--approve-for-me');
-    }
-    if (fs.existsSync(assetsDir)) {
-      args.push('--add-dir', assetsDir);
-    }
-    if (params.model) args.push('-m', params.model);
-    if (params.effort) args.push('-c', `model_reasoning_effort="${params.effort}"`);
-    for (const img of params.imagePaths) {
-      args.push('-i', img);
-    }
-    args.push('-');
+    args.push(opts.resumeSessionId, '-');
+    return args;
   }
+
+  args.push('--json', '-C', opts.worktreePath, '-o', opts.lastMsgFile);
+  if (isFullBypass) {
+    args.push('--dangerously-bypass-approvals-and-sandbox');
+  } else if (isReadOnly) {
+    args.push(
+      '-s',
+      'read-only',
+      '-c',
+      'sandbox_permissions=["disk-full-read-access"]',
+      '-c',
+      'mcp_servers={}'
+    );
+  } else {
+    // --approve-for-me already enables workspace-write sandbox; Codex CLI forbids combining it with -s/--sandbox
+    args.push('--approve-for-me');
+  }
+  if (opts.assetsDir && fs.existsSync(opts.assetsDir)) {
+    args.push('--add-dir', opts.assetsDir);
+  }
+  if (opts.model) args.push('-m', opts.model);
+  if (opts.effort) args.push('-c', `model_reasoning_effort="${opts.effort}"`);
+  for (const img of opts.imagePaths || []) {
+    args.push('-i', img);
+  }
+  args.push('-');
+  return args;
+}
+
+export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
+  const isWin = process.platform === 'win32';
+  const assetsDir = path.join(RUN_ASSETS_DIR, params.runId);
+  fs.mkdirSync(assetsDir, { recursive: true });
+  const startedAt = Date.now();
+  const lastMsgFile = path.join(assetsDir, `codex-last-${params.turnIndex}-${startedAt}.txt`);
+  const codexDefaultModel = readCodexConfigDefaults().model;
+  const effectiveModel = params.model || codexDefaultModel || 'Codex 默认';
+
+  const isReadOnly = params.mode !== 'execute' || params.permissionMode === 'readonly';
+  const isFullBypass = !isReadOnly && params.permissionMode === 'full';
+  const sandboxLabel = isReadOnly
+    ? 'read-only'
+    : isFullBypass
+      ? 'danger-full-access (bypass)'
+      : 'workspace-write (approve-for-me)';
+
+  const args = buildCodexExecArgs({
+    mode: params.mode,
+    permissionMode: params.permissionMode,
+    worktreePath: params.worktreePath,
+    lastMsgFile,
+    assetsDir,
+    resumeSessionId: params.resumeSessionId,
+    model: params.model,
+    effort: params.effort,
+    imagePaths: params.imagePaths,
+  });
 
   params.onTelemetry?.({
     actualModel: effectiveModel,
@@ -112,7 +147,7 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
       params.onEvent({
         kind: 'system',
         title: 'Codex 会话已启动',
-        content: `Thread: ${obj.thread_id} | Model: ${effectiveModel} | Effort: ${params.effort || 'default'} | Sandbox: ${sandboxMode}`,
+        content: `Thread: ${obj.thread_id} | Model: ${effectiveModel} | Effort: ${params.effort || 'default'} | Sandbox: ${sandboxLabel}`,
       });
       return;
     }

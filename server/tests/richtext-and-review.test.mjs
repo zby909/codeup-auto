@@ -7,6 +7,7 @@ import {
   parseReviewVerdict,
 } from '../dist/runners/review.js';
 import { AGY_READONLY_MUTATING_CMD_REGEX, buildAgyPlanSettings } from '../dist/runners/agy.js';
+import { buildCodexExecArgs } from '../dist/runners/codex.js';
 
 test('parseYunxiaoRichText strips XSS bypass variants without corrupting safe URLs', () => {
   const dirty = [
@@ -176,4 +177,31 @@ test('buildAgyPlanSettings allows read-only directory/search commands while bloc
   for (const cmd of mutatingCommands) {
     assert.equal(denyRe.test(cmd), true, `mutating command MUST be blocked: ${cmd}`);
   }
+});
+
+test('buildCodexExecArgs never combines --sandbox with --approve-for-me and honors all 6 modes', () => {
+  const base = { worktreePath: '/tmp/wt', lastMsgFile: '/tmp/out.txt' };
+
+  const wsInit = buildCodexExecArgs({ ...base, mode: 'execute', permissionMode: 'workspace' });
+  assert.ok(wsInit.includes('--approve-for-me'));
+  assert.ok(!wsInit.includes('-s') && !wsInit.includes('--sandbox'), 'must not combine -s with --approve-for-me');
+
+  const roInit = buildCodexExecArgs({ ...base, mode: 'plan', permissionMode: 'workspace' });
+  assert.ok(roInit.includes('-s') && roInit.includes('read-only'));
+  assert.ok(roInit.includes('mcp_servers={}'));
+  assert.ok(!roInit.includes('--approve-for-me'));
+
+  const fullInit = buildCodexExecArgs({ ...base, mode: 'execute', permissionMode: 'full' });
+  assert.ok(fullInit.includes('--dangerously-bypass-approvals-and-sandbox'));
+  assert.ok(!fullInit.includes('-s') && !fullInit.includes('--approve-for-me'));
+
+  const wsResume = buildCodexExecArgs({ ...base, mode: 'execute', permissionMode: 'workspace', resumeSessionId: 'sid-1' });
+  assert.ok(wsResume.includes('resume'));
+  assert.ok(wsResume.includes('sandbox_mode="workspace-write"'));
+  assert.ok(wsResume.includes('approval_policy="never"'));
+  assert.ok(!wsResume.includes('--add-dir') && !wsResume.includes('--approve-for-me'));
+
+  const roResume = buildCodexExecArgs({ ...base, mode: 'plan', permissionMode: 'full', resumeSessionId: 'sid-1' });
+  assert.ok(roResume.includes('sandbox_mode="read-only"') && roResume.includes('mcp_servers={}'));
+  assert.ok(!roResume.includes('--dangerously-bypass-approvals-and-sandbox'));
 });

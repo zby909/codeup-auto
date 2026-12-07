@@ -17,7 +17,7 @@ const PERMISSION_META: Record<RunnerType, PermissionTierInfo[]> = {
       optionLabel: '权限: 帮我批准 (隔离区)',
       shortLabel: '帮我批准 (隔离区)',
       clientEquivalent: '对应 Codex 客户端「帮我批准」',
-      summary: '传参 -s workspace-write --approve-for-me：仅允许读写当前 Worktree 目录，自动审批常规操作，默认禁止联网与修改外部文件（日常编码推荐）。',
+      summary: '传参 --approve-for-me（内置 workspace-write 沙箱）：仅允许读写当前 Worktree 目录，自动审批常规操作，默认禁止联网与修改外部文件（日常编码推荐）。',
     },
     {
       mode: 'full',
