@@ -4,21 +4,29 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import {
+
+const testDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-git-data-'));
+process.env.CODEUP_DB_PATH = path.join(testDataRoot, 'git-test.db');
+
+const {
   isHardProtectedBranch,
   isProtectedBranch,
   isReleaseBranch,
-} from '../dist/config.js';
-import {
+  WORKTREES_DIR,
+} = await import('../dist/config.js');
+const {
+  assertWorktreeBranchMatch,
   cleanupWorktree,
   commitAndPushWorktree,
   createTaskWorktree,
   getWorktreeDiff,
   hasDirtyWorktree,
+  isLinkedWorktreeDir,
   isSafeBranchName,
   mergeBranchesLocal,
+  prepareDirectWorkspace,
   revertWorktreeFile,
-} from '../dist/git/service.js';
+} = await import('../dist/git/service.js');
 
 let tmpRepo = '';
 
@@ -276,6 +284,26 @@ test('mergeBranchesLocal allows push-only retry when local target is already mer
       remoteHead,
       'origin/develop must NOT be pushed when AI branch has 0 commits'
     );
+
+    // Step 4 (P1-2): Branch created AFTER local develop already has an unpushed commit (0 commits ahead of develop,
+    // both ahead of origin/develop, NO prior merge receipt) must ALSO be blocked from pushing origin/develop!
+    git(cloneDir, ['checkout', 'develop']);
+    git(cloneDir, ['checkout', '-b', 'ai/empty-from-ahead-dev']);
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: cloneDir,
+          sourceBranch: 'ai/empty-from-ahead-dev',
+          targetBranch: 'develop',
+          pushTarget: true,
+        }),
+      /没有任何新提交|0 commits ahead/
+    );
+    assert.equal(
+      git(bareOrigin, ['rev-parse', 'develop']),
+      remoteHead,
+      'origin/develop must NOT be pushed when empty branch was branched from an already-ahead develop'
+    );
   } finally {
     fs.rmSync(cloneDir, { recursive: true, force: true });
     fs.rmSync(bareOrigin, { recursive: true, force: true });
@@ -386,9 +414,253 @@ test('createTaskWorktree skips copying ignored files not ignored on target branc
     assert.notEqual(wt1Path, wt2Path);
     assert.notEqual(wt1.branchName, wt2.branchName);
     assert.equal(fs.existsSync(wt1Path), true, 'wt1 must remain intact when wt2 shares 6-char prefix');
+
+    // P0-2: isLinkedWorktreeDir distinguishes linked worktrees from standalone .git/ repositories
+    assert.equal(isLinkedWorktreeDir(wt1Path), true, 'created worktree must be recognized as linked worktree');
+    assert.equal(isLinkedWorktreeDir(isoRepo), false, 'standalone repo with .git/ directory must NOT be treated as linked worktree');
+
+    // P1-1: assertWorktreeBranchMatch blocks writable mismatch while allowing read-only with warning
+    const roWarn = await assertWorktreeBranchMatch(wt1Path, 'ai/other-branch', {
+      requireWritable: false,
+      actionLabel: '只读追问',
+    });
+    assert.ok(roWarn.branchMismatchWarning, 'read-only check should report branch mismatch warning');
+    await assert.rejects(
+      () =>
+        assertWorktreeBranchMatch(wt1Path, 'ai/other-branch', {
+          requireWritable: true,
+          actionLabel: '编码执行',
+        }),
+      /不一致|已阻止/
+    );
   } finally {
     if (wt1Path) await cleanupWorktree(isoRepo, wt1Path, undefined, false).catch(() => {});
     if (wt2Path) await cleanupWorktree(isoRepo, wt2Path, undefined, false).catch(() => {});
     fs.rmSync(isoRepo, { recursive: true, force: true });
+  }
+});
+
+test('createTaskWorktree skips symlinking node_modules when target branch does not ignore it', async () => {
+  const isoRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-wt-nm-'));
+  let wtPath = '';
+  try {
+    git(isoRepo, ['init', '-b', 'develop']);
+    git(isoRepo, ['config', 'user.name', 'Test Bot']);
+    git(isoRepo, ['config', 'user.email', 'test@example.com']);
+    // Note: develop has NO .gitignore entry for node_modules!
+    fs.writeFileSync(path.join(isoRepo, 'index.ts'), 'export const x = 1;\n', 'utf8');
+    git(isoRepo, ['add', '.']);
+    git(isoRepo, ['commit', '-m', 'init without gitignore']);
+
+    // Main repo happens to have a local node_modules folder
+    fs.mkdirSync(path.join(isoRepo, 'node_modules', 'pkg'), { recursive: true });
+    fs.writeFileSync(path.join(isoRepo, 'node_modules', 'pkg', 'index.js'), 'module.exports = 1;\n', 'utf8');
+
+    const fakeRepo = {
+      id: 'repo-nm-test',
+      name: 'iso-nm',
+      local_path: isoRepo,
+      codeup_repo_id: '',
+      base_branch: 'develop',
+      branch_prefix: 'ai/',
+      check_command: '',
+      extra_rules: '',
+      created_at: Date.now(),
+    };
+
+    const wt = await createTaskWorktree(fakeRepo, 'NM-1', '1234567890abcdef', 'develop');
+    wtPath = wt.worktreePath;
+    assert.equal(
+      fs.existsSync(path.join(wtPath, 'node_modules')),
+      false,
+      'unignored node_modules must NOT be linked into worktree'
+    );
+    assert.equal(git(wtPath, ['status', '--porcelain']), '', 'worktree must stay clean');
+  } finally {
+    if (wtPath) await cleanupWorktree(isoRepo, wtPath, undefined, false, { force: true }).catch(() => {});
+    fs.rmSync(isoRepo, { recursive: true, force: true });
+  }
+});
+
+test('hasDirtyWorktree detects untracked files even when status.showUntrackedFiles=no and cleanupWorktree refuses unowned/dirty/standalone repos', async () => {
+  const isoRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-clean-guard-'));
+  let wtPath = '';
+  let standaloneInsideWt = '';
+  try {
+    git(isoRepo, ['init', '-b', 'develop']);
+    git(isoRepo, ['config', 'user.name', 'Test Bot']);
+    git(isoRepo, ['config', 'user.email', 'test@example.com']);
+    fs.writeFileSync(path.join(isoRepo, '.gitignore'), '.env.shared\n', 'utf8');
+    fs.writeFileSync(path.join(isoRepo, 'a.ts'), 'export const a = 1;\n', 'utf8');
+    git(isoRepo, ['add', '.']);
+    git(isoRepo, ['commit', '-m', 'init']);
+    fs.writeFileSync(path.join(isoRepo, '.env.shared'), 'PORT=3000\n', 'utf8');
+
+    const fakeRepo = {
+      id: 'repo-clean-guard',
+      name: 'iso-clean',
+      local_path: isoRepo,
+      codeup_repo_id: '',
+      base_branch: 'develop',
+      branch_prefix: 'ai/',
+      check_command: '',
+      extra_rules: '',
+      created_at: Date.now(),
+    };
+
+    const wt = await createTaskWorktree(fakeRepo, 'CG-1', 'abcdef1234567890', 'develop');
+    wtPath = wt.worktreePath;
+
+    // Disable untracked files in git config — hasDirtyWorktree & commitAndPushWorktree MUST STILL see new files
+    git(wtPath, ['config', 'status.showUntrackedFiles', 'no']);
+    fs.writeFileSync(path.join(wtPath, 'brand-new.txt'), 'unsaved work\n', 'utf8');
+    assert.equal(await hasDirtyWorktree(wtPath), true, 'must detect untracked files even when showUntrackedFiles=no');
+
+    // Mismatched expectedRunId must NEVER delete a worktree belonging to another run
+    const wrongOwner = await cleanupWorktree(isoRepo, wtPath, wt.branchName, false, {
+      force: true,
+      expectedRunId: 'other-run-id-9999',
+    });
+    assert.equal(wrongOwner.removed, false);
+    assert.equal(wrongOwner.reason, 'run_ownership_mismatch');
+    assert.equal(fs.existsSync(path.join(wtPath, 'brand-new.txt')), true);
+
+    // Non-force cleanup must refuse dirty worktree and preserve file on disk
+    const dirtyClean = await cleanupWorktree(isoRepo, wtPath, wt.branchName, false, {
+      force: false,
+      expectedRunId: 'abcdef1234567890',
+    });
+    assert.equal(dirtyClean.removed, false);
+    assert.equal(dirtyClean.reason, 'dirty');
+    assert.equal(fs.existsSync(path.join(wtPath, 'brand-new.txt')), true);
+
+    // commitAndPushWorktree must commit the untracked file even when showUntrackedFiles=no!
+    const commitHidden = await commitAndPushWorktree(wtPath, wt.branchName, 'feat: commit hidden untracked', false);
+    assert.equal(commitHidden.committed, true, 'must commit brand-new untracked file even with showUntrackedFiles=no');
+
+    // Equal-length edit to a copied ignored file (.env.shared) must ALSO protect the worktree from non-force cleanup
+    fs.writeFileSync(path.join(wtPath, '.env.shared'), 'PORT=9999\n', 'utf8');
+    const editedIgnoredClean = await cleanupWorktree(isoRepo, wtPath, wt.branchName, false, {
+      force: false,
+      expectedRunId: 'abcdef1234567890',
+    });
+    assert.equal(editedIgnoredClean.removed, false);
+    assert.equal(editedIgnoredClean.reason, 'dirty');
+    assert.equal(fs.readFileSync(path.join(wtPath, '.env.shared'), 'utf8'), 'PORT=9999\n');
+
+    // Creating a brand-new local ignored file INSIDE an already-ignored directory (`local/only-here.json`)
+    // must ALSO protect from batch cleanup even when `local/base.json` was baselined!
+    fs.writeFileSync(path.join(wtPath, '.env.shared'), 'PORT=3000\n', 'utf8');
+    fs.writeFileSync(path.join(wtPath, '.gitignore'), '.env.shared\n.env.new\nlocal/\n', 'utf8');
+    git(wtPath, ['add', '.gitignore']);
+    git(wtPath, ['commit', '-m', 'chore: ignore .env.new and local/']);
+    fs.mkdirSync(path.join(wtPath, 'local'), { recursive: true });
+    fs.writeFileSync(path.join(wtPath, 'local', 'only-here.json'), '{"new":true}\n', 'utf8');
+    const newIgnoredClean = await cleanupWorktree(isoRepo, wtPath, wt.branchName, false, {
+      force: false,
+      expectedRunId: 'abcdef1234567890',
+    });
+    assert.equal(newIgnoredClean.removed, false);
+    assert.equal(newIgnoredClean.reason, 'dirty');
+    fs.rmSync(path.join(wtPath, 'local'), { recursive: true, force: true });
+
+    // If an external tool removes run A's worktree and creates worktree B at the EXACT same path in the same repo,
+    // run A's force cleanup must be blocked by worktree_token_mismatch and preserve B's uncommitted file!
+    git(isoRepo, ['worktree', 'remove', '--force', wtPath]);
+    git(isoRepo, ['worktree', 'add', '-b', 'external/reused-b', wtPath, 'develop']);
+    fs.writeFileSync(path.join(wtPath, 'external-work.ts'), 'export const b = 1;\n', 'utf8');
+    const reusedClean = await cleanupWorktree(isoRepo, wtPath, wt.branchName, false, {
+      force: true,
+      expectedRunId: 'abcdef1234567890',
+    });
+    assert.equal(reusedClean.removed, false);
+    assert.equal(reusedClean.reason, 'worktree_token_mismatch');
+    assert.equal(fs.existsSync(path.join(wtPath, 'external-work.ts')), true);
+    git(isoRepo, ['worktree', 'remove', '--force', wtPath]);
+    wtPath = '';
+
+    // Standalone independent git repo placed inside WORKTREES_DIR must NEVER be removed even with force=true
+    standaloneInsideWt = path.join(WORKTREES_DIR, 'standalone-user-repo-guard');
+    fs.mkdirSync(standaloneInsideWt, { recursive: true });
+    git(standaloneInsideWt, ['init', '-b', 'develop']);
+    git(standaloneInsideWt, ['config', 'user.name', 'Test Bot']);
+    git(standaloneInsideWt, ['config', 'user.email', 'test@example.com']);
+    fs.writeFileSync(path.join(standaloneInsideWt, 'precious.ts'), 'export const precious = true;\n', 'utf8');
+    git(standaloneInsideWt, ['add', '.']);
+    git(standaloneInsideWt, ['commit', '-m', 'unpushed precious commit']);
+
+    const standaloneClean = await cleanupWorktree(isoRepo, standaloneInsideWt, undefined, false, {
+      force: true,
+    });
+    assert.equal(standaloneClean.removed, false);
+    assert.equal(standaloneClean.reason, 'not_linked_worktree');
+    assert.equal(fs.existsSync(path.join(standaloneInsideWt, 'precious.ts')), true);
+
+    // prepareDirectWorkspace must reject detached HEAD in writable execute mode
+    const headSha = git(isoRepo, ['rev-parse', 'HEAD']);
+    git(isoRepo, ['checkout', '--detach', headSha]);
+    await assert.rejects(
+      () => prepareDirectWorkspace(fakeRepo, 'execute', 'develop', true),
+      /游离 HEAD/
+    );
+    git(isoRepo, ['checkout', 'develop']);
+  } finally {
+    if (wtPath) await cleanupWorktree(isoRepo, wtPath, undefined, false, { force: true }).catch(() => {});
+    if (standaloneInsideWt) fs.rmSync(standaloneInsideWt, { recursive: true, force: true });
+    fs.rmSync(isoRepo, { recursive: true, force: true });
+  }
+});
+
+test('revertWorktreeFile refuses to delete gitignored files and ignores unrelated oldPath', async () => {
+  const isoRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-revert-guard-'));
+  try {
+    git(isoRepo, ['init', '-b', 'develop']);
+    git(isoRepo, ['config', 'user.name', 'Test Bot']);
+    git(isoRepo, ['config', 'user.email', 'test@example.com']);
+    fs.writeFileSync(path.join(isoRepo, '.gitignore'), '.env.local\n', 'utf8');
+    fs.writeFileSync(path.join(isoRepo, 'keep.ts'), 'export const keep = 1;\n', 'utf8');
+    git(isoRepo, ['add', '.']);
+    git(isoRepo, ['commit', '-m', 'init']);
+
+    // Gitignored local secret file MUST NOT be deleted by revertWorktreeFile
+    fs.writeFileSync(path.join(isoRepo, '.env.local'), 'SECRET=123\n', 'utf8');
+    await assert.rejects(
+      () => revertWorktreeFile(isoRepo, '.env.local'),
+      /未跟踪变更列表|\.gitignore|拒绝/
+    );
+    assert.equal(fs.existsSync(path.join(isoRepo, '.env.local')), true, '.env.local must remain intact');
+
+    // Unrelated oldPath passed while reverting an untracked file must NOT clobber edits in keep.ts
+    fs.writeFileSync(path.join(isoRepo, 'keep.ts'), 'export const keep = 2;\n', 'utf8');
+    fs.writeFileSync(path.join(isoRepo, 'temp-untracked.ts'), 'export const tmp = 1;\n', 'utf8');
+    await revertWorktreeFile(isoRepo, 'temp-untracked.ts', 'keep.ts');
+    assert.equal(fs.existsSync(path.join(isoRepo, 'temp-untracked.ts')), false);
+    assert.equal(
+      fs.readFileSync(path.join(isoRepo, 'keep.ts'), 'utf8'),
+      'export const keep = 2;\n',
+      'unrelated oldPath must NOT be reverted'
+    );
+
+    // Staged rename `keep.ts -> renamed.ts` followed by creating a brand-new `keep.ts` on disk:
+    // reverting `renamed.ts` must REFUSE so neither the new `keep.ts` nor `renamed.ts` is lost!
+    git(isoRepo, ['checkout', '--', 'keep.ts']);
+    git(isoRepo, ['mv', 'keep.ts', 'renamed.ts']);
+    fs.writeFileSync(path.join(isoRepo, 'keep.ts'), 'export const brandNewFile = true;\n', 'utf8');
+    await assert.rejects(
+      () => revertWorktreeFile(isoRepo, 'renamed.ts', 'keep.ts'),
+      /已被新的本地文件占用|取消单文件撤销/
+    );
+    assert.equal(fs.existsSync(path.join(isoRepo, 'renamed.ts')), true);
+    assert.equal(
+      fs.readFileSync(path.join(isoRepo, 'keep.ts'), 'utf8'),
+      'export const brandNewFile = true;\n'
+    );
+  } finally {
+    fs.rmSync(isoRepo, { recursive: true, force: true });
+    try {
+      fs.rmSync(testDataRoot, { recursive: true, force: true });
+    } catch {
+      // ignore Windows SQLite handle
+    }
   }
 });

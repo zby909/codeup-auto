@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { isProtectedBranch } from '../config.js';
 import {
   createRunRecord,
   getRepoById,
@@ -13,9 +12,10 @@ import {
   type RunRecord,
 } from '../db/index.js';
 import {
+  assertWorktreeBranchMatch,
   createTaskWorktree,
+  getRepoIdentityFingerprint,
   getWorktreeDiff,
-  inspectGitRepo,
   prepareDirectWorkspace,
 } from '../git/service.js';
 import { isUpdateInProgress } from '../updater/service.js';
@@ -25,8 +25,11 @@ import {
   cleanupRunDiskAssets,
   computeWorkitemContextDelta,
   copyUserAttachmentsForRun,
+  copyUserAttachmentsWithTracking,
   copyUserImagesForRun,
+  copyUserImagesWithTracking,
   launchRunnerProcess,
+  parseUploadFilenames,
   resolveModelAndProvider,
   resolveValidUploadImageFilenames,
 } from './context-sync.js';
@@ -44,21 +47,27 @@ import { buildFollowupPrompt, buildInitialPrompt } from './prompt.js';
 import {
   clearRunQueue,
   enqueueQueuedFollowup,
+  getQueuedFollowupById,
   getRunQueue,
   hasQueuedFollowups,
-  popQueuedFollowup,
-  prependQueuedFollowup,
+  peekQueuedFollowup,
   removeQueuedFollowup,
   type QueuedFollowupItem,
 } from './queue-store.js';
 import {
+  acquireRunControlLock,
+  acquireWorkspaceWriteLock,
   activeHandles,
   createPendingHandle,
   getActiveRunIds,
+  getWorkspaceWriteLockOwner,
   hasActiveDirectRunOnRepo,
   hasActiveRunForRepo,
+  isRepoMergeActive,
   isRunActive,
+  normalizePhysicalRepoKey,
   pendingDirectRepos,
+  pendingRunStarts,
   sleepMs,
   steeredAbortHandles,
   steeringRuns,
@@ -102,13 +111,18 @@ export interface ContinueTaskInput {
   userAttachmentFiles?: string[];
   steeredFromAbort?: boolean;
   fromQueue?: boolean;
+  consumeQueueItemId?: string;
+  holdsControlLock?: boolean;
 }
 
+const drainingQueueRuns = new Set<string>();
+
 async function drainNextQueuedFollowup(runId: string): Promise<void> {
-  if (activeHandles.has(runId) || steeringRuns.has(runId)) return;
-  const next = popQueuedFollowup(runId);
+  if (activeHandles.has(runId) || steeringRuns.has(runId) || drainingQueueRuns.has(runId)) return;
+  const next = peekQueuedFollowup(runId);
   if (!next) return;
 
+  drainingQueueRuns.add(runId);
   try {
     await continueTaskRun({
       runId,
@@ -121,16 +135,17 @@ async function drainNextQueuedFollowup(runId: string): Promise<void> {
       userImageFiles: next.userImageFiles,
       userAttachmentFiles: next.userAttachmentFiles,
       fromQueue: true,
+      consumeQueueItemId: next.id,
     });
   } catch (err: unknown) {
-    // Re-insert at front in SQLite so user never loses their queued prompt
-    prependQueuedFollowup(runId, next);
     const msg = err instanceof Error ? err.message : String(err);
     recordAndEmit(runId, {
       kind: 'error',
-      title: '排队追问自动执行失败（已放回队列）',
+      title: '排队追问自动执行失败（已保留在队列）',
       content: msg,
     });
+  } finally {
+    drainingQueueRuns.delete(runId);
   }
 }
 
@@ -154,13 +169,13 @@ export async function startNewTaskRun(input: {
       { status: 409 }
     );
   }
-  const repo = getRepoById(input.repoId);
-  if (!repo) {
-    throw new Error('所选本地代码仓库不存在，请先在设置中配置仓库');
-  }
+  // Synchronously register pending start BEFORE the very first await or DB read so updater cannot race in
+  const startToken = crypto.randomUUID();
+  pendingRunStarts.add(startToken);
 
   const workspaceMode: WorkspaceMode = input.workspaceMode === 'direct' ? 'direct' : 'worktree';
-
+  let repo!: NonNullable<ReturnType<typeof getRepoById>>;
+  let repoPhysKey = '';
   let acquiredDirectLock = false;
   let initialRun!: RunRecord;
   let workitem!: Awaited<ReturnType<typeof getWorkitemDetail>>;
@@ -169,9 +184,22 @@ export async function startNewTaskRun(input: {
   let provider: string | undefined;
   let effort = '';
   let permissionMode: PermissionMode = 'workspace';
+  let initialDirectBranch = '';
+  let repoCommonDir = '';
   let pending!: PendingRunGuard;
 
   try {
+    const foundRepo = getRepoById(input.repoId);
+    if (!foundRepo) {
+      throw new Error('所选本地代码仓库不存在，请先在设置中配置仓库');
+    }
+    repo = foundRepo;
+    repoPhysKey = normalizePhysicalRepoKey(repo.local_path);
+    repoCommonDir = await getRepoIdentityFingerprint(repo.local_path);
+    const settings = getSettings();
+    permissionMode = input.permissionMode || settings.default_permission_mode || 'workspace';
+    const requireWritable = input.mode === 'execute' && permissionMode !== 'readonly';
+
     if (workspaceMode === 'direct') {
       const busyDirect = hasActiveDirectRunOnRepo(repo.id);
       if (busyDirect) {
@@ -179,24 +207,33 @@ export async function startNewTaskRun(input: {
           `仓库 "${repo.name}" 当前已有主目录直连任务 [${busyDirect.workitem_serial}] 正在运行，请等待其完成/中止，或切换为「隔离 Worktree」并行执行。`
         );
       }
-      // Synchronously reserve direct-repo lock before async workspace/HTTP awaits to prevent TOCTOU concurrency
-      pendingDirectRepos.set(repo.id, input.workitemId || '初始化中');
+      const writeLockOwner = getWorkspaceWriteLockOwner(repo.local_path);
+      if (writeLockOwner) {
+        throw Object.assign(
+          new Error(
+            `仓库 "${repo.name}" 当前正在执行「${writeLockOwner}」，请等待完成后再启动主目录直连任务。`
+          ),
+          { status: 409 }
+        );
+      }
+      // Synchronously reserve physical-path direct-repo lock before async awaits to prevent TOCTOU concurrency
+      pendingDirectRepos.set(repoPhysKey || repo.id, input.workitemId || '初始化中');
       acquiredDirectLock = true;
-      // Fail fast if user is on a protected branch and requested execute mode
-      await prepareDirectWorkspace(repo, input.mode, input.baseBranch);
+      // Fail fast if user is on a protected branch or detached HEAD and requested writable execute mode,
+      // and capture the confirmed branch so a mid-init branch switch cannot silently rebind it.
+      const precheck = await prepareDirectWorkspace(repo, input.mode, input.baseBranch, requireWritable);
+      initialDirectBranch = precheck.branchName;
     }
 
     workitem = await getWorkitemDetail(input.workitemId);
     if (acquiredDirectLock) {
-      pendingDirectRepos.set(repo.id, workitem.serialNumber || workitem.id);
+      pendingDirectRepos.set(repoPhysKey || repo.id, workitem.serialNumber || workitem.id);
     }
     runId = crypto.randomUUID().replace(/-/g, '').slice(0, 16);
     const resolvedModel = resolveModelAndProvider(input.runner, input.model);
     model = resolvedModel.model;
     provider = resolvedModel.provider;
     effort = (input.effort || '').trim();
-    const settings = getSettings();
-    permissionMode = input.permissionMode || settings.default_permission_mode || 'workspace';
     const baseBranch = (input.baseBranch || repo.base_branch || 'develop').trim();
     const now = Date.now();
 
@@ -235,14 +272,16 @@ export async function startNewTaskRun(input: {
       workspace_mode: workspaceMode,
       mode: input.mode,
       status: 'running',
-      branch_name: '',
+      branch_name: initialDirectBranch,
       base_branch: baseBranch,
       worktree_path: '',
       session_id: '',
       user_notes: input.userNotes || '',
-      synced_user_notes: input.userNotes || '',
-      synced_user_images: JSON.stringify(input.userImageFiles || []),
-      synced_user_attachments: JSON.stringify(input.userAttachmentFiles || []),
+      synced_user_notes: null,
+      // Populated strictly after OS CLI process spawns (so spawn failures or >8 overflow stay unsynced)
+      synced_user_images: '[]',
+      synced_user_attachments: '[]',
+      repo_common_dir: repoCommonDir,
       summary: '',
       error_message: '',
       mr_url: '',
@@ -252,16 +291,33 @@ export async function startNewTaskRun(input: {
 
     pending = createPendingHandle(runId);
   } finally {
+    pendingRunStarts.delete(startToken);
     if (acquiredDirectLock) {
-      pendingDirectRepos.delete(repo.id);
+      pendingDirectRepos.delete(repoPhysKey || repo.id);
     }
   }
 
   void (async () => {
     try {
       let targetDir = '';
+      let boundBranch = '';
+      const requireWritable = input.mode === 'execute' && permissionMode !== 'readonly';
       if (workspaceMode === 'direct') {
-        const direct = await prepareDirectWorkspace(repo, input.mode, initialRun.base_branch);
+        const direct = await prepareDirectWorkspace(
+          repo,
+          input.mode,
+          initialRun.base_branch,
+          requireWritable
+        );
+        if (
+          requireWritable &&
+          initialDirectBranch &&
+          direct.branchName !== initialDirectBranch
+        ) {
+          throw new Error(
+            `硬护栏拦截：初始化期间主目录已从 "${initialDirectBranch}" 切换到 "${direct.branchName}"，已中止直连启动，请切回原分支后重试。`
+          );
+        }
         if (pending.isAborted()) {
           pending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
           if (!steeredAbortHandles.has(pending.handle)) {
@@ -271,6 +327,7 @@ export async function startNewTaskRun(input: {
           return;
         }
         targetDir = direct.worktreePath;
+        boundBranch = direct.branchName;
         updateAndBroadcastRun(runId, {
           branch_name: direct.branchName,
           base_branch: direct.baseBranch,
@@ -295,6 +352,7 @@ export async function startNewTaskRun(input: {
           initialRun.base_branch
         );
         targetDir = wt.worktreePath;
+        boundBranch = wt.branchName;
 
         updateAndBroadcastRun(runId, {
           branch_name: wt.branchName,
@@ -328,25 +386,36 @@ export async function startNewTaskRun(input: {
         return;
       }
       const validUserImageFiles = resolveValidUploadImageFilenames(input.userImageFiles);
-      const userImagePaths = copyUserImagesForRun(validUserImageFiles, runId, 'user-t1');
+      const userImgCopy = copyUserImagesWithTracking(input.userImageFiles, runId, 'user-t1');
+      const userImagePaths = userImgCopy.paths;
       const imagePaths = [...yunxiaoImagePaths, ...userImagePaths];
-      const attachments = copyUserAttachmentsForRun(input.userAttachmentFiles, runId, 'doc-t1');
+      const userAttCopy = copyUserAttachmentsWithTracking(input.userAttachmentFiles, runId, 'doc-t1');
+      const attachments = userAttCopy.attachments;
 
       if (imagePaths.length > 0) {
+        const overflowImgNote =
+          userImgCopy.skippedOverflow > 0
+            ? `（另有 ${userImgCopy.skippedOverflow} 张超出单轮 8 张上限，将留待下一轮同步）`
+            : '';
         recordAndEmit(runId, {
           kind: 'system',
           title: '已同步任务截图',
-          content: `共附带 ${imagePaths.length} 张图片（云效原单 ${yunxiaoImagePaths.length} 张 + 人工补充 ${userImagePaths.length} 张），将一并传给多模态引擎。`,
+          content: `共附带 ${imagePaths.length} 张图片（云效原单 ${yunxiaoImagePaths.length} 张 + 人工补充 ${userImagePaths.length} 张），将一并传给多模态引擎。${overflowImgNote}`,
         });
       }
 
       if (attachments.length > 0) {
+        const overflowAttNote =
+          userAttCopy.skippedOverflow > 0
+            ? `\n（另有 ${userAttCopy.skippedOverflow} 份附件超出单轮 8 份上限，将留待下一轮同步）`
+            : '';
         recordAndEmit(runId, {
           kind: 'system',
           title: '已挂载需求附件文档',
-          content: attachments
-            .map((a) => `${a.name} (${a.extractedText.length} 字已清洗注入)`)
-            .join('\n'),
+          content:
+            attachments
+              .map((a) => `${a.name} (${a.extractedText.length} 字已清洗注入)`)
+              .join('\n') + overflowAttNote,
         });
       }
 
@@ -392,10 +461,18 @@ export async function startNewTaskRun(input: {
         provider,
         mode: input.mode,
         worktreePath: targetDir,
+        expectedBranch: boundBranch,
         prompt,
         imagePaths,
         attachmentPaths: attachments.map((a) => a.localPath),
         expectedPending: pending,
+        onLaunched: () => {
+          updateAndBroadcastRun(runId, {
+            synced_user_notes: input.userNotes || '',
+            synced_user_images: JSON.stringify(userImgCopy.copiedFilenames),
+            synced_user_attachments: JSON.stringify(userAttCopy.copiedFilenames),
+          });
+        },
       });
     } catch (err: unknown) {
       pending.finish({
@@ -412,6 +489,62 @@ export async function startNewTaskRun(input: {
   return initialRun;
 }
 
+async function validateContinuePreconditions(
+  existing: RunRecord,
+  input: ContinueTaskInput,
+  opts?: { allowOwnWriteLock?: boolean }
+): Promise<{ branchMismatchWarning?: string }> {
+  if (isUpdateInProgress()) {
+    throw Object.assign(
+      new Error('工作台正在执行自动更新，请等待更新完成后再续跑任务'),
+      { status: 409 }
+    );
+  }
+  if (!existing.worktree_path || !fs.existsSync(existing.worktree_path)) {
+    throw new Error('该任务没有可用的工作目录（可能已被清理），请重新启动新任务');
+  }
+  const nextMode = input.mode || existing.mode;
+  const nextRunner = input.runner || existing.runner;
+  const nextPerm: PermissionMode = input.permissionMode || existing.permission_mode || 'workspace';
+  const requireWritable = nextMode === 'execute' && nextPerm !== 'readonly';
+
+  // Validate model/provider resolution upfront before touching running processes
+  const switchingRunner = nextRunner !== existing.runner;
+  const requestedModel =
+    input.model !== undefined ? input.model.trim() : switchingRunner ? '' : existing.model;
+  resolveModelAndProvider(nextRunner, requestedModel);
+
+  const excludeRunForLock = opts?.allowOwnWriteLock ? existing.id : undefined;
+  const writeLockOwner = getWorkspaceWriteLockOwner(existing.worktree_path, excludeRunForLock);
+  if (writeLockOwner) {
+    throw Object.assign(
+      new Error(`工作目录当前正在执行「${writeLockOwner}」，请等待完成后再继续任务。`),
+      { status: 409 }
+    );
+  }
+  if (existing.workspace_mode === 'direct') {
+    const busyDirect = hasActiveDirectRunOnRepo(existing.repo_id, existing.id);
+    if (busyDirect) {
+      throw new Error(
+        `同一仓库已有另一个主目录直连任务 [${busyDirect.workitem_serial}] 正在运行，请等待其结束后再继续。`
+      );
+    }
+    if (isRepoMergeActive(existing.worktree_path, excludeRunForLock)) {
+      throw new Error('主仓库当前正在执行本地分支合并，请等待合并完成后再继续任务。');
+    }
+  }
+
+  const branchCheck = await assertWorktreeBranchMatch(
+    existing.worktree_path,
+    existing.branch_name,
+    {
+      requireWritable,
+      actionLabel: nextMode === 'execute' ? '编码执行' : '写入操作',
+    }
+  );
+  return { branchMismatchWarning: branchCheck.branchMismatchWarning };
+}
+
 export async function continueTaskRun(input: ContinueTaskInput): Promise<RunRecord> {
   if (isUpdateInProgress()) {
     throw Object.assign(
@@ -419,41 +552,28 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       { status: 409 }
     );
   }
-  const existing = getRunById(input.runId);
-  if (!existing) throw new Error('执行记录不存在');
-  if (activeHandles.has(input.runId) || (!input.steeredFromAbort && steeringRuns.has(input.runId))) {
-    throw new Error('该任务当前正在运行中，请等待本轮结束或先中止');
-  }
-  if (!existing.worktree_path || !fs.existsSync(existing.worktree_path)) {
-    throw new Error('该任务没有可用的工作目录（可能已被清理），请重新启动新任务');
-  }
+  const releaseControl = input.holdsControlLock
+    ? () => {}
+    : acquireRunControlLock(input.runId, '续跑任务');
 
-  const nextMode = input.mode || existing.mode;
-  let refreshedBranchName = existing.branch_name;
-
-  const pending = createPendingHandle(existing.id);
+  let existing: RunRecord | undefined;
+  let pending: PendingRunGuard | null = null;
   let markedRunning = false;
 
   try {
-    if (existing.workspace_mode === 'direct') {
-      const busyDirect = hasActiveDirectRunOnRepo(existing.repo_id, existing.id);
-      if (busyDirect) {
-        throw new Error(
-          `同一仓库已有另一个主目录直连任务 [${busyDirect.workitem_serial}] 正在运行，请等待其结束后再继续。`
-        );
-      }
-      const insp = await inspectGitRepo(existing.worktree_path);
-      if (!insp.valid) {
-        throw new Error(`主目录仓库不可用：${insp.error}`);
-      }
-      const curBranch = (insp.currentBranch || '').trim() || existing.branch_name;
-      if (nextMode === 'execute' && isProtectedBranch(curBranch)) {
-        throw new Error(
-          `硬护栏拦截：主目录当前已切到受保护分支 "${curBranch}"，禁止直接编码执行！请先切回开发分支后再继续。`
-        );
-      }
-      refreshedBranchName = curBranch;
+    existing = getRunById(input.runId);
+    if (!existing) throw new Error('执行记录不存在');
+    if (activeHandles.has(input.runId) || (!input.steeredFromAbort && steeringRuns.has(input.runId))) {
+      throw new Error('该任务当前正在运行中，请等待本轮结束或先中止');
     }
+    if (!existing.worktree_path || !fs.existsSync(existing.worktree_path)) {
+      throw new Error('该任务没有可用的工作目录（可能已被清理），请重新启动新任务');
+    }
+
+    const nextMode = input.mode || existing.mode;
+    pending = createPendingHandle(existing.id);
+
+    const { branchMismatchWarning } = await validateContinuePreconditions(existing, input);
 
     const nextRunner = input.runner || existing.runner;
     const switchingRunner = nextRunner !== existing.runner;
@@ -484,10 +604,12 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
     const latestPrefs = getWorkitemPrefs(existing.workitem_id);
     const delta = computeWorkitemContextDelta(existing, latestPrefs);
     const needsHandoff = switchingRunner || !existing.session_id;
+    const prevSyncedImages = parseUploadFilenames(existing.synced_user_images);
+    const prevSyncedAttachments = parseUploadFilenames(existing.synced_user_attachments);
 
+    // NEVER overwrite `branch_name` on continue; defer `synced_user_notes` until CLI actually spawns!
     const updated = updateAndBroadcastRun(existing.id, {
       mode: nextMode,
-      branch_name: refreshedBranchName,
       runner: nextRunner,
       model,
       effort: nextEffort,
@@ -496,14 +618,19 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       actual_effort: nextEffort || (switchingRunner ? '' : existing.actual_effort),
       ...(switchingRunner ? { session_id: '' } : {}),
       user_notes: delta.latestNotes,
-      synced_user_notes: delta.latestNotes,
-      synced_user_images: JSON.stringify(delta.allImageFilenames),
-      synced_user_attachments: JSON.stringify(delta.allAttachmentFilenames),
       cross_state: '',
       status: 'running',
       error_message: '',
     })!;
     markedRunning = true;
+
+    if (branchMismatchWarning) {
+      recordAndEmit(existing.id, {
+        kind: 'system',
+        title: '分支偏差提醒（只读模式）',
+        content: branchMismatchWarning,
+      });
+    }
 
     if (configChanged) {
       const diffs: string[] = [];
@@ -576,33 +703,41 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
     });
 
     if (needsHandoff) {
+      const capturedExisting = existing;
+      const capturedPending = pending;
       void (async () => {
         try {
           const [workitem, diff] = await Promise.all([
-            getWorkitemDetail(existing.workitem_id).catch(() => null),
-            getWorktreeDiff(existing.worktree_path, existing.base_branch).catch(() => null),
+            getWorkitemDetail(capturedExisting.workitem_id).catch(() => null),
+            getWorktreeDiff(capturedExisting.worktree_path, capturedExisting.base_branch).catch(() => null),
           ]);
-          if (pending.isAborted()) {
-            pending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
-            if (!steeredAbortHandles.has(pending.handle)) {
-              recordAndEmit(existing.id, { kind: 'done', title: '已中止', content: '跨引擎交接期间已中止' });
-              updateAndBroadcastRun(existing.id, { status: 'aborted', error_message: '已手动中止执行' });
+          if (capturedPending.isAborted()) {
+            capturedPending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
+            if (!steeredAbortHandles.has(capturedPending.handle)) {
+              recordAndEmit(capturedExisting.id, { kind: 'done', title: '已中止', content: '跨引擎交接期间已中止' });
+              updateAndBroadcastRun(capturedExisting.id, { status: 'aborted', error_message: '已手动中止执行' });
             }
             return;
           }
-          const repo = getRepoById(existing.repo_id) || null;
-          const ctxImagePaths = copyUserImagesForRun(
+          const repo = getRepoById(capturedExisting.repo_id) || null;
+          const ctxImgCopy = copyUserImagesWithTracking(
             delta.allImageFilenames,
-            existing.id,
+            capturedExisting.id,
             `handoff-img-t${turnIndex}`
           );
-          const ctxAttachments = copyUserAttachmentsForRun(
+          const ctxAttCopy = copyUserAttachmentsWithTracking(
             delta.allAttachmentFilenames,
-            existing.id,
+            capturedExisting.id,
             `handoff-doc-t${turnIndex}`
           );
+          const ctxImagePaths = ctxImgCopy.paths;
+          const ctxAttachments = ctxAttCopy.attachments;
           const allImagePaths = [...ctxImagePaths, ...composerImagePaths];
           const allAttachments = [...ctxAttachments, ...composerAttachments];
+          // Any fresh session (`needsHandoff`: engine switch OR retry with no existing session_id)
+          // only records files actually delivered to THIS new session (never merging stale sets).
+          const nextSyncedImages = [...ctxImgCopy.copiedFilenames];
+          const nextSyncedAttachments = [...ctxAttCopy.copiedFilenames];
           const changedFilesSummary =
             diff && diff.files.length > 0
               ? diff.files
@@ -616,11 +751,11 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             delta.latestNotes.trim() ? `最新人工补充要求 (${delta.latestNotes.trim().length} 字)` : '',
             ctxAttachments.length > 0 ? `${ctxAttachments.length} 份需求附件` : '',
             ctxImagePaths.length > 0 ? `${ctxImagePaths.length} 张补充截图` : '',
-            existing.summary.trim() ? '上一轮进展摘要' : '',
+            capturedExisting.summary.trim() ? '上一轮进展摘要' : '',
             diff && diff.files.length > 0 ? `${diff.files.length} 个已改动文件清单` : '',
           ].filter(Boolean);
 
-          recordAndEmit(existing.id, {
+          recordAndEmit(capturedExisting.id, {
             kind: 'system',
             title: switchingRunner
               ? `跨引擎上下文自动交接（${prevRunnerLabel} → ${nextRunnerLabel}）`
@@ -632,24 +767,24 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
           });
 
           const prompt = buildFollowupPrompt(input.message, nextMode, allAttachments, {
-            workspaceMode: existing.workspace_mode,
+            workspaceMode: capturedExisting.workspace_mode,
             steeredFromAbort: input.steeredFromAbort,
             handoff: {
-              workitemSerial: existing.workitem_serial,
-              workitemSubject: existing.workitem_subject,
-              workitemType: existing.workitem_type,
+              workitemSerial: capturedExisting.workitem_serial,
+              workitemSubject: capturedExisting.workitem_subject,
+              workitemType: capturedExisting.workitem_type,
               workitemDescription: workitem?.descriptionMarkdown || '',
               repoExtraRules: repo?.extra_rules || '',
               latestUserNotes: delta.latestNotes,
               previousRunner: prevRunnerLabel,
-              previousSummary: existing.summary || '',
+              previousSummary: capturedExisting.summary || '',
               changedFilesSummary,
               imageCount: allImagePaths.length,
             },
           });
 
           await executeTurn({
-            runId: existing.id,
+            runId: capturedExisting.id,
             turnIndex,
             runner: nextRunner,
             model,
@@ -657,33 +792,54 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             permissionMode: nextPerm,
             provider,
             mode: nextMode,
-            worktreePath: existing.worktree_path,
+            worktreePath: capturedExisting.worktree_path,
+            expectedBranch: capturedExisting.branch_name,
             prompt,
             imagePaths: allImagePaths,
             attachmentPaths: allAttachments.map((a) => a.localPath),
             resumeSessionId: undefined,
-            expectedPending: pending,
+            expectedPending: capturedPending,
+            onLaunched: () => {
+              updateAndBroadcastRun(capturedExisting.id, {
+                synced_user_notes: delta.latestNotes,
+                synced_user_images: JSON.stringify(nextSyncedImages),
+                synced_user_attachments: JSON.stringify(nextSyncedAttachments),
+              });
+              if (input.consumeQueueItemId) {
+                removeQueuedFollowup(capturedExisting.id, input.consumeQueueItemId);
+              }
+            },
           });
         } catch (err: unknown) {
-          pending.finish({ exitCode: 1, summary: '' });
-          if (pending.isAborted() && steeredAbortHandles.has(pending.handle)) {
+          capturedPending.finish({ exitCode: 1, summary: '' });
+          if (capturedPending.isAborted() && steeredAbortHandles.has(capturedPending.handle)) {
             return;
           }
           const msg = err instanceof Error ? err.message : String(err);
-          recordAndEmit(existing.id, { kind: 'error', title: '跨引擎交接启动失败', content: msg });
-          updateAndBroadcastRun(existing.id, { status: 'failed', error_message: msg });
+          recordAndEmit(capturedExisting.id, { kind: 'error', title: '跨引擎交接启动失败', content: msg });
+          updateAndBroadcastRun(capturedExisting.id, { status: 'failed', error_message: msg });
         }
       })();
     } else {
-      const deltaImagePaths = copyUserImagesForRun(
+      const capturedExisting = existing;
+      const capturedPending = pending;
+      const deltaImgCopy = copyUserImagesWithTracking(
         delta.newImageFilenames,
-        existing.id,
+        capturedExisting.id,
         `ctx-img-t${turnIndex}`
       );
-      const deltaAttachments = copyUserAttachmentsForRun(
+      const deltaAttCopy = copyUserAttachmentsWithTracking(
         delta.newAttachmentFilenames,
-        existing.id,
+        capturedExisting.id,
         `ctx-doc-t${turnIndex}`
+      );
+      const deltaImagePaths = deltaImgCopy.paths;
+      const deltaAttachments = deltaAttCopy.attachments;
+      const nextSyncedImages = Array.from(
+        new Set([...prevSyncedImages, ...deltaImgCopy.copiedFilenames])
+      );
+      const nextSyncedAttachments = Array.from(
+        new Set([...prevSyncedAttachments, ...deltaAttCopy.copiedFilenames])
       );
 
       const hasContextDelta =
@@ -703,7 +859,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             `新增 ${deltaAttachments.length} 份附件（${deltaAttachments.map((a) => a.name).join('、')}）`
           );
         }
-        recordAndEmit(existing.id, {
+        recordAndEmit(capturedExisting.id, {
           kind: 'system',
           title: '已自动同步「需求与补充」最新变更给 AI',
           content: syncParts.join(' · '),
@@ -713,14 +869,14 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       const allImagePaths = [...deltaImagePaths, ...composerImagePaths];
       const allAttachments = [...deltaAttachments, ...composerAttachments];
       const prompt = buildFollowupPrompt(input.message, nextMode, allAttachments, {
-        workspaceMode: existing.workspace_mode,
+        workspaceMode: capturedExisting.workspace_mode,
         updatedUserNotes: delta.notesChanged ? delta.latestNotes : undefined,
         newUserImagesCount: deltaImagePaths.length,
         steeredFromAbort: input.steeredFromAbort,
       });
 
       void executeTurn({
-        runId: existing.id,
+        runId: capturedExisting.id,
         turnIndex,
         runner: nextRunner,
         model,
@@ -728,29 +884,42 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
         permissionMode: nextPerm,
         provider,
         mode: nextMode,
-        worktreePath: existing.worktree_path,
+        worktreePath: capturedExisting.worktree_path,
+        expectedBranch: capturedExisting.branch_name,
         prompt,
         imagePaths: allImagePaths,
         attachmentPaths: allAttachments.map((a) => a.localPath),
-        resumeSessionId: existing.session_id || undefined,
-        expectedPending: pending,
+        resumeSessionId: capturedExisting.session_id || undefined,
+        expectedPending: capturedPending,
+        onLaunched: () => {
+          updateAndBroadcastRun(capturedExisting.id, {
+            synced_user_notes: delta.latestNotes,
+            synced_user_images: JSON.stringify(nextSyncedImages),
+            synced_user_attachments: JSON.stringify(nextSyncedAttachments),
+          });
+          if (input.consumeQueueItemId) {
+            removeQueuedFollowup(capturedExisting.id, input.consumeQueueItemId);
+          }
+        },
       }).catch((err: unknown) => {
-        pending.finish({ exitCode: 1, summary: '' });
+        capturedPending.finish({ exitCode: 1, summary: '' });
         const msg = err instanceof Error ? err.message : String(err);
-        recordAndEmit(existing.id, { kind: 'error', title: '续跑启动失败', content: msg });
-        updateAndBroadcastRun(existing.id, { status: 'failed', error_message: msg });
+        recordAndEmit(capturedExisting.id, { kind: 'error', title: '续跑启动失败', content: msg });
+        updateAndBroadcastRun(capturedExisting.id, { status: 'failed', error_message: msg });
       });
     }
 
     return updated;
   } catch (err) {
-    pending.finish({ exitCode: 1, summary: '' });
-    if (markedRunning) {
+    pending?.finish({ exitCode: 1, summary: '' });
+    if (markedRunning && existing) {
       const msg = err instanceof Error ? err.message : String(err);
       recordAndEmit(existing.id, { kind: 'error', title: '续跑准备失败', content: msg });
       updateAndBroadcastRun(existing.id, { status: 'failed', error_message: msg });
     }
     throw err;
+  } finally {
+    releaseControl();
   }
 }
 
@@ -764,14 +933,55 @@ async function executeTurn(opts: {
   provider: string;
   mode: RunMode;
   worktreePath: string;
+  expectedBranch?: string;
   prompt: string;
   imagePaths: string[];
   attachmentPaths?: string[];
   resumeSessionId?: string;
   expectedPending?: PendingRunGuard;
+  onLaunched?: () => void;
 }): Promise<void> {
   await getRunnerModelsCatalog().catch(() => {});
   if (opts.expectedPending?.isAborted()) {
+    const wasSteered = steeredAbortHandles.has(opts.expectedPending.handle);
+    opts.expectedPending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
+    if (!wasSteered) {
+      recordAndEmit(opts.runId, { kind: 'done', title: '已中止', content: '用户中止' });
+      updateAndBroadcastRun(opts.runId, { status: 'aborted', error_message: '已手动中止执行' });
+    }
+    return;
+  }
+  const requireWritable = opts.mode === 'execute' && opts.permissionMode !== 'readonly';
+  let releaseWriteLock: (() => void) | null = null;
+  if (requireWritable) {
+    try {
+      releaseWriteLock = acquireWorkspaceWriteLock(opts.worktreePath, 'AI 编码执行', opts.runId);
+    } catch (err: unknown) {
+      opts.expectedPending?.finish({ exitCode: 1, summary: '' });
+      const msg = err instanceof Error ? err.message : String(err);
+      recordAndEmit(opts.runId, { kind: 'error', title: '工作区写锁冲突', content: msg });
+      updateAndBroadcastRun(opts.runId, { status: 'failed', error_message: msg });
+      return;
+    }
+  }
+  if (requireWritable && opts.expectedBranch) {
+    try {
+      await assertWorktreeBranchMatch(opts.worktreePath, opts.expectedBranch, {
+        requireWritable: true,
+        actionLabel: '启动编码 CLI',
+      });
+    } catch (err: unknown) {
+      releaseWriteLock?.();
+      opts.expectedPending?.finish({ exitCode: 1, summary: '' });
+      const msg = err instanceof Error ? err.message : String(err);
+      recordAndEmit(opts.runId, { kind: 'error', title: '分支一致性校验未通过', content: msg });
+      updateAndBroadcastRun(opts.runId, { status: 'failed', error_message: msg });
+      return;
+    }
+  }
+  // Re-check abort flag right AFTER final async precheck so mid-check abort never spawns CLI
+  if (opts.expectedPending?.isAborted()) {
+    releaseWriteLock?.();
     const wasSteered = steeredAbortHandles.has(opts.expectedPending.handle);
     opts.expectedPending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
     if (!wasSteered) {
@@ -805,6 +1015,14 @@ async function executeTurn(opts: {
       provider: opts.provider || undefined,
       resumeSessionId: opts.resumeSessionId,
       extraEnv: buildExtraEnv(opts.runner),
+      onSpawned: () => {
+        // Fires ONLY AFTER OS child process actually spawns without ENOENT/EACCES
+        try {
+          opts.onLaunched?.();
+        } catch {
+          // non-fatal
+        }
+      },
       onSessionId: (sid) => {
         updateAndBroadcastRun(opts.runId, { session_id: sid });
       },
@@ -838,6 +1056,7 @@ async function executeTurn(opts: {
       },
     });
   } catch (err: unknown) {
+    releaseWriteLock?.();
     opts.expectedPending?.finish({ exitCode: 1, summary: '' });
     const msg = err instanceof Error ? err.message : String(err);
     recordAndEmit(opts.runId, { kind: 'error', title: '启动 CLI 失败', content: msg });
@@ -896,6 +1115,8 @@ async function executeTurn(opts: {
     const msg = err instanceof Error ? err.message : String(err);
     recordAndEmit(opts.runId, { kind: 'error', title: '执行异常', content: msg });
     updateAndBroadcastRun(opts.runId, { status: 'failed', error_message: msg });
+  } finally {
+    releaseWriteLock?.();
   }
 }
 
@@ -960,47 +1181,81 @@ export async function steerTaskRun(input: ContinueTaskInput): Promise<{
   run: RunRecord;
   queue: QueuedFollowupItem[];
 }> {
-  const existing = getRunById(input.runId);
-  if (!existing) throw new Error('执行记录不存在');
-  if (!existing.worktree_path || !fs.existsSync(existing.worktree_path)) {
-    throw new Error('该任务没有可用的工作目录（可能已被清理），请重新启动新任务');
-  }
-  if (steeringRuns.has(input.runId)) {
-    throw new Error('正在切换执行上一条插队指令，请稍候片刻');
-  }
-
-  if (!activeHandles.has(input.runId)) {
-    const run = await continueTaskRun(input);
-    return { run, queue: getRunQueue(input.runId) };
-  }
-
-  steeringRuns.add(input.runId);
+  // Synchronously acquire per-run control lock BEFORE any await so concurrent Steer / DELETE
+  // calls can never pass entry checks simultaneously or abort a newly handed-off turn.
+  const releaseControl = acquireRunControlLock(input.runId, '立即插队执行');
   try {
-    const handle = activeHandles.get(input.runId);
-    recordAndEmit(input.runId, {
-      kind: 'system',
-      title: '收到立即执行指令：正在安全中止当前轮并切换续跑...',
-      content: input.message.slice(0, 200),
-    });
-    if (handle) {
-      steeredAbortHandles.add(handle);
-      handle.abort();
-      await Promise.race([handle.done.catch(() => {}), sleepMs(5000)]);
-      for (let i = 0; i < 20 && activeHandles.get(input.runId) === handle; i++) {
-        await sleepMs(50);
-      }
-      if (activeHandles.get(input.runId) === handle) {
-        activeHandles.delete(input.runId);
-      }
+    const existing = getRunById(input.runId);
+    if (!existing) throw new Error('执行记录不存在');
+    if (!existing.worktree_path || !fs.existsSync(existing.worktree_path)) {
+      throw new Error('该任务没有可用的工作目录（可能已被清理），请重新启动新任务');
+    }
+    if (steeringRuns.has(input.runId)) {
+      throw Object.assign(new Error('正在切换执行上一条插队指令，请稍候片刻'), { status: 409 });
     }
 
-    const run = await continueTaskRun({
-      ...input,
-      steeredFromAbort: true,
-    });
-    return { run, queue: getRunQueue(input.runId) };
+    if (!activeHandles.has(input.runId)) {
+      const run = await continueTaskRun({ ...input, holdsControlLock: true });
+      return { run, queue: getRunQueue(input.runId) };
+    }
+
+    // Validate next-turn preconditions BEFORE aborting current turn!
+    // Pass `allowOwnWriteLock: true` so a running writable turn does not reject its own Steer!
+    await validateContinuePreconditions(existing, input, { allowOwnWriteLock: true });
+
+    steeringRuns.add(input.runId);
+    try {
+      const handle = activeHandles.get(input.runId);
+      recordAndEmit(input.runId, {
+        kind: 'system',
+        title: '收到立即执行指令：正在安全中止当前轮并切换续跑...',
+        content: input.message.slice(0, 200),
+      });
+      if (handle) {
+        steeredAbortHandles.add(handle);
+        handle.abort();
+        await Promise.race([handle.done.catch(() => {}), sleepMs(8_000)]);
+        for (
+          let i = 0;
+          i < 20 &&
+          (activeHandles.has(input.runId) ||
+            Boolean(getWorkspaceWriteLockOwner(existing.worktree_path)));
+          i++
+        ) {
+          await sleepMs(50);
+        }
+        // NEVER forcibly drop a still-running CLI handle or launch a second writer into the same worktree
+        if (activeHandles.has(input.runId) || Boolean(getWorkspaceWriteLockOwner(existing.worktree_path))) {
+          steeredAbortHandles.delete(handle);
+          throw Object.assign(
+            new Error('上一轮 CLI 进程仍在退出中，为避免并发修改同一工作区，请稍候几秒后重试'),
+            { status: 409 }
+          );
+        }
+      }
+
+      try {
+        const run = await continueTaskRun({
+          ...input,
+          steeredFromAbort: true,
+          holdsControlLock: true,
+        });
+        return { run, queue: getRunQueue(input.runId) };
+      } catch (err) {
+        // Old handle already exited with steeredAbortHandles suppressing its terminal state;
+        // ensure DB never stays stuck in 'running' with no active handle.
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!activeHandles.has(input.runId)) {
+          recordAndEmit(input.runId, { kind: 'error', title: '插队续跑失败', content: msg });
+          updateAndBroadcastRun(input.runId, { status: 'failed', error_message: msg });
+        }
+        throw err;
+      }
+    } finally {
+      steeringRuns.delete(input.runId);
+    }
   } finally {
-    steeringRuns.delete(input.runId);
+    releaseControl();
   }
 }
 
@@ -1008,26 +1263,23 @@ export async function runQueuedFollowupNow(
   runId: string,
   itemId: string
 ): Promise<{ run: RunRecord; queue: QueuedFollowupItem[] }> {
-  const { removed } = removeQueuedFollowup(runId, itemId);
-  if (!removed) {
+  const item = getQueuedFollowupById(runId, itemId);
+  if (!item) {
     throw new Error('该排队追问已执行或不存在');
   }
-  try {
-    return await steerTaskRun({
-      runId,
-      message: removed.message,
-      mode: removed.mode,
-      runner: removed.runner,
-      model: removed.model,
-      effort: removed.effort,
-      permissionMode: removed.permissionMode,
-      userImageFiles: removed.userImageFiles,
-      userAttachmentFiles: removed.userAttachmentFiles,
-    });
-  } catch (err) {
-    prependQueuedFollowup(runId, removed);
-    throw err;
-  }
+  const result = await steerTaskRun({
+    runId,
+    message: item.message,
+    mode: item.mode,
+    runner: item.runner,
+    model: item.model,
+    effort: item.effort,
+    permissionMode: item.permissionMode,
+    userImageFiles: item.userImageFiles,
+    userAttachmentFiles: item.userAttachmentFiles,
+    consumeQueueItemId: itemId,
+  });
+  return { run: result.run, queue: getRunQueue(runId) };
 }
 
 export function abortTaskRun(runId: string): boolean {
@@ -1037,15 +1289,20 @@ export function abortTaskRun(runId: string): boolean {
   return true;
 }
 
-export async function abortAndWaitRun(runId: string, timeoutMs = 4_000): Promise<boolean> {
+export async function abortAndWaitRun(
+  runId: string,
+  timeoutMs = 6_000
+): Promise<{ aborted: boolean; exited: boolean }> {
   const handle = activeHandles.get(runId);
-  if (!handle) return false;
+  if (!handle) return { aborted: false, exited: !activeHandles.has(runId) };
   handle.abort();
   await Promise.race([handle.done.catch(() => {}), sleepMs(timeoutMs)]);
-  if (activeHandles.get(runId) === handle) {
-    activeHandles.delete(runId);
+  for (let i = 0; i < 10 && activeHandles.has(runId); i++) {
+    await sleepMs(50);
   }
-  return true;
+  // Strictly require no active handle remains (never treat replacement by a newer handle as exited)
+  const exited = !activeHandles.has(runId);
+  return { aborted: true, exited };
 }
 
 export function abortAllActiveRuns(): void {

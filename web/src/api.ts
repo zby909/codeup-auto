@@ -254,6 +254,17 @@ export const api = {
       eventsMeta: RunEventsMeta;
     }>(`/api/runs/${encodeURIComponent(runId)}/events?${q.toString()}`);
   },
+  getRunEventsAfter: (runId: string, afterSeq: number, limit = 500) => {
+    const q = new URLSearchParams({
+      afterSeq: String(afterSeq),
+      limit: String(limit),
+    });
+    return request<{
+      events: RunEventRecord[];
+      hasMoreAfter: boolean;
+      total: number;
+    }>(`/api/runs/${encodeURIComponent(runId)}/events?${q.toString()}`);
+  },
   continueRun: (
     runId: string,
     payload: {
@@ -394,7 +405,12 @@ export const api = {
       body: JSON.stringify({ deleteBranch }),
     }),
   cleanupCompletedRuns: (runIds?: string[]) =>
-    request<{ ok: boolean; cleaned: number; skippedProtected?: number }>('/api/runs/cleanup-completed', {
+    request<{
+      ok: boolean;
+      cleaned: number;
+      skippedProtected?: number;
+      skippedReasons?: { dirty: number; resumable: number; queued: number };
+    }>('/api/runs/cleanup-completed', {
       method: 'POST',
       body: JSON.stringify(runIds ? { runIds } : {}),
     }),

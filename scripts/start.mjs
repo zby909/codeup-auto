@@ -17,9 +17,9 @@ function printHeader() {
 
 function checkNodeVersion() {
   const [maj, min] = process.versions.node.split('.').map(Number);
-  if (maj < 22 || (maj === 22 && min < 5)) {
+  if (maj < 22 || (maj === 22 && min < 13)) {
     console.error(
-      `[错误] 当前 Node.js 版本为 v${process.versions.node}，内置 SQLite 需要 Node.js >= 22.5.0（推荐 22.13+ 或 24 LTS）。`
+      `[错误] 当前 Node.js 版本为 v${process.versions.node}，本工作台需要 Node.js >= 22.13.0（推荐 22 LTS 或 24 LTS）。`
     );
     console.error('       下载地址：https://nodejs.org/');
     process.exit(1);
@@ -97,7 +97,35 @@ function wasRecentlyReplacedByStarter(port) {
   }
 }
 
-function freeListeningPort(port) {
+async function probeWorkbenchHealth(port) {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/health`, {
+      signal: AbortSignal.timeout(1_500),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data && data.ok === true && data.app === 'codeup-auto') {
+      return data;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizePathForCompare(p) {
+  if (!p) return '';
+  let resolved = path.resolve(String(p));
+  const realpathFn = fs.realpathSync.native ?? fs.realpathSync;
+  try {
+    resolved = realpathFn(resolved);
+  } catch {
+    // ignore
+  }
+  return isWin ? resolved.toLowerCase() : resolved;
+}
+
+async function freeListeningPort(port) {
   console.log(`[3/3] 检查端口 ${port} 占用状态...`);
   const pids = new Set();
 
@@ -113,16 +141,6 @@ function freeListeningPort(port) {
         pids.add(pid);
       }
     }
-    if (pids.size > 0) {
-      markStarterHandoff(port);
-    }
-    for (const pid of pids) {
-      console.log(`      发现旧服务进程 PID=${pid}，正在停止进程树...`);
-      spawnSync('taskkill.exe', ['/F', '/T', '/PID', String(pid)], {
-        stdio: 'ignore',
-        windowsHide: true,
-      });
-    }
   } else {
     const res = spawnSync('lsof', ['-ti', `tcp:${port}`, '-sTCP:LISTEN'], { encoding: 'utf8' });
     for (const raw of (res.stdout || '').split(/\r?\n/)) {
@@ -131,11 +149,50 @@ function freeListeningPort(port) {
         pids.add(pid);
       }
     }
-    if (pids.size > 0) {
-      markStarterHandoff(port);
-    }
-    for (const pid of pids) {
-      console.log(`      发现旧服务进程 PID=${pid}，正在停止...`);
+  }
+
+  if (pids.size === 0) return;
+
+  // Verify the listening service is actually THIS Codeup Auto install & idle before terminating
+  const health = await probeWorkbenchHealth(port);
+  if (!health) {
+    console.error(
+      `[错误] 端口 ${port} 已被非 Codeup Auto 服务占用（PID=${Array.from(pids).join(', ')}），为避免误杀其他程序已中止启动。`
+    );
+    console.error(`       请先关闭占用程序，或设置环境变量 PORT=${port + 1} 后重新启动。`);
+    process.exit(1);
+  }
+  if (!health.rootDir || normalizePathForCompare(health.rootDir) !== normalizePathForCompare(ROOT_DIR)) {
+    console.error(
+      `[错误] 端口 ${port} 正被另一安装目录的工作台实例占用（${health.rootDir || '未知目录'}），已取消覆盖重启。`
+    );
+    console.error(`       请设置独立端口 PORT=${port + 1} 与独立数据目录后启动。`);
+    process.exit(1);
+  }
+  if (Number(health.activeRunCount || 0) > 0 || health.updating === true) {
+    console.error(
+      `[提示] 端口 ${port} 上的工作台实例当前正忙（活动任务=${health.activeRunCount || 0}${health.updating ? '，正在执行自更新' : ''}），为防中断已取消覆盖重启。`
+    );
+    console.error(`       请直接访问 http://127.0.0.1:${port} 或待任务结束后再重启。`);
+    process.exit(1);
+  }
+  if (!Number.isInteger(health.pid) || !pids.has(health.pid)) {
+    console.error(
+      `[错误] 端口 ${port} 的健康响应 PID（${health.pid ?? '未知'}）与系统监听进程（${Array.from(pids).join(', ')}）不一致，为避免误杀进程已中止启动。`
+    );
+    process.exit(1);
+  }
+
+  markStarterHandoff(port);
+  const targetPids = [health.pid];
+  for (const pid of targetPids) {
+    console.log(`      发现空闲的旧工作台进程 PID=${pid}，正在停止...`);
+    if (isWin) {
+      spawnSync('taskkill.exe', ['/F', '/T', '/PID', String(pid)], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    } else {
       try {
         process.kill(pid, 'SIGTERM');
       } catch {
@@ -144,12 +201,10 @@ function freeListeningPort(port) {
     }
   }
 
-  if (pids.size > 0) {
-    sleepSync(450);
-  }
+  sleepSync(450);
 }
 
-function main() {
+async function main() {
   printHeader();
   checkNodeVersion();
 
@@ -170,7 +225,8 @@ function main() {
     runPnpm(['build'], '[2/3] 未找到构建产物，正在构建前后端');
   }
 
-  freeListeningPort(PORT);
+  await freeListeningPort(PORT);
+  const noOpenFlag = process.argv.includes('--no-open');
 
   console.log('');
   console.log(`[Codeup Auto] 正在启动本地服务，就绪后自动打开 http://127.0.0.1:${PORT}`);
@@ -233,7 +289,7 @@ function main() {
     });
   };
 
-  launchServer(true);
+  launchServer(!noOpenFlag);
 }
 
-main();
+void main();

@@ -5,24 +5,68 @@ import { buildAttachmentsBlock, type PromptAttachment } from './prompt.js';
 export type ReviewVerdict = 'PASS' | 'NEEDS_FIX';
 
 export function parseReviewVerdict(markdown: string): ReviewVerdict {
-  const text = (markdown || '').trim();
-  if (!text) return 'NEEDS_FIX';
+  const raw = (markdown || '').trim();
+  if (!raw) return 'NEEDS_FIX';
 
-  // Explicit machine-readable tag instructed in our prompt (tolerates bold/backticks)
-  const tagMatch = text.match(/结论标记\*{0,2}\s*[:：]\s*[`*\s]*(PASS|NEEDS_FIX)[`*\s]*/i);
-  if (tagMatch) {
-    return tagMatch[1].toUpperCase() === 'PASS' ? 'PASS' : 'NEEDS_FIX';
+  // Strip fenced code blocks (both ``` and ~~~) and blockquote lines so quoted prior verdicts
+  // or examples are never mistaken for this round's verdict.
+  const sanitized = raw
+    .replace(/```[\s\S]*?```/g, '\n')
+    .replace(/~~~[\s\S]*?~~~/g, '\n')
+    .replace(/^\s*>.*$/gm, '')
+    .trim();
+  if (!sanitized) return 'NEEDS_FIX';
+
+  // Inspect ONLY the opening verdict lines (before the first secondary heading `##` or section `2.`,
+  // bounded to first 8 non-empty lines / 360 chars) so later body prose referencing an older PASS
+  // can never override a missing or negative opening verdict.
+  const lines = sanitized
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const openingLines: string[] = [];
+  let sawContentLine = false;
+  let totalChars = 0;
+  for (let i = 0; i < lines.length && openingLines.length < 8; i++) {
+    const line = lines[i];
+    const isHeading = /^#{2,6}\s/.test(line);
+    if (sawContentLine && (isHeading || /^(?:2|3|4)[.、]\s/.test(line))) {
+      break;
+    }
+    if (totalChars >= 360) break;
+    openingLines.push(line);
+    totalChars += line.length + 1;
+    if (!/^#{1,6}\s/.test(line)) sawContentLine = true;
+  }
+  const head = openingLines.join('\n').slice(0, 360);
+
+  // Explicit machine-readable tag anchored at the start of an opening verdict line (optional list/heading/
+  // "总体结论："/"复核结论：" prefix), so mid-sentence references like "上轮结论标记：PASS" can NEVER auto-PASS.
+  const anchoredTagRe =
+    /^(?:(?:[-*•]\s*|\d+[.、]\s*|#{1,6}\s*)?(?:\*{0,2}(?:总体结论|复核结论|审查结论)\*{0,2}\s*[:：]\s*)?)?(?:[*`]*\s*)?结论标记\*{0,2}\s*[:：]\s*[`*\s]*(PASS|NEEDS_FIX)(?![A-Z0-9_])/i;
+  const hasNegativeMarker =
+    /(?:不可直接提交|不能直接提交|不建议直接提交|暂不可提交|未复核通过|未能复核通过|(?<![不未无否没])(?:存在阻塞问题|发现阻塞问题)|仍发现阻塞|待修复|需先修复|需要先修复|需修复后再|建议修复后再|修改后再提交|修复后再提交|(?:修复|修改|处理|解决|调整|完善|补齐)[^\n。；，,]{0,24}后(?:即可|就可|才可|方可|可以|可|再)?(?:直接)?(?:提交|复核通过))/.test(
+      head
+    ) || head.includes('❌');
+
+  const wideNeedsFix = /结论标记\*{0,2}\s*[:：]\s*[`*\s]*NEEDS_FIX(?![A-Z0-9_])/i.test(
+    sanitized.slice(0, 1000)
+  );
+  if (wideNeedsFix) return 'NEEDS_FIX';
+
+  const anchoredMatches: string[] = [];
+  for (const line of openingLines) {
+    const m = line.match(anchoredTagRe);
+    if (m) anchoredMatches.push(m[1].toUpperCase());
+  }
+  if (anchoredMatches.length > 0) {
+    const unique = new Set(anchoredMatches);
+    if (unique.size > 1 || unique.has('NEEDS_FIX')) return 'NEEDS_FIX';
+    return hasNegativeMarker ? 'NEEDS_FIX' : 'PASS';
   }
 
-  // Fallback heuristics from section 1 summary (guard against negations & conditional-fix phrasings like "修复后可直接提交")
-  const head = text.slice(0, 800);
+  // Fallback heuristics strictly within the opening verdict lines
   const hasPositiveSummary = /(?<![不未非无否])(?:可直接提交|复核通过)/.test(head);
-  const hasNegativeMarker =
-    /(?:不可直接提交|不能直接提交|不建议直接提交|暂不可提交|未复核通过|未能复核通过|存在阻塞问题|待修复|需先修复|需要先修复|需修复后再|建议修复后再|修改后再提交|修复后再提交|(?:修复|修改|处理|解决|调整|完善|补齐)[^\n。；，,]{0,24}后(?:即可|就可|才可|方可|可以|可|再)?(?:直接)?(?:提交|复核通过))/.test(
-      head
-    ) ||
-    head.includes('阻塞问题（Must Fix）\n-') ||
-    head.includes('❌');
   if (hasPositiveSummary && !hasNegativeMarker) {
     return 'PASS';
   }

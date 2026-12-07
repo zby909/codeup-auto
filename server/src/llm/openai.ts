@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { getSettings } from '../db/index.js';
+import { validateOptionalCliArg } from '../runners/context-sync.js';
 import { resolveCliSpawnSpec } from '../runners/detect.js';
 import { getRunnerModelsCatalog } from '../runners/models.js';
 import { resolveSystemProxyEnv } from '../runners/proxy.js';
@@ -117,14 +118,22 @@ function extractJsonObject(raw: string): Partial<DraftDeliveryOutput> | null {
 
 async function runPiDraftLlm(prompt: string): Promise<Partial<DraftDeliveryOutput> | null> {
   const spec = resolveCliSpawnSpec('pi');
-  if (!spec) return null;
+  if (!spec || spec.shell) return null;
   const catalog = await getRunnerModelsCatalog().catch(() => null);
   const piModels = catalog?.models?.pi || [];
   // Prefer faster Flux/light model for quick delivery draft if available, else default
-  const fastModel =
+  const rawFastModel =
     piModels.find((m) => /flux|mini|flash|haiku|lite/i.test(m.id))?.id ||
     catalog?.defaults?.pi ||
     '';
+  let fastModel = '';
+  if (rawFastModel) {
+    try {
+      fastModel = validateOptionalCliArg('Pi 草稿模型', rawFastModel) || '';
+    } catch {
+      fastModel = '';
+    }
+  }
 
   const isWin = process.platform === 'win32';
   const tmpFile = path.join(
@@ -150,7 +159,7 @@ async function runPiDraftLlm(prompt: string): Promise<Partial<DraftDeliveryOutpu
     };
     const child = spawn(spec.command, [...spec.prefixArgs, ...args], {
       cwd: os.tmpdir(),
-      shell: spec.shell,
+      shell: false,
       windowsHide: true,
       env: { ...process.env, ...resolveSystemProxyEnv() },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -204,7 +213,7 @@ async function runPiDraftLlm(prompt: string): Promise<Partial<DraftDeliveryOutpu
 
 async function runCodexDraftLlm(prompt: string): Promise<Partial<DraftDeliveryOutput> | null> {
   const spec = resolveCliSpawnSpec('codex');
-  if (!spec) return null;
+  if (!spec || spec.shell) return null;
   const isWin = process.platform === 'win32';
   const tmpOut = path.join(
     os.tmpdir(),
@@ -239,7 +248,7 @@ async function runCodexDraftLlm(prompt: string): Promise<Partial<DraftDeliveryOu
       ],
       {
         cwd: os.tmpdir(),
-        shell: spec.shell,
+        shell: false,
         windowsHide: true,
         env: { ...process.env, ...resolveSystemProxyEnv() },
         stdio: ['pipe', 'pipe', 'pipe'],

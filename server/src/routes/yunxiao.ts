@@ -4,6 +4,7 @@ import {
   createLocalTask,
   deleteLocalTask,
   getLatestRunsByWorkitem,
+  getLocalTaskById,
   getWorkitemPrefs,
   listAllWorkitemPrefs,
   listRuns,
@@ -134,6 +135,11 @@ yunxiaoRouter.get('/workitems/:workitemId', async (req, res, next) => {
 });
 
 yunxiaoRouter.put('/workitems/:workitemId/prefs', (req, res) => {
+  const workitemId = req.params.workitemId;
+  if (workitemId.startsWith('local-') && !getLocalTaskById(workitemId)) {
+    res.status(404).json({ error: '该本地任务不存在或已被删除，无法保存偏好配置' });
+    return;
+  }
   const body = (req.body || {}) as Record<string, unknown>;
   const patch: Record<string, string> = {};
   for (const k of [
@@ -268,6 +274,17 @@ yunxiaoRouter.post('/local-tasks', (req, res) => {
 });
 
 yunxiaoRouter.delete('/local-tasks/:id', (req, res) => {
-  deleteLocalTask(req.params.id);
+  const result = deleteLocalTask(req.params.id);
+  if (result === 'not_found') {
+    res.status(404).json({ error: '未找到对应的本地任务（云效远程工作项不能通过此接口删除）' });
+    return;
+  }
+  if (result === 'has_runs') {
+    const relatedRuns = listRuns(req.params.id);
+    res.status(409).json({
+      error: `该本地任务关联了 ${relatedRuns.length || 1} 条历史运行记录，请先删除对应运行记录后再删除任务，以免留下无法回看的孤儿记录`,
+    });
+    return;
+  }
   res.json({ ok: true });
 });

@@ -2,23 +2,35 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   DATA_DIR,
+  isDataDirOwnedByDb,
   PI_SESSIONS_DIR,
   RUN_ASSETS_DIR,
   UPLOADS_DIR,
   WORKTREES_DIR,
 } from '../config.js';
 import {
+  getDbPath,
   getDbStats,
   getRepoById,
   getRunById,
+  isUploadFilenameReferenced,
   listAllRunFollowupQueueItems,
   listAllRuns,
   listAllWorkitemPrefs,
+  listRepos,
   listUserEventMetaStrings,
   vacuumDatabase,
   type RunRecord,
 } from '../db/index.js';
-import { cleanupWorktree, hasDirtyWorktree, isManagedWorktreePath } from '../git/service.js';
+import {
+  cleanupWorktree,
+  getWorktreeRegistryEntry,
+  hasDirtyWorktree,
+  hasLocalIgnoredChanges,
+  isLinkedWorktreeDir,
+  isManagedWorktreePath,
+  isRegisteredWorktreeOfRepo,
+} from '../git/service.js';
 import {
   getActiveRunIds,
   getResumableCrossCheckpoint,
@@ -26,6 +38,7 @@ import {
   isRunActive,
   updateAndBroadcastRun,
 } from '../runners/manager.js';
+import { acquireWorkspaceWriteLock, getPendingRunStartCount } from '../runners/runtime-state.js';
 
 export interface StorageCategoryStats {
   bytes: number;
@@ -79,6 +92,27 @@ const PI_UNKNOWN_GRACE_MS = 24 * 60 * 60 * 1000; // Protect unmatched pi-session
 function normPath(p: string): string {
   const resolved = path.resolve(p);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function tryRealNormPath(p: string): string {
+  try {
+    const realpathFn = fs.realpathSync.native ?? fs.realpathSync;
+    const real = realpathFn(p);
+    return process.platform === 'win32' ? real.toLowerCase() : real;
+  } catch {
+    return '';
+  }
+}
+
+function collectRegisteredRepoPaths(): Set<string> {
+  const set = new Set<string>();
+  for (const r of listRepos()) {
+    if (!r.local_path) continue;
+    set.add(normPath(r.local_path));
+    const real = tryRealNormPath(r.local_path);
+    if (real) set.add(real);
+  }
+  return set;
 }
 
 async function safeFileSizeAsync(p: string): Promise<number> {
@@ -144,6 +178,11 @@ async function calcEntryBytesSafe(targetPath: string, depth = 0): Promise<number
   return total;
 }
 
+function normUploadKey(name: string): string {
+  const base = path.basename(name.trim());
+  return process.platform === 'win32' ? base.toLowerCase() : base;
+}
+
 function extractFilenamesFromJson(raw: string | null | undefined, out: Set<string>): void {
   if (!raw) return;
   try {
@@ -151,14 +190,14 @@ function extractFilenamesFromJson(raw: string | null | undefined, out: Set<strin
     if (!Array.isArray(parsed)) return;
     for (const item of parsed) {
       if (typeof item === 'string' && item.trim()) {
-        out.add(path.basename(item.trim()));
+        out.add(normUploadKey(item));
       } else if (
         item &&
         typeof item === 'object' &&
         typeof (item as { filename?: unknown }).filename === 'string'
       ) {
         const fn = ((item as { filename: string }).filename || '').trim();
-        if (fn) out.add(path.basename(fn));
+        if (fn) out.add(normUploadKey(fn));
       }
     }
   } catch {
@@ -178,10 +217,10 @@ function collectReferencedUploadFilenames(runs: RunRecord[]): Set<string> {
   }
   for (const q of listAllRunFollowupQueueItems()) {
     for (const fn of q.userImageFiles || []) {
-      if (fn) referenced.add(path.basename(fn));
+      if (fn) referenced.add(normUploadKey(fn));
     }
     for (const fn of q.userAttachmentFiles || []) {
-      if (fn) referenced.add(path.basename(fn));
+      if (fn) referenced.add(normUploadKey(fn));
     }
   }
   for (const rawMeta of listUserEventMetaStrings()) {
@@ -190,7 +229,7 @@ function collectReferencedUploadFilenames(runs: RunRecord[]): Set<string> {
       if (Array.isArray(parsed?.userImageFiles)) {
         for (const fn of parsed.userImageFiles) {
           if (typeof fn === 'string' && fn.trim()) {
-            referenced.add(path.basename(fn.trim()));
+            referenced.add(normUploadKey(fn));
           }
         }
       }
@@ -207,15 +246,157 @@ function getBaseUploadFilename(name: string): string {
   return name;
 }
 
+export function hasProtectedCrossCheckpoint(run: RunRecord): boolean {
+  if (Boolean(getResumableCrossCheckpoint(run))) return true;
+  if (run.cross_state && run.cross_state.trim()) return true;
+  return false;
+}
+
 function isRunProtected(run: RunRecord, activeSet: Set<string>): boolean {
   if (activeSet.has(run.id) || run.status === 'running' || run.status === 'waiting_review') {
     return true;
   }
-  if (run.status !== 'completed') {
-    if (run.cross_state && run.cross_state.trim()) return true;
-    if (getRunQueue(run.id).length > 0) return true;
-  }
+  if (hasProtectedCrossCheckpoint(run)) return true;
+  if (getRunQueue(run.id).length > 0) return true;
   return false;
+}
+
+export type BatchCleanupWorktreeReason =
+  | 'active'
+  | 'dirty'
+  | 'resumable'
+  | 'queued'
+  | 'protected_path'
+  | 'unverified_ownership'
+  | 'data_dir_mismatch'
+  | 'git_error';
+
+/**
+ * Shared TOCTOU-safe batch worktree deletion guard used by BOTH RunsDrawer batch cleanup
+ * and Settings Storage GC. Acquires the workspace write lock BEFORE re-reading DB/queue/git
+ * state, verifies strict ownership via `git worktree list --porcelain`, and performs a
+ * non-force `git worktree remove` (never falling back to recursive `rmSync`).
+ */
+export async function tryBatchCleanupWorktree(opts: {
+  worktreePath: string;
+  runId?: string;
+}): Promise<{ removed: boolean; reason?: BatchCleanupWorktreeReason; detail?: string }> {
+  const { worktreePath, runId } = opts;
+  if (!isDataDirOwnedByDb(getDbPath())) {
+    return { removed: false, reason: 'data_dir_mismatch' };
+  }
+  if (!worktreePath) {
+    return { removed: false, reason: 'protected_path' };
+  }
+
+  let releaseLock: (() => void) | null = null;
+  try {
+    releaseLock = acquireWorkspaceWriteLock(worktreePath, '批量清理 Worktree');
+  } catch {
+    return { removed: false, reason: 'active' };
+  }
+
+  try {
+    const freshRun = runId ? getRunById(runId) : undefined;
+    if (freshRun) {
+      if (freshRun.workspace_mode === 'direct') {
+        return { removed: false, reason: 'protected_path' };
+      }
+      if (
+        isRunActive(freshRun.id) ||
+        freshRun.status === 'running' ||
+        freshRun.status === 'waiting_review'
+      ) {
+        return { removed: false, reason: 'active' };
+      }
+      if (hasProtectedCrossCheckpoint(freshRun)) {
+        return { removed: false, reason: 'resumable' };
+      }
+      if (getRunQueue(freshRun.id).length > 0) {
+        return { removed: false, reason: 'queued' };
+      }
+    }
+
+    const registeredRepos = listRepos();
+    const liveRegisteredSet = collectRegisteredRepoPaths();
+    const resolvedNorm = normPath(worktreePath);
+    const realNorm = tryRealNormPath(worktreePath);
+    if (
+      liveRegisteredSet.has(resolvedNorm) ||
+      (realNorm && liveRegisteredSet.has(realNorm))
+    ) {
+      return { removed: false, reason: 'protected_path' };
+    }
+
+    const dirExists = fs.existsSync(worktreePath);
+    if (dirExists) {
+      if (!isLinkedWorktreeDir(worktreePath)) {
+        return { removed: false, reason: 'protected_path' };
+      }
+      const regEntry = getWorktreeRegistryEntry(worktreePath);
+      if (!regEntry) {
+        return { removed: false, reason: 'unverified_ownership' };
+      }
+      if (freshRun && regEntry.runId && regEntry.runId !== freshRun.id) {
+        return { removed: false, reason: 'unverified_ownership' };
+      }
+      if ((await hasDirtyWorktree(worktreePath)) || (await hasLocalIgnoredChanges(worktreePath))) {
+        return { removed: false, reason: 'dirty' };
+      }
+    }
+
+    // Resolve owning main repo strictly via `git worktree list --porcelain`
+    let ownerRepoPath = '';
+    if (freshRun) {
+      const repo = getRepoById(freshRun.repo_id);
+      if (repo?.local_path && fs.existsSync(repo.local_path)) {
+        if (!dirExists || (await isRegisteredWorktreeOfRepo(repo.local_path, worktreePath))) {
+          ownerRepoPath = repo.local_path;
+        }
+      }
+    } else if (dirExists) {
+      for (const repo of registeredRepos) {
+        if (repo.local_path && (await isRegisteredWorktreeOfRepo(repo.local_path, worktreePath))) {
+          ownerRepoPath = repo.local_path;
+          break;
+        }
+      }
+    }
+
+    if (dirExists && !ownerRepoPath) {
+      return { removed: false, reason: 'unverified_ownership' };
+    }
+    if (!isManagedWorktreePath(worktreePath, ownerRepoPath || undefined)) {
+      return { removed: false, reason: 'protected_path' };
+    }
+
+    const res = await cleanupWorktree(ownerRepoPath, worktreePath, freshRun?.branch_name, false, {
+      force: false,
+      registeredRepoPaths: registeredRepos.map((r) => r.local_path),
+      expectedRunId: freshRun?.id,
+      requireRegistry: true,
+    });
+    if (!res.removed) {
+      const mappedReason: BatchCleanupWorktreeReason =
+        res.reason === 'dirty'
+          ? 'dirty'
+          : res.reason === 'registered_repo_protected' ||
+              res.reason === 'not_linked_worktree' ||
+              res.reason === 'not_managed_path'
+            ? 'protected_path'
+            : res.reason === 'unverified_ownership' || res.reason === 'repo_missing'
+              ? 'unverified_ownership'
+              : 'git_error';
+      return { removed: false, reason: mappedReason, detail: res.reason };
+    }
+
+    if (freshRun) {
+      updateAndBroadcastRun(freshRun.id, { worktree_path: '' });
+    }
+    return { removed: true };
+  } finally {
+    releaseLock();
+  }
 }
 
 interface ScannedWorktree {
@@ -265,6 +446,7 @@ async function scanStorageInternals() {
   }
 
   // 1. Worktrees
+  const registeredRepoPaths = collectRegisteredRepoPaths();
   const worktrees: ScannedWorktree[] = [];
   if (fs.existsSync(WORKTREES_DIR)) {
     let entries: fs.Dirent[] = [];
@@ -277,6 +459,21 @@ async function scanStorageInternals() {
       const fullPath = path.join(WORKTREES_DIR, ent.name);
       const matchedRun = runByWorktreePath.get(normPath(fullPath));
       let isProtected = matchedRun ? isRunProtected(matchedRun, activeSet) : false;
+
+      // Never touch top-level symlinks, registered repos, or non-linked-worktree directories (e.g. standalone `.git/` repos)
+      if (!isProtected) {
+        const resolvedNorm = normPath(fullPath);
+        const realNorm = tryRealNormPath(fullPath);
+        if (
+          ent.isSymbolicLink() ||
+          registeredRepoPaths.has(resolvedNorm) ||
+          (realNorm && registeredRepoPaths.has(realNorm)) ||
+          !isLinkedWorktreeDir(fullPath)
+        ) {
+          isProtected = true;
+        }
+      }
+
       if (!isProtected && !matchedRun) {
         // Protect freshly created or in-flight worktrees whose worktree_path has not yet been written to SQLite
         const matchesActiveSuffix = activeIds.some(
@@ -295,12 +492,35 @@ async function scanStorageInternals() {
           }
         }
       }
-      // Never auto-delete a non-completed (failed/aborted/untracked) worktree that still has uncommitted changes
-      if (!isProtected && matchedRun?.status !== 'completed') {
-        if (matchedRun && getResumableCrossCheckpoint(matchedRun)) {
+      // Protect ALL worktrees (including completed ones!) that have uncommitted changes,
+      // modified copied ignored files, resumable checkpoints, or missing/mismatched creation registry
+      if (!isProtected) {
+        const regEntry = getWorktreeRegistryEntry(fullPath);
+        if (!regEntry || (matchedRun && regEntry.runId && regEntry.runId !== matchedRun.id)) {
           isProtected = true;
-        } else if (await hasDirtyWorktree(fullPath)) {
+        } else if (matchedRun && hasProtectedCrossCheckpoint(matchedRun)) {
           isProtected = true;
+        } else if ((await hasDirtyWorktree(fullPath)) || (await hasLocalIgnoredChanges(fullPath))) {
+          isProtected = true;
+        } else {
+          // Verify actual ownership by a registered main repo before marking cleanable
+          let verifiedOwner = false;
+          if (matchedRun) {
+            const ownerRepo = getRepoById(matchedRun.repo_id);
+            if (ownerRepo?.local_path) {
+              verifiedOwner = await isRegisteredWorktreeOfRepo(ownerRepo.local_path, fullPath);
+            }
+          } else {
+            for (const repo of listRepos()) {
+              if (repo.local_path && (await isRegisteredWorktreeOfRepo(repo.local_path, fullPath))) {
+                verifiedOwner = true;
+                break;
+              }
+            }
+          }
+          if (!verifiedOwner) {
+            isProtected = true;
+          }
         }
       }
       const bytes = await calcEntryBytesSafe(fullPath);
@@ -363,7 +583,8 @@ async function scanStorageInternals() {
       } catch {
         continue;
       }
-      const isProtected = referencedUploads.has(baseName) || now - mtimeMs < UPLOAD_GRACE_MS;
+      const isProtected =
+        referencedUploads.has(normUploadKey(baseName)) || now - mtimeMs < UPLOAD_GRACE_MS;
       uploads.push({ fullPath, name: ent.name, bytes, protected: isProtected });
     }
   }
@@ -486,6 +707,11 @@ export async function getStorageOverview(): Promise<StorageOverview> {
 export async function cleanupStorage(
   options: StorageCleanupOptions
 ): Promise<StorageCleanupResult> {
+  if (!isDataDirOwnedByDb(getDbPath())) {
+    throw new Error(
+      `当前数据目录（${DATA_DIR}）的归属与数据库（${getDbPath()}）不一致，已拒绝磁盘清理以防误删其他工作台实例的文件`
+    );
+  }
   const scanned = await scanStorageInternals();
   const before = buildOverviewFromScanned(scanned);
   const warnings: string[] = [];
@@ -499,51 +725,36 @@ export async function cleanupStorage(
   if (options.worktrees) {
     for (const item of scanned.worktrees) {
       if (item.protected) continue;
-      if (item.run) {
-        const latestRun = getRunById(item.run.id);
-        if (
-          isRunActive(item.run.id) ||
-          latestRun?.status === 'running' ||
-          latestRun?.status === 'waiting_review'
-        ) {
-          continue;
-        }
-        if (
-          latestRun &&
-          latestRun.status !== 'completed' &&
-          (Boolean(getResumableCrossCheckpoint(latestRun)) ||
-            getRunQueue(latestRun.id).length > 0 ||
-            (await hasDirtyWorktree(item.fullPath)))
-        ) {
-          continue;
-        }
-      } else if (await hasDirtyWorktree(item.fullPath)) {
-        continue;
-      }
-      const repo = item.run ? getRepoById(item.run.repo_id) : undefined;
-      if (!isManagedWorktreePath(item.fullPath, repo?.local_path)) {
-        continue;
-      }
-      try {
-        await cleanupWorktree(repo?.local_path || '', item.fullPath, item.run?.branch_name, false);
-        if (item.run) {
-          updateAndBroadcastRun(item.run.id, { worktree_path: '' });
-        }
+      const res = await tryBatchCleanupWorktree({
+        worktreePath: item.fullPath,
+        runId: item.run?.id,
+      });
+      if (res.removed) {
         removedWorktrees++;
-      } catch (err) {
-        warnings.push(
-          `清理 Worktree ${path.basename(item.fullPath)} 失败：${
-            err instanceof Error ? err.message : String(err)
-          }`
-        );
+      } else if (res.reason === 'dirty') {
+        warnings.push(`已保护含未提交改动的 Worktree：${path.basename(item.fullPath)}`);
+      } else if (res.reason === 'resumable' || res.reason === 'queued') {
+        warnings.push(`已保护含断点或待执行队列的 Worktree：${path.basename(item.fullPath)}`);
+      } else if (res.reason === 'protected_path' || res.reason === 'unverified_ownership') {
+        warnings.push(`跳过归属未确认或受保护目录：${path.basename(item.fullPath)}`);
+      } else if (res.reason === 'git_error') {
+        warnings.push(`清理 Worktree ${path.basename(item.fullPath)} 失败：${res.detail || 'git 拒绝移除'}`);
       }
     }
   }
 
+  const isRunStillProtectedNow = (rid?: string): boolean => {
+    if (!rid) return false;
+    if (isRunActive(rid)) return true;
+    const latest = getRunById(rid);
+    if (!latest) return false;
+    return isRunProtected(latest, new Set(getActiveRunIds()));
+  };
+
   if (options.piSessions) {
     for (const item of scanned.piSessions) {
       if (item.protected) continue;
-      if (item.runId && isRunActive(item.runId)) continue;
+      if (isRunStillProtectedNow(item.runId)) continue;
       try {
         fs.rmSync(item.fullPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 });
         removedPiSessions++;
@@ -556,6 +767,11 @@ export async function cleanupStorage(
   if (options.uploads) {
     for (const item of scanned.uploads) {
       if (item.protected) continue;
+      // Synchronously re-check all 4 reference tables right before unlink to close scan-to-delete races
+      const baseName = getBaseUploadFilename(item.name);
+      if (isUploadFilenameReferenced(baseName)) {
+        continue;
+      }
       try {
         fs.unlinkSync(item.fullPath);
         removedUploads++;
@@ -568,7 +784,7 @@ export async function cleanupStorage(
   if (options.runAssets) {
     for (const item of scanned.runAssets) {
       if (item.protected) continue;
-      if (item.runId && isRunActive(item.runId)) continue;
+      if (isRunStillProtectedNow(item.runId)) continue;
       try {
         fs.rmSync(item.fullPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 });
         removedRunAssets++;
@@ -579,8 +795,8 @@ export async function cleanupStorage(
   }
 
   if (options.vacuumDb) {
-    if (getActiveRunIds().length > 0) {
-      warnings.push('当前有任务正在运行，已自动跳过 SQLite 压缩整理（VACUUM）以避免锁冲突');
+    if (getActiveRunIds().length > 0 || getPendingRunStartCount() > 0) {
+      warnings.push('当前有任务正在运行或启动中，已自动跳过 SQLite 压缩整理（VACUUM）以避免锁冲突');
     } else {
       try {
         vacuumDatabase();

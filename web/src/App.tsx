@@ -838,15 +838,14 @@ export default function App() {
 
   const mergeEventsBySeq = useCallback(
     (runId: string, base: RunEventRecord[], incoming: RunEventRecord[]): RunEventRecord[] => {
-      if (base.length === 0) return incoming;
-      if (incoming.length === 0) return base;
       const bySeq = new Map<number, RunEventRecord>();
       for (const ev of base) {
         if (ev.run_id === runId) bySeq.set(ev.seq, ev);
       }
       for (const ev of incoming) {
-        bySeq.set(ev.seq, ev);
+        if (!ev.run_id || ev.run_id === runId) bySeq.set(ev.seq, ev);
       }
+      if (bySeq.size === 0) return [];
       return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
     },
     []
@@ -904,10 +903,54 @@ export default function App() {
         if (res.run.status !== 'running') {
           setStreamingDelta(null);
         }
+        const initialSameRunPrev = runEventsRef.current.filter((e) => e.run_id === reqRunId);
+        // Walk the contiguous prefix from initialSameRunPrev[0] so a live SSE event arriving
+        // ahead of a middle gap (e.g. local [1..100, 402]) never masks gap 101!
+        let prevContiguousEnd = 0;
+        if (initialSameRunPrev.length > 0) {
+          prevContiguousEnd = initialSameRunPrev[0].seq;
+          for (let i = 1; i < initialSameRunPrev.length; i++) {
+            if (initialSameRunPrev[i].seq === prevContiguousEnd + 1) {
+              prevContiguousEnd = initialSameRunPrev[i].seq;
+            } else {
+              break;
+            }
+          }
+        }
+
+        // If SSE reconnected after >1 window of events, catch up the middle gap via afterSeq
+        const caughtUpEvents: RunEventRecord[] = [];
+        if (
+          prevContiguousEnd > 0 &&
+          res.eventsMeta &&
+          res.eventsMeta.windowStartSeq > prevContiguousEnd + 1
+        ) {
+          let cursor = prevContiguousEnd;
+          for (let page = 0; page < 4 && cursor < res.eventsMeta.windowStartSeq - 1; page++) {
+            const deltaRes = await api.getRunEventsAfter(reqRunId, cursor, 500);
+            if (activeRunIdRef.current !== reqRunId) return;
+            if (deltaRes.events.length === 0) break;
+            for (const ev of deltaRes.events) {
+              caughtUpEvents.push(ev);
+              if (ev.seq > cursor) cursor = ev.seq;
+            }
+            if (!deltaRes.hasMoreAfter) break;
+          }
+        }
+
+        // Read the LATEST ref & drain live SSE pending buffer AFTER all awaits so events arriving
+        // mid-resync are never overwritten by a stale pre-await snapshot.
+        const latestSameRunPrev = runEventsRef.current.filter((e) => e.run_id === reqRunId);
         const pending = opts?.drainPending ? opts.drainPending() : [];
-        const incoming = pending.length > 0 ? [...res.events, ...pending] : res.events;
-        const sameRunPrev = runEventsRef.current.filter((e) => e.run_id === reqRunId);
-        const merged = mergeEventsBySeq(reqRunId, sameRunPrev, incoming);
+        const incoming = [
+          ...caughtUpEvents,
+          ...res.events,
+          ...pending,
+        ];
+        const merged = mergeEventsBySeq(reqRunId, latestSameRunPrev, incoming);
+        if (opts?.seenSeqs) {
+          for (const ev of merged) opts.seenSeqs.add(ev.seq);
+        }
         const mergedLen = merged.length;
         const unchanged =
           runEventsRef.current.length === mergedLen &&
@@ -921,8 +964,22 @@ export default function App() {
         if (res.eventsMeta) {
           const serverMeta = res.eventsMeta;
           setRunEventsMeta((prevMeta) => {
-            const total = Math.max(prevMeta?.total || 0, serverMeta.total, mergedLen);
-            if (mergedLen >= total) {
+            // Inspect actual seq gaps FIRST before comparing counts (e.g. [1..100, 102..402] has
+            // length 401 == snapshot total 401, yet still misses seq 101!).
+            const maxLoadedSeq = mergedLen > 0 ? merged[mergedLen - 1].seq : 0;
+            const total = Math.max(prevMeta?.total || 0, serverMeta.total, maxLoadedSeq, mergedLen);
+            let nextWindowStart = serverMeta.windowStartSeq;
+            let foundMiddleGap = false;
+            for (let i = merged.length - 1; i > 0; i--) {
+              if (merged[i].seq > merged[i - 1].seq + 1) {
+                nextWindowStart = merged[i].seq;
+                foundMiddleGap = true;
+                break;
+              }
+            }
+            const hasLeadingGap = mergedLen > 0 && merged[0].seq > 1;
+            const missingCount = Math.max(0, total - mergedLen);
+            if (!foundMiddleGap && !hasLeadingGap && missingCount === 0) {
               return {
                 total: mergedLen,
                 loaded: mergedLen,
@@ -931,25 +988,23 @@ export default function App() {
                 windowStartSeq: merged[0]?.seq ?? 0,
               };
             }
-            if (
+            if (!foundMiddleGap && hasLeadingGap) {
+              nextWindowStart = merged[0].seq;
+            } else if (
+              !foundMiddleGap &&
               prevMeta &&
               prevMeta.windowStartSeq > 0 &&
               prevMeta.windowStartSeq < serverMeta.windowStartSeq
             ) {
-              return {
-                ...prevMeta,
-                total,
-                loaded: mergedLen,
-                omittedCount: Math.max(0, total - mergedLen),
-                hasMore: total > mergedLen && prevMeta.hasMore,
-              };
+              nextWindowStart = prevMeta.windowStartSeq;
             }
             return {
               ...serverMeta,
               total,
               loaded: mergedLen,
-              omittedCount: Math.max(0, total - mergedLen),
-              hasMore: total > mergedLen && serverMeta.hasMore,
+              omittedCount: Math.max(missingCount, foundMiddleGap || hasLeadingGap ? 1 : 0),
+              hasMore: foundMiddleGap || hasLeadingGap || missingCount > 0,
+              windowStartSeq: nextWindowStart,
             };
           });
         }
@@ -1463,13 +1518,17 @@ export default function App() {
       permissionMode?: PermissionMode;
       userImageFiles?: string[];
     }) => {
-      if (!activeRunId) return;
+      const reqRunId = activeRunIdRef.current;
+      if (!reqRunId) return;
       await flushPendingNotesSave();
-      const res = await api.continueRun(activeRunId, payload);
-      setActiveRun(res.run);
-      if (Array.isArray(res.queue)) setRunQueue(res.queue);
+      const res = await api.continueRun(reqRunId, payload);
+      syncRunSnapshotToLists(res.run);
+      if (activeRunIdRef.current === reqRunId) {
+        setActiveRun(res.run);
+        if (Array.isArray(res.queue)) setRunQueue(res.queue);
+      }
     },
-    [activeRunId, flushPendingNotesSave]
+    [flushPendingNotesSave, syncRunSnapshotToLists]
   );
 
   const handleEnqueueFollowup = useCallback(
@@ -1482,13 +1541,17 @@ export default function App() {
       permissionMode?: PermissionMode;
       userImageFiles?: string[];
     }) => {
-      if (!activeRunId) return;
+      const reqRunId = activeRunIdRef.current;
+      if (!reqRunId) return;
       await flushPendingNotesSave();
-      const res = await api.enqueueRunFollowup(activeRunId, payload);
-      setRunQueue(res.queue);
-      if (res.run) setActiveRun(res.run);
+      const res = await api.enqueueRunFollowup(reqRunId, payload);
+      if (res.run) syncRunSnapshotToLists(res.run);
+      if (activeRunIdRef.current === reqRunId) {
+        setRunQueue(res.queue);
+        if (res.run) setActiveRun(res.run);
+      }
     },
-    [activeRunId, flushPendingNotesSave]
+    [flushPendingNotesSave, syncRunSnapshotToLists]
   );
 
   const handleSteerRun = useCallback(
@@ -1501,62 +1564,82 @@ export default function App() {
       permissionMode?: PermissionMode;
       userImageFiles?: string[];
     }) => {
-      if (!activeRunId) return;
+      const reqRunId = activeRunIdRef.current;
+      if (!reqRunId) return;
       await flushPendingNotesSave();
-      const res = await api.steerRun(activeRunId, payload);
-      setActiveRun(res.run);
-      setRunQueue(res.queue);
+      const res = await api.steerRun(reqRunId, payload);
+      syncRunSnapshotToLists(res.run);
+      if (activeRunIdRef.current === reqRunId) {
+        setActiveRun(res.run);
+        setRunQueue(res.queue);
+      }
     },
-    [activeRunId, flushPendingNotesSave]
+    [flushPendingNotesSave, syncRunSnapshotToLists]
   );
 
   const handleRunQueuedNow = useCallback(
     async (itemId: string) => {
-      if (!activeRunId) return;
+      const reqRunId = activeRunIdRef.current;
+      if (!reqRunId) return;
       await flushPendingNotesSave();
-      const res = await api.runQueuedFollowupNow(activeRunId, itemId);
-      setActiveRun(res.run);
-      setRunQueue(res.queue);
+      const res = await api.runQueuedFollowupNow(reqRunId, itemId);
+      syncRunSnapshotToLists(res.run);
+      if (activeRunIdRef.current === reqRunId) {
+        setActiveRun(res.run);
+        setRunQueue(res.queue);
+      }
     },
-    [activeRunId, flushPendingNotesSave]
+    [flushPendingNotesSave, syncRunSnapshotToLists]
   );
 
-  const handleRemoveQueuedItem = useCallback(
-    async (itemId: string) => {
-      if (!activeRunId) return null;
-      const res = await api.removeQueuedFollowup(activeRunId, itemId);
+  const handleRemoveQueuedItem = useCallback(async (itemId: string) => {
+    const reqRunId = activeRunIdRef.current;
+    if (!reqRunId) return null;
+    const res = await api.removeQueuedFollowup(reqRunId, itemId);
+    if (activeRunIdRef.current === reqRunId) {
       setRunQueue(res.queue);
-      return res.removed;
-    },
-    [activeRunId]
-  );
+    }
+    return res.removed;
+  }, []);
 
   const handleClearQueue = useCallback(async () => {
-    if (!activeRunId) return;
+    const reqRunId = activeRunIdRef.current;
+    if (!reqRunId) return;
     try {
-      const res = await api.clearRunQueue(activeRunId);
-      setRunQueue(res.queue);
+      const res = await api.clearRunQueue(reqRunId);
+      if (activeRunIdRef.current === reqRunId) {
+        setRunQueue(res.queue);
+      }
     } catch (e) {
-      setBannerError(e instanceof Error ? e.message : String(e));
+      if (activeRunIdRef.current === reqRunId) {
+        setBannerError(e instanceof Error ? e.message : String(e));
+      }
     }
-  }, [activeRunId]);
+  }, []);
 
   const handleAbortRun = useCallback(async () => {
-    if (!activeRunId) return;
+    const reqRunId = activeRunIdRef.current;
+    if (!reqRunId) return;
     try {
-      await api.abortRun(activeRunId);
+      await api.abortRun(reqRunId);
     } catch (e) {
-      setBannerError(e instanceof Error ? e.message : String(e));
+      if (activeRunIdRef.current === reqRunId) {
+        setBannerError(e instanceof Error ? e.message : String(e));
+      }
     }
-  }, [activeRunId]);
+  }, []);
 
   const handleResumeCrossReview = useCallback(async () => {
-    if (!activeRunId) return;
+    const reqRunId = activeRunIdRef.current;
+    if (!reqRunId) return;
     await flushPendingNotesSave();
-    const res = await api.resumeCrossReview(activeRunId);
-    setActiveRun(res.run);
-    setServerCrossCheckpoint(null);
-  }, [activeRunId, flushPendingNotesSave]);
+    const res = await api.resumeCrossReview(reqRunId);
+    syncRunSnapshotToLists(res.run);
+    if (activeRunIdRef.current === reqRunId) {
+      setActiveRun(res.run);
+      setServerCrossCheckpoint(null);
+    }
+  }, [flushPendingNotesSave, syncRunSnapshotToLists]);
 
   const handleGoToDiff = useCallback(() => {
     setWorkspaceTab('diff');
@@ -1601,8 +1684,8 @@ export default function App() {
     (wid: string, filename: string) => {
       const next = (userImagesMapRef.current[wid] || []).filter((x) => x.filename !== filename);
       setUserImagesMap((prev) => ({ ...prev, [wid]: next }));
+      // Unbind from workitem_prefs only; physical cleanup is reference-checked via storage GC so historical timeline thumbnails stay intact
       persistPrefs(wid, { user_images: next });
-      void api.deleteUploadedImage(filename).catch(() => {});
     },
     [persistPrefs]
   );
@@ -1620,8 +1703,8 @@ export default function App() {
     (wid: string, filename: string) => {
       const next = (userAttachmentsMapRef.current[wid] || []).filter((x) => x.filename !== filename);
       setUserAttachmentsMap((prev) => ({ ...prev, [wid]: next }));
+      // Unbind from workitem_prefs only; physical file & extracted markdown are reclaimed safely via reference-checked storage GC
       persistPrefs(wid, { user_attachments: next });
-      void api.deleteUploadedImage(filename).catch(() => {});
     },
     [persistPrefs]
   );
@@ -1748,10 +1831,13 @@ export default function App() {
         message: prompt,
         mode: 'execute',
       });
-      setActiveRun(run);
-      setWorkspaceTab('stream');
+      syncRunSnapshotToLists(run);
+      if (activeRunIdRef.current === curRunId) {
+        setActiveRun(run);
+        setWorkspaceTab('stream');
+      }
     },
-    [flushPendingNotesSave]
+    [flushPendingNotesSave, syncRunSnapshotToLists]
   );
 
   const handleSendCheckErrorToFix = useCallback(
@@ -1771,10 +1857,13 @@ export default function App() {
         message: prompt,
         mode: 'execute',
       });
-      setActiveRun(run);
-      setWorkspaceTab('stream');
+      syncRunSnapshotToLists(run);
+      if (activeRunIdRef.current === curRunId) {
+        setActiveRun(run);
+        setWorkspaceTab('stream');
+      }
     },
-    [flushPendingNotesSave]
+    [flushPendingNotesSave, syncRunSnapshotToLists]
   );
 
   const handleDeleteRun = async (runId: string) => {

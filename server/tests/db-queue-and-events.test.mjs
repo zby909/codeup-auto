@@ -7,8 +7,11 @@ import path from 'node:path';
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-db-test-'));
 process.env.CODEUP_DB_PATH = path.join(tmpDir, 'test-workbench.db');
 
+const config = await import('../dist/config.js');
 const db = await import('../dist/db/index.js');
 const storage = await import('../dist/storage/service.js');
+const contextSync = await import('../dist/runners/context-sync.js');
+const uploads = await import('../dist/routes/uploads.js');
 
 after(() => {
   try {
@@ -220,4 +223,189 @@ test('listUserEventMetaStrings returns only user event metas containing userImag
 
   db.deleteRunRecord('imgrun1');
   assert.equal(db.listUserEventMetaStrings().length, 0);
+});
+
+test('listRunEventsAfter paginates delta events strictly after cursor seq', () => {
+  makeRun('deltarun1');
+  for (let i = 1; i <= 12; i++) {
+    db.appendRunEvent({
+      run_id: 'deltarun1',
+      kind: 'tool_call',
+      title: `step-${i}`,
+      content: `body-${i}`,
+      meta: '{}',
+      created_at: 2000 + i,
+    });
+  }
+
+  const page1 = db.listRunEventsAfter('deltarun1', 3, 4);
+  assert.equal(page1.total, 12);
+  assert.equal(page1.hasMore, true);
+  assert.deepEqual(
+    page1.events.map((e) => e.seq),
+    [4, 5, 6, 7]
+  );
+
+  const page2 = db.listRunEventsAfter('deltarun1', 7, 10);
+  assert.equal(page2.total, 12);
+  assert.equal(page2.hasMore, false);
+  assert.deepEqual(
+    page2.events.map((e) => e.seq),
+    [8, 9, 10, 11, 12]
+  );
+
+  const empty = db.listRunEventsAfter('deltarun1', 12, 10);
+  assert.equal(empty.events.length, 0);
+  assert.equal(empty.hasMore, false);
+
+  db.deleteRunRecord('deltarun1');
+});
+
+test('isUploadFilenameReferenced tracks references across prefs, runs, followup queue, and events', () => {
+  assert.equal(db.isUploadFilenameReferenced('orphan-file.png'), false);
+
+  // 1. Referenced via workitem_prefs (user_images / user_attachments)
+  db.upsertWorkitemPrefs('local-ref-1', {
+    user_images: JSON.stringify(['pref-img.png']),
+    user_attachments: JSON.stringify([{ filename: 'pref-doc.pdf', originalName: 'spec.pdf' }]),
+  });
+  assert.equal(db.isUploadFilenameReferenced('pref-img.png'), true);
+  assert.equal(db.isUploadFilenameReferenced('pref-doc.pdf'), true);
+  assert.equal(db.isUploadFilenameReferenced('pref-img.png.extra'), false);
+
+  // 2. Referenced via runs.synced_user_images / synced_user_attachments
+  makeRun('refrun1');
+  db.updateRunRecord('refrun1', {
+    synced_user_images: JSON.stringify(['run-synced.png']),
+    synced_user_attachments: JSON.stringify(['run-synced.md']),
+  });
+  assert.equal(db.isUploadFilenameReferenced('run-synced.png'), true);
+  assert.equal(db.isUploadFilenameReferenced('run-synced.md'), true);
+
+  // 3. Referenced via run_followup_queue payload
+  db.enqueueRunFollowupItem('refrun1', {
+    id: 'ref-q-1',
+    message: 'see attached',
+    userImageFiles: ['queued-img.jpg'],
+    userAttachmentFiles: ['queued-doc.txt'],
+    createdAt: Date.now(),
+  });
+  assert.equal(db.isUploadFilenameReferenced('queued-img.jpg'), true);
+  assert.equal(db.isUploadFilenameReferenced('queued-doc.txt'), true);
+
+  // 4. Referenced via user run_events meta
+  db.appendRunEvent({
+    run_id: 'refrun1',
+    kind: 'user',
+    title: '追问',
+    content: '看图',
+    meta: JSON.stringify({ userImageFiles: ['event-img.webp'] }),
+    created_at: Date.now(),
+  });
+  assert.equal(db.isUploadFilenameReferenced('event-img.webp'), true);
+
+  // Cleanup run releases run/queue/event refs while pref refs stay until task deleted
+  db.deleteRunRecord('refrun1');
+  assert.equal(db.isUploadFilenameReferenced('run-synced.png'), false);
+  assert.equal(db.isUploadFilenameReferenced('queued-img.jpg'), false);
+  assert.equal(db.isUploadFilenameReferenced('event-img.webp'), false);
+  assert.equal(db.isUploadFilenameReferenced('pref-img.png'), true);
+
+  // 5. Transactional deleteLocalTask refuses non-local IDs (preserving their prefs), blocks when runs exist, and cleans up when empty
+  db.upsertWorkitemPrefs('yx-remote-99', { user_notes: 'keep remote prefs' });
+  assert.equal(db.deleteLocalTask('yx-remote-99'), 'not_found');
+  assert.equal(db.getWorkitemPrefs('yx-remote-99')?.user_notes, 'keep remote prefs');
+
+  db.createLocalTask({
+    id: 'local-ref-1',
+    serial_number: 'LOCAL-REF-1',
+    subject: 'Local Ref Task',
+    description: 'desc',
+    category: 'Req',
+    status_name: '待处理',
+    created_at: Date.now(),
+  });
+  assert.ok(db.getWorkitemPrefs('local-ref-1'));
+  if (process.platform === 'win32') {
+    assert.equal(db.isUploadFilenameReferenced('PREF-IMG.PNG'), true, 'Windows filename ref check must be case-insensitive');
+  }
+  assert.equal(db.deleteLocalTask('local-ref-1'), 'deleted');
+  assert.equal(db.getWorkitemPrefs('local-ref-1'), undefined);
+  assert.equal(db.isUploadFilenameReferenced('pref-img.png'), false);
+  assert.equal(db.isUploadFilenameReferenced('pref-doc.pdf'), false);
+});
+
+test('CODEUP_DB_PATH isolates DATA_DIR, refuses auto-claim on GC, and enforces .data-owner.json DB ownership', () => {
+  assert.equal(
+    config.normalizePathForCompare(config.DATA_DIR),
+    config.normalizePathForCompare(tmpDir)
+  );
+  // Before ensureDataDirOwner runs, isDataDirOwnedByDb MUST return false (never auto-claim during GC!)
+  try {
+    fs.rmSync(config.DATA_OWNER_FILE, { force: true });
+  } catch {
+    // ignore
+  }
+  assert.equal(config.isDataDirOwnedByDb(db.getDbPath()), false, 'GC must never auto-claim missing .data-owner.json');
+  assert.equal(config.ensureDataDirOwner(db.getDbPath()).ok, true);
+  assert.equal(config.isDataDirOwnedByDb(db.getDbPath()), true);
+  assert.equal(
+    config.isDataDirOwnedByDb(path.join(tmpDir, 'other-instance.db')),
+    false,
+    'mismatched DB must NOT be allowed to GC another DB data root'
+  );
+
+  // Regular file inside UPLOADS_DIR resolves safely; outside symlink inside UPLOADS_DIR must be rejected
+  fs.mkdirSync(config.UPLOADS_DIR, { recursive: true });
+  const regularUpload = path.join(config.UPLOADS_DIR, 'safe-img.png');
+  fs.writeFileSync(regularUpload, Buffer.from('png'));
+  assert.ok(uploads.resolveSafeUploadPath('safe-img.png'));
+
+  // Brand-new empty DB (dbExistedBeforeOpen=false) must NOT hijack a non-empty legacy data dir missing .data-owner.json
+  try {
+    fs.rmSync(config.DATA_OWNER_FILE, { force: true });
+  } catch {
+    // ignore
+  }
+  const hijackAttempt = config.ensureDataDirOwner(path.join(tmpDir, 'workbench.db'), {
+    dbExistedBeforeOpen: false,
+  });
+  assert.equal(hijackAttempt.ok, false, 'brand-new empty DB must not claim non-empty data dir');
+
+  // Re-establish valid ownership for this test DB
+  assert.equal(config.ensureDataDirOwner(db.getDbPath(), { dbExistedBeforeOpen: true }).ok, false);
+  // Empty uploads dir allows clean claim
+  fs.rmSync(regularUpload, { force: true });
+  assert.equal(config.ensureDataDirOwner(db.getDbPath()).ok, true);
+
+  const outsideSecret = path.join(tmpDir, 'outside-secret.png');
+  fs.writeFileSync(outsideSecret, Buffer.from('secret'));
+  const symlinkPath = path.join(config.UPLOADS_DIR, 'linked-out.png');
+  let symlinkCreated = false;
+  try {
+    fs.symlinkSync(outsideSecret, symlinkPath, 'file');
+    symlinkCreated = true;
+  } catch {
+    // Windows without Developer Mode may forbid file symlink creation (EPERM) — skip only creation
+  }
+  if (symlinkCreated) {
+    assert.equal(
+      uploads.resolveSafeUploadPath('linked-out.png'),
+      null,
+      'symlink inside uploads/ pointing outside must be rejected'
+    );
+  }
+});
+
+test('validateOptionalCliArg blocks leading dashes, non-strings, whitespace, and shell chars while allowing model IDs', () => {
+  for (const okVal of ['gpt-5.3', 'q2-gpt/Quasar', 'claude-sonnet-4-6', '@cf/meta/llama-3:latest', 'high']) {
+    assert.equal(contextSync.validateOptionalCliArg('模型', okVal), okVal);
+  }
+  assert.equal(contextSync.validateOptionalCliArg('模型', '   '), undefined);
+  for (const badVal of ['--inject-flag', '-m', '.hidden', '/etc/passwd', 'bad model', 'a;rm -rf /', 'a`id`']) {
+    assert.throws(() => contextSync.validateOptionalCliArg('模型', badVal), /非法字符|不能以 - 开头/);
+  }
+  for (const badType of [123, { model: 'x' }, ['x'], true]) {
+    assert.throws(() => contextSync.validateOptionalCliArg('模型', badType), /参数类型无效/);
+  }
 });

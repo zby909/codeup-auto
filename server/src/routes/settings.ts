@@ -12,6 +12,7 @@ import {
   type YunxiaoProfileRecord,
 } from '../db/index.js';
 import { detectAvailableClis } from '../runners/detect.js';
+import { validateOptionalCliArg } from '../runners/context-sync.js';
 import { getRunnerModelsCatalog } from '../runners/models.js';
 import { cleanupStorage, getStorageOverview } from '../storage/service.js';
 import {
@@ -314,7 +315,11 @@ settingsRouter.put('/', async (req, res, next) => {
       'openai_model',
     ];
     for (const k of directFields) {
-      if (typeof body[k] === 'string') {
+      if (body[k] !== undefined && body[k] !== null) {
+        if (typeof body[k] !== 'string') {
+          res.status(400).json({ error: `设置字段 ${k} 类型无效，必须为字符串` });
+          return;
+        }
         patch[k] = body[k].trim();
       }
     }
@@ -327,6 +332,22 @@ settingsRouter.put('/', async (req, res, next) => {
       !['workspace', 'full', 'readonly'].includes(patch.default_permission_mode)
     ) {
       res.status(400).json({ error: `无效的默认权限模式：${patch.default_permission_mode}` });
+      return;
+    }
+    try {
+      for (const [key, label] of [
+        ['agy_model', 'AGY 默认模型'],
+        ['codex_model', 'Codex 默认模型'],
+        ['pi_provider', 'Pi Provider'],
+        ['pi_model', 'Pi 默认模型'],
+        ['openai_model', 'OpenAI 模型名称'],
+      ] as const) {
+        if (patch[key]) {
+          patch[key] = validateOptionalCliArg(label, patch[key]) || '';
+        }
+      }
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
       return;
     }
     if (patch.yunxiao_domain !== undefined) {

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { isProtectedBranch, normalizeBranchName } from '../config.js';
-import { deleteRepo, getRepoById, listRepos, upsertRepo } from '../db/index.js';
+import { countRunsByRepoId, deleteRepo, getRepoById, listRepos, upsertRepo } from '../db/index.js';
 import {
   inspectGitRepo,
   isSafeBranchName,
@@ -9,6 +9,7 @@ import {
   pickLocalFolderDialog,
 } from '../git/service.js';
 import { hasActiveRunForRepo } from '../runners/manager.js';
+import { normalizePhysicalRepoKey } from '../runners/runtime-state.js';
 
 export const reposRouter = Router();
 
@@ -94,10 +95,31 @@ reposRouter.post('/', async (req, res, next) => {
 
     const existingId = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : '';
     const existing = existingId ? getRepoById(existingId) : undefined;
+    const canonicalLocalPath = inspection.topLevelPath || localPath;
+    const incomingPhysKey = normalizePhysicalRepoKey(canonicalLocalPath);
+    if (
+      existing &&
+      normalizePhysicalRepoKey(existing.local_path) !== incomingPhysKey &&
+      countRunsByRepoId(existing.id) > 0
+    ) {
+      res.status(409).json({
+        error: '该仓库已有历史运行记录，不允许原地更改本地目录路径，以免历史任务合并到错误仓库；请新增独立仓库配置',
+      });
+      return;
+    }
+    const duplicate = listRepos().find(
+      (r) => r.id !== existing?.id && normalizePhysicalRepoKey(r.local_path) === incomingPhysKey
+    );
+    if (duplicate) {
+      res.status(409).json({
+        error: `该本地仓库目录（或其子目录）已被「${duplicate.name}」登记，请直接复用或编辑已有仓库配置，避免重复绑定同一主目录`,
+      });
+      return;
+    }
     const repo = upsertRepo({
       id: existing?.id || crypto.randomUUID().replace(/-/g, '').slice(0, 12),
       name,
-      local_path: localPath,
+      local_path: canonicalLocalPath,
       base_branch: baseBranch,
       branch_prefix: branchPrefix,
       check_command: checkCommand,

@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
-import { UPLOADS_DIR } from '../config.js';
+import { normalizePathForCompare, UPLOADS_DIR } from '../config.js';
+import { isUploadFilenameReferenced } from '../db/index.js';
 import { extractAttachmentFile } from '../uploads/extract.js';
 
 export const uploadsRouter = Router();
@@ -43,11 +44,23 @@ const ALLOWED_DOC_EXTS = new Set([
   'log',
 ]);
 
+function isManagedRegularUploadFile(fullPath: string): boolean {
+  try {
+    const st = fs.lstatSync(fullPath);
+    if (st.isSymbolicLink() || !st.isFile()) return false;
+    const parentNorm = normalizePathForCompare(path.dirname(fullPath));
+    const uploadsNorm = normalizePathForCompare(UPLOADS_DIR);
+    return parentNorm === uploadsNorm;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveSafeUploadPath(filename: string): string | null {
   const clean = filename.trim();
   if (!SAFE_IMAGE_RE.test(clean) && !SAFE_ATTACHMENT_RE.test(clean)) return null;
   const full = path.join(UPLOADS_DIR, clean);
-  if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return null;
+  if (!isManagedRegularUploadFile(full)) return null;
   return full;
 }
 
@@ -219,14 +232,24 @@ uploadsRouter.get('/:filename', (req, res) => {
 
 uploadsRouter.delete('/:filename', (req, res) => {
   const full = resolveSafeUploadPath(req.params.filename);
-  if (full) {
-    for (const p of [full, `${full}.extracted.md`, `${full}.meta.json`]) {
-      try {
-        if (fs.existsSync(p)) fs.unlinkSync(p);
-      } catch {
-        // ignore
+  if (!full) {
+    res.json({ ok: true, deleted: false });
+    return;
+  }
+  const actualName = path.basename(full);
+  if (isUploadFilenameReferenced(actualName) || isUploadFilenameReferenced(req.params.filename)) {
+    res.json({ ok: true, deleted: false, referenced: true });
+    return;
+  }
+  // Strictly delete ONLY managed regular files directly inside UPLOADS_DIR (never follow symlinks)
+  for (const p of [full, `${full}.extracted.md`, `${full}.meta.json`]) {
+    try {
+      if (isManagedRegularUploadFile(p)) {
+        fs.unlinkSync(p);
       }
+    } catch {
+      // ignore
     }
   }
-  res.json({ ok: true });
+  res.json({ ok: true, deleted: true });
 });

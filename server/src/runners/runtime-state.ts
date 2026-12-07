@@ -1,10 +1,118 @@
-import { getRunById, type RunRecord } from '../db/index.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { getRepoById, getRunById, type RunRecord } from '../db/index.js';
 import type { RunningHandle } from './types.js';
+
+export interface WorkspaceWriteLockEntry {
+  ownerLabel: string;
+  runId?: string;
+}
 
 export const activeHandles = new Map<string, RunningHandle>();
 export const pendingDirectRepos = new Map<string, string>();
+export const pendingRunStarts = new Set<string>();
+export const activeRepoMerges = new Set<string>();
+export const activeWorkspaceWriteLocks = new Map<string, WorkspaceWriteLockEntry>();
+export const runControlLocks = new Set<string>();
 export const steeringRuns = new Set<string>();
 export const steeredAbortHandles = new WeakSet<RunningHandle>();
+
+/**
+ * Resolves a local path to its canonical physical Git repository / worktree root so
+ * aliases, symlinks, casing differences, and subdirectories of the same repo all map
+ * to the exact same physical lock key.
+ */
+export function normalizePhysicalRepoKey(localPath: string): string {
+  if (!localPath) return '';
+  let resolved = path.resolve(localPath);
+  const realpathFn = fs.realpathSync.native ?? fs.realpathSync;
+  try {
+    resolved = realpathFn(resolved);
+  } catch {
+    // keep logical resolved path if directory doesn't exist yet
+  }
+  let cur = resolved;
+  for (let i = 0; i < 64; i++) {
+    try {
+      if (fs.existsSync(path.join(cur, '.git'))) {
+        resolved = cur;
+        break;
+      }
+    } catch {
+      break;
+    }
+    const parent = path.dirname(cur);
+    if (!parent || parent === cur) break;
+    cur = parent;
+  }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function isRepoMergeActive(localPath: string, excludeRunId?: string): boolean {
+  const key = normalizePhysicalRepoKey(localPath);
+  if (!key) return false;
+  if (activeRepoMerges.has(key)) return true;
+  const entry = activeWorkspaceWriteLocks.get(key);
+  if (!entry) return false;
+  if (excludeRunId && entry.runId === excludeRunId) return false;
+  return true;
+}
+
+export function getWorkspaceWriteLockOwner(localPath: string, excludeRunId?: string): string | null {
+  const key = normalizePhysicalRepoKey(localPath);
+  if (!key) return null;
+  if (activeRepoMerges.has(key)) return '本地分支合并';
+  const entry = activeWorkspaceWriteLocks.get(key);
+  if (!entry) return null;
+  if (excludeRunId && entry.runId === excludeRunId) return null;
+  return entry.ownerLabel;
+}
+
+export function acquireWorkspaceWriteLock(
+  localPath: string,
+  ownerLabel: string,
+  runId?: string
+): () => void {
+  const key = normalizePhysicalRepoKey(localPath);
+  if (!key) return () => {};
+  const existing = activeWorkspaceWriteLocks.get(key);
+  if (existing) {
+    const err = new Error(
+      `该工作目录当前正在执行「${existing.ownerLabel}」，请等待完成后再执行「${ownerLabel}」`
+    ) as Error & {
+      status?: number;
+    };
+    err.status = 409;
+    throw err;
+  }
+  const entry: WorkspaceWriteLockEntry = { ownerLabel, runId };
+  activeWorkspaceWriteLocks.set(key, entry);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (activeWorkspaceWriteLocks.get(key) === entry) {
+      activeWorkspaceWriteLocks.delete(key);
+    }
+  };
+}
+
+export function acquireRunControlLock(runId: string, actionLabel: string): () => void {
+  if (runControlLocks.has(runId)) {
+    const err = new Error(`该运行任务正在执行另一项控制操作，请稍后再试（${actionLabel}）`) as Error & {
+      status?: number;
+    };
+    err.status = 409;
+    throw err;
+  }
+  runControlLocks.add(runId);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    runControlLocks.delete(runId);
+  };
+}
 
 export interface PendingRunGuard {
   handle: RunningHandle;
@@ -50,21 +158,59 @@ export function sleepMs(ms: number): Promise<void> {
 }
 
 export function hasActiveRunForRepo(repoId: string): boolean {
-  if (pendingDirectRepos.has(repoId)) return true;
+  const repo = getRepoById(repoId);
+  const physKey = repo?.local_path ? normalizePhysicalRepoKey(repo.local_path) : '';
+  if (pendingDirectRepos.has(repoId) || (physKey && pendingDirectRepos.has(physKey))) {
+    return true;
+  }
+  if (physKey && activeRepoMerges.has(physKey)) return true;
   for (const activeId of activeHandles.keys()) {
     const r = getRunById(activeId);
-    if (r && r.repo_id === repoId) {
-      return true;
+    if (!r) continue;
+    if (r.repo_id === repoId) return true;
+    if (physKey) {
+      const otherRepo = getRepoById(r.repo_id);
+      const otherKey = otherRepo?.local_path ? normalizePhysicalRepoKey(otherRepo.local_path) : '';
+      if (otherKey && otherKey === physKey) return true;
     }
   }
   return false;
+}
+
+export function hasActiveDirectRunOnPath(
+  localPath: string,
+  excludeRunId?: string
+): RunRecord | undefined {
+  const physKey = normalizePhysicalRepoKey(localPath);
+  if (!physKey) return undefined;
+  const pendingSerial = pendingDirectRepos.get(physKey);
+  if (pendingSerial) {
+    return {
+      id: '__pending__',
+      repo_id: '',
+      workspace_mode: 'direct',
+      workitem_serial: pendingSerial,
+    } as RunRecord;
+  }
+  for (const activeId of activeHandles.keys()) {
+    if (excludeRunId && activeId === excludeRunId) continue;
+    const r = getRunById(activeId);
+    if (!r || r.workspace_mode !== 'direct') continue;
+    const runPath = r.worktree_path || getRepoById(r.repo_id)?.local_path || '';
+    if (runPath && normalizePhysicalRepoKey(runPath) === physKey) {
+      return r;
+    }
+  }
+  return undefined;
 }
 
 export function hasActiveDirectRunOnRepo(
   repoId: string,
   excludeRunId?: string
 ): RunRecord | undefined {
-  const pendingSerial = pendingDirectRepos.get(repoId);
+  const repo = getRepoById(repoId);
+  const physKey = repo?.local_path ? normalizePhysicalRepoKey(repo.local_path) : '';
+  const pendingSerial = pendingDirectRepos.get(repoId) || (physKey ? pendingDirectRepos.get(physKey) : undefined);
   if (pendingSerial) {
     return {
       id: '__pending__',
@@ -76,8 +222,13 @@ export function hasActiveDirectRunOnRepo(
   for (const activeId of activeHandles.keys()) {
     if (excludeRunId && activeId === excludeRunId) continue;
     const r = getRunById(activeId);
-    if (r && r.repo_id === repoId && r.workspace_mode === 'direct') {
-      return r;
+    if (!r || r.workspace_mode !== 'direct') continue;
+    if (r.repo_id === repoId) return r;
+    if (physKey) {
+      const otherPath = r.worktree_path || getRepoById(r.repo_id)?.local_path || '';
+      if (otherPath && normalizePhysicalRepoKey(otherPath) === physKey) {
+        return r;
+      }
     }
   }
   return undefined;
@@ -89,4 +240,8 @@ export function isRunActive(runId: string): boolean {
 
 export function getActiveRunIds(): string[] {
   return Array.from(activeHandles.keys());
+}
+
+export function getPendingRunStartCount(): number {
+  return pendingRunStarts.size;
 }

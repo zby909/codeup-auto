@@ -409,26 +409,38 @@ const RunComposer = memo(function RunComposer({
   };
 
   const handleRunQueuedItemNow = async (itemId: string) => {
-    if (!onRunQueuedNow) return;
+    if (!onRunQueuedNow || !run) return;
+    const reqRunId = run.id;
     setBusyQueueId(itemId);
     setErr('');
     try {
       await onRunQueuedNow(itemId);
-      onAfterSend();
+      if (activeDraftRunIdRef.current === reqRunId) {
+        onAfterSend();
+      }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      if (activeDraftRunIdRef.current === reqRunId) {
+        setErr(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setBusyQueueId(null);
+      if (activeDraftRunIdRef.current === reqRunId) {
+        setBusyQueueId(null);
+      }
     }
   };
 
   const handleEditQueuedItem = async (item: QueuedFollowupItem) => {
-    if (!onRemoveQueued) return;
+    if (!onRemoveQueued || !run) return;
+    const reqRunId = run.id;
     setBusyQueueId(item.id);
     setErr('');
     try {
       const removed = await onRemoveQueued(item.id);
       if (!removed) return;
+      if (activeDraftRunIdRef.current !== reqRunId) {
+        // Run switched while waiting: do not overwrite the new run's composer draft
+        return;
+      }
       setFollowup((prev) => (prev.trim() ? `${removed.message}\n${prev}` : removed.message));
       if (removed.userImageFiles && removed.userImageFiles.length > 0) {
         setFollowupImages((prev) => {
@@ -462,9 +474,13 @@ const RunComposer = memo(function RunComposer({
       if (removed.effort !== undefined) setNextEffort(removed.effort);
       if (removed.permissionMode) setNextPerm(removed.permissionMode);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      if (activeDraftRunIdRef.current === reqRunId) {
+        setErr(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setBusyQueueId(null);
+      if (activeDraftRunIdRef.current === reqRunId) {
+        setBusyQueueId(null);
+      }
     }
   };
 

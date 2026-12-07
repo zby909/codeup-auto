@@ -1,19 +1,20 @@
+import fs from 'node:fs';
 import { Router } from 'express';
-import { isProtectedBranch } from '../config.js';
 import {
   deleteRunRecord,
   getRepoById,
   getRunById,
+  listRunEventsAfter,
   listRunEventsWindow,
   listRuns,
   listRunsWithWorktree,
 } from '../db/index.js';
 import {
+  assertWorktreeBranchMatch,
   cleanupWorktree,
   commitAndPushWorktree,
+  getRepoIdentityFingerprint,
   getWorktreeDiff,
-  hasDirtyWorktree,
-  inspectGitRepo,
   isManagedWorktreePath,
   isSafeBranchName,
   mergeBranchesLocal,
@@ -22,6 +23,12 @@ import {
   runCheckCommand,
 } from '../git/service.js';
 import { generateDeliveryDraft } from '../llm/openai.js';
+import { validateOptionalCliArg } from '../runners/context-sync.js';
+import {
+  acquireRunControlLock,
+  acquireWorkspaceWriteLock,
+  isRepoMergeActive,
+} from '../runners/runtime-state.js';
 import {
   abortAndWaitRun,
   abortTaskRun,
@@ -46,27 +53,31 @@ import {
   updateAndBroadcastRun,
 } from '../runners/manager.js';
 import type { PermissionMode, RunMode, RunnerType, WorkspaceMode } from '../runners/types.js';
+import { tryBatchCleanupWorktree } from '../storage/service.js';
 import { createCodeupChangeRequest } from '../yunxiao/client.js';
 
 export const runsRouter = Router();
 
-const SAFE_CLI_OPTION_RE = /^[a-zA-Z0-9._/:@+-]{1,120}$/;
-
-function validateOptionalCliArg(label: string, raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  if (!SAFE_CLI_OPTION_RE.test(trimmed)) {
-    throw new Error(`${label} 包含非法字符：${trimmed.slice(0, 40)}`);
-  }
-  return trimmed;
-}
-
 function parseStrictRunMode(raw: unknown, fallback?: RunMode): RunMode | undefined {
   if (raw === undefined || raw === null || raw === '') return fallback;
-  const trimmed = String(raw).trim();
+  if (typeof raw !== 'string') {
+    throw new Error('无效的执行模式类型（仅支持字符串 plan / execute）');
+  }
+  const trimmed = raw.trim();
   if (trimmed === 'plan' || trimmed === 'execute') return trimmed;
   throw new Error(`无效的执行模式："${trimmed}"（仅支持 plan / execute）`);
+}
+
+function parseStrictPermissionMode(raw: unknown): PermissionMode | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string') {
+    throw new Error('无效的权限模式类型（仅支持字符串 workspace / full / readonly）');
+  }
+  const trimmed = raw.trim();
+  if (trimmed === 'workspace' || trimmed === 'full' || trimmed === 'readonly') {
+    return trimmed;
+  }
+  throw new Error(`无效的权限模式："${trimmed}"（仅支持 workspace / full / readonly）`);
 }
 
 runsRouter.get('/', (req, res) => {
@@ -119,19 +130,16 @@ runsRouter.post('/', async (req, res, next) => {
     let mode: RunMode;
     let model: string | undefined;
     let effort: string | undefined;
+    let permissionMode: PermissionMode | undefined;
     try {
       mode = parseStrictRunMode(body.mode, 'plan')!;
       model = validateOptionalCliArg('模型名称', body.model);
       effort = validateOptionalCliArg('思考强度', body.effort);
+      permissionMode = parseStrictPermissionMode(body.permissionMode);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
       return;
     }
-    const permissionMode =
-      typeof body.permissionMode === 'string' &&
-      ['workspace', 'full', 'readonly'].includes(body.permissionMode)
-        ? (body.permissionMode as PermissionMode)
-        : undefined;
     const baseBranch = typeof body.baseBranch === 'string' ? body.baseBranch.trim() : undefined;
     const workspaceMode: WorkspaceMode =
       body.workspaceMode === 'direct' ? 'direct' : 'worktree';
@@ -200,6 +208,18 @@ runsRouter.get('/:id/events', (req, res) => {
     res.status(404).json({ error: '未找到执行记录' });
     return;
   }
+  const rawAfter = Number(req.query.afterSeq);
+  if (Number.isFinite(rawAfter) && rawAfter >= 0 && req.query.afterSeq !== undefined) {
+    const rawLimit = Number(req.query.limit);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 500;
+    const caughtUp = listRunEventsAfter(run.id, Math.floor(rawAfter), limit);
+    res.json({
+      events: caughtUp.events,
+      hasMoreAfter: caughtUp.hasMore,
+      total: caughtUp.total,
+    });
+    return;
+  }
   const all = req.query.all === '1' || req.query.all === 'true';
   const rawBefore = Number(req.query.beforeSeq);
   const beforeSeq = Number.isFinite(rawBefore) && rawBefore > 0 ? Math.floor(rawBefore) : undefined;
@@ -262,11 +282,7 @@ function parseFollowupBody(body: Record<string, unknown> | undefined) {
     | undefined;
   const model = validateOptionalCliArg('模型名称', body?.model);
   const effort = validateOptionalCliArg('思考强度', body?.effort);
-  const permissionMode =
-    typeof body?.permissionMode === 'string' &&
-    ['workspace', 'full', 'readonly'].includes(body.permissionMode)
-      ? (body.permissionMode as PermissionMode)
-      : undefined;
+  const permissionMode = parseStrictPermissionMode(body?.permissionMode);
   const userImageFiles = Array.isArray(body?.userImageFiles)
     ? body.userImageFiles.filter((x: unknown): x is string => typeof x === 'string')
     : [];
@@ -426,7 +442,13 @@ runsRouter.post('/:id/check', async (req, res, next) => {
       res.status(400).json({ error: '未指定校验命令，请在仓库设置中配置或临时输入命令' });
       return;
     }
-    const result = await runCheckCommand(run.worktree_path, command);
+    const releaseCheckLock = acquireWorkspaceWriteLock(run.worktree_path, '验收校验命令');
+    let result;
+    try {
+      result = await runCheckCommand(run.worktree_path, command);
+    } finally {
+      releaseCheckLock();
+    }
     recordAndEmit(run.id, {
       kind: result.exitCode === 0 ? 'command' : 'error',
       title: `手动校验 ${result.exitCode === 0 ? '通过' : '失败'} (${(result.durationMs / 1000).toFixed(1)}s)`,
@@ -484,6 +506,12 @@ runsRouter.post('/:id/commit-push', async (req, res, next) => {
         });
         return;
       }
+      if (isRepoMergeActive(run.worktree_path)) {
+        res.status(409).json({
+          error: '主仓库当前正在执行本地分支合并，请等待合并完成后再提交/推送',
+        });
+        return;
+      }
     }
     const commitMessage =
       typeof req.body?.commitMessage === 'string' ? req.body.commitMessage.trim() : '';
@@ -493,12 +521,26 @@ runsRouter.post('/:id/commit-push', async (req, res, next) => {
       return;
     }
 
-    const result = await commitAndPushWorktree(
-      run.worktree_path,
-      run.branch_name,
-      commitMessage,
-      push
-    );
+    const releaseCommitLock = acquireWorkspaceWriteLock(run.worktree_path, '提交与推送');
+    let result;
+    try {
+      result = await commitAndPushWorktree(
+        run.worktree_path,
+        run.branch_name,
+        commitMessage,
+        push
+      );
+    } finally {
+      releaseCommitLock();
+    }
+    // Persist any legacy event-reconstructed cross-review checkpoint to SQLite BEFORE appending
+    // delivery events (both local-only commit and push), so a crash or reverse-scan never drops it.
+    if (!run.cross_state) {
+      const legacyCp = getResumableCrossCheckpoint(run);
+      if (legacyCp) {
+        updateAndBroadcastRun(run.id, { cross_state: JSON.stringify(legacyCp) });
+      }
+    }
     recordAndEmit(run.id, {
       kind: 'system',
       title: push ? `已提交并推送分支 ${run.branch_name}` : `已本地提交 ${result.commitHash}`,
@@ -537,6 +579,36 @@ runsRouter.post('/:id/merge-local', async (req, res, next) => {
       });
       return;
     }
+    // Verify stable repository identity fingerprint (commonDir + root commit SHA).
+    // Fail closed if identity mismatches OR if a legacy run has neither persisted fingerprint nor live worktree!
+    const repoIdentity = await getRepoIdentityFingerprint(repo.local_path);
+    if (!repoIdentity) {
+      res.status(409).json({ error: '无法核验目标本地仓库的 Git 身份指纹，已拒绝执行本地合并' });
+      return;
+    }
+    const worktreeExists = Boolean(run.worktree_path && fs.existsSync(run.worktree_path));
+    if (run.repo_common_dir) {
+      if (run.repo_common_dir !== repoIdentity) {
+        res.status(409).json({
+          error: '历史运行记录绑定的 Git 仓库身份指纹与当前仓库不一致，已拒绝合并以防污染其他仓库',
+        });
+        return;
+      }
+    } else if (!worktreeExists) {
+      res.status(409).json({
+        error: '该历史运行记录缺少仓库身份指纹且工作目录已清理，无法核验目标仓库归属，已拒绝自动合并与推送',
+      });
+      return;
+    }
+    if (worktreeExists) {
+      const wtIdentity = await getRepoIdentityFingerprint(run.worktree_path);
+      if (!wtIdentity || wtIdentity !== repoIdentity) {
+        res.status(409).json({
+          error: '历史运行目录与当前仓库配置指向不同的 Git 仓库，已拒绝合并以防污染目标仓库',
+        });
+        return;
+      }
+    }
     const sourceBranch =
       typeof req.body?.sourceBranch === 'string' && req.body.sourceBranch.trim()
         ? req.body.sourceBranch.trim()
@@ -556,6 +628,12 @@ runsRouter.post('/:id/merge-local', async (req, res, next) => {
       allowReleaseTarget,
       sourceWorktreePath: sourceBranch === run.branch_name ? run.worktree_path : undefined,
     });
+    if (!run.cross_state) {
+      const legacyCp = getResumableCrossCheckpoint(run);
+      if (legacyCp) {
+        updateAndBroadcastRun(run.id, { cross_state: JSON.stringify(legacyCp) });
+      }
+    }
     recordAndEmit(run.id, {
       kind: 'system',
       title: `已本地合并 ${result.sourceBranch} → ${result.targetBranch}${pushTarget ? ' 并推送' : ''}`,
@@ -611,7 +689,12 @@ runsRouter.post('/:id/create-mr', async (req, res, next) => {
       workitemId: run.workitem_id,
     });
 
-    updateAndBroadcastRun(run.id, { mr_url: mr.webUrl, status: 'completed' });
+    const legacyCp = !run.cross_state ? getResumableCrossCheckpoint(run) : null;
+    updateAndBroadcastRun(run.id, {
+      mr_url: mr.webUrl,
+      status: 'completed',
+      ...(legacyCp ? { cross_state: JSON.stringify(legacyCp) } : {}),
+    });
     recordAndEmit(run.id, {
       kind: 'system',
       title: `已创建 Codeup MR (${sourceBranch} → ${targetBranch})`,
@@ -637,6 +720,7 @@ runsRouter.post('/cleanup-completed', async (req, res, next) => {
     const runs = listRunsWithWorktree();
     let cleaned = 0;
     let skippedProtected = 0;
+    const skippedReasons = { dirty: 0, resumable: 0, queued: 0 };
     for (const run of runs) {
       if (requestedIds && !requestedIds.has(run.id)) continue;
       if (!run.worktree_path) continue;
@@ -644,28 +728,20 @@ runsRouter.post('/cleanup-completed', async (req, res, next) => {
       if (isRunActive(run.id) || run.status === 'running' || run.status === 'waiting_review') {
         continue;
       }
-      // Protect non-completed runs (failed/aborted) that still hold uncommitted changes,
-      // resumable cross-review checkpoints, or queued followups from silent batch deletion.
-      if (run.status !== 'completed') {
-        const hasResumableState =
-          Boolean(getResumableCrossCheckpoint(run)) || getRunQueue(run.id).length > 0;
-        if (hasResumableState || (await hasDirtyWorktree(run.worktree_path))) {
-          skippedProtected++;
-          continue;
-        }
-      }
-      const repo = getRepoById(run.repo_id);
-      if (isManagedWorktreePath(run.worktree_path, repo?.local_path)) {
-        try {
-          await cleanupWorktree(repo?.local_path || '', run.worktree_path, run.branch_name, false);
-          updateAndBroadcastRun(run.id, { worktree_path: '' });
-          cleaned++;
-        } catch {
-          // continue cleaning remaining worktrees
-        }
+      const resItem = await tryBatchCleanupWorktree({
+        worktreePath: run.worktree_path,
+        runId: run.id,
+      });
+      if (resItem.removed) {
+        cleaned++;
+      } else if (resItem.reason && resItem.reason !== 'active') {
+        skippedProtected++;
+        if (resItem.reason === 'dirty' || resItem.reason === 'git_error') skippedReasons.dirty++;
+        else if (resItem.reason === 'resumable') skippedReasons.resumable++;
+        else if (resItem.reason === 'queued') skippedReasons.queued++;
       }
     }
-    res.json({ ok: true, cleaned, skippedProtected });
+    res.json({ ok: true, cleaned, skippedProtected, skippedReasons });
   } catch (err) {
     next(err);
   }
@@ -709,21 +785,9 @@ runsRouter.post('/:id/revert-file', async (req, res, next) => {
         });
         return;
       }
-      const insp = await inspectGitRepo(run.worktree_path);
-      if (!insp.valid) {
-        res.status(400).json({ error: `主目录仓库不可用：${insp.error}` });
-        return;
-      }
-      const curBranch = (insp.currentBranch || '').trim();
-      if (isProtectedBranch(curBranch)) {
-        res.status(400).json({
-          error: `硬护栏拦截：主目录当前位于受保护分支 "${curBranch}"，禁止执行单文件撤销`,
-        });
-        return;
-      }
-      if (run.branch_name && curBranch && curBranch !== run.branch_name) {
-        res.status(400).json({
-          error: `硬护栏拦截：主目录当前已切到分支 "${curBranch}"，与任务记录分支 "${run.branch_name}" 不一致，已阻止单文件撤销`,
+      if (isRepoMergeActive(run.worktree_path)) {
+        res.status(409).json({
+          error: '主仓库当前正在执行分支合并，请等待合并完成后再撤销文件',
         });
         return;
       }
@@ -734,7 +798,22 @@ runsRouter.post('/:id/revert-file', async (req, res, next) => {
       res.status(400).json({ error: '缺少 filePath' });
       return;
     }
-    const result = await revertWorktreeFile(run.worktree_path, filePath, oldPath || undefined);
+    const releaseRevertLock = acquireWorkspaceWriteLock(run.worktree_path, '单文件撤销');
+    let result;
+    try {
+      try {
+        await assertWorktreeBranchMatch(run.worktree_path, run.branch_name, {
+          requireWritable: true,
+          actionLabel: '单文件撤销',
+        });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+        return;
+      }
+      result = await revertWorktreeFile(run.worktree_path, filePath, oldPath || undefined);
+    } finally {
+      releaseRevertLock();
+    }
     recordAndEmit(run.id, {
       kind: 'system',
       title: result.action === 'deleted' ? `已删除新增文件 ${result.filePath}` : `已撤销文件改动 ${result.filePath}`,
@@ -826,10 +905,25 @@ runsRouter.post('/:id/cleanup', async (req, res, next) => {
       return;
     }
     const deleteBranch = req.body?.deleteBranch === true;
-    if (run.worktree_path && isManagedWorktreePath(run.worktree_path, repo?.local_path)) {
-      await cleanupWorktree(repo?.local_path || '', run.worktree_path, run.branch_name, deleteBranch);
+    const releaseCleanupLock = acquireWorkspaceWriteLock(run.worktree_path, '清理 Worktree');
+    try {
+      const cleanRes = await cleanupWorktree(
+        repo?.local_path || '',
+        run.worktree_path,
+        run.branch_name,
+        deleteBranch,
+        { force: true, expectedRunId: run.id, requireRegistry: true }
+      );
+      if (!cleanRes.removed) {
+        res.status(409).json({
+          error: `清理 Worktree 失败（目录已保留以确保安全）：${cleanRes.reason || '未知原因'}`,
+        });
+        return;
+      }
+      updateAndBroadcastRun(run.id, { worktree_path: '' });
+    } finally {
+      releaseCleanupLock();
     }
-    updateAndBroadcastRun(run.id, { worktree_path: '' });
     res.json({ ok: true });
   } catch (err) {
     next(err);
@@ -840,22 +934,41 @@ runsRouter.delete('/:id', async (req, res, next) => {
   try {
     const run = getRunById(req.params.id);
     if (run) {
-      clearRunQueue(run.id);
-      await abortAndWaitRun(run.id, 4_000);
-      const repo = getRepoById(run.repo_id);
-      if (
-        run.workspace_mode !== 'direct' &&
-        run.worktree_path &&
-        isManagedWorktreePath(run.worktree_path, repo?.local_path)
-      ) {
-        try {
-          await cleanupWorktree(repo?.local_path || '', run.worktree_path, run.branch_name, false);
-        } catch {
-          // Do not block deleting DB record when Windows holds a lock (e.g. VS Code open); storage cleanup will reclaim it later
+      const releaseControl = acquireRunControlLock(run.id, '删除运行记录');
+      try {
+        const stopRes = await abortAndWaitRun(run.id, 6_000);
+        if (!stopRes.exited || isRunActive(run.id)) {
+          res.status(409).json({
+            error: '该任务的 CLI 进程仍在退出或交接中，请稍候几秒后再删除运行记录',
+          });
+          return;
         }
+        clearRunQueue(run.id);
+        const repo = getRepoById(run.repo_id);
+        if (
+          run.workspace_mode !== 'direct' &&
+          run.worktree_path &&
+          isManagedWorktreePath(run.worktree_path, repo?.local_path)
+        ) {
+          let releaseWtLock: (() => void) | null = null;
+          try {
+            releaseWtLock = acquireWorkspaceWriteLock(run.worktree_path, '删除运行记录清理');
+            await cleanupWorktree(repo?.local_path || '', run.worktree_path, run.branch_name, false, {
+              force: true,
+              expectedRunId: run.id,
+              requireRegistry: true,
+            });
+          } catch {
+            // Do not block deleting DB record when Windows holds a lock (e.g. VS Code open)
+          } finally {
+            releaseWtLock?.();
+          }
+        }
+        cleanupRunDiskAssets(run.id);
+        deleteRunRecord(run.id);
+      } finally {
+        releaseControl();
       }
-      cleanupRunDiskAssets(run.id);
-      deleteRunRecord(run.id);
     }
     res.json({ ok: true });
   } catch (err) {

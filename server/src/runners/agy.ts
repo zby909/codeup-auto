@@ -31,8 +31,13 @@ function summarizeToolTarget(parameters: unknown): string {
   return '';
 }
 
+// Pure Go RE2 compatible deny regex:
+// 1. Mutating commands in command position:
+//    - Blocks `git restore`, `git stash` mutating forms (`push`/`save`/`pop`/`apply`/`drop`/`clear`/`branch`/`create`/`store`/bare/flags) while allowing `git stash list`/`show`
+//    - Blocks ANY `git clean` lacking `-n`/`--dry-run` (even `git clean -d` under `clean.requireForce=false`), while allowing dry-run `git clean -n`, `-nd`, `-nf`, `-fn`, `--dry-run`
+// 2. Unquoted shell file redirection (`>` / `>>` / `1>` / `2>` not targeting `&fd` like `2>&1`)
 export const AGY_READONLY_MUTATING_CMD_REGEX =
-  '(?i)(?:^|.*[;&|]\\s*)(?:git\\s+(?:push|commit|reset|clean|checkout|switch|merge|rebase|cherry-pick|revert|stash|add|rm|mv)|rm|rmdir|del|erase|rd|mv|move|ren|rename|cp|copy|xcopy|robocopy|remove-item|set-content|add-content|out-file|new-item|move-item|copy-item|rename-item|clear-content|tee-object|touch|mkdir|md|(?:npm|pnpm|yarn|bun)\\s+(?:install|i|add|remove|rm|uninstall|update|up|publish))\\b.*';
+  '(?i)(?:(?:^|.*[;&|]\\s*)(?:git(?:\\s+(?:-[Cc]\\s+\\S+|--(?:git-dir|work-tree|namespace|super-prefix)(?:=\\S+|\\s+\\S+)|--(?:no-pager|paginate|bare|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs|no-optional-locks)|-[pP]))*\\s+(?:(?:push|commit|reset|checkout|switch|restore|merge|rebase|cherry-pick|revert|add|rm|mv)\\b|clean(?:\\s+(?:-[a-mo-z0-9]+|--(?:force|interactive|quiet|exclude(?:=\\S+)?)|[^\\s-][^\\s;&|]*))*(?:\\s+--(?:\\s+[^\\r\\n;&|]*)?)?(?:\\s*(?:$|[;&|]))|stash(?:\\s*(?:$|[;&|])|\\s+(?:(?:push|save|pop|apply|drop|clear|branch|create|store)\\b|-)))|(?:rm|rmdir|del|erase|rd|mv|move|ren|rename|cp|copy|xcopy|robocopy|remove-item|set-content|add-content|out-file|new-item|move-item|copy-item|rename-item|clear-content|tee-object|touch|mkdir|md|(?:npm|pnpm|yarn|bun)\\s+(?:install|i|add|remove|rm|uninstall|update|up|publish))\\b).*|^(?:[^"\']|"[^"]*"|\'[^\']*\')*[12]?>>?\\s*[^&\\s].*)';
 
 export function buildAgyPlanSettings(): {
   permissions: { allow: string[]; deny: string[] };
@@ -92,11 +97,24 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
     args.push('--add-dir', assetsDir);
   }
 
-  const spawnCmd = spec ? spec.command : isWin ? 'agy.exe' : 'agy';
-  const spawnArgs = spec ? [...spec.prefixArgs, ...args] : args;
+  if (!spec || spec.shell) {
+    return {
+      abort: () => {},
+      failedBeforeSpawn: true,
+      done: Promise.resolve({
+        exitCode: 1,
+        summary: '',
+        error: !spec
+          ? '未找到 Antigravity CLI (agy) 可执行文件，请先安装并确认 PATH 配置正确'
+          : `检测到无法直接安全传递参数的 Windows 批处理封装（${spec.displayPath}），已拒绝通过 cmd.exe 启动 agy`,
+      }),
+    };
+  }
+  const spawnCmd = spec.command;
+  const spawnArgs = [...spec.prefixArgs, ...args];
   const child = spawn(spawnCmd, spawnArgs, {
     cwd: params.worktreePath,
-    shell: spec ? spec.shell : false,
+    shell: false,
     windowsHide: true,
     env: { ...process.env, ...params.extraEnv },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -117,11 +135,27 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
     event: 'user',
     message: { content: params.prompt + imageLines },
   });
+  let stdinErrored = false;
+  let spawnConfirmed = false;
   child.stdin.on('error', () => {
-    // ignore EPIPE if child exited early
+    // Track EPIPE/write failure so onSpawned never confirms undelivered input
+    stdinErrored = true;
   });
-  child.stdin.write(`${userPayload}\n`, 'utf8');
-  child.stdin.end();
+  child.stdin.once('finish', () => {
+    if (!stdinErrored && !spawnConfirmed) {
+      spawnConfirmed = true;
+      params.onSpawned?.();
+    }
+  });
+  child.once('spawn', () => {
+    child.stdin.write(`${userPayload}\n`, 'utf8', (writeErr) => {
+      if (writeErr || stdinErrored) {
+        stdinErrored = true;
+        return;
+      }
+      child.stdin.end();
+    });
+  });
 
   let buffer = '';
   let lastSummary = '';
@@ -391,6 +425,15 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
 
       if (aborted) {
         resolve({ exitCode: 130, summary: lastSummary, error: '已手动中止执行' });
+      } else if (stdinErrored) {
+        resolve({
+          exitCode: exitCode || 1,
+          summary: lastSummary,
+          error:
+            terminalError ||
+            stderrText.trim().slice(0, 1200) ||
+            '向 Antigravity CLI 标准输入投递任务指令失败（子进程提前关闭管道）',
+        });
       } else if (terminalError || exitCode !== 0) {
         resolve({
           exitCode: exitCode || 1,

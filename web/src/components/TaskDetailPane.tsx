@@ -122,7 +122,7 @@ const DescriptionSection = memo(function DescriptionSection({
       {detail.descriptionMarkdown ? (
         <MarkdownView content={detail.descriptionMarkdown} onPreviewImg={onPreviewImg} />
       ) : (
-        <div className="text-xs text-[#94A3B8] italic">
+        <div className="text-xs text-[#52647A] italic">
           该工作项正文为空，可查看下方评论或在上方「人工补充要求」中补充说明、粘贴截图或上传蓝湖导出的 HTML 文档。
         </div>
       )}
@@ -194,7 +194,7 @@ const CommentsSection = memo(function CommentsSection({
       </div>
 
       {comments.length === 0 ? (
-        <div className="text-xs text-[#94A3B8]">暂无评论</div>
+        <div className="text-xs text-[#52647A]">暂无评论</div>
       ) : (
         <div className="space-y-3">
           {comments.map((c) => (

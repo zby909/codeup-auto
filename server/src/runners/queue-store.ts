@@ -35,6 +35,17 @@ export function hasQueuedFollowups(runId: string): boolean {
   return listRunFollowupQueue(runId).length > 0;
 }
 
+export function peekQueuedFollowup(runId: string): QueuedFollowupItem | null {
+  const list = listRunFollowupQueue(runId);
+  return list.length > 0 ? toQueuedItem(list[0]) : null;
+}
+
+export function getQueuedFollowupById(runId: string, itemId: string): QueuedFollowupItem | null {
+  const list = listRunFollowupQueue(runId);
+  const found = list.find((item) => item.id === itemId);
+  return found ? toQueuedItem(found) : null;
+}
+
 export function broadcastRunQueue(runId: string, precomputed?: QueuedFollowupItem[]): void {
   const queue = precomputed ?? getRunQueue(runId);
   broadcastToRun(runId, 'queue_update', { runId, queue });

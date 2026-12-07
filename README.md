@@ -10,7 +10,7 @@
 
 | 依赖 | 最低要求 | 说明 |
 | --- | --- | --- |
-| **Node.js** | **>= 22.5.0**（推荐 22 LTS 或 24 LTS） | 使用 Node 内置 `node:sqlite`，无需额外装数据库或 C++ 编译环境 |
+| **Node.js** | **>= 22.13.0**（推荐 22 LTS 或 24 LTS） | 使用 Node 内置 `node:sqlite`，无需额外装数据库或 C++ 编译环境 |
 | **Git** | >= 2.20 | 用于创建隔离 Worktree、计算 Diff 与分支交付 |
 | **AI CLI** | **至少安装以下 1 款**并完成登录 | `agy`（Antigravity CLI）、`codex`（OpenAI Codex CLI）、`pi`（Pi Coding Agent） |
 | **pnpm** | 可选 | 如未全局安装，一键启动脚本会自动通过 `corepack` / `npx` 调用 |

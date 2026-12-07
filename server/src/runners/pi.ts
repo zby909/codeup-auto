@@ -45,7 +45,6 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   // cross-reviews on the same run never pollute each other with stale history.
   const sessionId =
     params.resumeSessionId || `codeup-${params.runId}-t${params.turnIndex}-${startedAt.toString(36)}`;
-  params.onSessionId(sessionId);
 
   const args: string[] = [
     '--mode',
@@ -82,14 +81,32 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   args.push('请完整阅读附带的任务文件与图片并按要求执行。');
 
   const spec = resolveCliSpawnSpec('pi');
-  const spawnCmd = spec ? spec.command : isWin ? 'pi.cmd' : 'pi';
-  const spawnArgs = spec ? [...spec.prefixArgs, ...args] : args;
+  if (!spec || spec.shell) {
+    return {
+      abort: () => {},
+      failedBeforeSpawn: true,
+      done: Promise.resolve({
+        exitCode: 1,
+        summary: '',
+        error: !spec
+          ? '未找到 Pi CLI (pi) 可执行文件，请先安装并确认 PATH 配置正确'
+          : `检测到无法直接安全传递参数的 Windows 批处理封装（${spec.displayPath}），已拒绝通过 cmd.exe 启动 pi`,
+      }),
+    };
+  }
+  const spawnCmd = spec.command;
+  const spawnArgs = [...spec.prefixArgs, ...args];
   const child = spawn(spawnCmd, spawnArgs, {
     cwd: params.worktreePath,
-    shell: spec ? spec.shell : isWin,
+    shell: false,
     windowsHide: true,
     env: { ...process.env, ...params.extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.once('spawn', () => {
+    // Only persist session_id & confirm spawn AFTER OS process actually spawned without ENOENT/EACCES
+    params.onSessionId(sessionId);
+    params.onSpawned?.();
   });
 
   params.onTelemetry?.({

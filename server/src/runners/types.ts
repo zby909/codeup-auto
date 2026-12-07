@@ -56,11 +56,13 @@ export interface RunnerExecutionParams {
   onSummary: (summary: string) => void;
   onTelemetry?: (update: RunTelemetryUpdate) => void;
   onStreamDelta?: (chunk: { stepKey: string; text: string; done?: boolean }) => void;
+  onSpawned?: () => void;
 }
 
 export interface RunningHandle {
   abort: () => void;
   done: Promise<{ exitCode: number; summary: string; error?: string }>;
+  failedBeforeSpawn?: boolean;
 }
 
 export interface CliInfo {

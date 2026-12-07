@@ -4,13 +4,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
+  DATA_DIR,
   isHardProtectedBranch,
   isProtectedBranch,
   isReleaseBranch,
   normalizeBranchName,
+  normalizePathForCompare,
   WORKTREES_DIR,
 } from '../config.js';
-import type { RepoRecord } from '../db/index.js';
+import { listRepos, type RepoRecord } from '../db/index.js';
+import {
+  acquireWorkspaceWriteLock,
+  activeRepoMerges,
+  hasActiveDirectRunOnPath,
+  normalizePhysicalRepoKey,
+} from '../runners/runtime-state.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -62,6 +70,7 @@ function formatGitFailureOutput(res: GitCommandResult, maxChars = 1800): string 
 export interface RepoInspection {
   valid: boolean;
   error?: string;
+  topLevelPath?: string;
   currentBranch?: string;
   branches?: string[];
   remoteUrl?: string;
@@ -78,11 +87,12 @@ export async function inspectGitRepo(localPath: string): Promise<RepoInspection>
     return { valid: false, error: '该目录不是有效的 Git 仓库' };
   }
 
-  const [branchRes, listRes, remoteRes, statusRes] = await Promise.all([
+  const [topDirRes, branchRes, listRes, remoteRes, statusRes] = await Promise.all([
+    runGit(localPath, ['rev-parse', '--show-toplevel']),
     runGit(localPath, ['rev-parse', '--abbrev-ref', 'HEAD']),
     runGit(localPath, ['branch', '-a', '--format=%(refname:short)']),
     runGit(localPath, ['remote', 'get-url', 'origin']),
-    runGit(localPath, ['status', '--porcelain']),
+    runGit(localPath, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none']),
   ]);
 
   const branches = Array.from(
@@ -97,11 +107,12 @@ export async function inspectGitRepo(localPath: string): Promise<RepoInspection>
 
   return {
     valid: true,
+    topLevelPath: topDirRes.exitCode === 0 ? path.resolve(topDirRes.stdout.trim()) : path.resolve(localPath),
     currentBranch: branchRes.stdout.trim(),
     branches,
     remoteUrl: remoteRes.exitCode === 0 ? remoteRes.stdout.trim() : '',
     hasDevelop,
-    isDirty: statusRes.stdout.trim().length > 0,
+    isDirty: statusRes.exitCode !== 0 || statusRes.stdout.trim().length > 0,
   };
 }
 
@@ -325,9 +336,169 @@ function copyIgnoredFileSafe(
 
 export async function hasDirtyWorktree(worktreePath: string): Promise<boolean> {
   if (!worktreePath || !fs.existsSync(worktreePath)) return false;
-  const res = await runGit(worktreePath, ['status', '--porcelain'], 10_000);
+  // Pass --untracked-files=all and --ignore-submodules=none so local git config
+  // (e.g. status.showUntrackedFiles=no) can never hide uncommitted new files.
+  const res = await runGit(
+    worktreePath,
+    ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'],
+    10_000
+  );
   if (res.exitCode !== 0) return true;
   return res.stdout.trim().length > 0;
+}
+
+export async function getGitCommonDir(dirPath: string): Promise<string> {
+  if (!dirPath || !fs.existsSync(dirPath)) return '';
+  const res = await runGit(dirPath, ['rev-parse', '--git-common-dir'], 8_000);
+  if (res.exitCode !== 0 || !res.stdout.trim()) return '';
+  const raw = res.stdout.trim();
+  const abs = path.isAbsolute(raw) ? raw : path.resolve(dirPath, raw);
+  return normalizePathForCompare(abs);
+}
+
+/**
+ * Returns a stable repository identity fingerprint combining canonical git-common-dir
+ * with the repository's root commit SHA(s), so replacing a directory with an unrelated
+ * clone at the exact same path is still detected as a different repository.
+ */
+export async function getRepoIdentityFingerprint(dirPath: string): Promise<string> {
+  const commonDir = await getGitCommonDir(dirPath);
+  if (!commonDir) return '';
+  const [rootsRes, originRes] = await Promise.all([
+    runGit(dirPath, ['rev-list', '--max-parents=0', 'HEAD'], 8_000),
+    runGit(dirPath, ['remote', 'get-url', 'origin'], 8_000),
+  ]);
+  const roots =
+    rootsRes.exitCode === 0
+      ? rootsRes.stdout
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .sort()
+          .join(',')
+      : '';
+  const originUrl = originRes.exitCode === 0 ? originRes.stdout.trim().toLowerCase() : 'local';
+  return `${commonDir}|${roots || 'unborn'}|${originUrl || 'local'}`;
+}
+
+function resolveWorktreeGitAdminDir(worktreePath: string): string {
+  try {
+    const dotGit = path.join(worktreePath, '.git');
+    const st = fs.lstatSync(dotGit);
+    if (!st.isFile() || st.isSymbolicLink()) return '';
+    const line = fs.readFileSync(dotGit, 'utf8').trim();
+    const m = line.match(/^gitdir:\s*(.+)$/i);
+    if (!m || !m[1]) return '';
+    const raw = m[1].trim();
+    const abs = path.isAbsolute(raw) ? raw : path.resolve(worktreePath, raw);
+    return fs.existsSync(abs) ? abs : '';
+  } catch {
+    return '';
+  }
+}
+
+const WORKTREE_OWNER_TOKEN_FILENAME = 'codeup-auto-owner';
+
+function writeWorktreeOwnerToken(worktreePath: string, token: string): boolean {
+  const adminDir = resolveWorktreeGitAdminDir(worktreePath);
+  if (!adminDir) return false;
+  try {
+    fs.writeFileSync(path.join(adminDir, WORKTREE_OWNER_TOKEN_FILENAME), token, 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readWorktreeOwnerToken(worktreePath: string): string {
+  const adminDir = resolveWorktreeGitAdminDir(worktreePath);
+  if (!adminDir) return '';
+  try {
+    const tokenFile = path.join(adminDir, WORKTREE_OWNER_TOKEN_FILENAME);
+    if (!fs.existsSync(tokenFile)) return '';
+    return fs.readFileSync(tokenFile, 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Verifies via `git worktree list --porcelain` that `worktreePath` is strictly registered
+ * as a LINKED worktree (never the main working tree at entry 0) of `repoLocalPath`.
+ */
+export async function isRegisteredWorktreeOfRepo(
+  repoLocalPath: string,
+  worktreePath: string
+): Promise<boolean> {
+  if (!repoLocalPath || !worktreePath) return false;
+  if (!fs.existsSync(repoLocalPath) || !fs.existsSync(worktreePath)) return false;
+  const listRes = await runGit(repoLocalPath, ['worktree', 'list', '--porcelain'], 10_000);
+  if (listRes.exitCode !== 0) return false;
+  const targetNorm = normalizePathForCompare(worktreePath);
+  const worktreeEntries: string[] = [];
+  for (const line of listRes.stdout.split(/\r?\n/)) {
+    if (line.startsWith('worktree ')) {
+      const p = line.slice('worktree '.length).trim();
+      if (p) worktreeEntries.push(normalizePathForCompare(p));
+    }
+  }
+  // Index 0 is always the main working tree — ONLY allow linked worktrees (index >= 1)
+  return worktreeEntries.slice(1).includes(targetNorm);
+}
+
+/**
+ * Strictly verifies that a directory is a git linked worktree (its `.git` entry is a
+ * regular file containing `gitdir: ...`, never a standalone repository `.git/` directory
+ * or a top-level symlink).
+ */
+export function isLinkedWorktreeDir(dirPath: string): boolean {
+  if (!dirPath) return false;
+  try {
+    const dirStat = fs.lstatSync(dirPath);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false;
+    const dotGit = path.join(dirPath, '.git');
+    const gitStat = fs.lstatSync(dotGit);
+    if (!gitStat.isFile() || gitStat.isSymbolicLink()) return false;
+    const header = fs.readFileSync(dotGit, 'utf8').trim();
+    return header.toLowerCase().startsWith('gitdir:');
+  } catch {
+    return false;
+  }
+}
+
+export async function assertWorktreeBranchMatch(
+  worktreePath: string,
+  expectedBranch: string,
+  opts: { requireWritable: boolean; actionLabel: string }
+): Promise<{ currentBranch: string; branchMismatchWarning?: string }> {
+  const insp = await inspectGitRepo(worktreePath);
+  if (!insp.valid) {
+    throw new Error(`工作目录仓库不可用：${insp.error}`);
+  }
+  const currentBranch = (insp.currentBranch || '').trim();
+  const normalizedExpected = normalizeBranchName(expectedBranch);
+
+  if (opts.requireWritable) {
+    if (!currentBranch || currentBranch === 'HEAD') {
+      throw new Error(`硬护栏拦截：工作目录当前处于游离 HEAD 状态，禁止${opts.actionLabel}！`);
+    }
+    if (isProtectedBranch(currentBranch)) {
+      throw new Error(
+        `硬护栏拦截：工作目录当前位于受保护分支 "${currentBranch}"，禁止${opts.actionLabel}！请先切回开发分支。`
+      );
+    }
+    if (normalizedExpected && currentBranch !== normalizedExpected) {
+      throw new Error(
+        `硬护栏拦截：工作目录当前已切到分支 "${currentBranch}"，与任务绑定分支 "${normalizedExpected}" 不一致，已阻止${opts.actionLabel}！请先切回 "${normalizedExpected}" 后再继续。`
+      );
+    }
+  } else if (normalizedExpected && currentBranch && currentBranch !== normalizedExpected) {
+    return {
+      currentBranch,
+      branchMismatchWarning: `注意：工作目录当前检出分支为 "${currentBranch}"（与任务绑定分支 "${normalizedExpected}" 不一致）；本次为只读操作，任务绑定分支仍保持为 "${normalizedExpected}"。`,
+    };
+  }
+  return { currentBranch };
 }
 
 function filterPathsIgnoredInWorktree(
@@ -432,7 +603,11 @@ function collectIgnoredDirCandidates(
 async function syncGitIgnoredToWorktree(
   repoLocalPath: string,
   worktreePath: string
-): Promise<string> {
+): Promise<{
+  note: string;
+  linkedNodeModules: string[];
+  copiedIgnoredBaseline: Record<string, { size: number; sha256: string }>;
+}> {
   const res = await runGit(
     repoLocalPath,
     ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'],
@@ -514,35 +689,80 @@ async function syncGitIgnoredToWorktree(
   };
 
   let skippedUnignoredCount = 0;
+  const copiedIgnoredBaseline: Record<string, { size: number; sha256: string }> = {};
   for (const cand of candidates) {
     if (!ignoredInTarget.has(cand.relPosix)) {
       skippedUnignoredCount++;
       continue;
     }
-    copyIgnoredFileSafe(cand.srcFile, cand.dstFile, cand.displayLabel, budget);
+    if (copyIgnoredFileSafe(cand.srcFile, cand.dstFile, cand.displayLabel, budget)) {
+      try {
+        const st = fs.statSync(cand.dstFile);
+        // Hash ALL copied ignored files (maxSingleFileBytes is already capped at 20 MiB)
+        // so equal-length local edits are always detected by batch cleanup.
+        const sha256 = crypto.createHash('sha256').update(fs.readFileSync(cand.dstFile)).digest('hex');
+        copiedIgnoredBaseline[cand.relPosix] = { size: st.size, sha256 };
+      } catch {
+        // ignore baseline read failure
+      }
+    }
   }
 
-  // 2. Link all **/node_modules via zero-copy NTFS junctions (only where parent dir exists in worktree)
-  let linkedNodeModules = 0;
+  // 2. Link all **/node_modules via zero-copy NTFS junctions ONLY if target branch ignores them
+  const linkedNodeModulesPaths: string[] = [];
+  let skippedUnignoredNm = 0;
   const sortedNm = Array.from(nodeModulesRelPaths).sort((a, b) => a.length - b.length);
-  for (const rel of sortedNm) {
+  const nmProbePaths = sortedNm.map((rel) => `${rel}/__codeup_ignore_probe__`);
+  const ignoredNmProbes = await filterPathsIgnoredInWorktree(worktreePath, nmProbePaths);
+
+  for (let i = 0; i < sortedNm.length; i++) {
+    const rel = sortedNm[i];
+    if (!ignoredNmProbes.has(nmProbePaths[i])) {
+      skippedUnignoredNm++;
+      continue;
+    }
     const src = path.join(repoLocalPath, rel);
     const dst = path.join(worktreePath, rel);
     if (!fs.existsSync(src) || fs.existsSync(dst)) continue;
     if (!fs.existsSync(path.dirname(dst))) continue;
+    let createdLink = false;
     try {
       const stat = fs.lstatSync(src);
       if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
       fs.symlinkSync(src, dst, process.platform === 'win32' ? 'junction' : 'dir');
-      linkedNodeModules++;
+      createdLink = true;
     } catch {
-      // non-fatal
+      continue;
+    }
+    if (createdLink) {
+      // Verify the actual created symlink/junction path itself is ignored by target branch;
+      // if Git reports it as untracked, unlink it immediately and fail closed if unlink fails.
+      const linkStatus = await runGit(
+        worktreePath,
+        ['status', '--porcelain', '--untracked-files=all', '--', `:(literal)${rel}`],
+        6_000
+      );
+      if (linkStatus.exitCode !== 0 || linkStatus.stdout.trim().length > 0) {
+        try {
+          fs.unlinkSync(dst);
+        } catch (unlinkErr) {
+          throw new Error(
+            `目标分支未忽略 ${rel} 符号链接且撤下失败，已中止 Worktree 创建以防后续误提交：${unlinkErr instanceof Error ? unlinkErr.message : String(unlinkErr)}`
+          );
+        }
+        skippedUnignoredNm++;
+        continue;
+      }
+      linkedNodeModulesPaths.push(rel);
     }
   }
 
   const notes: string[] = [];
-  if (linkedNodeModules > 0) {
-    notes.push(`已秒级挂载 ${linkedNodeModules} 处 node_modules`);
+  if (linkedNodeModulesPaths.length > 0) {
+    notes.push(`已秒级挂载 ${linkedNodeModulesPaths.length} 处 node_modules`);
+  }
+  if (skippedUnignoredNm > 0) {
+    notes.push(`跳过 ${skippedUnignoredNm} 处目标分支未忽略的 node_modules`);
   }
   if (budget.filesCopied > 0) {
     const sample = Array.from(budget.topCopiedNames).slice(0, 6);
@@ -555,27 +775,127 @@ async function syncGitIgnoredToWorktree(
   if (skippedUnignoredCount > 0) {
     notes.push(`跳过 ${skippedUnignoredCount} 个目标分支未忽略的本地文件`);
   }
-  return notes.join(' · ');
+  return {
+    note: notes.join(' · '),
+    linkedNodeModules: linkedNodeModulesPaths,
+    copiedIgnoredBaseline,
+  };
 }
 
-function unlinkAllSymlinksInside(dir: string, depth = 0): void {
-  if (depth > 12) return;
-  let entries: fs.Dirent[];
+export interface WorktreeRegistryEntry {
+  runId: string;
+  repoCommonDir: string;
+  branchName?: string;
+  worktreeToken?: string;
+  linkedNodeModules: string[];
+  copiedIgnoredBaseline: Record<string, { size: number; sha256: string }>;
+  createdAt: number;
+}
+
+const WORKTREE_REGISTRY_FILE = path.join(DATA_DIR, 'worktree-registry.json');
+
+function readWorktreeRegistry(): Record<string, WorktreeRegistryEntry> {
   try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
+    if (!fs.existsSync(WORKTREE_REGISTRY_FILE)) return {};
+    const parsed = JSON.parse(fs.readFileSync(WORKTREE_REGISTRY_FILE, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, WorktreeRegistryEntry>;
+    }
   } catch {
-    return;
+    // ignore corrupt registry
   }
-  for (const ent of entries) {
-    if (ent.name === '.git') continue;
-    const full = path.join(dir, ent.name);
+  return {};
+}
+
+function writeWorktreeRegistry(reg: Record<string, WorktreeRegistryEntry>): void {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(WORKTREE_REGISTRY_FILE, JSON.stringify(reg, null, 2), 'utf8');
+  } catch {
+    // non-fatal
+  }
+}
+
+export function getWorktreeRegistryEntry(worktreePath: string): WorktreeRegistryEntry | null {
+  if (!worktreePath) return null;
+  const reg = readWorktreeRegistry();
+  return reg[normalizePathForCompare(worktreePath)] || null;
+}
+
+function recordWorktreeRegistryEntry(worktreePath: string, entry: WorktreeRegistryEntry): void {
+  const reg = readWorktreeRegistry();
+  reg[normalizePathForCompare(worktreePath)] = entry;
+  writeWorktreeRegistry(reg);
+}
+
+function deleteWorktreeRegistryEntry(worktreePath: string): void {
+  const reg = readWorktreeRegistry();
+  const key = normalizePathForCompare(worktreePath);
+  if (reg[key]) {
+    delete reg[key];
+    writeWorktreeRegistry(reg);
+  }
+}
+
+export async function hasLocalIgnoredChanges(worktreePath: string): Promise<boolean> {
+  const entry = getWorktreeRegistryEntry(worktreePath);
+  if (!entry) return false;
+  const baselineMap = entry.copiedIgnoredBaseline || {};
+  for (const [relPosix, baseline] of Object.entries(baselineMap)) {
+    const full = path.join(worktreePath, relPosix);
+    try {
+      if (!fs.existsSync(full)) continue;
+      const st = fs.lstatSync(full);
+      if (st.isSymbolicLink() || !st.isFile()) return true;
+      if (st.size !== baseline.size) return true;
+      const curHash = crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+      if (curHash !== baseline.sha256) return true;
+    } catch {
+      return true;
+    }
+  }
+  // Also detect newly created non-cache local ignored files (including new files placed inside an
+  // already-ignored directory like `local/only-here.json`) by omitting `--directory`.
+  const ignoredRes = await runGit(
+    worktreePath,
+    ['ls-files', '--others', '--ignored', '--exclude-standard', '-z'],
+    10_000
+  );
+  if (ignoredRes.exitCode !== 0) return true;
+  const linkedPrefixes = (entry.linkedNodeModules || []).map((r) => `${r.replace(/\/+$/, '')}/`);
+  const linkedSet = new Set(entry.linkedNodeModules || []);
+  const entries = ignoredRes.stdout
+    .split('\0')
+    .map((s) => s.trim().replace(/\\/g, '/').replace(/\/+$/, ''))
+    .filter(Boolean);
+  for (const rel of entries) {
+    if (linkedSet.has(rel) || linkedPrefixes.some((p) => rel.startsWith(p))) continue;
+    const parts = rel.split('/');
+    if (parts.some((p) => SKIP_IGNORED_DIR_NAMES.has(p.toLowerCase()))) continue;
+    if (isSkippedIgnoredFile(path.posix.basename(rel))) continue;
+    if (baselineMap[rel]) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Unlinks ONLY the exact untracked `node_modules` symlinks/junctions that Codeup Auto itself
+ * mounted when creating this worktree — NEVER touches git-tracked symlinks or user symlinks.
+ */
+async function unlinkRecordedWorktreeNodeModules(
+  worktreePath: string,
+  recordedRelPaths: string[]
+): Promise<void> {
+  for (const rel of recordedRelPaths) {
+    if (!rel) continue;
+    const full = path.join(worktreePath, rel);
     try {
       const st = fs.lstatSync(full);
-      if (st.isSymbolicLink()) {
-        fs.unlinkSync(full);
-      } else if (st.isDirectory()) {
-        unlinkAllSymlinksInside(full, depth + 1);
-      }
+      if (!st.isSymbolicLink()) continue;
+      const tracked = await runGit(worktreePath, ['ls-files', '--error-unmatch', '--', `:(literal)${rel}`], 5_000);
+      if (tracked.exitCode === 0) continue; // Never unlink git-tracked symlinks
+      fs.unlinkSync(full);
     } catch {
       // ignore individual unlink errors
     }
@@ -677,10 +997,22 @@ export async function createTaskWorktree(
     throw new Error(`创建 git worktree 失败：${addRes.stderr || addRes.stdout}`);
   }
 
-  const syncNote = await syncGitIgnoredToWorktree(repo.local_path, worktreePath);
-  if (syncNote) {
-    fetchNote += ` · ${syncNote}`;
+  const syncRes = await syncGitIgnoredToWorktree(repo.local_path, worktreePath);
+  if (syncRes.note) {
+    fetchNote += ` · ${syncRes.note}`;
   }
+  const repoFingerprint = await getRepoIdentityFingerprint(repo.local_path);
+  const worktreeToken = crypto.randomUUID();
+  writeWorktreeOwnerToken(worktreePath, worktreeToken);
+  recordWorktreeRegistryEntry(worktreePath, {
+    runId,
+    repoCommonDir: repoFingerprint,
+    branchName,
+    worktreeToken,
+    linkedNodeModules: syncRes.linkedNodeModules,
+    copiedIgnoredBaseline: syncRes.copiedIgnoredBaseline,
+    createdAt: Date.now(),
+  });
 
   return { worktreePath, branchName, baseBranch, baseRef, fetchNote };
 }
@@ -712,7 +1044,8 @@ export function isManagedWorktreePath(targetPath: string, repoLocalPath?: string
 export async function prepareDirectWorkspace(
   repo: RepoRecord,
   mode: 'plan' | 'execute',
-  customBaseBranch?: string
+  customBaseBranch?: string,
+  requireWritable = mode === 'execute'
 ): Promise<{
   worktreePath: string;
   branchName: string;
@@ -723,16 +1056,24 @@ export async function prepareDirectWorkspace(
   if (!inspection.valid) {
     throw new Error(`本地仓库不可用：${inspection.error}`);
   }
-  const currentBranch = (inspection.currentBranch || '').trim() || 'HEAD';
-  if (mode === 'execute' && isProtectedBranch(currentBranch)) {
-    throw new Error(
-      `硬护栏拦截：主目录当前位于受保护分支 "${currentBranch}"，禁止直接编码执行！请先切换到 develop 或你的个人开发分支，或改用「隔离 Worktree」模式。`
-    );
+  const rawBranch = (inspection.currentBranch || '').trim();
+  if (requireWritable) {
+    if (!rawBranch || rawBranch === 'HEAD') {
+      throw new Error(
+        '硬护栏拦截：主目录当前处于游离 HEAD 状态，禁止直接编码执行！请先切换到具体开发分支，或改用「隔离 Worktree」模式。'
+      );
+    }
+    if (isProtectedBranch(rawBranch)) {
+      throw new Error(
+        `硬护栏拦截：主目录当前位于受保护分支 "${rawBranch}"，禁止直接编码执行！请先切换到 develop 或你的个人开发分支，或改用「隔离 Worktree」模式。`
+      );
+    }
   }
+  const currentBranch = rawBranch || 'HEAD';
   const normalizedCustom = normalizeBranchName(customBaseBranch || repo.base_branch || 'develop');
   const baseBranch = normalizedCustom && isSafeBranchName(normalizedCustom) ? normalizedCustom : 'develop';
   return {
-    worktreePath: repo.local_path,
+    worktreePath: inspection.topLevelPath || repo.local_path,
     branchName: currentBranch,
     baseBranch,
     isDirty: Boolean(inspection.isDirty),
@@ -1059,7 +1400,17 @@ export async function commitAndPushWorktree(
   const logs: string[] = [];
   let committed = false;
 
-  const statusRes = await runGit(worktreePath, ['status', '--porcelain']);
+  const statusRes = await runGit(worktreePath, [
+    'status',
+    '--porcelain',
+    '--untracked-files=all',
+    '--ignore-submodules=none',
+  ]);
+  if (statusRes.exitCode !== 0) {
+    throw new Error(
+      `查询工作区 Git 状态失败，已中止提交/推送：${formatGitFailureOutput(statusRes) || statusRes.stderr}`
+    );
+  }
   if (statusRes.stdout.trim()) {
     const beforeStashRes = await runGit(worktreePath, [
       'stash',
@@ -1158,7 +1509,42 @@ export interface MergeBranchesLocalResult {
   output: string;
 }
 
-const activeRepoMerges = new Set<string>();
+interface LocalMergeReceipt {
+  sourceSha: string;
+  targetHeadSha: string;
+  mergedAt: number;
+}
+
+const MERGE_RECEIPTS_FILE = path.join(DATA_DIR, 'merge-receipts.json');
+
+function readMergeReceipts(): Record<string, LocalMergeReceipt> {
+  try {
+    if (!fs.existsSync(MERGE_RECEIPTS_FILE)) return {};
+    const parsed = JSON.parse(fs.readFileSync(MERGE_RECEIPTS_FILE, 'utf8')) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, LocalMergeReceipt>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeMergeReceipts(map: Record<string, LocalMergeReceipt>): void {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    // Prune stale receipts older than 7 days to keep file tiny
+    const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const cleaned: Record<string, LocalMergeReceipt> = {};
+    for (const [k, v] of Object.entries(map)) {
+      if (v && typeof v.mergedAt === 'number' && v.mergedAt >= cutoff) {
+        cleaned[k] = v;
+      }
+    }
+    fs.writeFileSync(MERGE_RECEIPTS_FILE, JSON.stringify(cleaned, null, 2), 'utf8');
+  } catch {
+    // non-fatal
+  }
+}
 
 export async function mergeBranchesLocal(
   options: MergeBranchesLocalOptions
@@ -1167,23 +1553,29 @@ export async function mergeBranchesLocal(
   if (!repoLocalPath || !fs.existsSync(repoLocalPath)) {
     throw new Error('本地主仓库路径不存在');
   }
-  const repoLockKey =
-    process.platform === 'win32'
-      ? path.resolve(repoLocalPath).toLowerCase()
-      : path.resolve(repoLocalPath);
+  const repoLockKey = normalizePhysicalRepoKey(repoLocalPath);
   if (activeRepoMerges.has(repoLockKey)) {
     throw new Error('当前仓库正在执行另一项分支合并，请等待其完成后重试');
   }
+  const busyDirect = hasActiveDirectRunOnPath(repoLocalPath);
+  if (busyDirect) {
+    throw new Error(
+      `主仓库当前有直连任务 [${busyDirect.workitem_serial}] 正在运行，禁止在运行期间切换/合并分支`
+    );
+  }
+  const releaseWriteLock = acquireWorkspaceWriteLock(repoLocalPath, '本地分支合并');
   activeRepoMerges.add(repoLockKey);
   try {
-    return await mergeBranchesLocalImpl(options);
+    return await mergeBranchesLocalImpl(options, repoLockKey);
   } finally {
     activeRepoMerges.delete(repoLockKey);
+    releaseWriteLock();
   }
 }
 
 async function mergeBranchesLocalImpl(
-  options: MergeBranchesLocalOptions
+  options: MergeBranchesLocalOptions,
+  repoLockKey: string
 ): Promise<MergeBranchesLocalResult> {
   const repoLocalPath = options.repoLocalPath;
   const sourceBranch = normalizeBranchName(options.sourceBranch);
@@ -1217,11 +1609,15 @@ async function mergeBranchesLocalImpl(
   if (
     options.sourceWorktreePath &&
     fs.existsSync(options.sourceWorktreePath) &&
-    path.resolve(options.sourceWorktreePath).toLowerCase() !==
-      path.resolve(repoLocalPath).toLowerCase()
+    normalizePathForCompare(options.sourceWorktreePath) !== normalizePathForCompare(repoLocalPath)
   ) {
-    const wtStatus = await runGit(options.sourceWorktreePath, ['status', '--porcelain']);
-    if (wtStatus.stdout.trim()) {
+    const wtStatus = await runGit(options.sourceWorktreePath, [
+      'status',
+      '--porcelain',
+      '--untracked-files=all',
+      '--ignore-submodules=none',
+    ]);
+    if (wtStatus.exitCode !== 0 || wtStatus.stdout.trim()) {
       throw new Error(
         `源分支工作目录（${sourceBranch}）还有未提交改动，请先点击「仅本地 Commit」或「Commit 并推送」后再执行合并`
       );
@@ -1229,8 +1625,13 @@ async function mergeBranchesLocalImpl(
   }
 
   // Ensure main repo working tree is clean before switching branches
-  const statusRes = await runGit(repoLocalPath, ['status', '--porcelain']);
-  if (statusRes.stdout.trim()) {
+  const statusRes = await runGit(repoLocalPath, [
+    'status',
+    '--porcelain',
+    '--untracked-files=all',
+    '--ignore-submodules=none',
+  ]);
+  if (statusRes.exitCode !== 0 || statusRes.stdout.trim()) {
     throw new Error('主仓库工作区有未提交改动，请先 Commit 或 stash 后再执行本地合并，以免冲突丢失');
   }
 
@@ -1323,29 +1724,62 @@ async function mergeBranchesLocalImpl(
     throw new Error(`未找到目标分支 "${targetBranch}"（本地与 origin 均不存在，请先点击刷新分支或核对分支名）`);
   }
 
+  const receiptKey = `${repoLockKey}|${sourceBranch}|${targetBranch}`;
+  const [sourceShaRes, targetShaBeforeRes] = await Promise.all([
+    runGit(repoLocalPath, ['rev-parse', '--verify', `${mergeSourceRef}^{commit}`]),
+    runGit(repoLocalPath, ['rev-parse', '--verify', `${targetBranch}^{commit}`]),
+  ]);
+  const currentSourceSha = sourceShaRes.exitCode === 0 ? sourceShaRes.stdout.trim() : '';
+  const currentTargetSha = targetShaBeforeRes.exitCode === 0 ? targetShaBeforeRes.stdout.trim() : '';
+  if (!currentSourceSha || !currentTargetSha) {
+    await restorePrevBranchIfNeeded();
+    throw new Error(`无法解析源分支 "${sourceBranch}" 或目标分支 "${targetBranch}" 的提交 SHA，已中止合并`);
+  }
+
+  // Use the exact resolved `currentSourceSha` across count, merge, and receipt so a concurrent commit
+  // on the source branch can never make the merged commit diverge from the receipt's sourceSha.
   const aheadRes = await runGit(repoLocalPath, [
     'rev-list',
     '--count',
-    `${targetBranch}..${mergeSourceRef}`,
+    `${currentTargetSha}..${currentSourceSha}`,
   ]);
-  const commitsToMerge = aheadRes.exitCode === 0 ? Number(aheadRes.stdout.trim()) : -1;
+  const commitsToMerge =
+    aheadRes.exitCode === 0 && /^\d+$/.test(aheadRes.stdout.trim())
+      ? Number(aheadRes.stdout.trim())
+      : -1;
+  if (commitsToMerge < 0) {
+    await restorePrevBranchIfNeeded();
+    throw new Error(
+      `无法计算源分支 "${sourceBranch}" 相对目标分支 "${targetBranch}" 的提交差（git rev-list 失败），已中止合并：${formatGitFailureOutput(aheadRes)}`
+    );
+  }
   let skippedMergePushOnly = false;
+  let verifiedPushSha = '';
   if (commitsToMerge === 0) {
-    // Allow retrying push ONLY if a previous local merge of THIS source branch already succeeded
-    // (both targetBranch and mergeSourceRef are ahead of origin/targetBranch)
+    // Allow retrying push ONLY if we hold a verified merge receipt matching THIS exact
+    // (sourceSha, targetHeadSha) from a previous local merge of this branch, AND target is ahead of origin.
+    const receipts = readMergeReceipts();
+    const receipt = receipts[receiptKey];
     let targetAheadOfOrigin = 0;
-    let sourceAheadOfOrigin = 0;
-    if (pushTarget && hasRemoteTarget.exitCode === 0) {
-      const [unpushedRes, srcAheadOriginRes] = await Promise.all([
-        runGit(repoLocalPath, ['rev-list', '--count', `origin/${targetBranch}..${targetBranch}`]),
-        runGit(repoLocalPath, ['rev-list', '--count', `origin/${targetBranch}..${mergeSourceRef}`]),
+    if (
+      pushTarget &&
+      hasRemoteTarget.exitCode === 0 &&
+      receipt &&
+      currentSourceSha &&
+      currentTargetSha &&
+      receipt.sourceSha === currentSourceSha &&
+      receipt.targetHeadSha === currentTargetSha
+    ) {
+      const unpushedRes = await runGit(repoLocalPath, [
+        'rev-list',
+        '--count',
+        `origin/${targetBranch}..${targetBranch}`,
       ]);
       targetAheadOfOrigin = unpushedRes.exitCode === 0 ? Number(unpushedRes.stdout.trim()) || 0 : 0;
-      sourceAheadOfOrigin =
-        srcAheadOriginRes.exitCode === 0 ? Number(srcAheadOriginRes.stdout.trim()) || 0 : 0;
     }
-    if (targetAheadOfOrigin > 0 && sourceAheadOfOrigin > 0) {
+    if (targetAheadOfOrigin > 0) {
       skippedMergePushOnly = true;
+      verifiedPushSha = currentTargetSha;
       logs.push(
         `源分支已合并在本地 ${targetBranch}（领先 origin/${targetBranch} 共 ${targetAheadOfOrigin} 个提交），直接补推远程...`
       );
@@ -1372,7 +1806,7 @@ async function mergeBranchesLocalImpl(
       [
         'merge',
         '--no-ff',
-        mergeSourceRef,
+        currentSourceSha,
         '-m',
         `Merge branch '${sourceBranch}' into ${targetBranch}`,
       ],
@@ -1386,10 +1820,33 @@ async function mergeBranchesLocalImpl(
       );
     }
     logs.push(mergeRes.stdout.trim() || `已将 ${sourceBranch} 合并到 ${targetBranch}`);
+
+    // Verify merge actually advanced target HEAD before issuing a receipt or pushing
+    const postMergeTargetRes = await runGit(repoLocalPath, ['rev-parse', 'HEAD']);
+    const postMergeTargetSha = postMergeTargetRes.exitCode === 0 ? postMergeTargetRes.stdout.trim() : '';
+    if (!postMergeTargetSha || !currentTargetSha || postMergeTargetSha === currentTargetSha) {
+      await restorePrevBranchIfNeeded();
+      throw new Error(
+        `合并校验失败：目标分支 "${targetBranch}" 的提交 HEAD 未推进（仍为 ${currentTargetSha.slice(0, 7) || '未知'}），已取消推送。`
+      );
+    }
+    verifiedPushSha = postMergeTargetSha;
+    if (currentSourceSha) {
+      const receipts = readMergeReceipts();
+      receipts[receiptKey] = {
+        sourceSha: currentSourceSha,
+        targetHeadSha: postMergeTargetSha,
+        mergedAt: Date.now(),
+      };
+      writeMergeReceipts(receipts);
+    }
   }
 
   if (pushTarget) {
-    const pushRes = await runGit(repoLocalPath, ['push', '-u', 'origin', targetBranch], 120_000);
+    const pushRefspec = verifiedPushSha
+      ? `${verifiedPushSha}:refs/heads/${targetBranch}`
+      : targetBranch;
+    const pushRes = await runGit(repoLocalPath, ['push', '-u', 'origin', pushRefspec], 120_000);
     if (pushRes.exitCode !== 0) {
       const restored = await restorePrevBranchIfNeeded();
       throw new Error(
@@ -1397,6 +1854,11 @@ async function mergeBranchesLocalImpl(
       );
     }
     logs.push(`已推送 origin/${targetBranch}`);
+    const receipts = readMergeReceipts();
+    if (receipts[receiptKey]) {
+      delete receipts[receiptKey];
+      writeMergeReceipts(receipts);
+    }
   }
 
   const restoredBranch = await restorePrevBranchIfNeeded();
@@ -1495,14 +1957,55 @@ export async function revertWorktreeFile(
   // Always use Git literal pathspec so paths containing glob chars like `[id].tsx` never match other files
   const lit = (p: string) => `:(literal)${p}`;
 
+  // Inspect staged rename records BEFORE mutating the index so `oldPath` is only restored
+  // when Git actually proves it belongs to the same staged rename pair (`R  old -> new`).
+  let verifiedRenameOldPath = '';
+  if (cleanOld && cleanOld !== cleanRel) {
+    const renameCheck = await runGit(worktreePath, [
+      'status',
+      '--porcelain=v1',
+      '-z',
+      '--untracked-files=all',
+    ]);
+    if (renameCheck.exitCode === 0 && renameCheck.stdout) {
+      const tokens = renameCheck.stdout.split('\0');
+      for (let i = 0; i < tokens.length; i++) {
+        const entry = tokens[i];
+        if (!entry || entry.length < 4) continue;
+        const xy = entry.slice(0, 2);
+        const destPath = entry.slice(3);
+        if (xy[0] === 'R' || xy[0] === 'C') {
+          const srcPath = tokens[i + 1] || '';
+          i++;
+          if (xy[0] === 'R' && destPath === cleanRel && srcPath === cleanOld) {
+            verifiedRenameOldPath = cleanOld;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  if (verifiedRenameOldPath) {
+    // Check BEFORE mutating index or removing destination whether an independent file now occupies oldPath
+    const oldResolved = normalizeSafeWorktreeRelPath(worktreePath, verifiedRenameOldPath).resolvedTarget;
+    if (fs.existsSync(oldResolved)) {
+      throw new Error(
+        `原重命名路径 "${verifiedRenameOldPath}" 已被新的本地文件占用，为避免覆盖该文件已取消单文件撤销并保留两端内容`
+      );
+    }
+  }
+
   const restoreOldPathIfNeeded = async (): Promise<boolean> => {
-    if (!cleanOld || cleanOld === cleanRel) return false;
-    const oldInHead = await runGit(worktreePath, ['cat-file', '-e', `HEAD:${cleanOld}`]);
+    if (!verifiedRenameOldPath) return false;
+    const oldInHead = await runGit(worktreePath, ['cat-file', '-e', `HEAD:${verifiedRenameOldPath}`]);
     if (oldInHead.exitCode !== 0) return false;
-    await runGit(worktreePath, ['reset', 'HEAD', '--', lit(cleanOld)]);
-    const oldCo = await runGit(worktreePath, ['checkout', '--', lit(cleanOld)]);
+    await runGit(worktreePath, ['reset', 'HEAD', '--', lit(verifiedRenameOldPath)]);
+    const oldCo = await runGit(worktreePath, ['checkout', '--', lit(verifiedRenameOldPath)]);
     if (oldCo.exitCode !== 0) {
-      throw new Error(`还原重命名原文件 ${cleanOld} 失败：${oldCo.stderr || oldCo.stdout}`);
+      throw new Error(
+        `还原重命名原文件 ${verifiedRenameOldPath} 失败：${oldCo.stderr || oldCo.stdout}`
+      );
     }
     return true;
   };
@@ -1510,7 +2013,16 @@ export async function revertWorktreeFile(
   // Check HEAD first so staged deletions (`git rm`) are still recognized and restorable from HEAD
   const inHead = await runGit(worktreePath, ['cat-file', '-e', `HEAD:${cleanRel}`]);
   if (inHead.exitCode === 0) {
-    const fileStatus = await runGit(worktreePath, ['status', '--porcelain', '--', lit(cleanRel)]);
+    const fileStatus = await runGit(worktreePath, [
+      'status',
+      '--porcelain',
+      '--untracked-files=all',
+      '--',
+      lit(cleanRel),
+    ]);
+    if (fileStatus.exitCode !== 0) {
+      throw new Error(`查询文件 Git 状态失败，已取消撤销：${fileStatus.stderr || fileStatus.stdout}`);
+    }
     if (!fileStatus.stdout.trim()) {
       throw new Error('该文件改动已 Commit 到当前分支，单文件撤销仅支持未提交的工作区/暂存区改动');
     }
@@ -1534,11 +2046,32 @@ export async function revertWorktreeFile(
     return { action: restoredOld ? 'reverted' : 'deleted', filePath: cleanRel };
   }
 
-  // Untracked regular file -> delete single file safely (never recursive directory deletion)
+  // Untracked regular file -> ONLY delete if Git explicitly reports this exact path as `??`
+  // (protects gitignored local files like .env.local or non-diff files from accidental deletion)
   if (fs.existsSync(resolvedTarget)) {
     const st = fs.lstatSync(resolvedTarget);
-    if (!st.isFile()) {
-      throw new Error('单文件撤销不支持目录或特殊文件');
+    if (!st.isFile() || st.isSymbolicLink()) {
+      throw new Error('单文件撤销不支持目录或符号链接');
+    }
+    const untrackedCheck = await runGit(worktreePath, [
+      'status',
+      '--porcelain=v1',
+      '-z',
+      '--untracked-files=all',
+      '--',
+      lit(cleanRel),
+    ]);
+    if (untrackedCheck.exitCode !== 0) {
+      throw new Error(
+        `核验未跟踪文件状态失败，为防误删已保留文件：${untrackedCheck.stderr || untrackedCheck.stdout}`
+      );
+    }
+    const entries = untrackedCheck.stdout.split('\0').filter(Boolean);
+    const isExactUntracked = entries.some((e) => e === `?? ${cleanRel}`);
+    if (!isExactUntracked) {
+      throw new Error(
+        '该文件不在 Git 未跟踪变更列表中（可能已被 .gitignore 忽略或未发生改动），为防误删已拒绝单文件撤销'
+      );
     }
     fs.unlinkSync(resolvedTarget);
     const restoredOld = await restoreOldPathIfNeeded();
@@ -1863,30 +2396,118 @@ export async function cleanupWorktree(
   repoLocalPath: string,
   worktreePath: string,
   branchName?: string,
-  deleteBranch = false
-): Promise<void> {
-  // CRITICAL SAFETY GUARD: never delete the user's real main repository or any path outside .data/worktrees
+  deleteBranch = false,
+  options?: {
+    force?: boolean;
+    registeredRepoPaths?: string[];
+    expectedRunId?: string;
+    requireRegistry?: boolean;
+  }
+): Promise<{ removed: boolean; reason?: string }> {
+  // CRITICAL SAFETY GUARDS: never delete any user repo, standalone repo, symlink, or unverified dir.
   if (!isManagedWorktreePath(worktreePath, repoLocalPath || undefined)) {
-    return;
+    return { removed: false, reason: 'not_managed_path' };
   }
 
   const hasRepo = Boolean(repoLocalPath && fs.existsSync(repoLocalPath));
-  if (worktreePath && fs.existsSync(worktreePath)) {
-    // Always unlink ALL symlink/junction directories (root + monorepo sub-package node_modules) FIRST
-    // so main repo's node_modules are NEVER touched by git worktree remove or fs.rmSync.
-    unlinkAllSymlinksInside(worktreePath);
+  const dirExists = Boolean(worktreePath && fs.existsSync(worktreePath));
 
+  if (dirExists) {
+    // 1. Refuse if target overlaps ANY registered repository (resolved + realpath)
+    const registeredPaths = options?.registeredRepoPaths ?? listRepos().map((r) => r.local_path);
+    const targetNorm = normalizePathForCompare(worktreePath);
+    for (const rp of registeredPaths) {
+      if (!rp) continue;
+      const repoNorm = normalizePathForCompare(rp);
+      if (
+        targetNorm === repoNorm ||
+        targetNorm.startsWith(`${repoNorm}${path.sep}`) ||
+        repoNorm.startsWith(`${targetNorm}${path.sep}`)
+      ) {
+        return { removed: false, reason: 'registered_repo_protected' };
+      }
+    }
+
+    // 2. Must be a non-symlink directory with a regular `.git` file starting with `gitdir:`
+    if (!isLinkedWorktreeDir(worktreePath)) {
+      return { removed: false, reason: 'not_linked_worktree' };
+    }
+
+    // 3. Must be explicitly registered as a linked worktree (index >= 1) of the expected main repo
+    if (!hasRepo) {
+      return { removed: false, reason: 'repo_missing' };
+    }
+    const registeredInRepo = await isRegisteredWorktreeOfRepo(repoLocalPath, worktreePath);
+    if (!registeredInRepo) {
+      return { removed: false, reason: 'unverified_ownership' };
+    }
+
+    // 4. Verify workbench creation registry + per-worktree random admin token (prevents old run A
+    //    from deleting a path reused by external/another worktree B in the exact same repo!)
+    const regEntry = getWorktreeRegistryEntry(worktreePath);
+    const requireRegistry = options?.requireRegistry !== false;
+    const repoIdentity = await getRepoIdentityFingerprint(repoLocalPath);
+    const repoCommonOnly = await getGitCommonDir(repoLocalPath);
+    if (requireRegistry && !regEntry) {
+      return { removed: false, reason: 'unverified_ownership' };
+    }
+    if (regEntry) {
+      if (options?.expectedRunId && regEntry.runId && regEntry.runId !== options.expectedRunId) {
+        return { removed: false, reason: 'run_ownership_mismatch' };
+      }
+      if (regEntry.repoCommonDir) {
+        const identityMatches =
+          regEntry.repoCommonDir === repoIdentity || regEntry.repoCommonDir === repoCommonOnly;
+        if (!identityMatches) {
+          return { removed: false, reason: 'unverified_ownership' };
+        }
+      }
+      if (requireRegistry) {
+        const actualToken = readWorktreeOwnerToken(worktreePath);
+        if (!regEntry.worktreeToken || !actualToken || actualToken !== regEntry.worktreeToken) {
+          return { removed: false, reason: 'worktree_token_mismatch' };
+        }
+      }
+    }
+
+    // 5. For automatic/batch cleanup (force !== true), refuse if git-dirty OR locally modified/new ignored files exist
+    const force = options?.force === true;
+    if (!force && ((await hasDirtyWorktree(worktreePath)) || (await hasLocalIgnoredChanges(worktreePath)))) {
+      return { removed: false, reason: 'dirty' };
+    }
+
+    // Only unlink the exact untracked `node_modules` junctions that Codeup Auto mounted (NEVER tracked symlinks!)
+    if (regEntry && regEntry.linkedNodeModules.length > 0) {
+      await unlinkRecordedWorktreeNodeModules(worktreePath, regEntry.linkedNodeModules);
+    }
+
+    const removeArgs = force
+      ? ['worktree', 'remove', '--force', worktreePath]
+      : ['worktree', 'remove', worktreePath];
+    const rmRes = await runGit(repoLocalPath, removeArgs, 30_000);
+    if (rmRes.exitCode !== 0 || fs.existsSync(worktreePath)) {
+      // NEVER fall back to destructive recursive fs.rmSync when git worktree remove rejects
+      return {
+        removed: false,
+        reason: rmRes.stderr.trim() || rmRes.stdout.trim() || 'git_worktree_remove_failed',
+      };
+    }
+    deleteWorktreeRegistryEntry(worktreePath);
     if (hasRepo) {
-      await runGit(repoLocalPath, ['worktree', 'remove', '--force', worktreePath]);
+      await runGit(repoLocalPath, ['worktree', 'prune']);
+      if (deleteBranch && branchName && isSafeBranchName(branchName) && !isProtectedBranch(branchName)) {
+        await runGit(repoLocalPath, ['branch', '-D', branchName]);
+      }
     }
-    if (fs.existsSync(worktreePath)) {
-      fs.rmSync(worktreePath, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
-    }
+    return { removed: true };
   }
+
+  // Worktree directory is already gone on disk: only prune stale worktree metadata and NEVER
+  // force-delete a local branch by name when the directory is missing (a newer branch with the
+  // same name could hold unrelated unpushed commits).
+  deleteWorktreeRegistryEntry(worktreePath);
   if (hasRepo) {
     await runGit(repoLocalPath, ['worktree', 'prune']);
-    if (deleteBranch && branchName && isSafeBranchName(branchName) && !isProtectedBranch(branchName)) {
-      await runGit(repoLocalPath, ['branch', '-D', branchName]);
-    }
   }
+  return { removed: true };
 }

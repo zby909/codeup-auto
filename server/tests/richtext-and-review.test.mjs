@@ -84,6 +84,39 @@ test('parseReviewVerdict handles explicit tags, markdown formatting, and Chinese
   assert.equal(parseReviewVerdict('总体结论：修改上述 2 处问题后即可直接提交'), 'NEEDS_FIX');
   assert.equal(parseReviewVerdict('总体结论：待补齐单测后复核通过'), 'NEEDS_FIX');
   assert.equal(parseReviewVerdict('总体结论：建议修复后再提交'), 'NEEDS_FIX');
+  assert.equal(
+    parseReviewVerdict('结论标记：NEEDS_FIX\n\n注意：虽然上轮曾写过 结论标记：PASS，但本轮发现新缺陷。'),
+    'NEEDS_FIX'
+  );
+  assert.equal(
+    parseReviewVerdict('1. 结论标记：PASS\n2. 补充说明：结论标记：NEEDS_FIX'),
+    'NEEDS_FIX'
+  );
+  assert.equal(
+    parseReviewVerdict('> 上一轮引用：结论标记：PASS\n\n本次复核仍发现阻塞问题，待修复。'),
+    'NEEDS_FIX'
+  );
+  assert.equal(
+    parseReviewVerdict('```markdown\n结论标记：PASS\n```\n\n本轮未通过，存在空指针漏洞。'),
+    'NEEDS_FIX'
+  );
+  assert.equal(
+    parseReviewVerdict('~~~markdown\n结论标记：PASS\n~~~\n\n本轮仍存在阻塞问题。'),
+    'NEEDS_FIX'
+  );
+  assert.equal(
+    parseReviewVerdict('本轮存在阻塞问题。虽然上一轮记录为 结论标记：PASS，但当前仍待修复。'),
+    'NEEDS_FIX'
+  );
+  assert.equal(
+    parseReviewVerdict('本轮仍会丢文件。\n\n上轮结论标记：PASS'),
+    'NEEDS_FIX'
+  );
+  assert.equal(
+    parseReviewVerdict(`${'背景说明。'.repeat(220)}\n结论标记：PASS`),
+    'NEEDS_FIX',
+    'tag far outside leading verdict section should not auto-PASS'
+  );
   assert.equal(parseReviewVerdict(''), 'NEEDS_FIX');
 });
 
@@ -171,8 +204,21 @@ test('buildAgyPlanSettings allows read-only directory/search commands while bloc
     'Get-ChildItem "D:\\code\\copy-feature"',
     'dir /b /s "D:\\code\\ai补充信息临时存放目录\\admin-dashboard\\admin dataset runs pic doc"',
     'rg "del" src/move-copy.ts',
+    'rg "a > b" src/index.ts',
+    "Select-String -Pattern 'foo => bar' src/index.ts",
     'Select-String -Pattern "remove" src/index.ts',
-    'git status',
+    'git status 2>&1',
+    'git stash list',
+    'git stash show -p stash@{0}',
+    'git clean -n',
+    'git clean -nd',
+    'git clean -nf',
+    'git clean -fn',
+    'git clean -n -- src/foo',
+    'git -C repo clean -n',
+    'git -C repo stash list',
+    'git clean --dry-run',
+    'git clean --dry-run -- src/foo',
     'git diff develop...HEAD',
     'git log -n 10 --oneline',
   ];
@@ -187,6 +233,20 @@ test('buildAgyPlanSettings allows read-only directory/search commands while bloc
     'git add . && git commit -m "bad"',
     'git push origin main',
     'git reset --hard HEAD~1',
+    'git restore src/index.ts',
+    'git clean -d',
+    'git clean -d -- src/foo',
+    'git clean -- src/foo',
+    'git -C repo clean -fd',
+    'git --no-pager clean -d',
+    'git clean -fd',
+    'git clean',
+    'git stash',
+    'git stash pop',
+    'git stash drop stash@{0}',
+    'git stash store abc1234',
+    'echo hacked > src/evil.ts',
+    'cat a.txt >> b.txt',
     'Set-Content -Path a.ts -Value "x"',
     'pnpm install lodash',
   ];
@@ -220,6 +280,10 @@ test('buildCodexExecArgs never combines --sandbox with --approve-for-me and hono
   const roResume = buildCodexExecArgs({ ...base, mode: 'plan', permissionMode: 'full', resumeSessionId: 'sid-1' });
   assert.ok(roResume.includes('sandbox_mode="read-only"') && roResume.includes('mcp_servers={}'));
   assert.ok(!roResume.includes('--dangerously-bypass-approvals-and-sandbox'));
+
+  const fullResume = buildCodexExecArgs({ ...base, mode: 'execute', permissionMode: 'full', resumeSessionId: 'sid-1' });
+  assert.ok(fullResume.includes('resume') && fullResume.includes('--dangerously-bypass-approvals-and-sandbox'));
+  assert.ok(!fullResume.includes('--add-dir') && !fullResume.includes('--approve-for-me'));
 });
 
 test('extractPiMessageEndError surfaces Pi stopReason error/aborted and length truncation', () => {

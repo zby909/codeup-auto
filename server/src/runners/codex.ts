@@ -107,22 +107,51 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
   });
 
   const spec = resolveCliSpawnSpec('codex');
-  const spawnCmd = spec ? spec.command : isWin ? 'codex.cmd' : 'codex';
-  const spawnArgs = spec ? [...spec.prefixArgs, ...args] : args;
+  if (!spec || spec.shell) {
+    return {
+      abort: () => {},
+      failedBeforeSpawn: true,
+      done: Promise.resolve({
+        exitCode: 1,
+        summary: '',
+        error: !spec
+          ? '未找到 Codex CLI (codex) 可执行文件，请先安装并确认 PATH 配置正确'
+          : `检测到无法直接安全传递参数的 Windows 批处理封装（${spec.displayPath}），已拒绝通过 cmd.exe 启动 codex`,
+      }),
+    };
+  }
+  const spawnCmd = spec.command;
+  const spawnArgs = [...spec.prefixArgs, ...args];
   const child = spawn(spawnCmd, spawnArgs, {
     cwd: params.worktreePath,
-    shell: spec ? spec.shell : isWin,
+    shell: false,
     windowsHide: true,
     env: { ...process.env, ...params.extraEnv },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
-  // Pipe UTF-8 prompt through stdin so Windows cmd.exe never mangles quotes/newlines
+  // Pipe UTF-8 prompt through stdin ONLY after OS spawn succeeds, and confirm onSpawned
+  // strictly after stdin finishes flushing without EPIPE/write error.
+  let stdinErrored = false;
+  let spawnConfirmed = false;
   child.stdin.on('error', () => {
-    // ignore EPIPE if child exited early
+    stdinErrored = true;
   });
-  child.stdin.write(params.prompt, 'utf8');
-  child.stdin.end();
+  child.stdin.once('finish', () => {
+    if (!stdinErrored && !spawnConfirmed) {
+      spawnConfirmed = true;
+      params.onSpawned?.();
+    }
+  });
+  child.once('spawn', () => {
+    child.stdin.write(params.prompt, 'utf8', (writeErr) => {
+      if (writeErr || stdinErrored) {
+        stdinErrored = true;
+        return;
+      }
+      child.stdin.end();
+    });
+  });
 
   let buffer = '';
   let lastSummary = '';
@@ -327,6 +356,15 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
       }
       if (aborted) {
         resolve({ exitCode: 130, summary: lastSummary, error: '已手动中止执行' });
+      } else if (stdinErrored) {
+        resolve({
+          exitCode: exitCode || 1,
+          summary: lastSummary,
+          error:
+            terminalError ||
+            stderrText.trim().slice(0, 1200) ||
+            '向 Codex CLI 标准输入投递任务指令失败（子进程提前关闭管道）',
+        });
       } else if (terminalError || exitCode !== 0) {
         resolve({
           exitCode: exitCode || 1,

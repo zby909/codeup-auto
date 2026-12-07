@@ -12,14 +12,14 @@
     "branch": "main"
   },
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "setup": "pnpm install && pnpm build",
     "dev": "concurrently -n server,web -c cyan,magenta \"pnpm --filter server dev\" \"pnpm --filter web dev\"",
     "build": "pnpm --filter server build && pnpm --filter web build",
-    "start": "pnpm --filter server start",
-    "start:open": "node server/dist/index.js --open",
+    "start": "node scripts/start.mjs --no-open",
+    "start:open": "node scripts/start.mjs",
     "typecheck": "pnpm --filter server typecheck && pnpm --filter web typecheck",
     "test": "node --test \"server/tests/*.test.mjs\"",
     "pack:share": "node scripts/pack-share.mjs",

@@ -1,11 +1,30 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { DATA_DIR, ensureDataDirs } from '../config.js';
+import { DB_PATH, ensureDataDirOwner, ensureDataDirs } from '../config.js';
 
 ensureDataDirs();
 
-const dbPath = process.env.CODEUP_DB_PATH?.trim() || path.join(DATA_DIR, 'workbench.db');
+const dbPath = DB_PATH;
+// Check data directory ownership BEFORE `new DatabaseSync(dbPath)` can create an empty DB file!
+// This ensures a rejected startup NEVER leaves an empty `workbench.db` behind that a second launch
+// would mistakenly treat as a pre-existing legacy database.
+const dbExistedBeforeOpen = fs.existsSync(dbPath);
+const initialOwnerCheck = ensureDataDirOwner(dbPath, { dbExistedBeforeOpen });
+if (!initialOwnerCheck.ok) {
+  throw new Error(
+    `数据目录归属校验失败：${initialOwnerCheck.ownerDbPath}，已阻止打开或创建数据库 ${dbPath}`
+  );
+}
+
+export function getDbPath(): string {
+  return dbPath;
+}
+
+export function didDbExistBeforeOpen(): boolean {
+  return dbExistedBeforeOpen;
+}
+
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 const db = new DatabaseSync(dbPath);
 
@@ -131,6 +150,7 @@ for (const [col, def] of [
   ['synced_user_images', 'TEXT'],
   ['synced_user_attachments', 'TEXT'],
   ['cross_state', "TEXT NOT NULL DEFAULT ''"],
+  ['repo_common_dir', "TEXT NOT NULL DEFAULT ''"],
 ] as const) {
   if (!runCols.has(col)) {
     db.exec(`ALTER TABLE runs ADD COLUMN ${col} ${def};`);
@@ -430,6 +450,7 @@ export interface RunRecord {
   synced_user_images?: string | null;
   synced_user_attachments?: string | null;
   cross_state?: string;
+  repo_common_dir?: string;
   summary: string;
   error_message: string;
   mr_url: string;
@@ -444,8 +465,8 @@ export function createRunRecord(run: RunRecord): RunRecord {
       repo_id, runner, model, effort, actual_model, actual_effort, last_usage, permission_mode,
       workspace_mode, mode, status, branch_name, base_branch, worktree_path, session_id,
       user_notes, synced_user_notes, synced_user_images, synced_user_attachments, cross_state,
-      summary, error_message, mr_url, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      repo_common_dir, summary, error_message, mr_url, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     run.id,
     run.workitem_id,
@@ -472,6 +493,7 @@ export function createRunRecord(run: RunRecord): RunRecord {
     run.synced_user_images ?? null,
     run.synced_user_attachments ?? null,
     run.cross_state ?? '',
+    run.repo_common_dir ?? '',
     run.summary,
     run.error_message,
     run.mr_url,
@@ -493,7 +515,7 @@ export function updateRunRecord(id: string, patch: Partial<RunRecord>): RunRecor
     UPDATE runs SET
       mode = ?, status = ?, branch_name = ?, base_branch = ?, worktree_path = ?,
       session_id = ?, user_notes = ?, synced_user_notes = ?, synced_user_images = ?, synced_user_attachments = ?,
-      cross_state = ?, summary = ?, error_message = ?, mr_url = ?,
+      cross_state = ?, repo_common_dir = ?, summary = ?, error_message = ?, mr_url = ?,
       runner = ?, model = ?, effort = ?, actual_model = ?, actual_effort = ?, last_usage = ?,
       permission_mode = ?, updated_at = ?
     WHERE id = ?
@@ -509,6 +531,7 @@ export function updateRunRecord(id: string, patch: Partial<RunRecord>): RunRecor
     next.synced_user_images ?? null,
     next.synced_user_attachments ?? null,
     next.cross_state ?? '',
+    next.repo_common_dir ?? '',
     next.summary,
     next.error_message,
     next.mr_url,
@@ -803,6 +826,24 @@ export function listRunEventsWindow(
   };
 }
 
+export function listRunEventsAfter(
+  runId: string,
+  afterSeq: number,
+  rawLimit = 500
+): { events: RunEventRecord[]; hasMore: boolean; total: number } {
+  const totalRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM run_events WHERE run_id = ?')
+    .get(runId) as { cnt: number } | undefined;
+  const total = Number(totalRow?.cnt || 0);
+  const limit = Math.max(1, Math.min(2000, Math.floor(rawLimit || 500)));
+  const rows = db
+    .prepare('SELECT * FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
+    .all(runId, Math.max(0, Math.floor(afterSeq)), limit + 1) as unknown as RunEventRecord[];
+  const hasMore = rows.length > limit;
+  const events = hasMore ? rows.slice(0, limit) : rows;
+  return { events, hasMore, total };
+}
+
 export interface PersistedQueuedFollowupItem {
   id: string;
   message: string;
@@ -973,8 +1014,141 @@ export function createLocalTask(task: LocalTaskRecord): LocalTaskRecord {
   return task;
 }
 
-export function deleteLocalTask(id: string): void {
-  db.prepare('DELETE FROM local_tasks WHERE id = ?').run(id);
+export function getLocalTaskById(id: string): LocalTaskRecord | undefined {
+  return db
+    .prepare('SELECT * FROM local_tasks WHERE id = ?')
+    .get(id) as unknown as LocalTaskRecord | undefined;
+}
+
+export function countRunsByRepoId(repoId: string): number {
+  const row = db
+    .prepare('SELECT COUNT(*) AS cnt FROM runs WHERE repo_id = ?')
+    .get(repoId) as { cnt: number } | undefined;
+  return Number(row?.cnt || 0);
+}
+
+export function deleteLocalTask(id: string): 'deleted' | 'not_found' | 'has_runs' {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const existing = db.prepare('SELECT id FROM local_tasks WHERE id = ?').get(id) as
+      | { id: string }
+      | undefined;
+    if (!existing) {
+      db.exec('ROLLBACK');
+      return 'not_found';
+    }
+    const runCountRow = db
+      .prepare('SELECT COUNT(*) AS cnt FROM runs WHERE workitem_id = ?')
+      .get(id) as { cnt: number } | undefined;
+    if (Number(runCountRow?.cnt || 0) > 0) {
+      db.exec('ROLLBACK');
+      return 'has_runs';
+    }
+    db.prepare('DELETE FROM workitem_prefs WHERE workitem_id = ?').run(id);
+    db.prepare('DELETE FROM local_tasks WHERE id = ?').run(id);
+    db.exec('COMMIT');
+    return 'deleted';
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+function normalizeUploadNameForCompare(name: string): string {
+  const base = path.basename(name.trim());
+  return process.platform === 'win32' ? base.toLowerCase() : base;
+}
+
+export function isUploadFilenameReferenced(filename: string): boolean {
+  const base = path.basename(filename.trim());
+  if (!base) return false;
+  const targetNorm = normalizeUploadNameForCompare(base);
+  const pattern = `%${base}%`;
+
+  const prefRows = db
+    .prepare('SELECT user_images, user_attachments FROM workitem_prefs WHERE user_images LIKE ? OR user_attachments LIKE ?')
+    .all(pattern, pattern) as Array<{ user_images: string; user_attachments: string }>;
+  for (const r of prefRows) {
+    for (const raw of [r.user_images, r.user_attachments]) {
+      try {
+        const arr = JSON.parse(raw || '[]') as unknown;
+        if (Array.isArray(arr)) {
+          for (const item of arr) {
+            const fn =
+              typeof item === 'string'
+                ? item
+                : item && typeof item === 'object' && typeof (item as { filename?: unknown }).filename === 'string'
+                  ? (item as { filename: string }).filename
+                  : '';
+            if (fn && normalizeUploadNameForCompare(fn) === targetNorm) return true;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const runRows = db
+    .prepare('SELECT synced_user_images, synced_user_attachments FROM runs WHERE synced_user_images LIKE ? OR synced_user_attachments LIKE ?')
+    .all(pattern, pattern) as Array<{ synced_user_images: string; synced_user_attachments: string }>;
+  for (const r of runRows) {
+    for (const raw of [r.synced_user_images, r.synced_user_attachments]) {
+      try {
+        const arr = JSON.parse(raw || '[]') as unknown;
+        if (Array.isArray(arr)) {
+          for (const item of arr) {
+            if (typeof item === 'string' && normalizeUploadNameForCompare(item) === targetNorm) return true;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const qRows = db
+    .prepare('SELECT payload FROM run_followup_queue WHERE payload LIKE ?')
+    .all(pattern) as Array<{ payload: string }>;
+  for (const r of qRows) {
+    try {
+      const parsed = JSON.parse(r.payload) as {
+        userImageFiles?: unknown;
+        userAttachmentFiles?: unknown;
+      };
+      for (const list of [parsed?.userImageFiles, parsed?.userAttachmentFiles]) {
+        if (Array.isArray(list)) {
+          for (const fn of list) {
+            if (typeof fn === 'string' && normalizeUploadNameForCompare(fn) === targetNorm) return true;
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const evRows = db
+    .prepare("SELECT meta FROM run_events WHERE kind = 'user' AND meta LIKE ?")
+    .all(pattern) as Array<{ meta: string }>;
+  for (const r of evRows) {
+    try {
+      const parsed = JSON.parse(r.meta) as { userImageFiles?: unknown };
+      if (Array.isArray(parsed?.userImageFiles)) {
+        for (const fn of parsed.userImageFiles) {
+          if (typeof fn === 'string' && normalizeUploadNameForCompare(fn) === targetNorm) return true;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return false;
 }
 
 export interface WorkitemPrefsRecord {

@@ -160,13 +160,17 @@ export function RunsDrawer({
     setToast(null);
     try {
       const res = await api.cleanupCompletedRuns(counts.cleanableRunIds);
+      const reasonParts: string[] = [];
+      if (res.skippedReasons?.dirty) reasonParts.push(`${res.skippedReasons.dirty} 个含未提交改动`);
+      if (res.skippedReasons?.resumable) reasonParts.push(`${res.skippedReasons.resumable} 个含互审断点`);
+      if (res.skippedReasons?.queued) reasonParts.push(`${res.skippedReasons.queued} 个含排队指令`);
       const skippedMsg =
         res.skippedProtected && res.skippedProtected > 0
-          ? `（已自动保护 ${res.skippedProtected} 个含未提交改动或可续跑断点的失败/中止目录）`
+          ? `（已自动保护 ${res.skippedProtected} 个目录${reasonParts.length > 0 ? `：${reasonParts.join('、')}` : ''}）`
           : '';
       setToast({
         type: 'ok',
-        text: `已清理 ${res.cleaned} 个已完成/失败任务的 Worktree 隔离目录${skippedMsg}`,
+        text: `已清理 ${res.cleaned} 个 Worktree 隔离目录${skippedMsg}`,
       });
       await onRefresh();
     } catch (e) {

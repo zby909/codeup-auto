@@ -185,6 +185,39 @@ export function resolveYunxiaoAuth(): {
   };
 }
 
+async function fetchSameOriginAuthed(
+  baseDomain: string,
+  apiPath: string,
+  init: RequestInit
+): Promise<Response> {
+  const initialUrl = `${baseDomain}${apiPath}`;
+  const expectedOrigin = new URL(initialUrl).origin.toLowerCase();
+  let currentUrl = initialUrl;
+
+  for (let hop = 0; hop <= 2; hop++) {
+    const res = await fetch(currentUrl, {
+      ...init,
+      redirect: 'manual',
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) {
+        throw new Error(`云效接口返回异常重定向 (${res.status})，缺少 Location 头`);
+      }
+      const nextUrl = new URL(loc, currentUrl);
+      if (nextUrl.origin.toLowerCase() !== expectedOrigin) {
+        throw new Error(
+          `安全拦截：云效接口尝试跨源重定向到 ${nextUrl.origin}，已拒绝转发访问令牌`
+        );
+      }
+      currentUrl = nextUrl.toString();
+      continue;
+    }
+    return res;
+  }
+  throw new Error('云效接口重定向次数过多，已中止请求');
+}
+
 export async function testYunxiaoConnection(params: {
   domain?: string;
   token: string;
@@ -198,7 +231,7 @@ export async function testYunxiaoConnection(params: {
     .trim()
     .replace(/\/+$/, '');
   const fetchDirect = async <T>(apiPath: string): Promise<T> => {
-    const res = await fetch(`${cleanDomain}${apiPath}`, {
+    const res = await fetchSameOriginAuthed(cleanDomain, apiPath, {
       method: 'GET',
       headers: {
         'x-yunxiao-token': cleanToken,
@@ -268,7 +301,7 @@ async function yunxiaoFetch<T>(
     throw new Error('未配置云效个人访问令牌（可在 .local/云效token.txt 放置或在设置中填写）');
   }
 
-  const res = await fetch(`${domain}${apiPath}`, {
+  const res = await fetchSameOriginAuthed(domain, apiPath, {
     method,
     headers: {
       'x-yunxiao-token': token,

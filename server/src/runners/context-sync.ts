@@ -25,21 +25,44 @@ export function buildExtraEnv(runner: RunnerType): Record<string, string> {
   return env;
 }
 
+export const SAFE_CLI_OPTION_RE = /^[a-zA-Z0-9@][a-zA-Z0-9._/:@+-]{0,119}$/;
+
+export function validateOptionalCliArg(label: string, raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new Error(`${label} 参数类型无效，必须为字符串`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!SAFE_CLI_OPTION_RE.test(trimmed)) {
+    throw new Error(`${label} 包含非法字符或不能以 - 开头：${trimmed.slice(0, 40)}`);
+  }
+  return trimmed;
+}
+
 export function resolveModelAndProvider(
   runner: RunnerType,
   requestedModel?: string
 ): { model: string; provider: string } {
   const settings = getSettings();
   if (runner === 'codex') {
-    return { model: requestedModel?.trim() || settings.codex_model.trim(), provider: '' };
+    const model =
+      validateOptionalCliArg('Codex 模型', requestedModel?.trim() || settings.codex_model.trim()) ||
+      '';
+    return { model, provider: '' };
   }
   if (runner === 'pi') {
-    return {
-      model: requestedModel?.trim() || settings.pi_model.trim() || getPreferredPiDefaultModel(),
-      provider: settings.pi_provider.trim(),
-    };
+    const model =
+      validateOptionalCliArg(
+        'Pi 模型',
+        requestedModel?.trim() || settings.pi_model.trim() || getPreferredPiDefaultModel()
+      ) || '';
+    const provider = validateOptionalCliArg('Pi Provider', settings.pi_provider.trim()) || '';
+    return { model, provider };
   }
-  return { model: requestedModel?.trim() || settings.agy_model.trim(), provider: '' };
+  const model =
+    validateOptionalCliArg('AGY 模型', requestedModel?.trim() || settings.agy_model.trim()) || '';
+  return { model, provider: '' };
 }
 
 export function launchRunnerProcess(
@@ -65,46 +88,71 @@ export function resolveValidUploadImageFilenames(
   return valid;
 }
 
+export function copyUserImagesWithTracking(
+  userImageFiles: string[] | undefined,
+  runId: string,
+  turnPrefix: string
+): { paths: string[]; copiedFilenames: string[]; skippedOverflow: number } {
+  if (!Array.isArray(userImageFiles) || userImageFiles.length === 0) {
+    return { paths: [], copiedFilenames: [], skippedOverflow: 0 };
+  }
+  const dir = path.join(RUN_ASSETS_DIR, runId, 'images');
+  fs.mkdirSync(dir, { recursive: true });
+  const copied: string[] = [];
+  const copiedFilenames: string[] = [];
+  let idx = 0;
+  let skippedOverflow = 0;
+  for (const filename of userImageFiles) {
+    const src = resolveSafeUploadPath(String(filename || ''));
+    if (!src) continue;
+    if (idx >= 8) {
+      skippedOverflow++;
+      continue;
+    }
+    idx++;
+    const base = path.basename(src);
+    const dest = path.join(dir, `${turnPrefix}-${idx}-${base}`);
+    try {
+      fs.copyFileSync(src, dest);
+      copied.push(dest);
+      copiedFilenames.push(base);
+    } catch {
+      // ignore unreadable file
+    }
+  }
+  return { paths: copied, copiedFilenames, skippedOverflow };
+}
+
 export function copyUserImagesForRun(
   userImageFiles: string[] | undefined,
   runId: string,
   turnPrefix: string
 ): string[] {
-  if (!Array.isArray(userImageFiles) || userImageFiles.length === 0) return [];
-  const dir = path.join(RUN_ASSETS_DIR, runId, 'images');
-  fs.mkdirSync(dir, { recursive: true });
-  const copied: string[] = [];
-  let idx = 0;
-  for (const filename of userImageFiles) {
-    if (idx >= 8) break;
-    const src = resolveSafeUploadPath(String(filename || ''));
-    if (!src) continue;
-    idx++;
-    const dest = path.join(dir, `${turnPrefix}-${idx}-${path.basename(src)}`);
-    try {
-      fs.copyFileSync(src, dest);
-      copied.push(dest);
-    } catch {
-      // ignore unreadable file
-    }
-  }
-  return copied;
+  return copyUserImagesWithTracking(userImageFiles, runId, turnPrefix).paths;
 }
 
-export function copyUserAttachmentsForRun(
+export function copyUserAttachmentsWithTracking(
   userAttachmentFiles: string[] | undefined,
   runId: string,
   turnPrefix: string
-): PromptAttachment[] {
-  if (!Array.isArray(userAttachmentFiles) || userAttachmentFiles.length === 0) return [];
+): { attachments: PromptAttachment[]; copiedFilenames: string[]; skippedOverflow: number } {
+  if (!Array.isArray(userAttachmentFiles) || userAttachmentFiles.length === 0) {
+    return { attachments: [], copiedFilenames: [], skippedOverflow: 0 };
+  }
   const dir = path.join(RUN_ASSETS_DIR, runId, 'attachments');
   fs.mkdirSync(dir, { recursive: true });
   const results: PromptAttachment[] = [];
+  const copiedFilenames: string[] = [];
   let idx = 0;
+  let skippedOverflow = 0;
   for (const filename of userAttachmentFiles) {
-    if (idx >= 8) break;
-    const meta = resolveAttachmentMeta(String(filename || ''));
+    const cleanName = String(filename || '').trim();
+    const meta = resolveAttachmentMeta(cleanName);
     if (!meta) continue;
+    if (idx >= 8) {
+      skippedOverflow++;
+      continue;
+    }
     idx++;
     const safeBase = meta.originalName.replace(/[^a-zA-Z0-9._-]+/g, '_');
     const outPath = path.join(dir, `${turnPrefix}-${idx}-${safeBase}.md`);
@@ -115,11 +163,20 @@ export function copyUserAttachmentsForRun(
         localPath: outPath,
         extractedText: meta.extractedText,
       });
+      copiedFilenames.push(path.basename(cleanName));
     } catch {
       // ignore write failure
     }
   }
-  return results;
+  return { attachments: results, copiedFilenames, skippedOverflow };
+}
+
+export function copyUserAttachmentsForRun(
+  userAttachmentFiles: string[] | undefined,
+  runId: string,
+  turnPrefix: string
+): PromptAttachment[] {
+  return copyUserAttachmentsWithTracking(userAttachmentFiles, runId, turnPrefix).attachments;
 }
 
 export function parseUploadFilenames(rawJson: string | null | undefined): string[] {

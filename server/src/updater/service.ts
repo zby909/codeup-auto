@@ -6,7 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { ROOT_DIR } from '../config.js';
 import { resolveCliSpawnSpec } from '../runners/detect.js';
-import { getActiveRunIds } from '../runners/runtime-state.js';
+import { getActiveRunIds, getPendingRunStartCount } from '../runners/runtime-state.js';
 import { resolveSystemProxyEnv } from '../runners/proxy.js';
 
 const execFileAsync = promisify(execFile);
@@ -926,8 +926,12 @@ async function applyArchiveUpdate(check: UpdateCheckResult): Promise<void> {
   const extractDir = path.join(tmpDir, 'extracted');
 
   try {
-    const zipUrl = `https://codeload.github.com/${check.githubRepo}/zip/refs/heads/${encodeURIComponent(check.branch)}`;
-    setPhase('downloading', `正在从 GitHub 下载最新源码包（${check.latestCommitShort || check.latestVersion}）...`);
+    // Require exact 40-char commit SHA so archive fallback can never drift from recorded commitSha
+    if (!/^[a-f0-9]{40}$/i.test(check.latestCommit || '')) {
+      throw new Error('更新校验失败：未获取到有效的 40 位目标提交 SHA，已拒绝按分支名下载源码包');
+    }
+    const zipUrl = `https://codeload.github.com/${check.githubRepo}/zip/${check.latestCommit}`;
+    setPhase('downloading', `正在从 GitHub 下载最新源码包（${check.latestCommitShort || check.latestCommit.slice(0, 7)}）...`);
     await httpDownloadFile(zipUrl, zipFile);
 
     setPhase('applying', '正在解压并安全同步源码（自动保留 .data / .local / node_modules）...');
@@ -984,9 +988,12 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
   }
 
   const activeRuns = getActiveRunIds();
-  if (activeRuns.length > 0) {
+  const pendingStarts = getPendingRunStartCount();
+  if (activeRuns.length > 0 || pendingStarts > 0) {
     throw Object.assign(
-      new Error(`当前有 ${activeRuns.length} 个正在运行的 AI 任务，请等待完成或中止后再更新。`),
+      new Error(
+        `当前有 ${activeRuns.length + pendingStarts} 个正在运行或启动中的 AI 任务，请等待完成或中止后再更新。`
+      ),
       { status: 409 }
     );
   }
@@ -1134,7 +1141,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
       cachedCheck = null;
 
       if (process.env.CODEUP_MANAGED_BY_STARTER === '1' && restartHandler) {
-        if (getActiveRunIds().length > 0) {
+        if (getActiveRunIds().length > 0 || getPendingRunStartCount() > 0) {
           updateJob.needsManualRestart = true;
           setPhase(
             'completed',
