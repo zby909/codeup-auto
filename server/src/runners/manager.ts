@@ -454,7 +454,10 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
   const prevRunnerLabel = existing.runner.toUpperCase();
   const prevModelLabel = existing.actual_model || existing.model || '默认';
   const prevEffortLabel = existing.actual_effort || existing.effort || '默认';
-  const prevPermLabel = existing.permission_mode || 'workspace';
+  const normalizePerm = (r: RunnerType, p?: PermissionMode): PermissionMode =>
+    r === 'codex' ? p || 'workspace' : p === 'readonly' ? 'readonly' : 'workspace';
+  const prevPermLabel = normalizePerm(existing.runner, existing.permission_mode);
+  const effectiveNextPerm = normalizePerm(nextRunner, nextPerm);
   const nextRunnerLabel = nextRunner.toUpperCase();
   const nextModelLabel = model || '默认';
   const nextEffortLabel = nextEffort || '默认';
@@ -463,7 +466,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
     nextRunner !== existing.runner ||
     model !== existing.model ||
     nextEffort !== (existing.effort || '') ||
-    nextPerm !== prevPermLabel;
+    effectiveNextPerm !== prevPermLabel;
 
   const latestPrefs = getWorkitemPrefs(existing.workitem_id);
   const delta = computeWorkitemContextDelta(existing, latestPrefs);
@@ -499,8 +502,8 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
     if (nextEffort !== (existing.effort || '')) {
       diffs.push(`思考强度：${prevEffortLabel} → ${nextEffortLabel}`);
     }
-    if (nextPerm !== prevPermLabel) {
-      diffs.push(`权限：${prevPermLabel} → ${nextPerm}`);
+    if (effectiveNextPerm !== prevPermLabel) {
+      diffs.push(`权限：${prevPermLabel} → ${effectiveNextPerm}`);
     }
     recordAndEmit(existing.id, {
       kind: 'system',
@@ -518,7 +521,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
           runner: nextRunner,
           model: nextModelLabel,
           effort: nextEffortLabel,
-          permissionMode: nextPerm,
+          permissionMode: effectiveNextPerm,
         },
       },
     });

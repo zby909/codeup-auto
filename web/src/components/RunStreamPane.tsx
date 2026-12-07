@@ -43,7 +43,7 @@ import type {
   WorkitemDetail,
 } from '../types';
 import { MarkdownView } from './MarkdownView';
-import { PermissionSelect } from './PermissionSelect';
+import { normalizePermissionForRunner, PermissionSelect } from './PermissionSelect';
 import { EventsTimelineList } from './stream/EventsTimelineList';
 import {
   clearRunComposerDraft,
@@ -276,7 +276,8 @@ const RunComposer = memo(function RunComposer({
     nextRunner !== run.runner ||
       nextModel !== (run.model || '') ||
       nextEffort !== (run.effort || '') ||
-      nextPerm !== (run.permission_mode || 'workspace')
+      normalizePermissionForRunner(nextRunner, nextPerm) !==
+        normalizePermissionForRunner(run.runner, run.permission_mode)
   );
 
   const handleUploadFiles = async (files: File[]) => {
@@ -939,6 +940,7 @@ const RunComposer = memo(function RunComposer({
                   setNextPerm(val);
                 }}
                 disabled={Boolean(sending)}
+                forcedReadonly={nextMode === 'plan'}
                 size="xs"
                 popoverDirection="up"
                 variant="ghost"

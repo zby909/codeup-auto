@@ -6,6 +6,7 @@ import {
   buildCrossReviewPrompt,
   parseReviewVerdict,
 } from '../dist/runners/review.js';
+import { AGY_READONLY_MUTATING_CMD_REGEX, buildAgyPlanSettings } from '../dist/runners/agy.js';
 
 test('parseYunxiaoRichText strips XSS bypass variants without corrupting safe URLs', () => {
   const dirty = [
@@ -134,4 +135,45 @@ test('until-pass cross-review prompts inject convergence guidance on round >= 3'
     untilPass: true,
   });
   assert.ok(p3.includes('收敛提示（第 3 轮'), 'round >= 3 prompt should inject convergence rule');
+});
+
+test('buildAgyPlanSettings allows read-only directory/search commands while blocking writes and mutations', () => {
+  const settings = buildAgyPlanSettings();
+  assert.ok(settings.permissions.allow.includes('read_file(*)'));
+  assert.ok(settings.permissions.allow.includes('command(*)'));
+  assert.ok(settings.permissions.deny.includes('write_file(*)'));
+  assert.ok(
+    settings.permissions.deny.includes(`command(regex:${AGY_READONLY_MUTATING_CMD_REGEX})`)
+  );
+
+  // Convert Go RE2 inline (?i) prefix to JS RegExp anchored across full line
+  const jsPattern = AGY_READONLY_MUTATING_CMD_REGEX.replace(/^\(\?i\)/, '');
+  const denyRe = new RegExp(`^(?:${jsPattern})$`, 'i');
+
+  const safeReadCommands = [
+    'Get-ChildItem "D:\\code\\copy-feature"',
+    'dir /b /s "D:\\code\\ai补充信息临时存放目录\\admin-dashboard\\admin dataset runs pic doc"',
+    'rg "del" src/move-copy.ts',
+    'Select-String -Pattern "remove" src/index.ts',
+    'git status',
+    'git diff develop...HEAD',
+    'git log -n 10 --oneline',
+  ];
+  for (const cmd of safeReadCommands) {
+    assert.equal(denyRe.test(cmd), false, `read-only command must NOT be blocked: ${cmd}`);
+  }
+
+  const mutatingCommands = [
+    'Remove-Item "D:\\tmp\\file.txt"',
+    'rm -rf dist',
+    'cd foo; del bar.txt',
+    'git add . && git commit -m "bad"',
+    'git push origin main',
+    'git reset --hard HEAD~1',
+    'Set-Content -Path a.ts -Value "x"',
+    'pnpm install lodash',
+  ];
+  for (const cmd of mutatingCommands) {
+    assert.equal(denyRe.test(cmd), true, `mutating command MUST be blocked: ${cmd}`);
+  }
 });

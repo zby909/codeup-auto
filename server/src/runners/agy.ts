@@ -31,6 +31,22 @@ function summarizeToolTarget(parameters: unknown): string {
   return '';
 }
 
+export const AGY_READONLY_MUTATING_CMD_REGEX =
+  '(?i)(?:^|.*[;&|]\\s*)(?:git\\s+(?:push|commit|reset|clean|checkout|switch|merge|rebase|cherry-pick|revert|stash|add|rm|mv)|rm|rmdir|del|erase|rd|mv|move|ren|rename|cp|copy|xcopy|robocopy|remove-item|set-content|add-content|out-file|new-item|move-item|copy-item|rename-item|clear-content|tee-object|touch|mkdir|md|(?:npm|pnpm|yarn|bun)\\s+(?:install|i|add|remove|rm|uninstall|update|up|publish))\\b.*';
+
+export function buildAgyPlanSettings(): {
+  permissions: { allow: string[]; deny: string[] };
+} {
+  // agy CLI has no standalone list_dir/grep tools and relies on run_command for folder listing & code search.
+  // Allow read_file(*) + command(*) while strictly denying write_file(*) and mutating/destructive shell commands.
+  return {
+    permissions: {
+      allow: ['read_file(*)', 'command(*)'],
+      deny: ['write_file(*)', `command(regex:${AGY_READONLY_MUTATING_CMD_REGEX})`],
+    },
+  };
+}
+
 export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
   const isWin = process.platform === 'win32';
   const startedAt = Date.now();
@@ -52,22 +68,8 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
   if (!isReadOnly) {
     args.push('--dangerously-skip-permissions');
   } else {
-    // In headless plan/readonly mode, only allow read_file(*) and explicitly deny write_file(*) & command(*)
     const planSettingsPath = path.join(assetsDir, 'agy-plan-settings.json');
-    fs.writeFileSync(
-      planSettingsPath,
-      JSON.stringify(
-        {
-          permissions: {
-            allow: ['read_file(*)'],
-            deny: ['write_file(*)', 'command(*)'],
-          },
-        },
-        null,
-        2
-      ),
-      'utf8'
-    );
+    fs.writeFileSync(planSettingsPath, JSON.stringify(buildAgyPlanSettings(), null, 2), 'utf8');
     args.push('--settings', planSettingsPath);
   }
 
@@ -103,7 +105,7 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
   params.onEvent({
     kind: 'system',
     title: 'Antigravity CLI (agy) 已启动',
-    content: `Mode: ${isReadOnly ? 'plan (只读权限放行)' : `auto (${params.permissionMode === 'full' ? '完全放行' : '隔离工作区写入'})`} | Model: ${concreteModel || readAgyConfigDefaultModel() || '本机默认'}${effectiveEffort ? ` | Effort: ${effectiveEffort}` : ''}`,
+    content: `Mode: ${isReadOnly ? 'plan (只读禁写)' : 'auto (Turbo 自动执行)'} | Model: ${concreteModel || readAgyConfigDefaultModel() || '本机默认'}${effectiveEffort ? ` | Effort: ${effectiveEffort}` : ''}`,
   });
 
   const imageLines =

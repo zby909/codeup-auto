@@ -1203,10 +1203,10 @@ export function SettingsModal({
                       className={INPUT_CLS}
                     >
                       <option value="workspace">
-                        隔离区写入（推荐：对应 Codex「帮我批准」/ 反重力「Turbo」）
+                        默认读写（推荐：Codex「帮我批准」/ AGY「Turbo」/ Pi「默认读写」）
                       </option>
                       <option value="full">
-                        完全放行（对应 Codex「完全访问权限」/ 反重力「Turbo」，允许联网与跨目录）
+                        完全放行（仅 Codex 生效「完全访问权限」，允许联网与跨目录；AGY/Pi 同默认读写）
                       </option>
                       <option value="readonly">
                         严格只读（禁止任何文件写入，仅允许只读排查）
