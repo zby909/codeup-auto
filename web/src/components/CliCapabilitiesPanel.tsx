@@ -14,6 +14,8 @@ import type { CliInfo, CliSkillItem, RunnerType } from '../types';
 interface CliCapabilitiesPanelProps {
   clis: CliInfo[];
   selectedCliId: RunnerType;
+  expanded: boolean;
+  onToggleExpanded: () => void;
   onSelectCli: (id: RunnerType) => void;
 }
 
@@ -45,9 +47,10 @@ function getSourceBadgeClass(source: CliSkillItem['source']): string {
 export function CliCapabilitiesPanel({
   clis,
   selectedCliId,
+  expanded,
+  onToggleExpanded,
   onSelectCli,
 }: CliCapabilitiesPanelProps) {
-  const [expanded, setExpanded] = useState(true);
   const [expandedPlugins, setExpandedPlugins] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState('');
 
@@ -108,7 +111,7 @@ export function CliCapabilitiesPanel({
       <div className="px-4 py-2.5 flex items-center justify-between gap-2.5 flex-wrap">
         <button
           type="button"
-          onClick={() => setExpanded((v) => !v)}
+          onClick={onToggleExpanded}
           className="inline-flex items-center gap-2 text-xs font-semibold text-[#111113] cursor-pointer"
         >
           <Sparkles className="w-3.5 h-3.5 text-[#52525B] shrink-0" />
@@ -126,7 +129,7 @@ export function CliCapabilitiesPanel({
         {/* CLI Switcher */}
         <div className="inline-flex items-center rounded-lg border border-[#E4E4E7] bg-[#F4F4F5] p-0.5">
           {clis.map((c) => {
-            const isSelected = c.id === activeCli.id;
+            const isSelected = expanded && c.id === activeCli.id;
             const sCount = c.capabilities?.skills.length ?? 0;
             const mCount = c.capabilities?.mcps.length ?? 0;
             return (
@@ -135,7 +138,7 @@ export function CliCapabilitiesPanel({
                 type="button"
                 onClick={() => {
                   onSelectCli(c.id);
-                  if (!expanded) setExpanded(true);
+                  if (!expanded) onToggleExpanded();
                 }}
                 className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition cursor-pointer inline-flex items-center gap-1.5 ${
                   isSelected

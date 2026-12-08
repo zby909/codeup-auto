@@ -112,6 +112,7 @@ export function SettingsModal({
   const [piProvider, setPiProvider] = useState('');
   const [piModel, setPiModel] = useState('');
   const [selectedCapCli, setSelectedCapCli] = useState<RunnerType>('agy');
+  const [capPanelOpen, setCapPanelOpen] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [refreshingClis, setRefreshingClis] = useState(false);
@@ -125,6 +126,7 @@ export function SettingsModal({
       setProfileTestResult(null);
       setInspection(null);
       setYunxiaoToken('');
+      setCapPanelOpen(false);
     }
   }, [initialTab, open]);
 
@@ -1158,7 +1160,7 @@ export function SettingsModal({
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                   {cliList.map((c) => {
-                    const isFocused = c.id === selectedCapCli;
+                    const isFocused = capPanelOpen && c.id === selectedCapCli;
                     const skillCount = c.capabilities?.skills.length ?? 0;
                     const pluginSkillCount =
                       c.capabilities?.skills.filter((s) => s.source === 'plugin').length ?? 0;
@@ -1168,7 +1170,14 @@ export function SettingsModal({
                       <button
                         key={c.id}
                         type="button"
-                        onClick={() => setSelectedCapCli(c.id)}
+                        onClick={() => {
+                          if (capPanelOpen && selectedCapCli === c.id) {
+                            setCapPanelOpen(false);
+                          } else {
+                            setSelectedCapCli(c.id);
+                            setCapPanelOpen(true);
+                          }
+                        }}
                         className={`text-left rounded-2xl border p-3.5 flex flex-col justify-between gap-2.5 transition cursor-pointer ${
                           c.available
                             ? isFocused
@@ -1223,6 +1232,8 @@ export function SettingsModal({
               <CliCapabilitiesPanel
                 clis={cliList}
                 selectedCliId={selectedCapCli}
+                expanded={capPanelOpen}
+                onToggleExpanded={() => setCapPanelOpen((v) => !v)}
                 onSelectCli={setSelectedCapCli}
               />
 
