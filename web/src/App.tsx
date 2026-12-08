@@ -346,6 +346,11 @@ export default function App() {
   const [launcherCollapsed, setLauncherCollapsed] = useState(() =>
     readStoredBool('codeup_launcherCollapsed', false)
   );
+  const [newRunConfigOpen, setNewRunConfigOpen] = useState(false);
+
+  useEffect(() => {
+    setNewRunConfigOpen(false);
+  }, [selectedWorkitemId, activeRunId, workspaceTab]);
 
   useEffect(() => {
     try {
@@ -2087,6 +2092,9 @@ export default function App() {
     activeRun && activeRun.mode === 'execute' && activeRun.status === 'waiting_review'
   );
   const isStep3Delivered = Boolean(activeRun && activeRun.status === 'completed');
+  const inActiveRunView = Boolean(activeRun) && workspaceTab !== 'context';
+  const showLaunchBar = inActiveRunView ? newRunConfigOpen : !launcherCollapsed;
+  const showCollapsedLaunchSummary = !inActiveRunView && launcherCollapsed;
 
   // Keep memo(TopBar) completely insulated from live SSE token streaming re-renders
   const topBarActionsRef = useRef({
@@ -2466,24 +2474,46 @@ export default function App() {
 
                     <button
                       type="button"
-                      onClick={() => setLauncherCollapsed((v) => !v)}
+                      onClick={() => {
+                        if (inActiveRunView) {
+                          setNewRunConfigOpen((v) => !v);
+                        } else {
+                          setLauncherCollapsed((v) => !v);
+                        }
+                      }}
                       className={`inline-flex h-7 items-center gap-1 px-2 rounded-md border text-[11.5px] font-medium transition cursor-pointer ${
-                        launcherCollapsed
-                          ? 'border-[#D4D4D8] bg-[#F4F4F5] text-[#111113]'
-                          : 'border-[#E4E4E7] bg-white hover:bg-[#FAFAFA] text-[#52525B] hover:text-[#111113]'
+                        inActiveRunView
+                          ? newRunConfigOpen
+                            ? 'border-[#BFDBFE] bg-[#EFF6FF] text-[#2563EB]'
+                            : 'border-[#E4E4E7] bg-white hover:bg-[#FAFAFA] text-[#52525B] hover:text-[#111113]'
+                          : launcherCollapsed
+                            ? 'border-[#D4D4D8] bg-[#F4F4F5] text-[#111113]'
+                            : 'border-[#E4E4E7] bg-white hover:bg-[#FAFAFA] text-[#52525B] hover:text-[#111113]'
                       }`}
                       title={
-                        launcherCollapsed
-                          ? '展开执行配置条（仓库、目录模式、AI 引擎与模型）'
-                          : '收起执行配置条以获得更大阅读视野'
+                        inActiveRunView
+                          ? newRunConfigOpen
+                            ? '收起新会话配置栏'
+                            : '展开新会话配置栏（仅用于右上角「新开方案 / 新开编码」，当前会话追问请改底部输入框配置）'
+                          : launcherCollapsed
+                            ? '展开执行配置条（仓库、目录模式、AI 引擎与模型）'
+                            : '收起执行配置条以获得更大阅读视野'
                       }
                     >
                       <SlidersHorizontal className="w-3 h-3" />
-                      <span className="hidden sm:inline">{launcherCollapsed ? '配置' : '收起'}</span>
-                      {launcherCollapsed ? (
-                        <ChevronDown className="w-3 h-3" />
-                      ) : (
+                      <span className="hidden sm:inline">
+                        {inActiveRunView
+                          ? newRunConfigOpen
+                            ? '收起配置'
+                            : '新开配置'
+                          : launcherCollapsed
+                            ? '配置'
+                            : '收起'}
+                      </span>
+                      {showLaunchBar ? (
                         <ChevronUp className="w-3 h-3" />
+                      ) : (
+                        <ChevronDown className="w-3 h-3" />
                       )}
                     </button>
 
@@ -2494,10 +2524,16 @@ export default function App() {
                       disabled={launching || loadingDetail || Boolean(selectedWorkitemId && detail.id !== selectedWorkitemId)}
                       onClick={() => void handleLaunchRun('plan')}
                       className="btn-secondary h-7 px-2.5 text-xs"
-                      title="只读分析代码并输出改造方案，不会修改任何文件"
+                      title={
+                        inActiveRunView
+                          ? '按顶部「新开配置」另起一个全新的只读方案会话（不影响当前会话）'
+                          : '只读分析代码并输出改造方案，不会修改任何文件'
+                      }
                     >
                       <Compass className="w-3.5 h-3.5 text-[#71717A]" />
-                      <span>{launching ? '启动中...' : '只读出方案'}</span>
+                      <span>
+                        {launching ? '启动中...' : inActiveRunView ? '新开方案' : '只读出方案'}
+                      </span>
                     </button>
 
                     <button
@@ -2505,10 +2541,14 @@ export default function App() {
                       disabled={launching || loadingDetail || Boolean(selectedWorkitemId && detail.id !== selectedWorkitemId)}
                       onClick={() => void handleLaunchRun('execute')}
                       className="btn-primary h-7 px-3 text-xs"
-                      title="立即让 AI 编写代码并自动执行校验"
+                      title={
+                        inActiveRunView
+                          ? '按顶部「新开配置」另起一个全新的编码会话（不影响当前会话）'
+                          : '立即让 AI 编写代码并自动执行校验'
+                      }
                     >
                       <Play className="w-3 h-3 fill-current" />
-                      <span>开始编码</span>
+                      <span>{inActiveRunView ? '新开编码' : '开始编码'}</span>
                     </button>
                   </div>
                 </div>
@@ -2519,8 +2559,16 @@ export default function App() {
                 </h1>
 
                 {/* Line 3: Compact Hairline Execution Config Bar */}
-                {!launcherCollapsed && (
+                {showLaunchBar && (
                   <div className="flex items-center gap-0.5 flex-wrap rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-1.5 py-0.5 text-[11px]">
+                    {inActiveRunView && (
+                      <span
+                        className="px-1.5 py-0.5 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[#2563EB] text-[10px] font-medium shrink-0 mr-0.5"
+                        title="仅用于右上角「新开方案 / 新开编码」；当前会话追问请使用底部输入框的 AI 配置"
+                      >
+                        新会话配置
+                      </span>
+                    )}
                     {/* Workspace Properties */}
                     <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-white transition">
                       <FolderGit2 className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
@@ -2724,7 +2772,7 @@ export default function App() {
                   </div>
                 )}
 
-                {launcherCollapsed && (
+                {showCollapsedLaunchSummary && (
                   <div className="flex items-center gap-2 flex-wrap text-[11.5px] text-[#71717A]">
                     <span className="font-medium text-[#111113]">
                       {selectedRepoObj?.name || '未选仓库'}
