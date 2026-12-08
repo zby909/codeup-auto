@@ -1399,8 +1399,8 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   className="bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-2 py-1.5 text-[11px] font-medium text-[#111113] focus:outline-none focus:border-[#18181B] cursor-pointer transition"
                   title={
                     reviewScope === 'uncommitted'
-                      ? '仅审查当前工作区未提交的净改动（跳过原始大需求描述与历史附件，自动注入最近修改指令并锁定启动基线；适合已发版大需求的局部微调）'
-                      : '按完整云效需求描述与整分支改动进行全量审查'
+                      ? '仅审查当前工作区未提交的净改动：由主 AI 先整理本次改动上下文参考，Reviewer 不拉取原始需求与补充，仅聚焦本次未提交改动并锁定启动基线'
+                      : '全量需求审查：由主 AI 先整理上下文参考，Reviewer 同时获取任务需求与补充及整分支改动进行全面审查'
                   }
                 >
                   <option value="full">
@@ -1486,7 +1486,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 <span>
                   {effectiveUncommittedCount === 0
                     ? '当前工作区没有未提交净改动（所有改动均已 commit）。如需审查已提交分支改动，请切回「范围: 全量需求」。'
-                    : `增量微调模式：仅审当前未提交的 ${effectiveUncommittedCount} 个文件净改动（自动跳过原始大需求描述与历史附件，附带最近修改指令与实现说明，并锁定启动基线）。`}
+                    : `增量微调模式：由主 AI 先整理本次未提交改动（${effectiveUncommittedCount} 个文件）的上下文参考，Reviewer 不再获取需求与补充，仅聚焦本次未提交净改动并锁定启动基线。`}
                 </span>
               </div>
             )}
@@ -1574,7 +1574,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                         <span>
                           第 {crossCheckpoint.pass} 轮 ·{' '}
                           {crossCheckpoint.reviewScope === 'uncommitted' ? '仅未提交改动 · ' : ''}
-                          {crossCheckpoint.stage === 'coder' ? 'Coder 自动修复' : 'Reviewer 只读审查'} 中断（可断点续跑）
+                          {crossCheckpoint.stage === 'brief'
+                            ? '主 AI 上下文交底'
+                            : crossCheckpoint.stage === 'coder'
+                              ? 'Coder 自动修复'
+                              : 'Reviewer 只读审查'}{' '}
+                          中断（可断点续跑）
                         </span>
                       </span>
                     ) : (

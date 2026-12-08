@@ -421,10 +421,11 @@ export interface CrossReviewCheckpoint {
   customPrompt: string;
   reviewScope?: CrossReviewScope;
   baseHeadOid?: string;
+  coderBrief?: string;
   incrementalContext?: CrossReviewIncrementalContext;
   reviewerSessionId: string;
   pass: number;
-  stage: 'reviewer' | 'coder';
+  stage: 'brief' | 'reviewer' | 'coder';
   lastDiffHash?: string;
   lastReviewSummary: string;
   lastReviewerActualModel: string;

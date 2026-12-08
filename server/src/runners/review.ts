@@ -112,12 +112,34 @@ function buildIncrementalContextSection(ctx?: IncrementalReviewContext): string 
     );
   }
   if (ctx.coderSummary.trim()) {
-    parts.push(
-      `### Coder 最近实现说明（供核查，不作为免审依据）\n${ctx.coderSummary.trim()}`
-    );
+    parts.push(`### Coder 最近回复摘要\n${ctx.coderSummary.trim()}`);
   }
   if (parts.length === 0) return '';
-  return `\n## 本次增量微调上下文\n${parts.join('\n\n')}\n`;
+  return `\n## 本次改动参考上下文\n${parts.join('\n\n')}\n`;
+}
+
+export function buildCoderContextBriefPrompt(input: {
+  run: RunRecord;
+  diff: WorktreeDiffResult;
+  reviewScope?: ReviewScope;
+  customPrompt?: string;
+}): string {
+  const isUncommittedScope = input.reviewScope === 'uncommitted';
+  const userFocus = (input.customPrompt || '').trim();
+  const focusLine = userFocus ? `\n- 用户本次特别关注的审查重点：${userFocus}\n` : '';
+  return `# 为 Reviewer 整理上下文参考（只读）
+
+另一款 AI 引擎即将以只读模式审查你当前的${isUncommittedScope ? '未提交增量改动' : '分支代码改动'}。请保持**只读（不要修改文件，也无需重跑耗时构建）**，基于你对本任务的完整记忆，用中文写一份简明、客观的上下文参考供 Reviewer 了解背景：
+
+${
+  isUncommittedScope
+    ? '- 本次审查范围为**仅当前未提交改动**，Reviewer **不会**读取原始需求与补充说明。请简要交代本次未提交改动的意图、关键修改点，以及如有涉及的历史业务约束或易被误解的上下文。'
+    : '- Reviewer 会自行查阅原始需求与补充说明。请简要交代你的实现脉络、关键设计取舍、验证情况，以及你认为值得 Reviewer 重点关注或存在不确定性的地方。'
+}
+- 请客观陈述事实与潜在薄弱点，把最终判断留给 Reviewer。${focusLine}
+## 本次待审文件清单（共 ${input.diff.files.length} 个）
+${formatFilesSummary(input.diff)}
+`;
 }
 
 export function buildCrossReviewPrompt(input: {
@@ -128,6 +150,7 @@ export function buildCrossReviewPrompt(input: {
   untilPass?: boolean;
   customPrompt?: string;
   reviewScope?: ReviewScope;
+  coderBrief?: string;
   incrementalContext?: IncrementalReviewContext;
   workitemDescription?: string;
   repoExtraRules?: string;
@@ -139,19 +162,20 @@ export function buildCrossReviewPrompt(input: {
   const isUncommittedScope = input.reviewScope === 'uncommitted';
   const userFocus = (input.customPrompt || '').trim();
   const focusSection = userFocus
-    ? `\n## 用户本次指定的互审重点（最高优先级）\n${userFocus}\n\n请务必优先围绕上述用户要求重点核查并明确给出检查结论。\n`
+    ? `\n## 用户本次指定的互审重点（最高优先级）\n${userFocus}\n`
     : '';
-  const scopeConstraintSection = isUncommittedScope
-    ? `\n## 审查范围约束（仅当前未提交改动 · 增量微调模式）
-- 本次审查范围严格限定为**当前工作区未提交的增量净改动**（已排除历史已提交代码与全量原始需求文档）。
-- **用因果关系界定阻塞项**：针对每个阻塞项，必须指出**本轮改动位置、触发条件和可观察后果**。可只读追踪受影响的直接调用方、共享样式（CSS/Tailwind）和关联组件，以捕获真实回归（例如一行共享样式影响其他页面布局）。
-- **严禁翻旧账**：不要对照历史完整需求泛化挑刺，不要把本次未修改的既有代码问题标为阻塞项。
-- **缺少业务上下文时勿武断误判**：若某处改动涉及你无法仅凭当前上下文确认的业务约定，请将其列为「待确认项」而非阻塞 Bug，交由掌握完整上下文的 Coder 在回复中给出依据核实。
+  const scopeSection = isUncommittedScope
+    ? `\n## 审查范围：仅当前未提交改动（增量微调）
+- 本次未注入历史完整需求与补充文档，请聚焦**当前未提交净改动**及其直接影响（包括可能波及的调用方、共享样式或组件回归）。
+- 不必翻查无关历史需求；若遇到缺少业务上下文而无法确认之处，可提出待确认项交由熟悉完整背景的 Coder 说明。
 `
     : '';
-  const incrementalSection = isUncommittedScope
-    ? buildIncrementalContextSection(input.incrementalContext)
-    : '';
+  const briefText = (input.coderBrief || '').trim();
+  const coderContextSection = briefText
+    ? `\n## 主 AI（Coder）提供的上下文参考\n> 以下为编码主 AI 的自述背景，仅供参考，请以实际代码独立核实判断。\n\n${briefText.slice(0, 6000)}${briefText.length > 6000 ? '\n...(已截断)' : ''}\n`
+    : isUncommittedScope
+      ? buildIncrementalContextSection(input.incrementalContext)
+      : '';
   const notesText = isUncommittedScope ? '' : (input.userNotes || '').trim();
   const userNotesSection = notesText
     ? `\n## 开发者人工补充要求 / 业务约束（高优先级）\n${notesText}\n`
@@ -175,8 +199,13 @@ export function buildCrossReviewPrompt(input: {
       ? `\n（本次审查已附带 ${input.imageCount} 张任务/补充截图，请结合界面或标注信息核查。）\n`
       : '';
   const scopeMetaLine = isUncommittedScope
-    ? `- **审查范围**：仅当前未提交改动（增量微调模式，基线 \`${diff.baseHeadOid ? diff.baseHeadOid.slice(0, 8) : 'HEAD'}\`）`
+    ? `- **审查范围**：仅当前未提交改动（基线 \`${diff.baseHeadOid ? diff.baseHeadOid.slice(0, 8) : 'HEAD'}\`）`
     : `- **审查范围**：全量需求审查（分支 \`${run.branch_name}\` 相对 \`${run.base_branch}\`）`;
+  const loopNote = untilPass
+    ? '本轮已开启「直至可提交」互审循环：请区分真正影响正确性/回归的阻塞问题与纯风格偏好，确认无阻塞问题后直接给 PASS。'
+    : autoFix
+      ? '如存在需要修复的阻塞问题，本轮结束后将自动交由 Coder 处理并由你复核。'
+      : '本轮为单轮只读审查，如有需改动项请给出清晰可执行的建议。';
 
   return `# 交叉代码审查（Cross-Engine Code Review · ${isUncommittedScope ? '仅未提交改动 · ' : ''}第 ${round} 轮）
 
@@ -186,7 +215,7 @@ export function buildCrossReviewPrompt(input: {
 - **开发分支**：\`${run.branch_name}\` → \`${run.base_branch}\`
 ${scopeMetaLine}
 - **编码引擎 (Coder)**：${run.runner.toUpperCase()} (${run.actual_model || run.model || '默认'})
-${focusSection}${scopeConstraintSection}${incrementalSection}${userNotesSection}${descSection}${rulesSection}${attSection}${imageSection}
+${focusSection}${scopeSection}${coderContextSection}${userNotesSection}${descSection}${rulesSection}${attSection}${imageSection}
 ## 变更文件清单（共 ${diff.files.length} 个）
 ${formatFilesSummary(diff)}
 
@@ -195,29 +224,10 @@ ${formatFilesSummary(diff)}
 ${formatPatchForPrompt(diff, 45_000)}
 \`\`\`
 
-## 审查要求（请用中文 Markdown 输出）
-如有需要可只读查看当前工作区源码上下文核实类型、边界条件、共享样式与调用方（无需读取 \`.data/run-assets\` 下的临时日志文件如 \`codex-last-*.txt\`），然后按以下结构给出简明、具体、可执行的审查报告（带精确文件路径与行/函数名）：
-1. **总体结论**：第一行必须明确写出结论标记：
-   - 若无阻塞问题、可安全提交，写：\`结论标记：PASS\`（✅ 可直接提交）
-   - 若存在必须修复的问题或高风险隐患，写：\`结论标记：NEEDS_FIX\`（⚠️ 建议修复后再提交 / ❌ 存在阻塞问题）
-   并附一句话理由。
-2. **阻塞问题（Must Fix）**：${
-    isUncommittedScope
-      ? '由本次改动直接引发的逻辑错误、样式/布局回归、类型漏洞、空指针/边界崩溃、违背本次修改指令或破坏直接关联的既有行为（每条须说明改动位置、触发条件与可观察后果；若无则写「无」）。'
-      : '逻辑错误、类型漏洞、空指针/边界崩溃、遗漏需求点、破坏既有行为（若无则写「无」）。'
-  }
-3. **风险与优化建议（Should Check）**：${
-    isUncommittedScope
-      ? '本次改动周边需留意的兼容/交互细节，以及缺少业务上下文的「待确认项」（纯风格小偏好与未改动历史代码不要标成阻塞问题）。'
-      : 'Loading/错误态、权限控制、可维护性或性能隐患（注意：纯代码风格小偏好不要标成阻塞问题）。'
-  }
-4. **修复清单**：${
-    untilPass
-      ? '本轮已开启「直至可提交」自动互审循环：请严格区分真正的阻塞问题（Must Fix）与非阻塞风格建议，只把必须修复的问题列入修复清单交由 Coder 自动修复，确认无阻塞问题后请直接给 PASS。'
-      : autoFix
-        ? '如果有需要修复的问题，请整理为清晰的编号清单，本轮结束后将直接交由 Coder 自动修复并由你再次复核。'
-        : '若有需要改动的项，整理为简洁的编号清单，方便一键发回编码引擎直接修复。'
-  }
+## 审查输出协议
+- 请在**第一行**给出机器可读结论标记：\`结论标记：PASS\`（可提交）或 \`结论标记：NEEDS_FIX\`（存在阻塞问题需先处理）。
+- 正文请用中文 Markdown 自由组织你的独立审查结论（带具体文件与位置；可按需只读查看工作区源码核实上下文，无需读取 \`.data/run-assets\` 下的临时日志）。
+- ${loopNote}
 `;
 }
 
@@ -237,7 +247,7 @@ export function buildCoderFixFromReviewPrompt(input: {
     ? `\n## 本次互审的用户补充要求（最高优先级）\n${userFocus}\n`
     : '';
   const scopeGuardNote = isUncommittedScope
-    ? `\n## 增量微调模式约束\n- 本次互审范围限定为**当前工作区未提交改动**。请保持修复聚焦，若确需修改额外文件或新增测试，请在回复中说明对应哪条阻塞意见。\n- **修复期间严禁执行 \`git commit\`**，确保所有修改保留在工作区供 Reviewer 按基线复核。\n- Reviewer 本轮未注入历史完整需求文档；若某条意见系因缺少历史业务上下文导致的误判，**不要盲目修改代码**，请凭你掌握的完整会话上下文给出清晰的代码与业务依据进行澄清。\n`
+    ? `\n（本次为「仅未提交改动」增量互审：修复期间请勿执行 \`git commit\`；若 Reviewer 因未看历史需求出现误判，请凭完整上下文说明依据，无需盲目修改。）\n`
     : '';
   const updatedNotesSection =
     input.updatedUserNotes !== undefined && input.updatedUserNotes !== null
@@ -253,19 +263,18 @@ export function buildCoderFixFromReviewPrompt(input: {
     input.newImagesCount && input.newImagesCount > 0
       ? `\n（开发者在「需求与补充」中新增了 ${input.newImagesCount} 张补充截图，已随本轮修复一并附带。）\n`
       : '';
-  return `# 交叉验证自动修复（第 ${input.round} 轮）
+  return `# 交叉验证协作修复（第 ${input.round} 轮）
 
-另一款引擎 **${input.reviewerLabel}** 刚对你当前分支的改动完成了只读 Code Review，反馈如下：
+另一款引擎 **${input.reviewerLabel}** 刚完成了只读 Code Review，意见如下：
 ${focusNote}${scopeGuardNote}${updatedNotesSection}${attSection}${imgNote}
 ---
 ${input.reviewMarkdown}
 ---
 
-## 请你作为 Coder 立即处理
-1. 逐项核实上述「阻塞问题（Must Fix）」与「修复清单」，在当前代码目录直接完成修复；
-2. 若 Reviewer 提出的某条意见经查代码上下文或历史业务约束后属于误判或不适用，**不要盲目修改**，请在回复中给出具体代码/业务依据向 Reviewer 说明原因；
-3. 修复完成后尽量运行类型检查/单测/构建确认无回归；
-4. 用简洁的中文 Markdown 回复给 Reviewer：**逐条列出已修复项（附文件路径与改动摘要）、校验结果、以及如有不同意见时的依据**，接下来 Reviewer 会对你的新 Diff 进行复核。
+请结合你掌握的完整代码与业务上下文独立核实：
+- 确认成立的问题请直接在当前工作区修复并按需验证；
+- 若某条意见经核实属于误判或不适用，**不要盲目修改**，给出具体代码或业务依据向 Reviewer 说明即可；
+- 完成后用中文简明回复你的处理结果与说明，接下来将交回 Reviewer 复核。
 `;
 }
 
@@ -286,7 +295,7 @@ export function buildCoderResumeFixPrompt(input: {
     ? `\n## 本次互审的用户补充要求（最高优先级）\n${userFocus}\n`
     : '';
   const scopeGuardNote = isUncommittedScope
-    ? `\n## 增量微调模式约束\n- 本次互审范围限定为**当前工作区未提交改动**，修复期间请勿执行 \`git commit\`；若 Reviewer 意见属于因未看全历史需求导致的误判，请不要盲目改码，直接给出代码与业务依据澄清。\n`
+    ? `\n（本次为「仅未提交改动」增量互审：修复期间请勿执行 \`git commit\`；若 Reviewer 存在误判，请直接给出依据说明，勿盲目改码。）\n`
     : '';
   const updatedNotesSection =
     input.updatedUserNotes !== undefined && input.updatedUserNotes !== null
@@ -304,22 +313,18 @@ export function buildCoderResumeFixPrompt(input: {
       : '';
 
   const reviewExcerpt = input.reviewMarkdown
-    ? `\n### 本轮待核查的 Reviewer (${input.reviewerLabel}) 意见摘要\n---\n${input.reviewMarkdown.slice(0, 14_000)}\n---\n`
+    ? `\n### 本轮 Reviewer (${input.reviewerLabel}) 意见摘要\n---\n${input.reviewMarkdown.slice(0, 14_000)}\n---\n`
     : '';
 
-  return `# 断点续跑：交叉验证自动修复（第 ${input.round} 轮）
+  return `# 断点续跑：交叉验证协作修复（第 ${input.round} 轮）
 
-你上一轮（第 ${input.round} 轮）正在根据 **${input.reviewerLabel}** 的审查意见进行代码修复与校验时被中途中断。${
+你上一轮处理 **${input.reviewerLabel}** 的审查意见时被中途中断。${
     input.hasExistingSession
-      ? '当前已复用你中断前的会话与工作区，**请先检查工作区已经落盘的改动，不要重复返工已完成的部分**。'
-      : '请结合当前工作区最新改动，核对以下审查清单并继续收尾。'
+      ? '当前已复用中断前的会话与工作区，请先确认已落盘的改动，避免重复返工。'
+      : '请结合当前工作区最新改动继续收尾。'
   }
 ${focusNote}${scopeGuardNote}${updatedNotesSection}${attSection}${imgNote}${reviewExcerpt}
-## 请你作为 Coder 立即收尾并回复
-1. 核对工作区已有修改，补全本轮尚未完成的「阻塞问题（Must Fix）」与「修复清单」；
-2. 若某条意见经核查源码或历史业务约束后属于误判或不适用，**不要盲目修改**，在回复中给出具体代码/业务依据向 Reviewer 说明原因；
-3. 运行必要的类型检查/单测/构建确认无回归；
-4. 用简洁的中文 Markdown 回复给 Reviewer：**逐条列出本轮已修复项（含中断前已修好的部分）、校验结果、以及如有不同意见时的依据**，完成后将自动交回 Reviewer 进入下一轮复核。
+请核对剩余待处理项并完成收尾与必要验证（如有误判项直接给出依据说明），完成后用中文简明回复，接下来将交回 Reviewer 复核。
 `;
 }
 
@@ -338,21 +343,21 @@ export function buildCrossReverifyPrompt(input: {
   const isUncommittedScope = input.reviewScope === 'uncommitted';
   const userFocus = (input.customPrompt || '').trim();
   const focusNote = userFocus
-    ? `\n## 用户最初指定的审查重点（请一并确认是否满足）\n${userFocus}\n`
+    ? `\n## 用户最初指定的审查重点\n${userFocus}\n`
     : '';
   const scopeNote = isUncommittedScope
-    ? `\n## 审查范围约束（仅当前未提交改动 · 基线 \`${diff.baseHeadOid ? diff.baseHeadOid.slice(0, 8) : 'HEAD'}\`）\n- 请继续严格围绕本次增量改动及其直接修复进行复核；不要对无关历史代码泛化挑刺。\n- 若 Coder 在回复中给出了充分的代码/业务依据说明上一轮某条意见为误判，且无真实回归风险，请认可其说明并直接标记 \`结论标记：PASS\`。\n`
+    ? `\n（审查范围：仅当前未提交改动 · 基线 \`${diff.baseHeadOid ? diff.baseHeadOid.slice(0, 8) : 'HEAD'}\`，请聚焦本次改动与 Coder 回应，若 Coder 举证充分且无真实回归请直接给 PASS。）\n`
     : '';
   const prevSummarySection = input.previousReviewSummary?.trim()
-    ? `\n## 上一轮你的审查意见摘要（供逐项对照）\n${input.previousReviewSummary.trim().slice(0, 4000)}${input.previousReviewSummary.trim().length > 4000 ? '\n...(已截断)' : ''}\n`
+    ? `\n## 上一轮你的审查意见摘要\n${input.previousReviewSummary.trim().slice(0, 4000)}${input.previousReviewSummary.trim().length > 4000 ? '\n...(已截断)' : ''}\n`
     : '';
   const convergenceNote =
     untilPass && round >= 3
-      ? `\n> **收敛提示（第 ${round} 轮 · 直至可提交模式）**：请聚焦真正会引发功能错误、回归、空指针、类型漏洞或需求遗漏的阻塞问题；对于纯代码风格偏好、可选重构或 Coder 已给出充分代码依据的合理权衡，请勿反复打回，确认无阻塞问题即标记 \`结论标记：PASS\`。\n`
+      ? `\n> **收敛提示（第 ${round} 轮 · 直至可提交模式）**：请聚焦真正影响正确性或回归的阻塞问题；若风格偏好或 Coder 的权衡依据充分成立，请勿反复打回，确认无阻塞即标记 \`结论标记：PASS\`。\n`
       : '';
   return `# 交叉代码复核（Cross-Engine Re-Verify · ${isUncommittedScope ? '仅未提交改动 · ' : ''}第 ${round} 轮${isFinalCheck ? ' · 最终复核' : ''}）
 
-Coder (${run.runner.toUpperCase()}) 已根据你上一轮的审查意见完成了回复与修复。请你以**严格只读模式**复核最新的 Git Diff（**严禁修改任何文件**）：
+Coder (${run.runner.toUpperCase()}) 已根据上一轮审查意见完成了处理与回复，请你以**严格只读模式**复核最新 Diff（**严禁修改任何文件**）：
 ${focusNote}${scopeNote}${convergenceNote}${prevSummarySection}
 ## Coder 本轮回复说明
 ${coderReply ? coderReply.slice(0, 12_000) : '（Coder 已完成修改，无额外文本说明）'}
@@ -365,11 +370,8 @@ ${formatFilesSummary(diff)}
 ${formatPatchForPrompt(diff, 45_000)}
 \`\`\`
 
-## 复核要求（中文 Markdown）
-1. **复核结论**：第一行必须明确写出结论标记：
-   - 若上一轮阻塞问题均已妥善解决（或 Coder 的不修改理由充分成立）且未引入新 Bug，写：\`结论标记：PASS\`（✅ 复核通过，可提交）
-   - 若仍有未解决的阻塞问题或引入了新漏洞，写：\`结论标记：NEEDS_FIX\`（❌ 仍需继续修复）
-2. **逐项核对结果**：简要确认上一轮每条问题是否已解决（✅ / ❌）。
-3. **剩余阻塞问题与修复清单**：如仍需修改，只列出真正必须修复的点；若已通过则写「无，可以提交」。
+## 复核输出协议
+- 请在**第一行**给出结论标记：\`结论标记：PASS\`（上一轮阻塞问题已解决或 Coder 理由成立且无新回归）或 \`结论标记：NEEDS_FIX\`（仍有未解决阻塞问题）。
+- 正文请用中文 Markdown 简明说明逐项核对结果与剩余问题（如通过可直接说明可提交）。
 `;
 }

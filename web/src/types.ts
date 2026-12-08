@@ -183,9 +183,10 @@ export interface CrossReviewCheckpoint {
   customPrompt: string;
   reviewScope?: CrossReviewScope;
   baseHeadOid?: string;
+  coderBrief?: string;
   reviewerSessionId: string;
   pass: number;
-  stage: 'reviewer' | 'coder';
+  stage: 'brief' | 'reviewer' | 'coder';
   lastReviewSummary: string;
   lastReviewerActualModel: string;
   lastCoderReply: string;

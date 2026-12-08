@@ -39,6 +39,7 @@ import {
 } from './models.js';
 import { hasQueuedFollowups } from './queue-store.js';
 import {
+  buildCoderContextBriefPrompt,
   buildCoderFixFromReviewPrompt,
   buildCoderResumeFixPrompt,
   buildCrossReverifyPrompt,
@@ -165,7 +166,7 @@ export function getResumableCrossCheckpoint(
         parsed &&
         parsed.crossSessionId &&
         ['agy', 'codex', 'pi'].includes(parsed.reviewerRunner) &&
-        (parsed.stage === 'reviewer' || parsed.stage === 'coder')
+        (parsed.stage === 'brief' || parsed.stage === 'reviewer' || parsed.stage === 'coder')
       ) {
         return { ...parsed, status: 'interrupted' };
       }
@@ -251,6 +252,12 @@ export function getResumableCrossCheckpoint(
     const ev = evList[i];
     const m = parseSafeEventMeta(ev.meta);
     if (m.crossSessionId !== targetSessionId) continue;
+
+    if (m.isBriefHandoff === true) {
+      pass = 1;
+      stage = 'reviewer';
+      continue;
+    }
 
     if (m.isCrossHandoff === true) {
       const r = typeof m.round === 'number' && m.round >= 1 ? m.round : pass;
@@ -500,9 +507,11 @@ async function launchCrossReviewLoop(
 
   if (isResume) {
     const resumeStageLabel =
-      checkpoint.stage === 'coder'
-        ? `第 ${checkpoint.pass} 轮 Coder 自动修复 → 自动衔接第 ${checkpoint.pass + 1} 轮 Reviewer 复核`
-        : `第 ${checkpoint.pass} 轮 Reviewer 审查`;
+      checkpoint.stage === 'brief'
+        ? '主 AI 上下文交底 → 第 1 轮 Reviewer 审查'
+        : checkpoint.stage === 'coder'
+          ? `第 ${checkpoint.pass} 轮 Coder 自动修复 → 自动衔接第 ${checkpoint.pass + 1} 轮 Reviewer 复核`
+          : `第 ${checkpoint.pass} 轮 Reviewer 审查`;
     recordAndEmit(existing.id, {
       kind: 'system',
       title: `断点续跑双 AI 实时交叉验证（${resumeStageLabel}）`,
@@ -603,7 +612,7 @@ async function launchCrossReviewLoop(
       stepTurn++;
 
       const releaseActorWriteLock =
-        cfg.actor === 'coder'
+        cfg.actor === 'coder' && cfg.mode === 'execute'
           ? acquireWorkspaceWriteLock(existing.worktree_path, '双 AI 互审自动修复', existing.id)
           : null;
       try {
@@ -748,25 +757,110 @@ async function launchCrossReviewLoop(
             )
           : [];
 
-      if (!isResume || (checkpoint.pass === 1 && checkpoint.stage === 'reviewer')) {
+      let coderBrief = (checkpoint.coderBrief || '').trim();
+      const shouldRunCoderBrief =
+        Boolean(coderSessionId) &&
+        !coderBrief &&
+        (!isResume || checkpoint.stage === 'brief');
+
+      if (shouldRunCoderBrief) {
+        persistCheckpoint({ pass: 1, stage: 'brief', status: 'running' });
+        const briefPhaseLabel = isUncommittedScope
+          ? '整理本次未提交改动上下文参考'
+          : '整理审查上下文参考';
+        const briefRes = await runActorTurn({
+          actor: 'coder',
+          round: 1,
+          phaseLabel: briefPhaseLabel,
+          runner: existing.runner,
+          model: coderModel,
+          effort: coderEffort,
+          provider: coderProvider,
+          permissionMode: 'readonly',
+          mode: 'plan',
+          prompt: buildCoderContextBriefPrompt({
+            run: existing,
+            diff: initialDiff,
+            reviewScope,
+            customPrompt,
+          }),
+          resumeSessionId: coderSessionId,
+          persistCoderSession: true,
+        });
+
+        if (aborted || briefRes.exitCode === 130) {
+          if (!steeredAbortHandles.has(compositeHandle)) {
+            recordAndEmit(existing.id, {
+              kind: 'done',
+              title: '双 AI 交叉验证已中止',
+              content: '用户手动中止了主 AI 上下文交底（已保存断点，可一键续跑）',
+              meta: { isCrossDialogue: true, crossSessionId },
+            });
+            persistCheckpoint(
+              { pass: 1, stage: 'brief', status: 'interrupted', interruptedReason: '用户手动中止了主 AI 上下文交底' },
+              { status: 'aborted', error_message: '' }
+            );
+          }
+          resolveLoopDone({ exitCode: 130, summary: lastSummary });
+          return;
+        }
+
+        if (briefRes.exitCode === 0 && briefRes.summary.trim()) {
+          coderBrief = briefRes.summary.trim();
+          persistCheckpoint({ pass: 1, stage: 'reviewer', coderBrief, status: 'running' });
+          recordAndEmit(existing.id, {
+            kind: 'system',
+            title: `主 AI (${existing.runner.toUpperCase()}) 已提供上下文参考（${(briefRes.durationMs / 1000).toFixed(1)}s）→ 交由 Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 审查`,
+            content: isUncommittedScope
+              ? 'Reviewer 将结合主 AI 上下文参考与本次未提交净改动进行独立审查（不拉取历史需求与补充）'
+              : 'Reviewer 将结合主 AI 上下文参考、任务需求与补充及完整分支改动进行独立审查',
+            meta: {
+              isCrossDialogue: true,
+              isCrossHandoff: true,
+              isBriefHandoff: true,
+              crossSessionId,
+              from: 'coder',
+              to: 'reviewer',
+              round: 1,
+              reviewScope,
+            },
+          });
+        } else {
+          persistCheckpoint({ pass: 1, stage: 'reviewer', status: 'running' });
+          recordAndEmit(existing.id, {
+            kind: 'system',
+            title: '主 AI 上下文交底跳过，已自动降级直接进入 Reviewer 审查',
+            content: briefRes.error || '主 AI 未返回交底内容，将使用现有任务上下文继续审查',
+            meta: { isCrossDialogue: true, crossSessionId, reviewScope },
+          });
+        }
+      }
+
+      if (
+        !isResume ||
+        (checkpoint.pass === 1 && (checkpoint.stage === 'brief' || checkpoint.stage === 'reviewer'))
+      ) {
         if (isUncommittedScope) {
           const incParts = [
             checkpoint.baseHeadOid ? `基线 ${checkpoint.baseHeadOid.slice(0, 8)}` : '基线 HEAD',
-            checkpoint.incrementalContext?.userInstructions.length
-              ? `最近 ${checkpoint.incrementalContext.userInstructions.length} 条修改指令`
-              : '',
-            checkpoint.incrementalContext?.coderSummary ? 'Coder 实现说明' : '',
+            coderBrief
+              ? '主 AI 本次改动上下文参考'
+              : checkpoint.incrementalContext?.userInstructions.length
+                ? `最近 ${checkpoint.incrementalContext.userInstructions.length} 条修改指令`
+                : '',
+            !coderBrief && checkpoint.incrementalContext?.coderSummary ? 'Coder 最近回复摘要' : '',
             repo?.extra_rules?.trim() ? '仓库规范' : '',
-            '已跳过原始大需求描述与历史附件',
+            '不获取需求与补充',
           ].filter(Boolean);
           recordAndEmit(existing.id, {
             kind: 'system',
-            title: '已同步「仅未提交改动」增量上下文给 Reviewer',
+            title: '已同步「仅未提交改动」上下文给 Reviewer',
             content: incParts.join(' · '),
             meta: { isCrossDialogue: true, crossSessionId, reviewScope },
           });
         } else {
           const syncedContextParts = [
+            coderBrief ? '主 AI 上下文参考' : '',
             workitem?.descriptionMarkdown?.trim() ? '原单需求描述' : '',
             repo?.extra_rules?.trim() ? '仓库规范' : '',
             reviewUserNotes ? `人工补充要求 (${reviewUserNotes.length} 字)` : '',
@@ -879,6 +973,7 @@ async function launchCrossReviewLoop(
                   untilPass,
                   customPrompt,
                   reviewScope,
+                  coderBrief,
                   incrementalContext: checkpoint.incrementalContext,
                   workitemDescription: workitem?.descriptionMarkdown || '',
                   repoExtraRules: repo?.extra_rules || '',
@@ -1351,7 +1446,7 @@ export async function startCrossReviewLoopSession(
         reviewScope: input.reviewScope === 'uncommitted' ? 'uncommitted' : 'full',
         reviewerSessionId: '',
         pass: 1,
-        stage: 'reviewer',
+        stage: existing.session_id ? 'brief' : 'reviewer',
         lastDiffHash: '',
         lastReviewSummary: '',
         lastReviewerActualModel: '',

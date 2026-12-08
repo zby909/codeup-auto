@@ -77,23 +77,17 @@ export function buildInitialPrompt(params: {
 
   const modeInstructions =
     mode === 'plan'
-      ? `## 当前执行模式：只读规划模式（PLAN ONLY）
-- **严禁修改任何代码文件或执行写入类命令**。
-- 请阅读代码库相关文件，结合需求描述、评论及附带截图，输出一份清晰简洁的技术方案（中文）：
-  1. **问题/需求理解与根因定位**（列明关键文件路径与函数/组件）
-  2. **具体修改方案**（按文件列出拟改动点）
-  3. **风险点与待确认问题**（如果需求存在歧义、字段名/接口不明确或需要人工拍板的地方，请明确列出）
-  4. **建议验证步骤**`
-      : `## 当前执行模式：编码执行模式（EXECUTE）
+      ? `## 当前执行模式：只读规划（PLAN）
+请保持只读（不要修改代码文件或执行写入类命令），阅读相关代码并结合上下文，用中文输出清晰、有针对性的技术分析与修改方案。`
+      : `## 当前执行模式：编码执行（EXECUTE）
 ${
   workspaceMode === 'direct'
-    ? '- 你当前直接运行在开发者的**本地主代码目录及当前分支**上（完整保留了本地 `.env` 等未入 Git 文件），可以直接修改代码并运行检查命令验证；**严禁执行 `git reset --hard`、`git clean -fd` 或覆盖/删除开发者未提交的本地文件**。'
-    : '- 你当前运行在隔离的 Git Worktree 分支上，可以直接修改代码并运行检查命令验证。'
+    ? '- 当前直接运行在本地主代码目录及当前分支上，请勿执行 `git reset --hard`、`git clean -fd` 或删除未入 Git 的 `.env` 等本地文件。'
+    : '- 当前运行在隔离的 Git Worktree 分支上，可直接修改代码并运行验证。'
 }
-- 请先定位相关代码，遵循项目现有代码风格和架构约定完成修改；**不要做与任务无关的大范围重构**。
-- **不要执行 git push、不要切换分支、不要合并到 develop 或 release 分支**（这些交付动作由工作台人工审阅后触发）。
-${repo.check_command ? `- 修改完成后，请尝试运行项目校验命令确认无报错：\`${repo.check_command}\`` : '- 修改完成后，尽量通过项目已有的 lint / typecheck / build / test 命令验证改动。'}
-- 最后用中文总结：**根因/实现思路、改动文件清单、验证结果、以及需要人工重点关注的事项**。`;
+- 请勿执行 \`git push\` 或切换/合并主分支（交付动作由人工审阅后触发）。
+${repo.check_command ? `- 修改完成后可运行校验命令确认：\`${repo.check_command}\`` : '- 修改完成后请按需通过项目 lint / typecheck / build / test 验证改动。'}
+- 完成后用中文简明总结你的改动与验证情况。`;
 
   const yunxiaoImageCount = Math.max(0, imagePaths.length - userImageCount);
   const imageNote =
@@ -170,7 +164,7 @@ export function buildFollowupPrompt(
 
   if (steeredFromAbort) {
     sections.push(
-      '> **人工立即插队纠偏**：开发者刚刚主动打断了上一轮进行中的操作并发送了下方最新指令。请立即按最新要求调整方向；如需确认当前代码改动现状，请先检查工作区实际文件状态后再继续。'
+      '> 开发者刚刚中止了上一轮操作并发送了下方新指令，请按最新要求继续（必要时先确认当前工作区文件状态）。'
     );
   }
 
@@ -236,9 +230,9 @@ export function buildFollowupPrompt(
   const modeReminder =
     mode === 'execute'
       ? workspaceMode === 'direct'
-        ? '（提醒：当前直接运行在本地主代码目录及当前分支，请直接落实代码修改并做必要校验；严禁执行 `git reset --hard`、`git clean -fd`、git push 或切换/合并主分支，不要删除未入 Git 的 `.env` 等本地文件；完成后简明总结改动与验证结果。）'
-        : '（提醒：当前在隔离 Worktree 中，请直接落实代码修改并做必要校验，不要执行 git push 或切换/合并主分支；完成后简明总结改动与验证结果。）'
-      : '（提醒：当前仍为只读规划模式，请不要修改代码文件，仅更新分析或方案。）';
+        ? '（安全边界：当前直接在主代码目录执行，请勿执行 `git reset --hard`、`git clean -fd`、`git push` 或切换/合并主分支，也不要删除本地未跟踪文件。）'
+        : '（安全边界：请勿执行 `git push` 或切换/合并主分支。）'
+      : '（当前为只读规划模式，请勿修改代码文件。）';
 
   sections.push(modeReminder);
   return sections.join('\n\n');

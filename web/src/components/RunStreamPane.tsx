@@ -545,7 +545,13 @@ const RunComposer = memo(function RunComposer({
                 <div className="text-xs text-amber-950 min-w-0">
                   <span className="font-semibold">
                     双 AI 互审在「第 {crossCheckpoint.pass} 轮 ·{' '}
-                    {crossCheckpoint.stage === 'coder' ? 'Coder 自动修复' : 'Reviewer 只读审查'}」处中断
+                    {crossCheckpoint.reviewScope === 'uncommitted' ? '仅未提交改动 · ' : ''}
+                    {crossCheckpoint.stage === 'brief'
+                      ? '主 AI 上下文交底'
+                      : crossCheckpoint.stage === 'coder'
+                        ? 'Coder 自动修复'
+                        : 'Reviewer 只读审查'}
+                    」处中断
                   </span>
                   <span className="text-amber-800/90">
                     （已保留代码改动与双方会话，续跑将自动衔接后续复核轮次）。

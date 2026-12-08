@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseYunxiaoRichText } from '../dist/yunxiao/richtext.js';
 import {
+  buildCoderContextBriefPrompt,
   buildCoderFixFromReviewPrompt,
   buildCrossReverifyPrompt,
   buildCrossReviewPrompt,
@@ -188,7 +189,7 @@ test('until-pass cross-review prompts inject convergence guidance on round >= 3'
   assert.ok(p3.includes('收敛提示（第 3 轮'), 'round >= 3 prompt should inject convergence rule');
 });
 
-test('uncommitted reviewScope omits heavy legacy requirements and propagates causal scope constraints across all 3 prompts', () => {
+test('uncommitted reviewScope omits heavy legacy requirements and supports Coder context brief across both scopes', () => {
   const mockRun = {
     id: 'run-inc-1',
     workitem_id: 'wi-inc-1',
@@ -230,16 +231,37 @@ test('uncommitted reviewScope omits heavy legacy requirements and propagates cau
     statusText: ' M src/Card.css',
   };
 
-  const pUncommitted = buildCrossReviewPrompt({
+  // 1. Coder context brief prompt for both uncommitted and full scopes
+  const briefUnc = buildCoderContextBriefPrompt({
+    run: mockRun,
+    diff: mockDiff,
+    reviewScope: 'uncommitted',
+    customPrompt: '重点看移动端换行',
+  });
+  assert.ok(briefUnc.includes('未提交增量改动'));
+  assert.ok(briefUnc.includes('不会**读取原始需求与补充说明'));
+  assert.ok(briefUnc.includes('src/Card.css'));
+  assert.ok(briefUnc.includes('重点看移动端换行'));
+
+  const briefFull = buildCoderContextBriefPrompt({
+    run: mockRun,
+    diff: { ...mockDiff, scope: 'full' },
+    reviewScope: 'full',
+  });
+  assert.ok(briefFull.includes('Reviewer 会自行查阅原始需求与补充说明'));
+
+  // 2. Uncommitted Reviewer prompt WITH Coder brief omits legacy requirements & notes & attachments
+  const pUncommittedWithBrief = buildCrossReviewPrompt({
     run: mockRun,
     diff: mockDiff,
     round: 1,
     autoFix: true,
     untilPass: true,
     reviewScope: 'uncommitted',
+    coderBrief: '本次仅调整卡片间距为 12px，老租户按钮必须保持 shrink-0',
     incrementalContext: {
-      userInstructions: ['把卡片间距改成 12px'],
-      coderSummary: '已将 Card.css 中的 gap 调整为 12px',
+      userInstructions: ['FALLBACK_USER_INSTRUCTION'],
+      coderSummary: 'FALLBACK_SUMMARY',
     },
     workitemDescription: 'HUGE_LEGACY_PRD_SPEC_SHOULD_BE_OMITTED',
     userNotes: 'OLD_USER_NOTES_SHOULD_NOT_LEAK',
@@ -249,38 +271,54 @@ test('uncommitted reviewScope omits heavy legacy requirements and propagates cau
     imageCount: 4,
   });
 
-  assert.ok(!pUncommitted.includes('HUGE_LEGACY_PRD_SPEC_SHOULD_BE_OMITTED'));
-  assert.ok(!pUncommitted.includes('OLD_USER_NOTES_SHOULD_NOT_LEAK'));
-  assert.ok(!pUncommitted.includes('LEGACY_ATT_CONTENT'));
-  assert.ok(!pUncommitted.includes('遗漏需求点'));
-  assert.ok(pUncommitted.includes('把卡片间距改成 12px'));
-  assert.ok(pUncommitted.includes('已将 Card.css 中的 gap 调整为 12px'));
-  assert.ok(pUncommitted.includes('KEEP_REPO_RULES_VISIBLE'));
-  assert.ok(pUncommitted.includes('重点看移动端换行'));
-  assert.ok(pUncommitted.includes('用因果关系界定阻塞项'));
-  assert.ok(pUncommitted.includes('abcdef12'));
+  assert.ok(!pUncommittedWithBrief.includes('HUGE_LEGACY_PRD_SPEC_SHOULD_BE_OMITTED'));
+  assert.ok(!pUncommittedWithBrief.includes('OLD_USER_NOTES_SHOULD_NOT_LEAK'));
+  assert.ok(!pUncommittedWithBrief.includes('LEGACY_ATT_CONTENT'));
+  assert.ok(pUncommittedWithBrief.includes('主 AI（Coder）提供的上下文参考'));
+  assert.ok(pUncommittedWithBrief.includes('老租户按钮必须保持 shrink-0'));
+  assert.ok(pUncommittedWithBrief.includes('KEEP_REPO_RULES_VISIBLE'));
+  assert.ok(pUncommittedWithBrief.includes('重点看移动端换行'));
+  assert.ok(pUncommittedWithBrief.includes('abcdef12'));
 
+  // 3. Uncommitted Reviewer prompt falls back to incrementalContext when coderBrief is empty
+  const pUncommittedFallback = buildCrossReviewPrompt({
+    run: mockRun,
+    diff: mockDiff,
+    round: 1,
+    autoFix: true,
+    reviewScope: 'uncommitted',
+    incrementalContext: {
+      userInstructions: ['把卡片间距改成 12px'],
+      coderSummary: '已将 Card.css 中的 gap 调整为 12px',
+    },
+  });
+  assert.ok(pUncommittedFallback.includes('把卡片间距改成 12px'));
+  assert.ok(pUncommittedFallback.includes('已将 Card.css 中的 gap 调整为 12px'));
+
+  // 4. Full scope Reviewer prompt includes BOTH Coder brief AND full workitem requirements + notes
   const pFull = buildCrossReviewPrompt({
     run: mockRun,
     diff: { ...mockDiff, scope: 'full' },
     round: 1,
     autoFix: true,
     reviewScope: 'full',
+    coderBrief: '整体实现采用组合式 Hooks 拆分',
     workitemDescription: 'FULL_PRD_CONTENT_KEPT',
     userNotes: 'FULL_USER_NOTES_KEPT',
   });
+  assert.ok(pFull.includes('整体实现采用组合式 Hooks 拆分'));
   assert.ok(pFull.includes('FULL_PRD_CONTENT_KEPT'));
   assert.ok(pFull.includes('FULL_USER_NOTES_KEPT'));
-  assert.ok(pFull.includes('遗漏需求点'));
 
+  // 5. Coder fix & Reviewer re-verify prompts preserve incremental guardrails without rigid boilerplate
   const pCoder = buildCoderFixFromReviewPrompt({
     reviewMarkdown: '发现 1 个样式问题',
     reviewerLabel: 'PI (Quasar)',
     round: 1,
     reviewScope: 'uncommitted',
   });
-  assert.ok(pCoder.includes('严禁执行 `git commit`'));
-  assert.ok(pCoder.includes('增量微调模式约束'));
+  assert.ok(pCoder.includes('请勿执行 `git commit`'));
+  assert.ok(pCoder.includes('不要盲目修改'));
 
   const pReverify = buildCrossReverifyPrompt({
     run: mockRun,
