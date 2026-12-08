@@ -945,6 +945,27 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     }
   };
 
+  const handleMarkCompleted = async () => {
+    const requestRunId = run.id;
+    setSubmitting('complete');
+    setFeedback(null);
+    try {
+      await api.completeRun(requestRunId);
+      if (activeRunIdRef.current === requestRunId) {
+        setFeedback({ type: 'ok', text: '已标记本轮任务为已完成' });
+      }
+      await onRunUpdated();
+    } catch (e) {
+      if (activeRunIdRef.current === requestRunId) {
+        setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      }
+    } finally {
+      if (activeRunIdRef.current === requestRunId) {
+        setSubmitting(null);
+      }
+    }
+  };
+
   const handleCleanup = async () => {
     const ok = await confirmDialog({
       title: '清理隔离 Worktree 目录',
@@ -1183,6 +1204,24 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
             <RefreshCw className={`w-3 h-3 ${loadingDiff ? 'animate-spin text-[#2563EB]' : ''}`} />
             <span>刷新 Diff</span>
           </button>
+          {run.status !== 'running' && run.status !== 'queued' && run.status !== 'completed' && (
+            <button
+              type="button"
+              disabled={submitting === 'complete'}
+              onClick={() => void handleMarkCompleted()}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-[11px] font-medium text-emerald-700 disabled:opacity-40 cursor-pointer transition"
+              title="若已在终端或 VS Code 手动提交代码，可一键标记本轮为已完成"
+            >
+              <CheckCircle2 className="w-3 h-3" />
+              <span>{submitting === 'complete' ? '标记中...' : '标记完成'}</span>
+            </button>
+          )}
+          {run.status === 'completed' && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-emerald-200 bg-emerald-50 text-[11px] font-medium text-emerald-700">
+              <CheckCircle2 className="w-3 h-3" />
+              <span>已完成</span>
+            </span>
+          )}
           {run.worktree_path && run.workspace_mode !== 'direct' && (
             <button
               type="button"

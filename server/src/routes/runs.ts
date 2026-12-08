@@ -414,6 +414,34 @@ runsRouter.post('/:id/abort', (req, res) => {
   res.json({ ok: true, aborted });
 });
 
+runsRouter.post('/:id/complete', (req, res) => {
+  const run = getRunById(req.params.id);
+  if (!run) {
+    res.status(404).json({ error: '未找到执行记录' });
+    return;
+  }
+  if (isRunActive(run.id) || run.status === 'running' || run.status === 'queued') {
+    res.status(409).json({ error: '任务仍在运行中，请等待本轮结束或先中止后再标记完成' });
+    return;
+  }
+  if (run.status === 'completed') {
+    res.json({ ok: true, run });
+    return;
+  }
+  recordAndEmit(run.id, {
+    kind: 'system',
+    title: '已手动标记完成',
+    content: '已由人工确认本轮任务完成。',
+  });
+  const updated =
+    updateAndBroadcastRun(run.id, {
+      status: 'completed',
+      error_message: '',
+      cross_state: '',
+    }) || run;
+  res.json({ ok: true, run: updated });
+});
+
 runsRouter.get('/:id/diff', async (req, res, next) => {
   try {
     const run = getRunById(req.params.id);

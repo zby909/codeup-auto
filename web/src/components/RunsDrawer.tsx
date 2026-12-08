@@ -27,7 +27,7 @@ interface RunsDrawerProps {
   onSelectRun: (run: RunRecord, tab: 'stream' | 'diff') => void;
 }
 
-type FilterKey = 'all' | 'running' | 'waiting_review' | 'completed' | 'failed';
+type FilterKey = 'active' | 'completed' | 'failed' | 'all';
 
 function statusMeta(status: RunStatus): { label: string; cls: string } {
   switch (status) {
@@ -72,14 +72,17 @@ export function RunsDrawer({
   onRefresh,
   onSelectRun,
 }: RunsDrawerProps) {
-  const [filter, setFilter] = useState<FilterKey>('all');
+  const [filter, setFilter] = useState<FilterKey>('active');
   const [refreshing, setRefreshing] = useState(false);
   const [batchCleaning, setBatchCleaning] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   useEffect(() => {
-    if (open) setToast(null);
+    if (open) {
+      setToast(null);
+      setFilter('active');
+    }
   }, [open]);
 
   useEffect(() => {
@@ -105,7 +108,7 @@ export function RunsDrawer({
     let cleanableWorktrees = 0;
     const cleanableRunIds: string[] = [];
     for (const r of runs) {
-      if (r.status === 'running') running++;
+      if (r.status === 'running' || r.status === 'queued') running++;
       else if (r.status === 'waiting_review') waiting++;
       else if (r.status === 'completed') completed++;
       else if (r.status === 'failed' || r.status === 'aborted') failed++;
@@ -120,11 +123,24 @@ export function RunsDrawer({
         cleanableRunIds.push(r.id);
       }
     }
-    return { running, waiting, completed, failed, cleanableWorktrees, cleanableRunIds };
+    return {
+      active: running + waiting,
+      running,
+      waiting,
+      completed,
+      failed,
+      cleanableWorktrees,
+      cleanableRunIds,
+    };
   }, [runs]);
 
   const filtered = useMemo(() => {
     if (filter === 'all') return runs;
+    if (filter === 'active') {
+      return runs.filter(
+        (r) => r.status === 'running' || r.status === 'queued' || r.status === 'waiting_review'
+      );
+    }
     if (filter === 'failed') {
       return runs.filter((r) => r.status === 'failed' || r.status === 'aborted');
     }
@@ -189,6 +205,20 @@ export function RunsDrawer({
     try {
       await api.abortRun(run.id);
       setToast({ type: 'ok', text: `已发送中止信号：${run.workitem_serial}` });
+      await onRefresh();
+    } catch (e) {
+      setToast({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleMarkCompleted = async (run: RunRecord) => {
+    setBusyId(run.id);
+    setToast(null);
+    try {
+      await api.completeRun(run.id);
+      setToast({ type: 'ok', text: `已标记完成：${run.workitem_serial}` });
       await onRefresh();
     } catch (e) {
       setToast({ type: 'err', text: e instanceof Error ? e.message : String(e) });
@@ -299,11 +329,10 @@ export function RunsDrawer({
           <div className="inline-flex items-center gap-0.5 p-0.5 rounded-md border border-[#E4E4E7] bg-[#F4F4F5] flex-wrap">
             {(
               [
-                { id: 'all', label: `全部 ${runs.length}` },
-                { id: 'running', label: `运行中 ${counts.running}` },
-                { id: 'waiting_review', label: `待验收 ${counts.waiting}` },
+                { id: 'active', label: `运行中 + 待验收 ${counts.active}` },
                 { id: 'completed', label: `已完成 ${counts.completed}` },
                 { id: 'failed', label: `失败 ${counts.failed}` },
+                { id: 'all', label: `全部 ${runs.length}` },
               ] as const
             ).map((f) => (
               <button
@@ -476,7 +505,7 @@ export function RunsDrawer({
                     </div>
 
                     <div className="flex items-center gap-1.5">
-                      {run.status === 'running' ? (
+                      {run.status === 'running' || run.status === 'queued' ? (
                         <button
                           type="button"
                           disabled={isBusy}
@@ -487,18 +516,32 @@ export function RunsDrawer({
                           <span>中止</span>
                         </button>
                       ) : (
-                        run.worktree_path && run.workspace_mode !== 'direct' && (
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handleCleanupOne(run)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-[#71717A] hover:text-rose-600 hover:bg-rose-50 cursor-pointer disabled:opacity-45 transition"
-                            title="清理此运行的 Worktree 目录"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                            <span>清理目录</span>
-                          </button>
-                        )
+                        <>
+                          {run.status !== 'completed' && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleMarkCompleted(run)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-[11px] font-medium text-emerald-700 cursor-pointer disabled:opacity-45 transition"
+                              title="若已在外部手动提交或无需再处理，直接标记为已完成"
+                            >
+                              <CheckCircle2 className="w-3 h-3" />
+                              <span>标记完成</span>
+                            </button>
+                          )}
+                          {run.worktree_path && run.workspace_mode !== 'direct' && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleCleanupOne(run)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-[#71717A] hover:text-rose-600 hover:bg-rose-50 cursor-pointer disabled:opacity-45 transition"
+                              title="清理此运行的 Worktree 目录"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>清理目录</span>
+                            </button>
+                          )}
+                        </>
                       )}
                     </div>
                   </div>

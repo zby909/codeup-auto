@@ -1416,9 +1416,13 @@ export default function App() {
   const handleCloseHelp = useCallback(() => setHelpOpen(false), []);
   const handleCloseLocalTask = useCallback(() => setLocalTaskOpen(false), []);
   const handleRefreshRunsDrawer = useCallback(async () => {
-    await refreshAllRuns();
-    await handleRefreshWorkitems();
-  }, [refreshAllRuns, handleRefreshWorkitems]);
+    const curRunId = activeRunIdRef.current;
+    await Promise.all([
+      refreshAllRuns(),
+      handleRefreshWorkitems(false),
+      curRunId ? resyncActiveRun(curRunId) : Promise.resolve(),
+    ]);
+  }, [refreshAllRuns, handleRefreshWorkitems, resyncActiveRun]);
 
   const flushPendingNotesSave = useCallback(async () => {
     if (notesTimerRef.current) {

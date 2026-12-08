@@ -334,6 +334,11 @@ export const api = {
       `/api/runs/${encodeURIComponent(runId)}/queue/${encodeURIComponent(itemId)}/run-now`,
       { method: 'POST' }
     ),
+  completeRun: (runId: string) =>
+    request<{ ok: boolean; run: RunRecord }>(
+      `/api/runs/${encodeURIComponent(runId)}/complete`,
+      { method: 'POST' }
+    ),
   removeQueuedFollowup: (runId: string, itemId: string) =>
     request<{ ok: boolean; removed: QueuedFollowupItem | null; queue: QueuedFollowupItem[] }>(
       `/api/runs/${encodeURIComponent(runId)}/queue/${encodeURIComponent(itemId)}`,
