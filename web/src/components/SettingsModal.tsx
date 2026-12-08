@@ -23,6 +23,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api } from '../api';
+import { CliCapabilitiesPanel } from './CliCapabilitiesPanel';
 import { confirmDialog } from './ConfirmDialogHost';
 import { YUNXIAO_PAT_URL, type HelpGuideSection } from './HelpGuideModal';
 import { StorageCleanupTab } from './StorageCleanupTab';
@@ -110,6 +111,7 @@ export function SettingsModal({
   const [codexModel, setCodexModel] = useState('');
   const [piProvider, setPiProvider] = useState('');
   const [piModel, setPiModel] = useState('');
+  const [selectedCapCli, setSelectedCapCli] = useState<RunnerType>('agy');
 
   const [saving, setSaving] = useState(false);
   const [refreshingClis, setRefreshingClis] = useState(false);
@@ -143,6 +145,7 @@ export function SettingsModal({
     if (!settings) return;
     setYunxiaoUseMock(settings.yunxiao_use_mock);
     setDefaultRunner(settings.default_runner || 'agy');
+    setSelectedCapCli(settings.default_runner || 'agy');
     setDefaultPermMode(settings.default_permission_mode || 'workspace');
     setAgyModel(settings.agy_model || '');
     setCodexModel(settings.codex_model || '');
@@ -422,7 +425,7 @@ export function SettingsModal({
       ]);
       setCliList(res.clis);
       await onSaved();
-      setMsg({ type: 'ok', text: '已重新检测本机 AI CLI 与模型列表' });
+      setMsg({ type: 'ok', text: '已重新检测本机 AI CLI、全局 Skills / MCP 与模型列表' });
     } catch (e) {
       setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -1153,32 +1156,75 @@ export function SettingsModal({
                     <span>{refreshingClis ? '检测中...' : '重新检测'}</span>
                   </button>
                 </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {cliList.map((c) => (
-                    <div
-                      key={c.id}
-                      className={`rounded-2xl border p-4 space-y-1.5 ${
-                        c.available
-                          ? 'border-emerald-200 bg-emerald-50/45'
-                          : 'border-[#E5E7EB] bg-[#F8FAFC] opacity-75'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-[#171717]">{c.name}</span>
-                        {c.available ? (
-                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                        ) : (
-                          <XCircle className="w-4 h-4 text-[#94A3B8] shrink-0" />
-                        )}
-                      </div>
-                      <div className="text-[11px] font-mono text-[#3F3F46]">
-                        {c.available ? c.version : '未安装'}
-                      </div>
-                      <div className="text-[11px] text-[#71717A] leading-relaxed">{c.hint}</div>
-                    </div>
-                  ))}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  {cliList.map((c) => {
+                    const isFocused = c.id === selectedCapCli;
+                    const skillCount = c.capabilities?.skills.length ?? 0;
+                    const pluginSkillCount =
+                      c.capabilities?.skills.filter((s) => s.source === 'plugin').length ?? 0;
+                    const userSkillCount = skillCount - pluginSkillCount;
+                    const mcpCount = c.capabilities?.mcps.length ?? 0;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => setSelectedCapCli(c.id)}
+                        className={`text-left rounded-2xl border p-3.5 flex flex-col justify-between gap-2.5 transition cursor-pointer ${
+                          c.available
+                            ? isFocused
+                              ? 'border-[#0757F3]/60 bg-emerald-50/45'
+                              : 'border-emerald-200 bg-emerald-50/45 hover:border-emerald-300'
+                            : isFocused
+                              ? 'border-[#0757F3]/60 bg-[#F8FAFC]'
+                              : 'border-[#E5E7EB] bg-[#F8FAFC] opacity-80 hover:opacity-100'
+                        }`}
+                      >
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-[#171717] truncate">
+                              {c.name}
+                            </span>
+                            {c.available ? (
+                              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                            ) : (
+                              <XCircle className="w-4 h-4 text-[#94A3B8] shrink-0" />
+                            )}
+                          </div>
+                          <div className="text-[11px] font-mono text-[#3F3F46]">
+                            {c.available ? c.version : '未安装'}
+                          </div>
+                          <div className="text-[11px] text-[#71717A] leading-relaxed">{c.hint}</div>
+                        </div>
+
+                        <div className="pt-2 border-t border-[#E4E4E7] flex items-center justify-between gap-2 text-[10.5px]">
+                          <div className="flex items-center gap-2 text-[#52525B] font-mono min-w-0 truncate">
+                            <span>
+                              Skills {userSkillCount}
+                              {pluginSkillCount > 0 ? `+${pluginSkillCount}` : ''}
+                            </span>
+                            <span className="text-[#CBD5E1]">·</span>
+                            <span>MCP {mcpCount}</span>
+                          </div>
+                          <span
+                            className={`text-[10px] font-medium shrink-0 ${
+                              isFocused ? 'text-[#0757F3]' : 'text-[#71717A]'
+                            }`}
+                          >
+                            {isFocused ? '正在查看' : '查看能力'}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
+
+              {/* Read-only Global Skills & MCP Inspector */}
+              <CliCapabilitiesPanel
+                clis={cliList}
+                selectedCliId={selectedCapCli}
+                onSelectCli={setSelectedCapCli}
+              />
 
               {/* Engine defaults */}
               <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-3">

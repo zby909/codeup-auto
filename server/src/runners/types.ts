@@ -65,6 +65,41 @@ export interface RunningHandle {
   failedBeforeSpawn?: boolean;
 }
 
+export interface CliSkillItem {
+  name: string;
+  description: string;
+  source: 'user' | 'shared' | 'plugin' | 'config';
+  sourceLabel: string;
+  path: string;
+  fullPath: string;
+}
+
+export interface CliMcpItem {
+  name: string;
+  transport: 'stdio' | 'http' | 'unknown';
+  enabled: boolean;
+  source: 'user' | 'plugin';
+  sourceLabel: string;
+  path: string;
+  fullPath: string;
+  target?: string;
+  description?: string;
+}
+
+export interface CliScannedLocation {
+  kind: 'skills' | 'mcp';
+  label: string;
+  path: string;
+  fullPath: string;
+  exists: boolean;
+}
+
+export interface CliCapabilities {
+  skills: CliSkillItem[];
+  mcps: CliMcpItem[];
+  locations: CliScannedLocation[];
+}
+
 export interface CliInfo {
   id: RunnerType;
   name: string;
@@ -72,4 +107,5 @@ export interface CliInfo {
   version: string;
   commandPath: string;
   hint: string;
+  capabilities?: CliCapabilities;
 }

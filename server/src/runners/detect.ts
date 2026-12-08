@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { scanCliGlobalCapabilities } from './capabilities.js';
 import type { CliInfo, RunnerType } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -314,6 +315,7 @@ export async function detectAvailableClis(force = false): Promise<CliInfo[]> {
         version: probed.version,
         commandPath: probed.commandPath,
         hint: def.hint,
+        capabilities: scanCliGlobalCapabilities(def.id),
       };
     })
   );

@@ -1,0 +1,278 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  parseCodexMcpServersToml,
+  parseSkillFrontmatter,
+  sanitizeMcpCommand,
+  sanitizeMcpUrl,
+  scanCliGlobalCapabilities,
+} from '../dist/runners/capabilities.js';
+
+function writeFileEnsure(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content, 'utf8');
+}
+
+test('parseSkillFrontmatter handles YAML block scalars, quotes, and fallback names', () => {
+  const multiline = [
+    '---',
+    'name: "deploy-helper"',
+    'description: >-',
+    '  Deploy static sites to StackNest',
+    '  with automated preview checks.',
+    '---',
+    '# Body',
+  ].join('\n');
+  assert.deepEqual(parseSkillFrontmatter(multiline, 'fallback'), {
+    name: 'deploy-helper',
+    description: 'Deploy static sites to StackNest with automated preview checks.',
+  });
+
+  assert.deepEqual(parseSkillFrontmatter('# Plain markdown without frontmatter', 'my-skill'), {
+    name: 'my-skill',
+    description: '',
+  });
+});
+
+test('sanitizeMcpCommand and sanitizeMcpUrl strip paths, args, credentials, and query secrets', () => {
+  assert.equal(sanitizeMcpCommand('C:\\Program Files\\nodejs\\node.exe'), 'node.exe');
+  assert.equal(
+    sanitizeMcpCommand('C:\\Program Files\\nodejs\\node.exe C:\\secret\\run.js --token=xyz'),
+    'node.exe'
+  );
+  assert.equal(sanitizeMcpCommand('npx --api-key=secret-123'), 'npx');
+  assert.equal(
+    sanitizeMcpUrl('https://user:pass@mcp.example.com/v1/mcp?token=supersecret#frag'),
+    'https://mcp.example.com/v1/mcp'
+  );
+  assert.equal(sanitizeMcpUrl('javascript:alert(1)'), undefined);
+});
+
+test('scanCliGlobalCapabilities scans agy user skills, MCPs, and enabled plugins while skipping disabled plugins and secrets', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-cap-agy-'));
+  try {
+    writeFileEnsure(
+      path.join(tmpHome, '.gemini', 'config', 'skills', 'apifox-cli', 'SKILL.md'),
+      '---\nname: apifox-cli\ndescription: Manage Apifox specs\n---\n'
+    );
+    // Built-in should NEVER be included
+    writeFileEnsure(
+      path.join(tmpHome, '.gemini', 'antigravity', 'builtin', 'skills', 'internal-only', 'SKILL.md'),
+      '---\nname: internal-only\ndescription: Built-in skill\n---\n'
+    );
+    writeFileEnsure(
+      path.join(tmpHome, '.gemini', 'config', 'mcp_config.json'),
+      JSON.stringify({
+        mcpServers: {
+          'chrome-devtools': {
+            command: 'C:\\Program Files\\nodejs\\node.exe',
+            args: ['server.js', '--token=TOP_SECRET_AGY'],
+            env: { SECRET_KEY: 'DO_NOT_EXPOSE' },
+          },
+        },
+      })
+    );
+    writeFileEnsure(
+      path.join(tmpHome, '.gemini', 'config', 'config.json'),
+      JSON.stringify({
+        plugins: {
+          figma: { enabled: true },
+          'disabled-plugin': { enabled: false },
+        },
+      })
+    );
+    writeFileEnsure(
+      path.join(tmpHome, '.gemini', 'config', 'plugins', 'figma', 'plugin.json'),
+      JSON.stringify({ name: 'figma', displayName: 'Figma' })
+    );
+    writeFileEnsure(
+      path.join(tmpHome, '.gemini', 'config', 'plugins', 'figma', 'skills', 'figma-use', 'SKILL.md'),
+      '---\nname: figma-use\ndescription: Use Figma MCP\n---\n'
+    );
+    writeFileEnsure(
+      path.join(tmpHome, '.gemini', 'config', 'plugins', 'figma', 'mcp_config.json'),
+      JSON.stringify({
+        mcpServers: {
+          figma: {
+            serverUrl: 'https://mcp.figma.com/mcp?secret=hide-me',
+            headers: { Authorization: 'Bearer REAL_TOKEN' },
+          },
+        },
+      })
+    );
+    writeFileEnsure(
+      path.join(tmpHome, '.gemini', 'config', 'plugins', 'disabled-plugin', 'skills', 'hidden-skill', 'SKILL.md'),
+      '---\nname: hidden-skill\ndescription: Should be skipped\n---\n'
+    );
+
+    const cap = scanCliGlobalCapabilities('agy', { homeDir: tmpHome });
+    assert.deepEqual(
+      cap.skills.map((s) => `${s.source}:${s.name}`),
+      ['user:apifox-cli', 'plugin:figma-use']
+    );
+    assert.equal(cap.skills[0].path, '~/.gemini/config/skills/apifox-cli');
+    assert.equal(cap.skills[1].sourceLabel, '插件 · Figma');
+
+    assert.equal(cap.mcps.length, 2);
+    const chrome = cap.mcps.find((m) => m.name === 'chrome-devtools');
+    const figma = cap.mcps.find((m) => m.name === 'figma');
+    assert.equal(chrome?.transport, 'stdio');
+    assert.equal(chrome?.target, 'node.exe');
+    assert.equal(figma?.transport, 'http');
+    assert.equal(figma?.target, 'https://mcp.figma.com/mcp');
+    assert.equal(figma?.source, 'plugin');
+
+    const serialized = JSON.stringify(cap);
+    assert.equal(serialized.includes('TOP_SECRET_AGY'), false);
+    assert.equal(serialized.includes('DO_NOT_EXPOSE'), false);
+    assert.equal(serialized.includes('REAL_TOKEN'), false);
+    assert.equal(serialized.includes('hide-me'), false);
+    assert.equal(serialized.includes('internal-only'), false);
+    assert.equal(serialized.includes('hidden-skill'), false);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('scanCliGlobalCapabilities scans codex skills, shared ~/.agents skills, and config.toml MCPs without leaking secrets', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-cap-codex-'));
+  try {
+    writeFileEnsure(
+      path.join(tmpHome, '.codex', 'skills', 'custom-codex', 'SKILL.md'),
+      '---\nname: custom-codex\ndescription: Personal Codex skill\n---\n'
+    );
+    // Built-in .system should be skipped
+    writeFileEnsure(
+      path.join(tmpHome, '.codex', 'skills', '.system', 'skill-creator', 'SKILL.md'),
+      '---\nname: skill-creator\ndescription: System skill\n---\n'
+    );
+    writeFileEnsure(
+      path.join(tmpHome, '.agents', 'skills', 'shared-tool', 'SKILL.md'),
+      '---\nname: shared-tool\ndescription: Shared agent skill\n---\n'
+    );
+    const tomlPath = path.join(tmpHome, '.codex', 'config.toml');
+    writeFileEnsure(
+      tomlPath,
+      [
+        '[mcp_servers]',
+        '[mcp_servers.Framelink_Figma_MCP]',
+        'command = "npx"',
+        'args = ["-y", "figma-developer-mcp", "--figma-api-key=figd_SUPER_SECRET"]',
+        'enabled = false # disabled by user',
+        '',
+        '[mcp_servers."remote.docs"]',
+        'url = "https://docs.example.com/mcp?api_key=LEAK_ME"',
+        'enabled = true',
+        '',
+        '[mcp_servers."remote.docs".http_headers]',
+        'Authorization = "Bearer HEADER_SECRET"',
+        '',
+        '[mcp_servers.node_repl]',
+        "command = 'C:\\Tools\\node_repl.exe'",
+        '[mcp_servers.node_repl.env]',
+        'TOKEN = "ENV_SECRET"',
+      ].join('\n')
+    );
+
+    const cap = scanCliGlobalCapabilities('codex', { homeDir: tmpHome });
+    assert.deepEqual(
+      cap.skills.map((s) => `${s.source}:${s.name}`),
+      ['user:custom-codex', 'shared:shared-tool']
+    );
+    assert.equal(cap.skills[1].path, '~/.agents/skills/shared-tool');
+
+    assert.equal(cap.mcps.length, 3);
+    const framelink = cap.mcps.find((m) => m.name === 'Framelink_Figma_MCP');
+    const docs = cap.mcps.find((m) => m.name === 'remote.docs');
+    const repl = cap.mcps.find((m) => m.name === 'node_repl');
+    assert.equal(framelink?.enabled, false);
+    assert.equal(framelink?.target, 'npx');
+    assert.equal(docs?.enabled, true);
+    assert.equal(docs?.transport, 'http');
+    assert.equal(docs?.target, 'https://docs.example.com/mcp');
+    assert.equal(repl?.enabled, true);
+    assert.equal(repl?.target, 'node_repl.exe');
+
+    const serialized = JSON.stringify(cap);
+    assert.equal(serialized.includes('figd_SUPER_SECRET'), false);
+    assert.equal(serialized.includes('LEAK_ME'), false);
+    assert.equal(serialized.includes('HEADER_SECRET'), false);
+    assert.equal(serialized.includes('ENV_SECRET'), false);
+    assert.equal(serialized.includes('skill-creator'), false);
+
+    // Direct parser smoke check for inline table syntax
+    const inlineParsed = parseCodexMcpServersToml(
+      '[mcp_servers]\nquick = { command = "uvx", enabled = true }\n',
+      tomlPath,
+      tmpHome
+    );
+    assert.equal(inlineParsed.length, 1);
+    assert.equal(inlineParsed[0].name, 'quick');
+    assert.equal(inlineParsed[0].target, 'uvx');
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('scanCliGlobalCapabilities scans pi skills, extra settings.json dirs, shared skills, and mcp.json', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-cap-pi-'));
+  try {
+    writeFileEnsure(
+      path.join(tmpHome, '.pi', 'agent', 'skills', 'pi-standalone.md'),
+      '---\nname: pi-standalone\ndescription: Standalone Pi skill\n---\n'
+    );
+    writeFileEnsure(
+      path.join(tmpHome, '.agents', 'skills', 'travel-import', 'SKILL.md'),
+      '---\nname: travel-import\ndescription: Travel skill\n---\n'
+    );
+    writeFileEnsure(
+      path.join(tmpHome, 'extra-skills', 'custom-extra', 'SKILL.md'),
+      '---\nname: custom-extra\ndescription: Extra configured skill\n---\n'
+    );
+    writeFileEnsure(
+      path.join(tmpHome, '.pi', 'agent', 'settings.json'),
+      JSON.stringify({
+        skills: ['~/extra-skills', '!**/ignored/**'],
+      })
+    );
+    writeFileEnsure(
+      path.join(tmpHome, '.pi', 'agent', 'mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          'chrome-devtools': {
+            command: 'C:\\Program Files\\nodejs\\node.exe',
+            args: ['--secret=PI_SECRET'],
+            description: 'Browser inspection',
+          },
+          disabled_srv: {
+            url: 'https://api.example.com/mcp?token=NOPE',
+            enabled: false,
+          },
+        },
+      })
+    );
+
+    const cap = scanCliGlobalCapabilities('pi', { homeDir: tmpHome });
+    assert.deepEqual(
+      cap.skills.map((s) => `${s.source}:${s.name}`),
+      ['user:pi-standalone', 'shared:travel-import', 'config:custom-extra']
+    );
+    assert.equal(cap.mcps.length, 2);
+    assert.equal(cap.mcps[0].name, 'chrome-devtools');
+    assert.equal(cap.mcps[0].enabled, true);
+    assert.equal(cap.mcps[0].description, 'Browser inspection');
+    assert.equal(cap.mcps[1].name, 'disabled_srv');
+    assert.equal(cap.mcps[1].enabled, false);
+    assert.equal(cap.mcps[1].target, 'https://api.example.com/mcp');
+    assert.ok(cap.locations.some((l) => l.path === '~/extra-skills' && l.exists));
+
+    const serialized = JSON.stringify(cap);
+    assert.equal(serialized.includes('PI_SECRET'), false);
+    assert.equal(serialized.includes('NOPE'), false);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
