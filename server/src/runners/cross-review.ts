@@ -9,6 +9,7 @@ import {
   type CrossReviewCheckpoint,
   type CrossReviewIncrementalContext,
   type CrossReviewScope,
+  type CrossUserInterjection,
   type RunEventRecord,
   type RunRecord,
 } from '../db/index.js';
@@ -31,6 +32,7 @@ import {
   launchRunnerProcess,
   parseUploadFilenames,
   resolveModelAndProvider,
+  resolveValidUploadImageFilenames,
 } from './context-sync.js';
 import {
   getPreferredPiDefaultModel,
@@ -63,6 +65,54 @@ const UNTIL_PASS_MAX_FIX_ROUNDS = 8;
 
 const TRIVIAL_USER_INSTRUCTION_RE =
   /^(?:继续|ok|okay|好的|好|嗯|行|确认|开始|开始互审|开始审查|go|continue|yes|确认继续)[!！。.\s]*$/i;
+
+interface ActiveCrossSessionController {
+  crossSessionId: string;
+  interject: (input: {
+    message: string;
+    userImageFiles?: string[];
+    interruptCurrent?: boolean;
+  }) => {
+    mode: 'interrupted' | 'next_handoff';
+    interjection: CrossUserInterjection;
+    run: RunRecord;
+  };
+}
+
+const activeCrossSessions = new Map<string, ActiveCrossSessionController>();
+
+export function isCrossReviewActive(runId: string): boolean {
+  return activeCrossSessions.has(runId);
+}
+
+export function interjectCrossReviewSession(input: {
+  runId: string;
+  message: string;
+  userImageFiles?: string[];
+  interruptCurrent?: boolean;
+}): {
+  mode: 'interrupted' | 'next_handoff';
+  interjection: CrossUserInterjection;
+  run: RunRecord;
+} {
+  const controller = activeCrossSessions.get(input.runId);
+  if (!controller) {
+    throw Object.assign(
+      new Error('当前没有正在进行的双 AI 互审，可直接作为普通追问发送'),
+      { status: 409 }
+    );
+  }
+  const trimmed = (input.message || '').trim();
+  const validImages = resolveValidUploadImageFilenames(input.userImageFiles);
+  if (!trimmed && validImages.length === 0) {
+    throw Object.assign(new Error('请输入插话内容或附带截图'), { status: 400 });
+  }
+  return controller.interject({
+    message: trimmed,
+    userImageFiles: validImages,
+    interruptCurrent: input.interruptCurrent === true,
+  });
+}
 
 function hashDiffState(diff: WorktreeDiffResult): string {
   const fileManifest = [...diff.files]
@@ -344,20 +394,73 @@ async function launchCrossReviewLoop(
   let checkpoint!: CrossReviewCheckpoint;
   let updated!: RunRecord;
   let aborted = false;
+  let resteerRequested = false;
   let currentChild: RunningHandle | null = null;
   let resolveLoopDone!: (r: { exitCode: number; summary: string; error?: string }) => void;
   let compositeHandle!: RunningHandle;
+  let crossController!: ActiveCrossSessionController;
   let markedRunning = false;
+  let currentStage: 'brief' | 'reviewer' | 'coder' = initialCheckpoint.stage || 'reviewer';
+  let currentPass = initialCheckpoint.pass || 1;
+  const userInterjections: CrossUserInterjection[] = Array.isArray(
+    initialCheckpoint.userInterjections
+  )
+    ? initialCheckpoint.userInterjections.map((item) => ({ ...item }))
+    : [];
+
+  const getUndeliveredInterjections = (actor: 'reviewer' | 'coder'): CrossUserInterjection[] =>
+    userInterjections.filter((item) =>
+      actor === 'reviewer' ? !item.deliveredToReviewer : !item.deliveredToCoder
+    );
+
+  const getBrandNewInterjections = (): CrossUserInterjection[] =>
+    userInterjections.filter((item) => !item.deliveredToReviewer && !item.deliveredToCoder);
 
   const persistCheckpoint = (
     patch: Partial<CrossReviewCheckpoint>,
     runPatch?: Partial<RunRecord>
   ) => {
-    checkpoint = { ...checkpoint, ...patch, updatedAt: Date.now() };
+    if (patch.stage) currentStage = patch.stage;
+    if (typeof patch.pass === 'number' && patch.pass >= 1) currentPass = patch.pass;
+    checkpoint = {
+      ...checkpoint,
+      ...patch,
+      userInterjections: userInterjections.map((item) => ({ ...item })),
+      updatedAt: Date.now(),
+    };
     return updateAndBroadcastRun(existing.id, {
       ...(runPatch || {}),
       cross_state: JSON.stringify(checkpoint),
     });
+  };
+
+  const markInterjectionsDelivered = (
+    delivered: CrossUserInterjection[],
+    actor: 'reviewer' | 'coder'
+  ) => {
+    if (delivered.length === 0) return;
+    const ids = new Set(delivered.map((x) => x.id));
+    let changed = false;
+    for (const item of userInterjections) {
+      if (!ids.has(item.id)) continue;
+      if (actor === 'reviewer' && !item.deliveredToReviewer) {
+        item.deliveredToReviewer = true;
+        changed = true;
+      } else if (actor === 'coder' && !item.deliveredToCoder) {
+        item.deliveredToCoder = true;
+        changed = true;
+      }
+    }
+    if (changed) {
+      persistCheckpoint({});
+    }
+  };
+
+  const copyInterjectionImages = (items: CrossUserInterjection[], prefix: string): string[] => {
+    const filenames = Array.from(
+      new Set(items.flatMap((item) => item.userImageFiles || []).filter(Boolean))
+    );
+    return filenames.length > 0 ? copyUserImagesForRun(filenames, existing.id, prefix) : [];
   };
 
   try {
@@ -441,6 +544,7 @@ async function launchCrossReviewLoop(
       reviewScope,
       ...(baseHeadOid ? { baseHeadOid } : {}),
       ...(incrementalContext ? { incrementalContext } : {}),
+      userInterjections: userInterjections.map((item) => ({ ...item })),
       status: 'running',
       interruptedReason: '',
       updatedAt: Date.now(),
@@ -464,11 +568,71 @@ async function launchCrossReviewLoop(
     compositeHandle = {
       abort: () => {
         aborted = true;
+        resteerRequested = false;
         currentChild?.abort();
       },
       done: loopDone,
     };
+
+    crossController = {
+      crossSessionId,
+      interject: ({ message, userImageFiles = [], interruptCurrent = false }) => {
+        if (aborted) {
+          throw Object.assign(new Error('双 AI 互审正在中止或已结束'), { status: 409 });
+        }
+        if (interruptCurrent && resteerRequested) {
+          throw Object.assign(new Error('正在打断当前棒并重新交接，请稍候片刻'), { status: 409 });
+        }
+        const item: CrossUserInterjection = {
+          id: `xi-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
+          message: message || '请查看我附带的截图并按图调整。',
+          ...(userImageFiles.length > 0 ? { userImageFiles } : {}),
+          createdAt: Date.now(),
+          deliveredToReviewer: false,
+          deliveredToCoder: false,
+        };
+        userInterjections.push(item);
+
+        const shouldInterruptNow = Boolean(interruptCurrent && currentChild);
+        const stageLabel =
+          currentStage === 'brief'
+            ? '上下文交底'
+            : currentStage === 'reviewer'
+              ? `第 ${currentPass} 轮 Reviewer`
+              : `第 ${currentPass} 轮 Coder`;
+        recordAndEmit(existing.id, {
+          kind: 'user',
+          title: shouldInterruptNow
+            ? `互审插话 · 立即打断${stageLabel}`
+            : '互审插话 · 下一棒生效',
+          content: item.message,
+          meta: {
+            isCrossDialogue: true,
+            isCrossInterjection: true,
+            crossSessionId,
+            interjectionId: item.id,
+            interruptCurrent: shouldInterruptNow,
+            round: currentPass,
+            stage: currentStage,
+            ...(userImageFiles.length > 0 ? { userImageFiles } : {}),
+          },
+        });
+
+        const latestRun = persistCheckpoint({}) || getRunById(existing.id) || updated;
+        if (shouldInterruptNow) {
+          resteerRequested = true;
+          currentChild?.abort();
+        }
+        return {
+          mode: shouldInterruptNow ? 'interrupted' : 'next_handoff',
+          interjection: item,
+          run: latestRun,
+        };
+      },
+    };
+
     activeHandles.set(existing.id, compositeHandle);
+    activeCrossSessions.set(existing.id, crossController);
     pending.finish();
   } catch (err) {
     pending.finish({ exitCode: 1, summary: '' });
@@ -788,7 +952,7 @@ async function launchCrossReviewLoop(
           persistCoderSession: true,
         });
 
-        if (aborted || briefRes.exitCode === 130) {
+        if (aborted) {
           if (!steeredAbortHandles.has(compositeHandle)) {
             recordAndEmit(existing.id, {
               kind: 'done',
@@ -805,7 +969,38 @@ async function launchCrossReviewLoop(
           return;
         }
 
-        if (briefRes.exitCode === 0 && briefRes.summary.trim()) {
+        if (resteerRequested) {
+          resteerRequested = false;
+          persistCheckpoint({ pass: 1, stage: 'reviewer', status: 'running' });
+          recordAndEmit(existing.id, {
+            kind: 'system',
+            title: `已收到开发者打断插话 → 跳过交底，直接进入 Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 第 1 轮审查`,
+            content: '已携带开发者最新指示进入只读审查...',
+            meta: {
+              isCrossDialogue: true,
+              isCrossHandoff: true,
+              crossSessionId,
+              from: 'user',
+              to: 'reviewer',
+              round: 1,
+            },
+          });
+        } else if (briefRes.exitCode === 130) {
+          if (!steeredAbortHandles.has(compositeHandle)) {
+            recordAndEmit(existing.id, {
+              kind: 'done',
+              title: '双 AI 交叉验证已中止',
+              content: '用户手动中止了主 AI 上下文交底（已保存断点，可一键续跑）',
+              meta: { isCrossDialogue: true, crossSessionId },
+            });
+            persistCheckpoint(
+              { pass: 1, stage: 'brief', status: 'interrupted', interruptedReason: '用户手动中止了主 AI 上下文交底' },
+              { status: 'aborted', error_message: '' }
+            );
+          }
+          resolveLoopDone({ exitCode: 130, summary: lastSummary });
+          return;
+        } else if (briefRes.exitCode === 0 && briefRes.summary.trim()) {
           coderBrief = briefRes.summary.trim();
           persistCheckpoint({ pass: 1, stage: 'reviewer', coderBrief, status: 'running' });
           recordAndEmit(existing.id, {
@@ -879,13 +1074,20 @@ async function launchCrossReviewLoop(
         }
       }
 
-      const maxReviewPasses = autoFix ? maxFixRounds + 1 : 1;
-      const startPass = Math.min(maxReviewPasses, Math.max(1, checkpoint.pass || 1));
+      const baseMaxReviewPasses = autoFix ? maxFixRounds + 1 : 1;
+      const hardMaxPasses = baseMaxReviewPasses + 3;
+      let effectiveMaxPasses = Math.min(
+        hardMaxPasses,
+        Math.max(baseMaxReviewPasses, checkpoint.pass || 1)
+      );
+      const startPass = Math.min(effectiveMaxPasses, Math.max(1, checkpoint.pass || 1));
       let resumeDirectlyIntoCoder = isResume && checkpoint.stage === 'coder';
       let lastReviewDiffHash = checkpoint.lastDiffHash || '';
+      let userFollowupReadonlyPass = !autoFix && startPass > 1;
 
-      for (let pass = startPass; pass <= maxReviewPasses; pass++) {
+      for (let pass = startPass; pass <= effectiveMaxPasses; pass++) {
         if (aborted) break;
+        let passedDiffHashBeforeInterjection = '';
 
         if (!resumeDirectlyIntoCoder) {
           persistCheckpoint({ pass, stage: 'reviewer', status: 'running' });
@@ -915,117 +1117,202 @@ async function launchCrossReviewLoop(
             }
           }
 
-          const curDiff =
-            pass === 1 && !isResume
-              ? initialDiff
-              : await getWorktreeDiff(existing.worktree_path, existing.base_branch, {
-                  scope: reviewScope,
-                  baseHeadOid: checkpoint.baseHeadOid,
-                });
-          if (aborted) break;
+          let curDiff!: Awaited<ReturnType<typeof getWorktreeDiff>>;
+          let curDiffHash = '';
+          let unchangedSinceLastReview = false;
+          let revRes!: Awaited<ReturnType<typeof runActorTurn>>;
+          let reviewerReinterjected = false;
+          let reviewerAttempt = 0;
 
-          // If Coder reverted all changes so diff against baseline became empty on pass >= 2,
-          // stop explicitly instead of asking Reviewer to PASS an empty diff!
-          if (pass >= 2 && curDiff.files.length === 0 && !curDiff.patch.trim()) {
-            recordAndEmit(existing.id, {
-              kind: 'done',
-              title: '双 AI 互审已停止：本轮改动已全部撤回（Diff 归零）',
-              content:
-                '修复后相对本轮互审基线的代码变更已全部消失。为避免误判为 PASS，已自动停止互审循环，请核对工作区是否符合预期。',
-              meta: { isCrossDialogue: true, crossSessionId, reviewScope, revertedToEmpty: true },
-            });
-            updateAndBroadcastRun(existing.id, {
-              status: 'waiting_review',
-              error_message: '',
-              cross_state: '',
-            });
-            completedNormally = true;
-            resolveLoopDone({ exitCode: 0, summary: lastSummary });
-            return;
-          }
+          while (!aborted) {
+            reviewerAttempt++;
+            curDiff =
+              pass === 1 && !isResume && !reviewerReinterjected && !userFollowupReadonlyPass
+                ? initialDiff
+                : await getWorktreeDiff(existing.worktree_path, existing.base_branch, {
+                    scope: reviewScope,
+                    baseHeadOid: checkpoint.baseHeadOid,
+                  });
+            if (aborted) break;
 
-          const curDiffHash = curDiff.truncated ? '' : hashDiffState(curDiff);
-          const unchangedSinceLastReview =
-            !curDiff.truncated &&
-            pass >= 2 &&
-            Boolean(lastReviewDiffHash) &&
-            curDiffHash === lastReviewDiffHash;
-
-          const isFinalCheck = autoFix && pass === maxReviewPasses;
-          const reviewPhaseLabel =
-            pass === 1
-              ? untilPass
-                ? '第 1 轮只读审查（直至可提交）'
-                : '第 1 轮只读审查'
-              : isFinalCheck
-                ? `第 ${pass} 轮最终复核`
-                : untilPass
-                  ? `第 ${pass} 轮复核（直至可提交）`
-                  : `第 ${pass} 轮复核审查`;
-
-          const reviewPrompt =
-            pass === 1
-              ? buildCrossReviewPrompt({
-                  run: existing,
-                  diff: curDiff,
-                  round: pass,
-                  autoFix,
-                  untilPass,
-                  customPrompt,
-                  reviewScope,
-                  coderBrief,
-                  incrementalContext: checkpoint.incrementalContext,
-                  workitemDescription: workitem?.descriptionMarkdown || '',
-                  repoExtraRules: repo?.extra_rules || '',
-                  userNotes: reviewUserNotes,
-                  attachments: reviewAttachments,
-                  imageCount: reviewImagePaths.length,
-                })
-              : buildCrossReverifyPrompt({
-                  run: existing,
-                  diff: curDiff,
-                  round: pass,
-                  coderReply: lastCoderReply,
-                  isFinalCheck,
-                  untilPass,
-                  customPrompt,
-                  reviewScope,
-                  previousReviewSummary: lastSummary,
-                });
-
-          const revRes = await runActorTurn({
-            actor: 'reviewer',
-            round: pass,
-            phaseLabel: reviewPhaseLabel,
-            runner: initialCheckpoint.reviewerRunner,
-            model: revModel,
-            effort: revEffort,
-            provider: revProvider,
-            permissionMode: 'readonly',
-            mode: 'plan',
-            prompt: reviewPrompt,
-            imagePaths: pass === 1 ? reviewImagePaths : [],
-            attachmentPaths: pass === 1 ? reviewAttachments.map((a) => a.localPath) : [],
-            resumeSessionId: (pass > 1 || isResume) && reviewerSessionId ? reviewerSessionId : undefined,
-            persistCoderSession: false,
-          });
-
-          if (aborted || revRes.exitCode === 130) {
-            if (!steeredAbortHandles.has(compositeHandle)) {
+            // If Coder reverted all changes so diff against baseline became empty on pass >= 2,
+            // stop explicitly instead of asking Reviewer to PASS an empty diff!
+            if (
+              pass >= 2 &&
+              !userFollowupReadonlyPass &&
+              curDiff.files.length === 0 &&
+              !curDiff.patch.trim()
+            ) {
               recordAndEmit(existing.id, {
                 kind: 'done',
-                title: '双 AI 交叉验证已中止',
-                content: `用户手动中止了第 ${pass} 轮 Reviewer 审查（已保存断点，可一键续跑）`,
-                meta: { isCrossDialogue: true, crossSessionId },
+                title: '双 AI 互审已停止：本轮改动已全部撤回（Diff 归零）',
+                content:
+                  '修复后相对本轮互审基线的代码变更已全部消失。为避免误判为 PASS，已自动停止互审循环，请核对工作区是否符合预期。',
+                meta: { isCrossDialogue: true, crossSessionId, reviewScope, revertedToEmpty: true },
               });
-              persistCheckpoint(
-                { pass, stage: 'reviewer', status: 'interrupted', interruptedReason: '用户手动中止了 Reviewer 审查' },
-                { status: 'aborted', error_message: '' }
-              );
+              updateAndBroadcastRun(existing.id, {
+                status: 'waiting_review',
+                error_message: '',
+                cross_state: '',
+              });
+              completedNormally = true;
+              resolveLoopDone({ exitCode: 0, summary: lastSummary });
+              return;
             }
-            resolveLoopDone({ exitCode: 130, summary: lastSummary });
-            return;
+
+            curDiffHash = curDiff.truncated ? '' : hashDiffState(curDiff);
+            unchangedSinceLastReview =
+              !curDiff.truncated &&
+              pass >= 2 &&
+              !userFollowupReadonlyPass &&
+              Boolean(lastReviewDiffHash) &&
+              curDiffHash === lastReviewDiffHash;
+
+            const isFinalCheck = autoFix && pass === effectiveMaxPasses;
+            const reviewPhaseLabel = userFollowupReadonlyPass
+              ? `第 ${pass} 轮只读复核（响应人工插话）`
+              : pass === 1
+                ? untilPass
+                  ? '第 1 轮只读审查（直至可提交）'
+                  : '第 1 轮只读审查'
+                : isFinalCheck
+                  ? `第 ${pass} 轮最终复核`
+                  : untilPass
+                    ? `第 ${pass} 轮复核（直至可提交）`
+                    : `第 ${pass} 轮复核审查`;
+
+            const freshForReviewer = getUndeliveredInterjections('reviewer');
+            const revInterjectionImages = copyInterjectionImages(
+              freshForReviewer,
+              `xr-rev-uimg-${crossSessionId.slice(-4)}-r${pass}a${reviewerAttempt}`
+            );
+
+            const reviewPrompt =
+              pass === 1 && !userFollowupReadonlyPass
+                ? buildCrossReviewPrompt({
+                    run: existing,
+                    diff: curDiff,
+                    round: pass,
+                    autoFix,
+                    untilPass,
+                    customPrompt,
+                    reviewScope,
+                    coderBrief,
+                    incrementalContext: checkpoint.incrementalContext,
+                    workitemDescription: workitem?.descriptionMarkdown || '',
+                    repoExtraRules: repo?.extra_rules || '',
+                    userNotes: reviewUserNotes,
+                    attachments: reviewAttachments,
+                    imageCount: reviewImagePaths.length,
+                    userInterjections,
+                    newUserInterjections: freshForReviewer,
+                    interruptedByUser: reviewerReinterjected,
+                    interjectionImageCount: revInterjectionImages.length,
+                  })
+                : buildCrossReverifyPrompt({
+                    run: existing,
+                    diff: curDiff,
+                    round: pass,
+                    coderReply: lastCoderReply,
+                    isFinalCheck,
+                    untilPass,
+                    customPrompt,
+                    reviewScope,
+                    previousReviewSummary: lastSummary,
+                    userInterjections,
+                    newUserInterjections: freshForReviewer,
+                    interruptedByUser: reviewerReinterjected,
+                    interjectionImageCount: revInterjectionImages.length,
+                    userFollowupOnly: userFollowupReadonlyPass,
+                  });
+
+            revRes = await runActorTurn({
+              actor: 'reviewer',
+              round: pass,
+              phaseLabel: reviewPhaseLabel,
+              runner: initialCheckpoint.reviewerRunner,
+              model: revModel,
+              effort: revEffort,
+              provider: revProvider,
+              permissionMode: 'readonly',
+              mode: 'plan',
+              prompt: reviewPrompt,
+              imagePaths:
+                pass === 1 && !userFollowupReadonlyPass
+                  ? [...reviewImagePaths, ...revInterjectionImages]
+                  : revInterjectionImages,
+              attachmentPaths:
+                pass === 1 && !userFollowupReadonlyPass
+                  ? reviewAttachments.map((a) => a.localPath)
+                  : [],
+              resumeSessionId:
+                (pass > 1 || isResume || reviewerReinterjected || userFollowupReadonlyPass) &&
+                reviewerSessionId
+                  ? reviewerSessionId
+                  : undefined,
+              persistCoderSession: false,
+              onLaunched: () => {
+                markInterjectionsDelivered(freshForReviewer, 'reviewer');
+              },
+            });
+
+            if (aborted) {
+              if (!steeredAbortHandles.has(compositeHandle)) {
+                recordAndEmit(existing.id, {
+                  kind: 'done',
+                  title: '双 AI 交叉验证已中止',
+                  content: `用户手动中止了第 ${pass} 轮 Reviewer 审查（已保存断点，可一键续跑）`,
+                  meta: { isCrossDialogue: true, crossSessionId },
+                });
+                persistCheckpoint(
+                  { pass, stage: 'reviewer', status: 'interrupted', interruptedReason: '用户手动中止了 Reviewer 审查' },
+                  { status: 'aborted', error_message: '' }
+                );
+              }
+              resolveLoopDone({ exitCode: 130, summary: lastSummary });
+              return;
+            }
+
+            if (resteerRequested) {
+              resteerRequested = false;
+              reviewerReinterjected = true;
+              recordAndEmit(existing.id, {
+                kind: 'system',
+                title: `已打断第 ${pass} 轮 Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) → 携带开发者最新插话重新审查`,
+                content: '正在将你刚才的人工指示注入 Reviewer 继续本轮只读审查...',
+                meta: {
+                  isCrossDialogue: true,
+                  isCrossHandoff: true,
+                  crossSessionId,
+                  from: 'user',
+                  to: 'reviewer',
+                  round: pass,
+                },
+              });
+              continue;
+            }
+
+            if (revRes.exitCode === 130) {
+              if (!steeredAbortHandles.has(compositeHandle)) {
+                recordAndEmit(existing.id, {
+                  kind: 'done',
+                  title: '双 AI 交叉验证已中止',
+                  content: `用户手动中止了第 ${pass} 轮 Reviewer 审查（已保存断点，可一键续跑）`,
+                  meta: { isCrossDialogue: true, crossSessionId },
+                });
+                persistCheckpoint(
+                  { pass, stage: 'reviewer', status: 'interrupted', interruptedReason: '用户手动中止了 Reviewer 审查' },
+                  { status: 'aborted', error_message: '' }
+                );
+              }
+              resolveLoopDone({ exitCode: 130, summary: lastSummary });
+              return;
+            }
+            break;
           }
+
+          if (aborted) break;
+          userFollowupReadonlyPass = false;
 
           if (revRes.exitCode !== 0 || !revRes.summary) {
             const errMsg =
@@ -1050,6 +1337,7 @@ async function launchCrossReviewLoop(
           lastReviewDiffHash = curDiffHash;
           persistCheckpoint({ lastDiffHash: curDiffHash });
           const verdict = parseReviewVerdict(revRes.summary);
+          const brandNewInterjections = getBrandNewInterjections();
 
           let staleVerdict = false;
           if (verdict === 'PASS' && curDiffHash) {
@@ -1063,6 +1351,25 @@ async function launchCrossReviewLoop(
           }
 
           if (!autoFix) {
+            if (brandNewInterjections.length > 0 && pass < hardMaxPasses) {
+              effectiveMaxPasses = Math.min(hardMaxPasses, Math.max(effectiveMaxPasses, pass + 1));
+              userFollowupReadonlyPass = true;
+              recordAndEmit(existing.id, {
+                kind: 'system',
+                title: `Reviewer 本轮审查完成，检测到开发者中途插话 → 继续由 Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 响应`,
+                content: '正在携带你刚才的补充问题 / 裁决继续只读复核...',
+                meta: {
+                  isCrossDialogue: true,
+                  isCrossHandoff: true,
+                  crossSessionId,
+                  from: 'user',
+                  to: 'reviewer',
+                  round: pass,
+                },
+              });
+              continue;
+            }
+
             recordAndEmit(existing.id, {
               kind: 'done',
               title: `交叉 Code Review 完成（${initialCheckpoint.reviewerRunner.toUpperCase()} / ${revRes.actualModel} · ${(revRes.durationMs / 1000).toFixed(1)}s）`,
@@ -1091,84 +1398,110 @@ async function launchCrossReviewLoop(
           }
 
           if (verdict === 'PASS') {
+            if (brandNewInterjections.length > 0 && pass < hardMaxPasses) {
+              passedDiffHashBeforeInterjection = curDiffHash;
+              effectiveMaxPasses = Math.min(hardMaxPasses, Math.max(effectiveMaxPasses, pass + 1));
+              recordAndEmit(existing.id, {
+                kind: 'system',
+                title: `Reviewer 本轮给出 PASS，检测到开发者中途插话 → 交由 Coder (${existing.runner.toUpperCase()}) 按人工指令处理`,
+                content: '若人工插话需要改码，Coder 处理后将再次交回 Reviewer 复核；若无需改码将直接通过。',
+                meta: {
+                  isCrossDialogue: true,
+                  isCrossHandoff: true,
+                  crossSessionId,
+                  from: 'reviewer',
+                  to: 'coder',
+                  round: pass,
+                },
+              });
+            } else {
+              recordAndEmit(existing.id, {
+                kind: 'done',
+                title: staleVerdict
+                  ? `双 AI 交叉验证通过（第 ${pass} 轮 PASS · 审查期间工作区有新改动）`
+                  : `双 AI 交叉验证通过（第 ${pass} 轮 Reviewer 复核 PASS）`,
+                content: staleVerdict
+                  ? `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 对送审快照给出了 PASS，但审查期间工作区产生了新修改，建议核对后再提交。`
+                  : `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 确认无阻塞问题，代码已可验收提交。`,
+                meta: {
+                  isCrossDialogue: true,
+                  crossSessionId,
+                  verdict: 'PASS',
+                  reviewScope,
+                  ...(staleVerdict ? { staleVerdict: true } : {}),
+                },
+              });
+              updateAndBroadcastRun(existing.id, {
+                status: 'waiting_review',
+                error_message: '',
+                cross_state: '',
+              });
+              completedNormally = true;
+              resolveLoopDone({ exitCode: 0, summary: lastSummary });
+              return;
+            }
+          } else {
+            const hasPendingGuidanceForCoder = getUndeliveredInterjections('coder').length > 0;
+            if (unchangedSinceLastReview && pass < effectiveMaxPasses && !hasPendingGuidanceForCoder) {
+              recordAndEmit(existing.id, {
+                kind: 'done',
+                title: `双 AI 互审触发防死循环熔断（第 ${pass} 轮 · 代码未产生新改动）`,
+                content:
+                  'Coder 上一轮未修改代码且 Reviewer 复核仍标记 NEEDS_FIX，说明双方在争议项上存在分歧。已自动停止继续循环，请审阅上方双 AI 对话后由人工拍板。',
+                meta: { isCrossDialogue: true, crossSessionId, verdict: 'NEEDS_FIX', stagnated: true },
+              });
+              updateAndBroadcastRun(existing.id, {
+                status: 'waiting_review',
+                error_message: '',
+                cross_state: '',
+              });
+              completedNormally = true;
+              resolveLoopDone({ exitCode: 0, summary: lastSummary });
+              return;
+            }
+
+            if (pass >= effectiveMaxPasses) {
+              if (brandNewInterjections.length > 0 && pass < hardMaxPasses) {
+                effectiveMaxPasses = Math.min(hardMaxPasses, pass + 1);
+              } else {
+                recordAndEmit(existing.id, {
+                  kind: 'done',
+                  title: untilPass
+                    ? `双 AI「直至可提交」已触发安全上限（已完成 ${maxFixRounds} 轮自动修复 + 最终复核）`
+                    : `双 AI 互审已达上限（已完成 ${maxFixRounds} 轮自动修复 + 最终复核）`,
+                  content: 'Reviewer 仍提示有剩余建议，请审阅上方完整双 AI 对话后决定是否继续修复或直接提交。',
+                  meta: { isCrossDialogue: true, crossSessionId, verdict: 'NEEDS_FIX' },
+                });
+                updateAndBroadcastRun(existing.id, {
+                  status: 'waiting_review',
+                  error_message: '',
+                  cross_state: '',
+                });
+                completedNormally = true;
+                resolveLoopDone({ exitCode: 0, summary: lastSummary });
+                return;
+              }
+            }
+
+            const hasCoderInterjection = getUndeliveredInterjections('coder').length > 0;
             recordAndEmit(existing.id, {
-              kind: 'done',
-              title: staleVerdict
-                ? `双 AI 交叉验证通过（第 ${pass} 轮 PASS · 审查期间工作区有新改动）`
-                : `双 AI 交叉验证通过（第 ${pass} 轮 Reviewer 复核 PASS）`,
-              content: staleVerdict
-                ? `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 对送审快照给出了 PASS，但审查期间工作区产生了新修改，建议核对后再提交。`
-                : `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 确认无阻塞问题，代码已可验收提交。`,
+              kind: 'system',
+              title: untilPass
+                ? `第 ${pass} 轮交接（直至可提交 · 上限 ${maxFixRounds} 轮）：Reviewer 发现待修项 → 交由 Coder (${existing.runner.toUpperCase()}) 自动修复`
+                : `第 ${pass}/${maxFixRounds} 轮交接：Reviewer 发现待修项 → 交由 Coder (${existing.runner.toUpperCase()}) 自动修复`,
+              content: hasCoderInterjection
+                ? `Reviewer 耗时 ${(revRes.durationMs / 1000).toFixed(1)}s，已附带开发者中途插话（最高优先级）发给 Coder 处理...`
+                : `Reviewer 耗时 ${(revRes.durationMs / 1000).toFixed(1)}s，正在将审查清单发给 Coder 直接改码并自检...`,
               meta: {
                 isCrossDialogue: true,
+                isCrossHandoff: true,
                 crossSessionId,
-                verdict: 'PASS',
-                reviewScope,
-                ...(staleVerdict ? { staleVerdict: true } : {}),
+                from: 'reviewer',
+                to: 'coder',
+                round: pass,
               },
             });
-            updateAndBroadcastRun(existing.id, {
-              status: 'waiting_review',
-              error_message: '',
-              cross_state: '',
-            });
-            completedNormally = true;
-            resolveLoopDone({ exitCode: 0, summary: lastSummary });
-            return;
           }
-
-          if (unchangedSinceLastReview && pass < maxReviewPasses) {
-            recordAndEmit(existing.id, {
-              kind: 'done',
-              title: `双 AI 互审触发防死循环熔断（第 ${pass} 轮 · 代码未产生新改动）`,
-              content:
-                'Coder 上一轮未修改代码且 Reviewer 复核仍标记 NEEDS_FIX，说明双方在争议项上存在分歧。已自动停止继续循环，请审阅上方双 AI 对话后由人工拍板。',
-              meta: { isCrossDialogue: true, crossSessionId, verdict: 'NEEDS_FIX', stagnated: true },
-            });
-            updateAndBroadcastRun(existing.id, {
-              status: 'waiting_review',
-              error_message: '',
-              cross_state: '',
-            });
-            completedNormally = true;
-            resolveLoopDone({ exitCode: 0, summary: lastSummary });
-            return;
-          }
-
-          if (pass >= maxReviewPasses) {
-            recordAndEmit(existing.id, {
-              kind: 'done',
-              title: untilPass
-                ? `双 AI「直至可提交」已触发安全上限（已完成 ${maxFixRounds} 轮自动修复 + 最终复核）`
-                : `双 AI 互审已达上限（已完成 ${maxFixRounds} 轮自动修复 + 最终复核）`,
-              content: 'Reviewer 仍提示有剩余建议，请审阅上方完整双 AI 对话后决定是否继续修复或直接提交。',
-              meta: { isCrossDialogue: true, crossSessionId, verdict: 'NEEDS_FIX' },
-            });
-            updateAndBroadcastRun(existing.id, {
-              status: 'waiting_review',
-              error_message: '',
-              cross_state: '',
-            });
-            completedNormally = true;
-            resolveLoopDone({ exitCode: 0, summary: lastSummary });
-            return;
-          }
-
-          recordAndEmit(existing.id, {
-            kind: 'system',
-            title: untilPass
-              ? `第 ${pass} 轮交接（直至可提交 · 上限 ${maxFixRounds} 轮）：Reviewer 发现待修项 → 交由 Coder (${existing.runner.toUpperCase()}) 自动修复`
-              : `第 ${pass}/${maxFixRounds} 轮交接：Reviewer 发现待修项 → 交由 Coder (${existing.runner.toUpperCase()}) 自动修复`,
-            content: `Reviewer 耗时 ${(revRes.durationMs / 1000).toFixed(1)}s，正在将审查清单发给 Coder 直接改码并自检...`,
-            meta: {
-              isCrossDialogue: true,
-              isCrossHandoff: true,
-              crossSessionId,
-              from: 'reviewer',
-              to: 'coder',
-              round: pass,
-            },
-          });
         }
 
         const isResumingCoderThisPass = resumeDirectlyIntoCoder;
@@ -1182,123 +1515,192 @@ async function launchCrossReviewLoop(
           status: 'running',
         });
 
-        // Verify writable branch match BEFORE advancing synced_* markers or invoking Coder
-        if (existing.workspace_mode === 'direct' && isRepoMergeActive(existing.worktree_path)) {
-          throw new Error(`主仓库正在执行本地分支合并，已中止第 ${pass} 轮 Coder 自动修复写入。`);
-        }
-        await assertWorktreeBranchMatch(existing.worktree_path, existing.branch_name, {
-          requireWritable: true,
-          actionLabel: `第 ${pass} 轮 Coder 自动修复写入`,
-        });
+        let coderRes!: Awaited<ReturnType<typeof runActorTurn>>;
+        let coderReinterjected = false;
+        let coderAttempt = 0;
 
-        const latestRunForCoder = getRunById(existing.id) || existing;
-        const latestPrefsForCoder = getWorkitemPrefs(existing.workitem_id);
-        const coderDelta = computeWorkitemContextDelta(latestRunForCoder, latestPrefsForCoder);
-        const coderPrevImages = parseUploadFilenames(latestRunForCoder.synced_user_images);
-        const coderPrevAttachments = parseUploadFilenames(latestRunForCoder.synced_user_attachments);
-        const coderImgCopy = copyUserImagesWithTracking(
-          coderDelta.newImageFilenames,
-          existing.id,
-          `xr-coder-img-${crossSessionId.slice(-4)}-r${pass}`
-        );
-        const coderAttCopy = copyUserAttachmentsWithTracking(
-          coderDelta.newAttachmentFilenames,
-          existing.id,
-          `xr-coder-doc-${crossSessionId.slice(-4)}-r${pass}`
-        );
-        const coderDeltaImages = coderImgCopy.paths;
-        const coderDeltaAttachments = coderAttCopy.attachments;
-        const coderHasDelta =
-          coderDelta.notesChanged || coderDeltaImages.length > 0 || coderDeltaAttachments.length > 0;
-        if (coderHasDelta) {
-          recordAndEmit(existing.id, {
-            kind: 'system',
-            title: '已同步最新「需求与补充」变更给 Coder',
-            content: [
-              coderDelta.notesChanged ? '人工补充要求已更新' : '',
-              coderDeltaImages.length > 0 ? `新增 ${coderDeltaImages.length} 张截图` : '',
-              coderDeltaAttachments.length > 0 ? `新增 ${coderDeltaAttachments.length} 份附件` : '',
-            ]
-              .filter(Boolean)
-              .join(' · '),
-            meta: { isCrossDialogue: true, crossSessionId },
+        while (!aborted) {
+          coderAttempt++;
+          // Verify writable branch match BEFORE advancing synced_* markers or invoking Coder
+          if (existing.workspace_mode === 'direct' && isRepoMergeActive(existing.worktree_path)) {
+            throw new Error(`主仓库正在执行本地分支合并，已中止第 ${pass} 轮 Coder 自动修复写入。`);
+          }
+          await assertWorktreeBranchMatch(existing.worktree_path, existing.branch_name, {
+            requireWritable: true,
+            actionLabel: `第 ${pass} 轮 Coder 自动修复写入`,
           });
-        }
 
-        const reviewerLabel = `${initialCheckpoint.reviewerRunner.toUpperCase()} (${lastReviewerActualModel})`;
-        const coderPrompt = isResumingCoderThisPass
-          ? buildCoderResumeFixPrompt({
-              reviewMarkdown: lastSummary,
-              reviewerLabel,
-              round: pass,
-              hasExistingSession: Boolean(coderSessionId),
-              customPrompt,
-              reviewScope,
-              updatedUserNotes: coderDelta.notesChanged ? coderDelta.latestNotes : undefined,
-              newAttachments: coderDeltaAttachments,
-              newImagesCount: coderDeltaImages.length,
-            })
-          : buildCoderFixFromReviewPrompt({
-              reviewMarkdown: lastSummary,
-              reviewerLabel,
-              round: pass,
-              customPrompt,
-              reviewScope,
-              updatedUserNotes: coderDelta.notesChanged ? coderDelta.latestNotes : undefined,
-              newAttachments: coderDeltaAttachments,
-              newImagesCount: coderDeltaImages.length,
-            });
-
-        // Commit synced_* strictly inside onLaunched right AFTER Coder CLI actually spawns
-        const coderRes = await runActorTurn({
-          actor: 'coder',
-          round: pass,
-          phaseLabel: isResumingCoderThisPass ? `第 ${pass} 轮断点续修` : `第 ${pass} 轮自动修复`,
-          runner: existing.runner,
-          model: coderModel,
-          effort: coderEffort,
-          provider: coderProvider,
-          permissionMode: coderPerm,
-          mode: 'execute',
-          prompt: coderPrompt,
-          imagePaths: coderDeltaImages,
-          attachmentPaths: coderDeltaAttachments.map((a) => a.localPath),
-          resumeSessionId: coderSessionId || undefined,
-          persistCoderSession: true,
-          onLaunched: () => {
-            if (coderHasDelta) {
-              updateAndBroadcastRun(existing.id, {
-                user_notes: coderDelta.latestNotes,
-                synced_user_notes: coderDelta.latestNotes,
-                synced_user_images: JSON.stringify(
-                  Array.from(new Set([...coderPrevImages, ...coderImgCopy.copiedFilenames]))
-                ),
-                synced_user_attachments: JSON.stringify(
-                  Array.from(new Set([...coderPrevAttachments, ...coderAttCopy.copiedFilenames]))
-                ),
-              });
-            }
-          },
-        });
-
-        broadcastToRun(existing.id, 'diff_updated', { crossSessionId, round: pass });
-
-        if (aborted || coderRes.exitCode === 130) {
-          if (!steeredAbortHandles.has(compositeHandle)) {
+          const latestRunForCoder = getRunById(existing.id) || existing;
+          const latestPrefsForCoder = getWorkitemPrefs(existing.workitem_id);
+          const coderDelta = computeWorkitemContextDelta(latestRunForCoder, latestPrefsForCoder);
+          const coderPrevImages = parseUploadFilenames(latestRunForCoder.synced_user_images);
+          const coderPrevAttachments = parseUploadFilenames(latestRunForCoder.synced_user_attachments);
+          const coderImgCopy = copyUserImagesWithTracking(
+            coderDelta.newImageFilenames,
+            existing.id,
+            `xr-coder-img-${crossSessionId.slice(-4)}-r${pass}a${coderAttempt}`
+          );
+          const coderAttCopy = copyUserAttachmentsWithTracking(
+            coderDelta.newAttachmentFilenames,
+            existing.id,
+            `xr-coder-doc-${crossSessionId.slice(-4)}-r${pass}a${coderAttempt}`
+          );
+          const coderDeltaImages = coderImgCopy.paths;
+          const coderDeltaAttachments = coderAttCopy.attachments;
+          const coderHasDelta =
+            coderDelta.notesChanged || coderDeltaImages.length > 0 || coderDeltaAttachments.length > 0;
+          if (coderHasDelta) {
             recordAndEmit(existing.id, {
-              kind: 'done',
-              title: '双 AI 交叉验证已中止',
-              content: `用户手动中止了第 ${pass} 轮 Coder 自动修复（已保存断点，可一键续跑）`,
+              kind: 'system',
+              title: '已同步最新「需求与补充」变更给 Coder',
+              content: [
+                coderDelta.notesChanged ? '人工补充要求已更新' : '',
+                coderDeltaImages.length > 0 ? `新增 ${coderDeltaImages.length} 张截图` : '',
+                coderDeltaAttachments.length > 0 ? `新增 ${coderDeltaAttachments.length} 份附件` : '',
+              ]
+                .filter(Boolean)
+                .join(' · '),
               meta: { isCrossDialogue: true, crossSessionId },
             });
-            persistCheckpoint(
-              { pass, stage: 'coder', status: 'interrupted', interruptedReason: '用户手动中止了 Coder 自动修复' },
-              { status: 'aborted', error_message: '' }
-            );
           }
-          resolveLoopDone({ exitCode: 130, summary: lastSummary });
-          return;
+
+          const freshForCoder = getUndeliveredInterjections('coder');
+          const coderInterjectionImages = copyInterjectionImages(
+            freshForCoder,
+            `xr-coder-uimg-${crossSessionId.slice(-4)}-r${pass}a${coderAttempt}`
+          );
+
+          const reviewerLabel = `${initialCheckpoint.reviewerRunner.toUpperCase()} (${lastReviewerActualModel})`;
+          const coderPrompt =
+            isResumingCoderThisPass || coderReinterjected
+              ? buildCoderResumeFixPrompt({
+                  reviewMarkdown: lastSummary,
+                  reviewerLabel,
+                  round: pass,
+                  hasExistingSession: Boolean(coderSessionId),
+                  customPrompt,
+                  reviewScope,
+                  updatedUserNotes: coderDelta.notesChanged ? coderDelta.latestNotes : undefined,
+                  newAttachments: coderDeltaAttachments,
+                  newImagesCount: coderDeltaImages.length,
+                  userInterjections,
+                  newUserInterjections: freshForCoder,
+                  interruptedByUser: coderReinterjected,
+                  interjectionImageCount: coderInterjectionImages.length,
+                  reviewerAlreadyPassed: Boolean(passedDiffHashBeforeInterjection),
+                })
+              : buildCoderFixFromReviewPrompt({
+                  reviewMarkdown: lastSummary,
+                  reviewerLabel,
+                  round: pass,
+                  customPrompt,
+                  reviewScope,
+                  updatedUserNotes: coderDelta.notesChanged ? coderDelta.latestNotes : undefined,
+                  newAttachments: coderDeltaAttachments,
+                  newImagesCount: coderDeltaImages.length,
+                  userInterjections,
+                  newUserInterjections: freshForCoder,
+                  interjectionImageCount: coderInterjectionImages.length,
+                  reviewerAlreadyPassed: Boolean(passedDiffHashBeforeInterjection),
+                });
+
+          // Commit synced_* strictly inside onLaunched right AFTER Coder CLI actually spawns
+          coderRes = await runActorTurn({
+            actor: 'coder',
+            round: pass,
+            phaseLabel: coderReinterjected
+              ? `第 ${pass} 轮实时调整修复`
+              : isResumingCoderThisPass
+                ? `第 ${pass} 轮断点续修`
+                : passedDiffHashBeforeInterjection
+                  ? `第 ${pass} 轮处理人工插话`
+                  : `第 ${pass} 轮自动修复`,
+            runner: existing.runner,
+            model: coderModel,
+            effort: coderEffort,
+            provider: coderProvider,
+            permissionMode: coderPerm,
+            mode: 'execute',
+            prompt: coderPrompt,
+            imagePaths: [...coderDeltaImages, ...coderInterjectionImages],
+            attachmentPaths: coderDeltaAttachments.map((a) => a.localPath),
+            resumeSessionId: coderSessionId || undefined,
+            persistCoderSession: true,
+            onLaunched: () => {
+              markInterjectionsDelivered(freshForCoder, 'coder');
+              if (coderHasDelta) {
+                updateAndBroadcastRun(existing.id, {
+                  user_notes: coderDelta.latestNotes,
+                  synced_user_notes: coderDelta.latestNotes,
+                  synced_user_images: JSON.stringify(
+                    Array.from(new Set([...coderPrevImages, ...coderImgCopy.copiedFilenames]))
+                  ),
+                  synced_user_attachments: JSON.stringify(
+                    Array.from(new Set([...coderPrevAttachments, ...coderAttCopy.copiedFilenames]))
+                  ),
+                });
+              }
+            },
+          });
+
+          broadcastToRun(existing.id, 'diff_updated', { crossSessionId, round: pass });
+
+          if (aborted) {
+            if (!steeredAbortHandles.has(compositeHandle)) {
+              recordAndEmit(existing.id, {
+                kind: 'done',
+                title: '双 AI 交叉验证已中止',
+                content: `用户手动中止了第 ${pass} 轮 Coder 自动修复（已保存断点，可一键续跑）`,
+                meta: { isCrossDialogue: true, crossSessionId },
+              });
+              persistCheckpoint(
+                { pass, stage: 'coder', status: 'interrupted', interruptedReason: '用户手动中止了 Coder 自动修复' },
+                { status: 'aborted', error_message: '' }
+              );
+            }
+            resolveLoopDone({ exitCode: 130, summary: lastSummary });
+            return;
+          }
+
+          if (resteerRequested) {
+            resteerRequested = false;
+            coderReinterjected = true;
+            recordAndEmit(existing.id, {
+              kind: 'system',
+              title: `已打断第 ${pass} 轮 Coder (${existing.runner.toUpperCase()}) → 携带开发者最新插话重新修复`,
+              content: '正在复用当前会话与工作区，按你的最新指示继续修复...',
+              meta: {
+                isCrossDialogue: true,
+                isCrossHandoff: true,
+                crossSessionId,
+                from: 'user',
+                to: 'coder',
+                round: pass,
+              },
+            });
+            continue;
+          }
+
+          if (coderRes.exitCode === 130) {
+            if (!steeredAbortHandles.has(compositeHandle)) {
+              recordAndEmit(existing.id, {
+                kind: 'done',
+                title: '双 AI 交叉验证已中止',
+                content: `用户手动中止了第 ${pass} 轮 Coder 自动修复（已保存断点，可一键续跑）`,
+                meta: { isCrossDialogue: true, crossSessionId },
+              });
+              persistCheckpoint(
+                { pass, stage: 'coder', status: 'interrupted', interruptedReason: '用户手动中止了 Coder 自动修复' },
+                { status: 'aborted', error_message: '' }
+              );
+            }
+            resolveLoopDone({ exitCode: 130, summary: lastSummary });
+            return;
+          }
+          break;
         }
+
+        if (aborted) break;
 
         if (coderRes.exitCode !== 0) {
           const errMsg =
@@ -1319,6 +1721,39 @@ async function launchCrossReviewLoop(
         }
 
         lastCoderReply = coderRes.summary;
+
+        // If Reviewer had already returned PASS on `passedDiffHashBeforeInterjection` and Coder
+        // confirmed the user's interjection required no code edits (diff hash unchanged & no newer interjection),
+        // finish immediately with PASS without wasting an extra Reviewer round!
+        if (passedDiffHashBeforeInterjection && getBrandNewInterjections().length === 0) {
+          const postCoderDiff = await getWorktreeDiff(existing.worktree_path, existing.base_branch, {
+            scope: reviewScope,
+            baseHeadOid: checkpoint.baseHeadOid,
+          });
+          if (!postCoderDiff.truncated && hashDiffState(postCoderDiff) === passedDiffHashBeforeInterjection) {
+            recordAndEmit(existing.id, {
+              kind: 'done',
+              title: `双 AI 交叉验证通过（第 ${pass} 轮 PASS · Coder 已确认人工插话无需改码）`,
+              content: `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 已确认通过，且 Coder 核实开发者中途插话无需修改代码，当前改动可直接验收提交。`,
+              meta: {
+                isCrossDialogue: true,
+                crossSessionId,
+                verdict: 'PASS',
+                reviewScope,
+              },
+            });
+            updateAndBroadcastRun(existing.id, {
+              status: 'waiting_review',
+              error_message: '',
+              cross_state: '',
+            });
+            completedNormally = true;
+            resolveLoopDone({ exitCode: 0, summary: lastSummary });
+            return;
+          }
+        }
+
+        const hasReviewerInterjection = getUndeliveredInterjections('reviewer').length > 0;
         persistCheckpoint({
           pass: pass + 1,
           stage: 'reviewer',
@@ -1328,7 +1763,9 @@ async function launchCrossReviewLoop(
         recordAndEmit(existing.id, {
           kind: 'system',
           title: `第 ${pass} 轮修复完成（${(coderRes.durationMs / 1000).toFixed(1)}s）→ 交回 Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 复核新 Diff`,
-          content: '已重新计算最新代码变更并附带 Coder 回复说明，进入下一轮只读复核...',
+          content: hasReviewerInterjection
+            ? '已重新计算最新代码变更并附带 Coder 回复说明与开发者中途插话，进入下一轮只读复核...'
+            : '已重新计算最新代码变更并附带 Coder 回复说明，进入下一轮只读复核...',
           meta: {
             isCrossDialogue: true,
             isCrossHandoff: true,
@@ -1380,6 +1817,9 @@ async function launchCrossReviewLoop(
     } finally {
       if (activeHandles.get(existing.id) === compositeHandle) {
         activeHandles.delete(existing.id);
+      }
+      if (activeCrossSessions.get(existing.id) === crossController) {
+        activeCrossSessions.delete(existing.id);
       }
       if (completedNormally && !aborted && onDrainQueue && hasQueuedFollowups(existing.id)) {
         setTimeout(() => onDrainQueue(existing.id), 80);

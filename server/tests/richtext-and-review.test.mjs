@@ -7,6 +7,7 @@ import { parseYunxiaoRichText } from '../dist/yunxiao/richtext.js';
 import {
   buildCoderContextBriefPrompt,
   buildCoderFixFromReviewPrompt,
+  buildCoderResumeFixPrompt,
   buildCrossReverifyPrompt,
   buildCrossReviewPrompt,
   parseReviewVerdict,
@@ -469,4 +470,112 @@ test('extractAttachmentFile bounds massive HTML tables to prevent memory blowups
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('cross-review prompts inject fresh and historical user interjections with highest priority', () => {
+  const mockRun = {
+    id: 'run-ij-1',
+    workitem_id: 'wi-ij-1',
+    workitem_serial: 'FGWH-900',
+    workitem_subject: '互审插话测试',
+    workitem_type: '需求',
+    repo_id: 'repo-1',
+    runner: 'agy',
+    model: 'gpt-5',
+    effort: 'high',
+    actual_model: 'gpt-5',
+    actual_effort: 'high',
+    last_usage: '{}',
+    permission_mode: 'workspace',
+    workspace_mode: 'worktree',
+    mode: 'execute',
+    status: 'running',
+    branch_name: 'ai/fgwh-900',
+    base_branch: 'develop',
+    worktree_path: '/tmp/wt',
+    session_id: 'sid-coder',
+    user_notes: '',
+    summary: '',
+    error_message: '',
+    mr_url: '',
+    created_at: Date.now(),
+    updated_at: Date.now(),
+  };
+  const mockDiff = {
+    exists: true,
+    branchName: 'ai/fgwh-900',
+    baseBranch: 'develop',
+    files: [{ path: 'src/form.tsx', status: 'M', additions: 5, deletions: 1 }],
+    patch: 'diff --git a/src/form.tsx b/src/form.tsx\n+const ok = true;',
+  };
+  const older = {
+    id: 'xi-1',
+    message: '旧字段 legacyId 是兼容老接口刻意保留的，不要删除',
+    createdAt: 1000,
+    deliveredToReviewer: true,
+    deliveredToCoder: true,
+  };
+  const fresh = {
+    id: 'xi-2',
+    message: '把提交按钮文案改成「保存草稿」即可，不用改样式',
+    createdAt: 2000,
+    deliveredToReviewer: false,
+    deliveredToCoder: false,
+  };
+
+  // 1. Coder fix prompt when Reviewer gave NEEDS_FIX + interjections
+  const coderFix = buildCoderFixFromReviewPrompt({
+    reviewMarkdown: '结论标记：NEEDS_FIX\n\n1. 建议删除 legacyId',
+    reviewerLabel: 'CODEX (gpt-5)',
+    round: 1,
+    userInterjections: [older, fresh],
+    newUserInterjections: [fresh],
+    interjectionImageCount: 1,
+  });
+  assert.ok(coderFix.includes('开发者互审中途发送的最新人工裁决'));
+  assert.ok(coderFix.includes(fresh.message));
+  assert.ok(coderFix.includes('本次互审已确认的开发者历史裁决'));
+  assert.ok(coderFix.includes(older.message));
+  assert.ok(coderFix.includes('附带了 1 张截图'));
+
+  // 2. Coder prompt when Reviewer already gave PASS but user interjected mid-review
+  const coderAfterPass = buildCoderFixFromReviewPrompt({
+    reviewMarkdown: '结论标记：PASS',
+    reviewerLabel: 'CODEX (gpt-5)',
+    round: 1,
+    userInterjections: [fresh],
+    newUserInterjections: [fresh],
+    reviewerAlreadyPassed: true,
+  });
+  assert.ok(coderAfterPass.includes('刚给出了 `PASS` 结论，但开发者在审查期间发送了新的实时插话'));
+  assert.ok(coderAfterPass.includes(fresh.message));
+
+  // 3. Coder resume prompt when user interrupted mid-turn
+  const coderInterrupted = buildCoderResumeFixPrompt({
+    reviewMarkdown: '结论标记：NEEDS_FIX',
+    reviewerLabel: 'CODEX (gpt-5)',
+    round: 2,
+    hasExistingSession: true,
+    userInterjections: [fresh],
+    newUserInterjections: [fresh],
+    interruptedByUser: true,
+  });
+  assert.ok(coderInterrupted.includes('实时插话调整'));
+  assert.ok(coderInterrupted.includes('开发者刚刚打断本轮并发送的人工裁决'));
+
+  // 4. Reviewer readonly follow-up prompt (single-round review with user interjection)
+  const revFollowup = buildCrossReverifyPrompt({
+    run: mockRun,
+    diff: mockDiff,
+    round: 2,
+    coderReply: '',
+    isFinalCheck: false,
+    userInterjections: [older, fresh],
+    newUserInterjections: [fresh],
+    userFollowupOnly: true,
+  });
+  assert.ok(revFollowup.includes('开发者在只读审查过程中补充了新的问题或人工裁决'));
+  assert.ok(!revFollowup.includes('Coder 本轮回复说明'));
+  assert.ok(revFollowup.includes(fresh.message));
+  assert.ok(revFollowup.includes(older.message));
 });

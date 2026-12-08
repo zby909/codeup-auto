@@ -221,6 +221,15 @@ export interface YunxiaoWorkflowStatus {
 
 export type CrossReviewScope = 'full' | 'uncommitted';
 
+export interface CrossUserInterjection {
+  id: string;
+  message: string;
+  userImageFiles?: string[];
+  createdAt: number;
+  deliveredToReviewer?: boolean;
+  deliveredToCoder?: boolean;
+}
+
 export interface CrossReviewCheckpoint {
   crossSessionId: string;
   reviewerRunner: RunnerType;
@@ -233,6 +242,7 @@ export interface CrossReviewCheckpoint {
   reviewScope?: CrossReviewScope;
   baseHeadOid?: string;
   coderBrief?: string;
+  userInterjections?: CrossUserInterjection[];
   reviewerSessionId: string;
   pass: number;
   stage: 'brief' | 'reviewer' | 'coder';

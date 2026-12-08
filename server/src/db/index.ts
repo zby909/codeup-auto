@@ -416,6 +416,15 @@ export interface CrossReviewIncrementalContext {
   coderSummary: string;
 }
 
+export interface CrossUserInterjection {
+  id: string;
+  message: string;
+  userImageFiles?: string[];
+  createdAt: number;
+  deliveredToReviewer?: boolean;
+  deliveredToCoder?: boolean;
+}
+
 export interface CrossReviewCheckpoint {
   crossSessionId: string;
   reviewerRunner: 'agy' | 'codex' | 'pi';
@@ -429,6 +438,7 @@ export interface CrossReviewCheckpoint {
   baseHeadOid?: string;
   coderBrief?: string;
   incrementalContext?: CrossReviewIncrementalContext;
+  userInterjections?: CrossUserInterjection[];
   reviewerSessionId: string;
   pass: number;
   stage: 'brief' | 'reviewer' | 'coder';

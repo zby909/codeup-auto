@@ -1,6 +1,7 @@
 import type {
   CrossReviewIncrementalContext,
   CrossReviewScope,
+  CrossUserInterjection,
   RunRecord,
 } from '../db/index.js';
 import type { WorktreeDiffResult } from '../git/service.js';
@@ -118,6 +119,44 @@ function buildIncrementalContextSection(ctx?: IncrementalReviewContext): string 
   return `\n## 本次改动参考上下文\n${parts.join('\n\n')}\n`;
 }
 
+function buildUserInterjectionsSection(input: {
+  all?: CrossUserInterjection[];
+  fresh?: CrossUserInterjection[];
+  actor: 'reviewer' | 'coder';
+  interruptedByUser?: boolean;
+  newImagesCount?: number;
+}): string {
+  const all = (input.all || []).filter((item) => item.message.trim());
+  const freshIds = new Set((input.fresh || []).map((item) => item.id));
+  const fresh = all.filter((item) => freshIds.has(item.id));
+  const earlier = all.filter((item) => !freshIds.has(item.id));
+  if (all.length === 0) return '';
+
+  const parts: string[] = [];
+  if (fresh.length > 0) {
+    const header = input.interruptedByUser
+      ? '## 开发者刚刚打断本轮并发送的人工裁决 / 实时插话（最高优先级，必须优先遵循）'
+      : '## 开发者互审中途发送的最新人工裁决 / 插话（最高优先级，必须优先遵循）';
+    const roleHint =
+      input.actor === 'reviewer'
+        ? '> 请严格以开发者的人工裁决为准：开发者明确表示无需修改、刻意设计或放行的项不要再判为 NEEDS_FIX；开发者新提出的检查点请重点核查。'
+        : '> 请严格以开发者的人工裁决为准：若开发者意见与 Reviewer 建议冲突，以开发者裁决为最高优先级；完成后用中文简明说明处理结果。';
+    const lines = fresh.map((item, idx) =>
+      fresh.length > 1 ? `${idx + 1}. ${item.message.trim()}` : item.message.trim()
+    );
+    const imgLine =
+      input.newImagesCount && input.newImagesCount > 0
+        ? `\n（开发者在插话中附带了 ${input.newImagesCount} 张截图，请一并结合截图内容判断。）`
+        : '';
+    parts.push(`${header}\n${roleHint}\n\n${lines.join('\n')}${imgLine}`);
+  }
+  if (earlier.length > 0) {
+    const lines = earlier.map((item, idx) => `${idx + 1}. ${item.message.trim()}`);
+    parts.push(`## 本次互审已确认的开发者历史裁决（请持续遵守）\n${lines.join('\n')}`);
+  }
+  return `\n${parts.join('\n\n')}\n`;
+}
+
 export function buildCoderContextBriefPrompt(input: {
   run: RunRecord;
   diff: WorktreeDiffResult;
@@ -157,6 +196,10 @@ export function buildCrossReviewPrompt(input: {
   userNotes?: string;
   attachments?: PromptAttachment[];
   imageCount?: number;
+  userInterjections?: CrossUserInterjection[];
+  newUserInterjections?: CrossUserInterjection[];
+  interruptedByUser?: boolean;
+  interjectionImageCount?: number;
 }): string {
   const { run, diff, round, autoFix, untilPass } = input;
   const isUncommittedScope = input.reviewScope === 'uncommitted';
@@ -164,6 +207,13 @@ export function buildCrossReviewPrompt(input: {
   const focusSection = userFocus
     ? `\n## 用户本次指定的互审重点（最高优先级）\n${userFocus}\n`
     : '';
+  const interjectionSection = buildUserInterjectionsSection({
+    all: input.userInterjections,
+    fresh: input.newUserInterjections,
+    actor: 'reviewer',
+    interruptedByUser: input.interruptedByUser,
+    newImagesCount: input.interjectionImageCount,
+  });
   const scopeSection = isUncommittedScope
     ? `\n## 审查范围：仅当前未提交改动（增量微调）
 - 本次未注入历史完整需求与补充文档，请聚焦**当前未提交净改动**及其直接影响（包括可能波及的调用方、共享样式或组件回归）。
@@ -215,7 +265,7 @@ export function buildCrossReviewPrompt(input: {
 - **开发分支**：\`${run.branch_name}\` → \`${run.base_branch}\`
 ${scopeMetaLine}
 - **编码引擎 (Coder)**：${run.runner.toUpperCase()} (${run.actual_model || run.model || '默认'})
-${focusSection}${scopeSection}${coderContextSection}${userNotesSection}${descSection}${rulesSection}${attSection}${imageSection}
+${interjectionSection}${focusSection}${scopeSection}${coderContextSection}${userNotesSection}${descSection}${rulesSection}${attSection}${imageSection}
 ## 变更文件清单（共 ${diff.files.length} 个）
 ${formatFilesSummary(diff)}
 
@@ -240,12 +290,22 @@ export function buildCoderFixFromReviewPrompt(input: {
   updatedUserNotes?: string | null;
   newAttachments?: PromptAttachment[];
   newImagesCount?: number;
+  userInterjections?: CrossUserInterjection[];
+  newUserInterjections?: CrossUserInterjection[];
+  interjectionImageCount?: number;
+  reviewerAlreadyPassed?: boolean;
 }): string {
   const isUncommittedScope = input.reviewScope === 'uncommitted';
   const userFocus = (input.customPrompt || '').trim();
   const focusNote = userFocus
     ? `\n## 本次互审的用户补充要求（最高优先级）\n${userFocus}\n`
     : '';
+  const interjectionSection = buildUserInterjectionsSection({
+    all: input.userInterjections,
+    fresh: input.newUserInterjections,
+    actor: 'coder',
+    newImagesCount: input.interjectionImageCount,
+  });
   const scopeGuardNote = isUncommittedScope
     ? `\n（本次为「仅未提交改动」增量互审：修复期间请勿执行 \`git commit\`；若 Reviewer 因未看历史需求出现误判，请凭完整上下文说明依据，无需盲目修改。）\n`
     : '';
@@ -263,10 +323,25 @@ export function buildCoderFixFromReviewPrompt(input: {
     input.newImagesCount && input.newImagesCount > 0
       ? `\n（开发者在「需求与补充」中新增了 ${input.newImagesCount} 张补充截图，已随本轮修复一并附带。）\n`
       : '';
+  if (input.reviewerAlreadyPassed) {
+    return `# 交叉验证人工插话处理（第 ${input.round} 轮）
+
+**${input.reviewerLabel}** 刚给出了 \`PASS\` 结论，但开发者在审查期间发送了新的实时插话 / 补充要求，请你优先按开发者指示核实并处理：
+${interjectionSection}${focusNote}${scopeGuardNote}${updatedNotesSection}${attSection}${imgNote}
+---
+### Reviewer 本轮结论参考
+${input.reviewMarkdown}
+---
+
+请按开发者插话指示处理：
+- 若开发者提出了新的修改要求，请直接在当前工作区完成修改并做必要验证，接下来将交回 Reviewer 复核最新改动；
+- 若开发者仅是拍板确认无需改动，请直接简明确认即可，无需无故改码。
+`;
+  }
   return `# 交叉验证协作修复（第 ${input.round} 轮）
 
 另一款引擎 **${input.reviewerLabel}** 刚完成了只读 Code Review，意见如下：
-${focusNote}${scopeGuardNote}${updatedNotesSection}${attSection}${imgNote}
+${interjectionSection}${focusNote}${scopeGuardNote}${updatedNotesSection}${attSection}${imgNote}
 ---
 ${input.reviewMarkdown}
 ---
@@ -288,12 +363,24 @@ export function buildCoderResumeFixPrompt(input: {
   updatedUserNotes?: string | null;
   newAttachments?: PromptAttachment[];
   newImagesCount?: number;
+  userInterjections?: CrossUserInterjection[];
+  newUserInterjections?: CrossUserInterjection[];
+  interruptedByUser?: boolean;
+  interjectionImageCount?: number;
+  reviewerAlreadyPassed?: boolean;
 }): string {
   const isUncommittedScope = input.reviewScope === 'uncommitted';
   const userFocus = (input.customPrompt || '').trim();
   const focusNote = userFocus
     ? `\n## 本次互审的用户补充要求（最高优先级）\n${userFocus}\n`
     : '';
+  const interjectionSection = buildUserInterjectionsSection({
+    all: input.userInterjections,
+    fresh: input.newUserInterjections,
+    actor: 'coder',
+    interruptedByUser: input.interruptedByUser,
+    newImagesCount: input.interjectionImageCount,
+  });
   const scopeGuardNote = isUncommittedScope
     ? `\n（本次为「仅未提交改动」增量互审：修复期间请勿执行 \`git commit\`；若 Reviewer 存在误判，请直接给出依据说明，勿盲目改码。）\n`
     : '';
@@ -316,14 +403,22 @@ export function buildCoderResumeFixPrompt(input: {
     ? `\n### 本轮 Reviewer (${input.reviewerLabel}) 意见摘要\n---\n${input.reviewMarkdown.slice(0, 14_000)}\n---\n`
     : '';
 
-  return `# 断点续跑：交叉验证协作修复（第 ${input.round} 轮）
+  const leadLine = input.interruptedByUser
+    ? `开发者刚刚主动打断了你正在进行的第 ${input.round} 轮修复，并给出了新的实时指导。${
+        input.hasExistingSession
+          ? '当前已复用原会话与工作区，请先核对已落盘改动并严格按开发者最新指示调整。'
+          : '请结合当前工作区最新改动严格按开发者最新指示调整。'
+      }`
+    : `你上一轮处理 **${input.reviewerLabel}** 的审查意见时被中途中断。${
+        input.hasExistingSession
+          ? '当前已复用中断前的会话与工作区，请先确认已落盘的改动，避免重复返工。'
+          : '请结合当前工作区最新改动继续收尾。'
+      }`;
 
-你上一轮处理 **${input.reviewerLabel}** 的审查意见时被中途中断。${
-    input.hasExistingSession
-      ? '当前已复用中断前的会话与工作区，请先确认已落盘的改动，避免重复返工。'
-      : '请结合当前工作区最新改动继续收尾。'
-  }
-${focusNote}${scopeGuardNote}${updatedNotesSection}${attSection}${imgNote}${reviewExcerpt}
+  return `# ${input.interruptedByUser ? '实时插话调整' : '断点续跑'}：交叉验证协作修复（第 ${input.round} 轮）
+
+${leadLine}
+${interjectionSection}${focusNote}${scopeGuardNote}${updatedNotesSection}${attSection}${imgNote}${reviewExcerpt}
 请核对剩余待处理项并完成收尾与必要验证（如有误判项直接给出依据说明），完成后用中文简明回复，接下来将交回 Reviewer 复核。
 `;
 }
@@ -338,6 +433,11 @@ export function buildCrossReverifyPrompt(input: {
   customPrompt?: string;
   reviewScope?: ReviewScope;
   previousReviewSummary?: string;
+  userInterjections?: CrossUserInterjection[];
+  newUserInterjections?: CrossUserInterjection[];
+  interruptedByUser?: boolean;
+  interjectionImageCount?: number;
+  userFollowupOnly?: boolean;
 }): string {
   const { run, diff, round, coderReply, isFinalCheck, untilPass } = input;
   const isUncommittedScope = input.reviewScope === 'uncommitted';
@@ -345,6 +445,13 @@ export function buildCrossReverifyPrompt(input: {
   const focusNote = userFocus
     ? `\n## 用户最初指定的审查重点\n${userFocus}\n`
     : '';
+  const interjectionSection = buildUserInterjectionsSection({
+    all: input.userInterjections,
+    fresh: input.newUserInterjections,
+    actor: 'reviewer',
+    interruptedByUser: input.interruptedByUser,
+    newImagesCount: input.interjectionImageCount,
+  });
   const scopeNote = isUncommittedScope
     ? `\n（审查范围：仅当前未提交改动 · 基线 \`${diff.baseHeadOid ? diff.baseHeadOid.slice(0, 8) : 'HEAD'}\`，请聚焦本次改动与 Coder 回应，若 Coder 举证充分且无真实回归请直接给 PASS。）\n`
     : '';
@@ -355,13 +462,16 @@ export function buildCrossReverifyPrompt(input: {
     untilPass && round >= 3
       ? `\n> **收敛提示（第 ${round} 轮 · 直至可提交模式）**：请聚焦真正影响正确性或回归的阻塞问题；若风格偏好或 Coder 的权衡依据充分成立，请勿反复打回，确认无阻塞即标记 \`结论标记：PASS\`。\n`
       : '';
+  const introLine = input.userFollowupOnly
+    ? '开发者在只读审查过程中补充了新的问题或人工裁决，请你继续以**严格只读模式**结合当前 Diff 回应并更新审查结论（**严禁修改任何文件**）：'
+    : `Coder (${run.runner.toUpperCase()}) 已根据上一轮审查意见完成了处理与回复，请你以**严格只读模式**复核最新 Diff（**严禁修改任何文件**）：`;
+  const coderSection = input.userFollowupOnly
+    ? ''
+    : `\n## Coder 本轮回复说明\n${coderReply ? coderReply.slice(0, 12_000) : '（Coder 已完成修改，无额外文本说明）'}\n`;
   return `# 交叉代码复核（Cross-Engine Re-Verify · ${isUncommittedScope ? '仅未提交改动 · ' : ''}第 ${round} 轮${isFinalCheck ? ' · 最终复核' : ''}）
 
-Coder (${run.runner.toUpperCase()}) 已根据上一轮审查意见完成了处理与回复，请你以**严格只读模式**复核最新 Diff（**严禁修改任何文件**）：
-${focusNote}${scopeNote}${convergenceNote}${prevSummarySection}
-## Coder 本轮回复说明
-${coderReply ? coderReply.slice(0, 12_000) : '（Coder 已完成修改，无额外文本说明）'}
-
+${introLine}
+${interjectionSection}${focusNote}${scopeNote}${convergenceNote}${prevSummarySection}${coderSection}
 ## 最新变更文件清单（共 ${diff.files.length} 个）
 ${formatFilesSummary(diff)}
 

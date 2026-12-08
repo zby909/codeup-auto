@@ -42,6 +42,7 @@ import {
   getResumableCrossCheckpoint,
   getRunQueue,
   hasActiveDirectRunOnRepo,
+  interjectCrossReviewSession,
   isRunActive,
   recordAndEmit,
   removeQueuedFollowup,
@@ -918,6 +919,30 @@ runsRouter.post('/:id/review-diff/resume', async (req, res, next) => {
     }
     const result = await resumeCrossReviewSession(run.id);
     res.json({ ok: true, run: result.run, crossSessionId: result.crossSessionId });
+  } catch (err) {
+    next(err);
+  }
+});
+
+runsRouter.post('/:id/review-diff/interject', async (req, res, next) => {
+  try {
+    const run = getRunById(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: '未找到执行记录' });
+      return;
+    }
+    const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+    const userImageFiles = Array.isArray(req.body?.userImageFiles)
+      ? req.body.userImageFiles.filter((x: unknown): x is string => typeof x === 'string')
+      : [];
+    const interruptCurrent = req.body?.interruptCurrent === true;
+    const result = interjectCrossReviewSession({
+      runId: run.id,
+      message,
+      userImageFiles,
+      interruptCurrent,
+    });
+    res.json({ ok: true, ...result });
   } catch (err) {
     next(err);
   }

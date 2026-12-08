@@ -35,6 +35,8 @@ import {
 } from './context-sync.js';
 import {
   getResumableCrossCheckpoint,
+  interjectCrossReviewSession,
+  isCrossReviewActive,
   resumeCrossReviewLoopSession,
   startCrossReviewLoopSession,
 } from './cross-review.js';
@@ -92,6 +94,8 @@ export {
   getRunQueue,
   hasActiveDirectRunOnRepo,
   hasActiveRunForRepo,
+  interjectCrossReviewSession,
+  isCrossReviewActive,
   isRunActive,
   recordAndEmit,
   removeQueuedFollowup,

@@ -666,6 +666,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
         }
 
         if (ev.kind === 'user') {
+          const isCrossInterjection = meta.isCrossInterjection === true;
           const userImageFiles = Array.isArray(meta.userImageFiles)
             ? (meta.userImageFiles as unknown[]).filter(
                 (x): x is string => typeof x === 'string' && x.trim().length > 0
@@ -673,12 +674,23 @@ export const EventsTimelineList = memo(function EventsTimelineList({
             : [];
           return (
             <div key={ev.seq} className="flex justify-end w-full">
-              <div className="jdix-cv-auto animate-msg-enter w-fit max-w-[78%] min-w-[240px] rounded-xl rounded-tr-[4px] border border-[#E4E4E7] bg-[#F4F4F5] text-[#111113] px-4 py-3 space-y-1.5">
+              <div
+                className={`jdix-cv-auto animate-msg-enter w-fit max-w-[78%] min-w-[240px] rounded-xl rounded-tr-[4px] border px-4 py-3 space-y-1.5 ${
+                  isCrossInterjection
+                    ? 'border-[#BFDBFE] bg-[#EFF6FF] text-[#111113]'
+                    : 'border-[#E4E4E7] bg-[#F4F4F5] text-[#111113]'
+                }`}
+              >
                 <div className="flex items-center justify-between gap-4 text-[11px] text-[#52525B] font-medium">
                   <span className="text-[#71717A] font-mono text-[10.5px] tabular-nums">
                     {new Date(ev.created_at).toLocaleTimeString('zh-CN')}
                   </span>
                   <span className="inline-flex items-center gap-1.5">
+                    {isCrossInterjection && (
+                      <span className="px-1.5 py-0.5 rounded bg-[#2563EB] text-white text-[10px] font-semibold">
+                        互审裁决
+                      </span>
+                    )}
                     <span className="text-[#111113] font-semibold">{ev.title}</span>
                     <span className="w-4 h-4 rounded-md bg-[#18181B] text-white inline-flex items-center justify-center">
                       <User className="w-2.5 h-2.5" />

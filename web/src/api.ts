@@ -2,6 +2,7 @@ import type {
   CliInfo,
   CrossReviewCheckpoint,
   CrossReviewScope,
+  CrossUserInterjection,
   DeliveryDraft,
   OpenWorktreeTarget,
   PermissionMode,
@@ -462,6 +463,23 @@ export const api = {
       `/api/runs/${encodeURIComponent(runId)}/review-diff/resume`,
       { method: 'POST' }
     ),
+  interjectCrossReview: (
+    runId: string,
+    payload: {
+      message: string;
+      userImageFiles?: string[];
+      interruptCurrent?: boolean;
+    }
+  ) =>
+    request<{
+      ok: boolean;
+      mode: 'interrupted' | 'next_handoff';
+      interjection: CrossUserInterjection;
+      run: RunRecord;
+    }>(`/api/runs/${encodeURIComponent(runId)}/review-diff/interject`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   deleteRun: (runId: string) =>
     request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}`, {
       method: 'DELETE',

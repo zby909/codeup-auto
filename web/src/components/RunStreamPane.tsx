@@ -84,6 +84,11 @@ interface RunStreamPaneProps {
   onRemoveQueued?: (itemId: string) => Promise<QueuedFollowupItem | null>;
   onClearQueue?: () => Promise<void>;
   onResumeCrossReview?: () => Promise<void>;
+  onInterjectCrossReview?: (payload: {
+    message: string;
+    userImageFiles?: string[];
+    interruptCurrent?: boolean;
+  }) => Promise<{ mode: 'interrupted' | 'next_handoff' }>;
   onAbort: () => Promise<void>;
   onGoToDiff: () => void;
   onGoToContext?: () => void;
@@ -110,6 +115,7 @@ const RunComposer = memo(function RunComposer({
   onRemoveQueued,
   onClearQueue,
   onResumeCrossReview,
+  onInterjectCrossReview,
   onAfterSend,
   onGoToDiff,
   onPreviewImage,
@@ -128,6 +134,7 @@ const RunComposer = memo(function RunComposer({
   onRemoveQueued?: RunStreamPaneProps['onRemoveQueued'];
   onClearQueue?: RunStreamPaneProps['onClearQueue'];
   onResumeCrossReview?: () => Promise<void>;
+  onInterjectCrossReview?: RunStreamPaneProps['onInterjectCrossReview'];
   onAfterSend: () => void;
   onGoToDiff: () => void;
   onPreviewImage?: (url: string) => void;
@@ -150,7 +157,9 @@ const RunComposer = memo(function RunComposer({
   const [nextModel, setNextModel] = useState<string>(run.model || '');
   const [nextEffort, setNextEffort] = useState<string>(run.effort || '');
   const [nextPerm, setNextPerm] = useState<PermissionMode>(run.permission_mode || 'workspace');
-  const [sending, setSending] = useState<'send' | 'queue' | 'steer' | null>(null);
+  const [sending, setSending] = useState<
+    'send' | 'queue' | 'steer' | 'interject' | 'interject_interrupt' | null
+  >(null);
   const [busyQueueId, setBusyQueueId] = useState<string | null>(null);
   const [resumingCross, setResumingCross] = useState(false);
   const [err, setErr] = useState('');
@@ -281,6 +290,42 @@ const RunComposer = memo(function RunComposer({
 
   const isRunning = run.status === 'running';
   const willSwitchRunner = nextRunner !== run.runner;
+
+  const activeCrossState = useMemo<CrossReviewCheckpoint | null>(() => {
+    if (run.status !== 'running' || !run.cross_state?.trim()) return null;
+    try {
+      const parsed = JSON.parse(run.cross_state) as CrossReviewCheckpoint;
+      return parsed && parsed.crossSessionId && parsed.status === 'running' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }, [run.status, run.cross_state]);
+  const isCrossReviewRunning = Boolean(activeCrossState);
+
+  const handleInterjectCross = async (interruptCurrent: boolean) => {
+    if (!onInterjectCrossReview) return;
+    const text = followup.trim();
+    const imgFiles = followupImages.map((i) => i.filename);
+    if (!text && imgFiles.length === 0) return;
+    const reqRunId = run.id;
+    setSending(interruptCurrent ? 'interject_interrupt' : 'interject');
+    setErr('');
+    try {
+      await onInterjectCrossReview({
+        message: text || '请查看我附带的截图并按图调整。',
+        userImageFiles: imgFiles,
+        interruptCurrent,
+      });
+      clearComposerDraft(reqRunId);
+      onAfterSend();
+    } catch (e) {
+      if (activeDraftRunIdRef.current === reqRunId) {
+        setErr(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      setSending(null);
+    }
+  };
 
   const handleUploadFiles = async (files: File[]) => {
     const imgFiles = files.filter((f) => f.type.startsWith('image/'));
@@ -633,7 +678,7 @@ const RunComposer = memo(function RunComposer({
           </div>
         )}
 
-        {(willSwitchRunner || hasPendingContextSync) && (
+        {((!isCrossReviewRunning && willSwitchRunner) || hasPendingContextSync) && (
           <div className="flex items-center gap-2 flex-wrap">
             {hasPendingContextSync && (
               <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-800">
@@ -641,7 +686,7 @@ const RunComposer = memo(function RunComposer({
                 <span>检测到「01 需求与补充」有新修改，下轮追问将自动同步给 AI</span>
               </div>
             )}
-            {willSwitchRunner && (
+            {!isCrossReviewRunning && willSwitchRunner && (
               <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#F4F4F5] border border-[#E4E4E7] text-[11px] text-[#3F3F46]">
                 <SlidersHorizontal className="w-3 h-3 text-[#71717A]" />
                 <span>
@@ -669,6 +714,38 @@ const RunComposer = memo(function RunComposer({
               }`}
             />
           </div>
+
+          {/* Active Cross-Review Interjection Banner */}
+          {isCrossReviewRunning && activeCrossState && (
+            <div className="rounded-t-xl border-b border-[#BFDBFE] bg-[#EFF6FF]/80 px-3.5 py-1.5 flex items-center justify-between gap-2 flex-wrap text-[11px]">
+              <span className="inline-flex items-center gap-1.5 text-[#111113] font-medium">
+                <ArrowLeftRight className="w-3 h-3 text-[#2563EB] shrink-0" />
+                <span>
+                  双 AI 互审中（第 {activeCrossState.pass || 1} 轮 ·{' '}
+                  {activeCrossState.stage === 'brief'
+                    ? '主 AI 上下文交底'
+                    : activeCrossState.stage === 'coder'
+                      ? 'Coder 修复中'
+                      : 'Reviewer 审查中'}
+                  ）· 插话将作为最高优先级人工裁决注入互审
+                </span>
+              </span>
+              {(() => {
+                const list = activeCrossState.userInterjections || [];
+                if (list.length === 0) return null;
+                const pendingCount = list.filter(
+                  (item) => !item.deliveredToReviewer && !item.deliveredToCoder
+                ).length;
+                return (
+                  <span className="px-1.5 py-0.5 rounded bg-white border border-[#BFDBFE] text-[#2563EB] font-medium text-[10.5px] shrink-0">
+                    {pendingCount > 0
+                      ? `已插话 ${list.length} 条（${pendingCount} 条等待下一棒生效）`
+                      : `已注入 ${list.length} 条人工裁决`}
+                  </span>
+                );
+              })()}
+            </div>
+          )}
 
           {/* Pending Follow-up Queue Tray */}
           {queuedFollowups.length > 0 && (
@@ -863,7 +940,9 @@ const RunComposer = memo(function RunComposer({
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
-                if (isRunning) {
+                if (isCrossReviewRunning && onInterjectCrossReview) {
+                  void handleInterjectCross(Boolean(e.ctrlKey || e.metaKey));
+                } else if (isRunning) {
                   if (e.ctrlKey || e.metaKey) {
                     void handleSteerNow();
                   } else {
@@ -879,9 +958,11 @@ const RunComposer = memo(function RunComposer({
                 ? run.status === 'failed'
                   ? '该任务初始化失败（未生成工作目录），请返回「01 需求与补充」调整配置后重新启动'
                   : '该任务 Worktree 已清理，请重新启动新运行'
-                : isRunning
-                  ? 'AI 正在回复中：可随时输入追问（Enter 加入排队 · Ctrl+Enter 立即打断执行 · Shift+Enter 换行）...'
-                  : '继续追问、指出细节调整，或 Ctrl+V 粘贴截图（Enter 发送，Shift+Enter 换行，顶部横条可拖动调高）...'
+                : isCrossReviewRunning
+                  ? '双 AI 互审中：随时输入指导意见或人工裁决（Enter 下一棒注入继续互审 · Ctrl+Enter 打断当前棒并继续互审 · Shift+Enter 换行）...'
+                  : isRunning
+                    ? 'AI 正在回复中：可随时输入追问（Enter 加入排队 · Ctrl+Enter 立即打断执行 · Shift+Enter 换行）...'
+                    : '继续追问、指出细节调整，或 Ctrl+V 粘贴截图（Enter 发送，Shift+Enter 换行，顶部横条可拖动调高）...'
             }
             className="w-full bg-transparent px-4 pt-3 pb-2 text-[13px] leading-relaxed text-[#111113] placeholder:text-[#71717A] focus:outline-none disabled:opacity-50 resize-none overflow-y-auto"
           />
@@ -917,101 +998,154 @@ const RunComposer = memo(function RunComposer({
 
               <span className="h-3.5 w-px bg-[#E4E4E7] mx-1" />
 
-              <select
-                value={nextRunner}
-                onChange={(e) => {
-                  const r = e.target.value as RunnerType;
-                  userTouchedConfigRef.current = true;
-                  setNextRunner(r);
-                  setNextModel('');
-                  setNextEffort('');
-                }}
-                disabled={Boolean(sending)}
-                className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-semibold text-[#111113] focus:outline-none cursor-pointer transition"
-                title="本轮/下轮追问引擎"
-              >
-                {clis.map((c) => (
-                  <option key={c.id} value={c.id} disabled={!c.available}>
-                    {c.id.toUpperCase()}
-                    {c.available ? '' : ' (未装)'}
-                  </option>
-                ))}
-              </select>
+              {isCrossReviewRunning && activeCrossState ? (
+                <div className="inline-flex items-center gap-1.5 px-1.5 py-0.5 text-[11px] text-[#52525B]">
+                  <span className="font-mono font-semibold text-[#111113]">
+                    Reviewer ({activeCrossState.reviewerRunner.toUpperCase()}) ⇄ Coder ({run.runner.toUpperCase()})
+                  </span>
+                  <span className="text-[#A1A1AA] hidden sm:inline">·</span>
+                  <span className="text-[#71717A] hidden sm:inline">
+                    需退出互审转单聊可点顶部「中止」
+                  </span>
+                </div>
+              ) : (
+                <>
+                  <select
+                    value={nextRunner}
+                    onChange={(e) => {
+                      const r = e.target.value as RunnerType;
+                      userTouchedConfigRef.current = true;
+                      setNextRunner(r);
+                      setNextModel('');
+                      setNextEffort('');
+                    }}
+                    disabled={Boolean(sending)}
+                    className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-semibold text-[#111113] focus:outline-none cursor-pointer transition"
+                    title="本轮/下轮追问引擎"
+                  >
+                    {clis.map((c) => (
+                      <option key={c.id} value={c.id} disabled={!c.available}>
+                        {c.id.toUpperCase()}
+                        {c.available ? '' : ' (未装)'}
+                      </option>
+                    ))}
+                  </select>
 
-              <select
-                value={nextModel}
-                onChange={(e) => {
-                  userTouchedConfigRef.current = true;
-                  setNextModel(e.target.value);
-                  setNextEffort('');
-                }}
-                disabled={Boolean(sending)}
-                className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-mono text-[#52525B] max-w-[210px] truncate focus:outline-none cursor-pointer transition"
-                title="切换本轮/下轮模型"
-              >
-                <option value="">
-                  默认{runnerDefaultModel ? ` (${runnerDefaultModel})` : ''}
-                </option>
-                {runnerModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
-                  </option>
-                ))}
-              </select>
-
-              {runnerEfforts.length > 0 && (
-                <select
-                  value={nextEffort}
-                  onChange={(e) => {
-                    userTouchedConfigRef.current = true;
-                    setNextEffort(e.target.value);
-                  }}
-                  disabled={Boolean(sending)}
-                  className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-medium text-[#52525B] focus:outline-none cursor-pointer transition"
-                  title="默认使用该模型真实支持的最高思考/推理档位"
-                >
-                  <option value="">
-                    思考: 最高
-                    {effectiveNextDefaultEffort ? ` (${effectiveNextDefaultEffort})` : ''}
-                  </option>
-                  {runnerEfforts.map((ef) => (
-                    <option key={ef} value={ef}>
-                      思考: {ef}
+                  <select
+                    value={nextModel}
+                    onChange={(e) => {
+                      userTouchedConfigRef.current = true;
+                      setNextModel(e.target.value);
+                      setNextEffort('');
+                    }}
+                    disabled={Boolean(sending)}
+                    className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-mono text-[#52525B] max-w-[210px] truncate focus:outline-none cursor-pointer transition"
+                    title="切换本轮/下轮模型"
+                  >
+                    <option value="">
+                      默认{runnerDefaultModel ? ` (${runnerDefaultModel})` : ''}
                     </option>
-                  ))}
-                </select>
+                    {runnerModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  {runnerEfforts.length > 0 && (
+                    <select
+                      value={nextEffort}
+                      onChange={(e) => {
+                        userTouchedConfigRef.current = true;
+                        setNextEffort(e.target.value);
+                      }}
+                      disabled={Boolean(sending)}
+                      className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-medium text-[#52525B] focus:outline-none cursor-pointer transition"
+                      title="默认使用该模型真实支持的最高思考/推理档位"
+                    >
+                      <option value="">
+                        思考: 最高
+                        {effectiveNextDefaultEffort ? ` (${effectiveNextDefaultEffort})` : ''}
+                      </option>
+                      {runnerEfforts.map((ef) => (
+                        <option key={ef} value={ef}>
+                          思考: {ef}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  <PermissionSelect
+                    runner={nextRunner}
+                    value={nextPerm}
+                    onChange={(val) => {
+                      userTouchedConfigRef.current = true;
+                      setNextPerm(val);
+                    }}
+                    disabled={Boolean(sending)}
+                    forcedReadonly={nextMode === 'plan'}
+                    size="xs"
+                    popoverDirection="up"
+                    variant="ghost"
+                  />
+
+                  <select
+                    value={nextMode}
+                    onChange={(e) => {
+                      userTouchedConfigRef.current = true;
+                      setNextMode(e.target.value as RunMode);
+                    }}
+                    disabled={Boolean(sending)}
+                    className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-medium text-[#52525B] focus:outline-none cursor-pointer transition"
+                    title="本轮/下轮追问模式"
+                  >
+                    <option value="plan">只读规划</option>
+                    <option value="execute">编码执行</option>
+                  </select>
+                </>
               )}
-
-              <PermissionSelect
-                runner={nextRunner}
-                value={nextPerm}
-                onChange={(val) => {
-                  userTouchedConfigRef.current = true;
-                  setNextPerm(val);
-                }}
-                disabled={Boolean(sending)}
-                forcedReadonly={nextMode === 'plan'}
-                size="xs"
-                popoverDirection="up"
-                variant="ghost"
-              />
-
-              <select
-                value={nextMode}
-                onChange={(e) => {
-                  userTouchedConfigRef.current = true;
-                  setNextMode(e.target.value as RunMode);
-                }}
-                disabled={Boolean(sending)}
-                className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-medium text-[#52525B] focus:outline-none cursor-pointer transition"
-                title="本轮/下轮追问模式"
-              >
-                <option value="plan">只读规划</option>
-                <option value="execute">编码执行</option>
-              </select>
             </div>
 
-            {isRunning ? (
+            {isCrossReviewRunning && onInterjectCrossReview ? (
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={
+                    Boolean(sending) ||
+                    (!followup.trim() && followupImages.length === 0) ||
+                    !run.worktree_path
+                  }
+                  onClick={() => void handleInterjectCross(true)}
+                  title="立即中止当前 AI 这一棒，带着你的指示继续双 AI 互审 (Ctrl+Enter)"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-medium cursor-pointer transition shrink-0"
+                >
+                  {sending === 'interject_interrupt' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Zap className="w-3.5 h-3.5 text-amber-600" />
+                  )}
+                  <span>{sending === 'interject_interrupt' ? '打断中...' : '打断当前棒'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    Boolean(sending) ||
+                    (!followup.trim() && followupImages.length === 0) ||
+                    !run.worktree_path
+                  }
+                  onClick={() => void handleInterjectCross(false)}
+                  title="不打断当前棒，在下一棒交接时作为最高优先级人工裁决注入双 AI 互审 (Enter)"
+                  className="btn-primary px-3 py-1 text-xs shrink-0"
+                >
+                  {sending === 'interject' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" />
+                  )}
+                  <span>{sending === 'interject' ? '注入中...' : '插话注入'}</span>
+                </button>
+              </div>
+            ) : isRunning ? (
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
@@ -1096,6 +1230,7 @@ export const RunStreamPane = memo(function RunStreamPane({
   onRemoveQueued,
   onClearQueue,
   onResumeCrossReview,
+  onInterjectCrossReview,
   onAbort,
   onGoToDiff,
   onGoToContext,
@@ -1696,6 +1831,7 @@ export const RunStreamPane = memo(function RunStreamPane({
         onRemoveQueued={onRemoveQueued}
         onClearQueue={onClearQueue}
         onResumeCrossReview={onResumeCrossReview}
+        onInterjectCrossReview={onInterjectCrossReview}
         onAfterSend={handleAfterSend}
         onGoToDiff={onGoToDiff}
         onPreviewImage={setPreviewImg}

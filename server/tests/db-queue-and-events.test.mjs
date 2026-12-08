@@ -560,3 +560,56 @@ test('extractIncrementalContext skips trivial filler prompts and cross-dialogue 
   assert.equal(ctx.coderSummary, '已修改 Card.css 的 gap 为 12px 并对齐标题基线。');
   db.deleteRunRecord('incctx1');
 });
+
+test('interjectCrossReviewSession rejects idle runs with 409 and checkpoint preserves userInterjections', () => {
+  makeRun('crossij1');
+  assert.equal(crossReview.isCrossReviewActive('crossij1'), false);
+  assert.throws(
+    () =>
+      crossReview.interjectCrossReviewSession({
+        runId: 'crossij1',
+        message: '第 2 条不用改',
+      }),
+    (err) => err && err.status === 409 && /没有正在进行的双 AI 互审/.test(err.message)
+  );
+
+  const savedCp = {
+    crossSessionId: 'xr-test123',
+    reviewerRunner: 'codex',
+    reviewerModel: 'gpt-5',
+    reviewerEffort: 'high',
+    autoFix: true,
+    untilPass: true,
+    maxFixRounds: 8,
+    customPrompt: '',
+    reviewerSessionId: 'rev-sid-1',
+    pass: 2,
+    stage: 'coder',
+    lastReviewSummary: '结论标记：NEEDS_FIX',
+    lastReviewerActualModel: 'gpt-5',
+    lastCoderReply: '',
+    userInterjections: [
+      {
+        id: 'xi-saved1',
+        message: '保留兼容逻辑，只修空指针',
+        createdAt: 4000,
+        deliveredToReviewer: true,
+        deliveredToCoder: false,
+      },
+    ],
+    status: 'interrupted',
+    updatedAt: 4001,
+  };
+  db.updateRunRecord('crossij1', {
+    status: 'aborted',
+    worktree_path: '/tmp/mock-wt',
+    cross_state: JSON.stringify(savedCp),
+  });
+  const run = db.getRunById('crossij1');
+  const resumed = crossReview.getResumableCrossCheckpoint(run);
+  assert.ok(resumed);
+  assert.equal(resumed.userInterjections?.length, 1);
+  assert.equal(resumed.userInterjections[0].message, '保留兼容逻辑，只修空指针');
+  assert.equal(resumed.userInterjections[0].deliveredToCoder, false);
+  db.deleteRunRecord('crossij1');
+});

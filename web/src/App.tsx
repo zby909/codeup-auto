@@ -1730,6 +1730,24 @@ export default function App() {
     }
   }, [flushPendingNotesSave, syncRunSnapshotToLists]);
 
+  const handleInterjectCrossReview = useCallback(
+    async (payload: {
+      message: string;
+      userImageFiles?: string[];
+      interruptCurrent?: boolean;
+    }) => {
+      const reqRunId = activeRunIdRef.current;
+      if (!reqRunId) throw new Error('当前没有选中的运行记录');
+      const res = await api.interjectCrossReview(reqRunId, payload);
+      syncRunSnapshotToLists(res.run);
+      if (activeRunIdRef.current === reqRunId) {
+        setActiveRun(res.run);
+      }
+      return { mode: res.mode };
+    },
+    [syncRunSnapshotToLists]
+  );
+
   const handleGoToDiff = useCallback(() => {
     setWorkspaceTab('diff');
   }, []);
@@ -2789,6 +2807,7 @@ export default function App() {
                         onRemoveQueued={handleRemoveQueuedItem}
                         onClearQueue={handleClearQueue}
                         onResumeCrossReview={handleResumeCrossReview}
+                        onInterjectCrossReview={handleInterjectCrossReview}
                         onAbort={handleAbortRun}
                         onGoToDiff={handleGoToDiff}
                         onGoToContext={handleGoToContext}
