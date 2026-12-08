@@ -7,10 +7,18 @@ import {
   listRunEvents,
   upsertWorkitemPrefs,
   type CrossReviewCheckpoint,
+  type CrossReviewIncrementalContext,
+  type CrossReviewScope,
   type RunEventRecord,
   type RunRecord,
 } from '../db/index.js';
-import { assertWorktreeBranchMatch, getWorktreeDiff } from '../git/service.js';
+import {
+  assertWorktreeBranchMatch,
+  getGitHeadOid,
+  getWorktreeDiff,
+  isGitAncestor,
+  type WorktreeDiffResult,
+} from '../git/service.js';
 import { isUpdateInProgress } from '../updater/service.js';
 import { getWorkitemDetail } from '../yunxiao/client.js';
 import {
@@ -52,8 +60,62 @@ import type { PermissionMode, RunMode, RunnerType, RunningHandle } from './types
 
 const UNTIL_PASS_MAX_FIX_ROUNDS = 8;
 
-function hashDiffPatch(patch: string): string {
-  return crypto.createHash('sha256').update((patch || '').trim()).digest('hex');
+const TRIVIAL_USER_INSTRUCTION_RE =
+  /^(?:继续|ok|okay|好的|好|嗯|行|确认|开始|开始互审|开始审查|go|continue|yes|确认继续)[!！。.\s]*$/i;
+
+function hashDiffState(diff: WorktreeDiffResult): string {
+  const fileManifest = [...diff.files]
+    .sort((a, b) => a.path.localeCompare(b.path))
+    .map((f) => `${f.status}\t${f.oldPath || ''}\t${f.path}\t+${f.additions}/-${f.deletions}`)
+    .join('\n');
+  return crypto
+    .createHash('sha256')
+    .update(fileManifest)
+    .update('\0')
+    .update((diff.statusText || '').trim())
+    .update('\0')
+    .update((diff.patch || '').trim())
+    .digest('hex');
+}
+
+export function extractIncrementalContext(runId: string): CrossReviewIncrementalContext {
+  const events = listRunEvents(runId);
+  let coderSummary = '';
+  const substantiveUsers: string[] = [];
+  const fallbackUsers: string[] = [];
+
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    const meta = parseSafeEventMeta(ev.meta);
+    if (meta.isCrossDialogue === true) continue;
+
+    if (!coderSummary && ev.kind === 'message' && ev.content.trim()) {
+      const text = ev.content.trim();
+      coderSummary = text.length > 2000 ? `${text.slice(0, 2000)}\n...(已截断)` : text;
+    }
+
+    if (ev.kind === 'user' && ev.content.trim()) {
+      const text = ev.content.trim();
+      const bounded = text.length > 1500 ? `${text.slice(0, 1500)}...(已截断)` : text;
+      if (!TRIVIAL_USER_INSTRUCTION_RE.test(text)) {
+        if (substantiveUsers.length < 2) {
+          substantiveUsers.push(bounded);
+        }
+      } else if (fallbackUsers.length < 1) {
+        fallbackUsers.push(bounded);
+      }
+    }
+
+    if (coderSummary && substantiveUsers.length >= 2) break;
+  }
+
+  const pickedUsers =
+    substantiveUsers.length > 0 ? substantiveUsers.reverse() : fallbackUsers;
+
+  return {
+    userInstructions: pickedUsers,
+    coderSummary,
+  };
 }
 
 function clampFixRounds(autoFix: boolean, untilPass: boolean, raw?: unknown): number {
@@ -173,6 +235,10 @@ export function getResumableCrossCheckpoint(
     typeof bannerMeta.customPrompt === 'string'
       ? bannerMeta.customPrompt
       : prefs?.review_custom_prompt || '';
+  const reviewScope: CrossReviewScope =
+    bannerMeta.reviewScope === 'uncommitted' ? 'uncommitted' : 'full';
+  const baseHeadOid =
+    typeof bannerMeta.baseHeadOid === 'string' ? bannerMeta.baseHeadOid : undefined;
 
   let reviewerSessionId = '';
   let pass = 1;
@@ -227,6 +293,8 @@ export function getResumableCrossCheckpoint(
     untilPass,
     maxFixRounds,
     customPrompt,
+    reviewScope,
+    ...(baseHeadOid ? { baseHeadOid } : {}),
     reviewerSessionId,
     pass,
     stage,
@@ -248,6 +316,8 @@ async function launchCrossReviewLoop(
   const autoFix = initialCheckpoint.autoFix;
   const untilPass = autoFix && initialCheckpoint.untilPass === true;
   const maxFixRounds = clampFixRounds(autoFix, untilPass, initialCheckpoint.maxFixRounds);
+  const reviewScope: CrossReviewScope =
+    initialCheckpoint.reviewScope === 'uncommitted' ? 'uncommitted' : 'full';
 
   // Reserve slot before async diff/inspect checks so concurrent clicks cannot launch two cross-reviews
   const pending = createPendingHandle(existing.id);
@@ -302,10 +372,37 @@ async function launchCrossReviewLoop(
       });
     }
 
-    initialDiff = await getWorktreeDiff(existing.worktree_path, existing.base_branch);
-    if (!isResume && initialDiff.files.length === 0 && !initialDiff.patch.trim()) {
-      throw new Error('当前工作目录尚无代码变更，无需交叉验证');
+    let baseHeadOid = (initialCheckpoint.baseHeadOid || '').trim();
+    if (reviewScope === 'uncommitted') {
+      if (!isResume || !baseHeadOid) {
+        baseHeadOid = await getGitHeadOid(existing.worktree_path);
+      } else if (!(await isGitAncestor(existing.worktree_path, baseHeadOid, 'HEAD'))) {
+        throw new Error(
+          '增量互审基线提交已失效（分支可能被 rebase 或重置），请核对当前工作区后重新发起互审'
+        );
+      }
+      initialDiff = await getWorktreeDiff(existing.worktree_path, existing.base_branch, {
+        scope: 'uncommitted',
+        baseHeadOid: baseHeadOid || undefined,
+      });
+      if (!isResume && initialDiff.files.length === 0 && !initialDiff.patch.trim()) {
+        throw new Error(
+          '当前工作区没有未提交的代码改动，无法以「仅未提交改动」模式启动互审（可切换到「全量需求」模式审查已提交的分支改动）'
+        );
+      }
+    } else {
+      initialDiff = await getWorktreeDiff(existing.worktree_path, existing.base_branch, {
+        scope: 'full',
+      });
+      if (!isResume && initialDiff.files.length === 0 && !initialDiff.patch.trim()) {
+        throw new Error('当前工作目录尚无代码变更，无需交叉验证');
+      }
     }
+
+    const incrementalContext =
+      reviewScope === 'uncommitted'
+        ? initialCheckpoint.incrementalContext || extractIncrementalContext(existing.id)
+        : undefined;
 
     const resolvedRev = resolveModelAndProvider(
       initialCheckpoint.reviewerRunner,
@@ -334,6 +431,9 @@ async function launchCrossReviewLoop(
       untilPass,
       maxFixRounds,
       customPrompt,
+      reviewScope,
+      ...(baseHeadOid ? { baseHeadOid } : {}),
+      ...(incrementalContext ? { incrementalContext } : {}),
       status: 'running',
       interruptedReason: '',
       updatedAt: Date.now(),
@@ -383,7 +483,12 @@ async function launchCrossReviewLoop(
     });
   }
 
+  const scopeLabel =
+    reviewScope === 'uncommitted'
+      ? `范围：仅未提交改动（基线 ${checkpoint.baseHeadOid ? checkpoint.baseHeadOid.slice(0, 8) : 'HEAD'}）`
+      : '范围：全量需求审查';
   const bannerMetaParts = [
+    scopeLabel,
     `当前变更文件：${initialDiff.files.length} 个`,
     `分支：${existing.branch_name || '-'} → ${existing.base_branch}`,
   ];
@@ -411,6 +516,8 @@ async function launchCrossReviewLoop(
         untilPass,
         maxFixRounds,
         customPrompt,
+        reviewScope,
+        ...(checkpoint.baseHeadOid ? { baseHeadOid: checkpoint.baseHeadOid } : {}),
         reviewerRunner: initialCheckpoint.reviewerRunner,
         reviewerModel: revModel,
         coderRunner: existing.runner,
@@ -422,9 +529,9 @@ async function launchCrossReviewLoop(
       kind: 'system',
       title: autoFix
         ? untilPass
-          ? `启动双 AI 实时交叉验证（${reviewerTag} ⇄ ${coderTag} · 直至可提交 · 安全上限 ${maxFixRounds} 轮）`
-          : `启动双 AI 实时交叉验证（${reviewerTag} ⇄ ${coderTag} · 最多 ${maxFixRounds} 轮自动修复）`
-        : `启动交叉 AI Code Review（Reviewer: ${reviewerTag}）`,
+          ? `启动双 AI 实时交叉验证（${reviewerTag} ⇄ ${coderTag} · ${reviewScope === 'uncommitted' ? '仅未提交改动 · ' : ''}直至可提交 · 安全上限 ${maxFixRounds} 轮）`
+          : `启动双 AI 实时交叉验证（${reviewerTag} ⇄ ${coderTag} · ${reviewScope === 'uncommitted' ? '仅未提交改动 · ' : ''}最多 ${maxFixRounds} 轮自动修复）`
+        : `启动交叉 AI Code Review（Reviewer: ${reviewerTag}${reviewScope === 'uncommitted' ? ' · 仅未提交改动' : ''}）`,
       content: bannerMetaParts.join(' | '),
       meta: {
         isCrossDialogue: true,
@@ -434,6 +541,8 @@ async function launchCrossReviewLoop(
         untilPass,
         maxFixRounds,
         customPrompt,
+        reviewScope,
+        ...(checkpoint.baseHeadOid ? { baseHeadOid: checkpoint.baseHeadOid } : {}),
         reviewerRunner: initialCheckpoint.reviewerRunner,
         reviewerModel: revModel,
         coderRunner: existing.runner,
@@ -589,8 +698,11 @@ async function launchCrossReviewLoop(
     };
 
     try {
+      const isUncommittedScope = reviewScope === 'uncommitted';
       const [workitem, repo] = await Promise.all([
-        getWorkitemDetail(existing.workitem_id).catch(() => null),
+        isUncommittedScope
+          ? Promise.resolve(null)
+          : getWorkitemDetail(existing.workitem_id).catch(() => null),
         Promise.resolve(getRepoById(existing.repo_id) || null),
       ]);
       if (aborted) {
@@ -609,37 +721,67 @@ async function launchCrossReviewLoop(
         resolveLoopDone({ exitCode: 130, summary: lastSummary });
         return;
       }
-      const reviewPrefs = getWorkitemPrefs(existing.workitem_id);
-      const reviewUserNotes = (reviewPrefs?.user_notes ?? existing.user_notes ?? '').trim();
-      const reviewImageFilenames = parseUploadFilenames(reviewPrefs?.user_images);
-      const reviewAttachmentFilenames = parseUploadFilenames(reviewPrefs?.user_attachments);
-      const reviewImagePaths = copyUserImagesForRun(
-        reviewImageFilenames,
-        existing.id,
-        `xr-img-${crossSessionId.slice(-4)}`
-      );
-      const reviewAttachments = copyUserAttachmentsForRun(
-        reviewAttachmentFilenames,
-        existing.id,
-        `xr-doc-${crossSessionId.slice(-4)}`
-      );
+      const reviewPrefs = isUncommittedScope ? undefined : getWorkitemPrefs(existing.workitem_id);
+      const reviewUserNotes = isUncommittedScope
+        ? ''
+        : (reviewPrefs?.user_notes ?? existing.user_notes ?? '').trim();
+      const reviewImageFilenames = isUncommittedScope
+        ? []
+        : parseUploadFilenames(reviewPrefs?.user_images);
+      const reviewAttachmentFilenames = isUncommittedScope
+        ? []
+        : parseUploadFilenames(reviewPrefs?.user_attachments);
+      const reviewImagePaths =
+        reviewImageFilenames.length > 0
+          ? copyUserImagesForRun(
+              reviewImageFilenames,
+              existing.id,
+              `xr-img-${crossSessionId.slice(-4)}`
+            )
+          : [];
+      const reviewAttachments =
+        reviewAttachmentFilenames.length > 0
+          ? copyUserAttachmentsForRun(
+              reviewAttachmentFilenames,
+              existing.id,
+              `xr-doc-${crossSessionId.slice(-4)}`
+            )
+          : [];
 
       if (!isResume || (checkpoint.pass === 1 && checkpoint.stage === 'reviewer')) {
-        const syncedContextParts = [
-          workitem?.descriptionMarkdown?.trim() ? '原单需求描述' : '',
-          repo?.extra_rules?.trim() ? '仓库规范' : '',
-          reviewUserNotes ? `人工补充要求 (${reviewUserNotes.length} 字)` : '',
-          reviewAttachments.length > 0 ? `${reviewAttachments.length} 份需求附件` : '',
-          reviewImagePaths.length > 0 ? `${reviewImagePaths.length} 张补充截图` : '',
-        ].filter(Boolean);
-
-        if (syncedContextParts.length > 0) {
+        if (isUncommittedScope) {
+          const incParts = [
+            checkpoint.baseHeadOid ? `基线 ${checkpoint.baseHeadOid.slice(0, 8)}` : '基线 HEAD',
+            checkpoint.incrementalContext?.userInstructions.length
+              ? `最近 ${checkpoint.incrementalContext.userInstructions.length} 条修改指令`
+              : '',
+            checkpoint.incrementalContext?.coderSummary ? 'Coder 实现说明' : '',
+            repo?.extra_rules?.trim() ? '仓库规范' : '',
+            '已跳过原始大需求描述与历史附件',
+          ].filter(Boolean);
           recordAndEmit(existing.id, {
             kind: 'system',
-            title: '已同步最新任务上下文给 Reviewer',
-            content: syncedContextParts.join(' · '),
-            meta: { isCrossDialogue: true, crossSessionId },
+            title: '已同步「仅未提交改动」增量上下文给 Reviewer',
+            content: incParts.join(' · '),
+            meta: { isCrossDialogue: true, crossSessionId, reviewScope },
           });
+        } else {
+          const syncedContextParts = [
+            workitem?.descriptionMarkdown?.trim() ? '原单需求描述' : '',
+            repo?.extra_rules?.trim() ? '仓库规范' : '',
+            reviewUserNotes ? `人工补充要求 (${reviewUserNotes.length} 字)` : '',
+            reviewAttachments.length > 0 ? `${reviewAttachments.length} 份需求附件` : '',
+            reviewImagePaths.length > 0 ? `${reviewImagePaths.length} 张补充截图` : '',
+          ].filter(Boolean);
+
+          if (syncedContextParts.length > 0) {
+            recordAndEmit(existing.id, {
+              kind: 'system',
+              title: '已同步最新任务上下文给 Reviewer',
+              content: syncedContextParts.join(' · '),
+              meta: { isCrossDialogue: true, crossSessionId, reviewScope },
+            });
+          }
         }
       }
 
@@ -654,12 +796,61 @@ async function launchCrossReviewLoop(
         if (!resumeDirectlyIntoCoder) {
           persistCheckpoint({ pass, stage: 'reviewer', status: 'running' });
 
+          if (isUncommittedScope && checkpoint.baseHeadOid) {
+            const validBase = await isGitAncestor(
+              existing.worktree_path,
+              checkpoint.baseHeadOid,
+              'HEAD'
+            );
+            if (!validBase) {
+              recordAndEmit(existing.id, {
+                kind: 'done',
+                title: '双 AI 增量互审已停止：基准提交已失效',
+                content:
+                  '检测到当前分支在互审期间发生了 rebase 或 reset，已脱离启动时的基线提交。为避免混入无关改动，已安全停止互审，请核对工作区后重新发起。',
+                meta: { isCrossDialogue: true, crossSessionId, reviewScope, baseInvalidated: true },
+              });
+              updateAndBroadcastRun(existing.id, {
+                status: 'waiting_review',
+                error_message: '',
+                cross_state: '',
+              });
+              completedNormally = true;
+              resolveLoopDone({ exitCode: 0, summary: lastSummary });
+              return;
+            }
+          }
+
           const curDiff =
             pass === 1 && !isResume
               ? initialDiff
-              : await getWorktreeDiff(existing.worktree_path, existing.base_branch);
+              : await getWorktreeDiff(existing.worktree_path, existing.base_branch, {
+                  scope: reviewScope,
+                  baseHeadOid: checkpoint.baseHeadOid,
+                });
           if (aborted) break;
-          const curDiffHash = curDiff.truncated ? '' : hashDiffPatch(curDiff.patch);
+
+          // If Coder reverted all changes so diff against baseline became empty on pass >= 2,
+          // stop explicitly instead of asking Reviewer to PASS an empty diff!
+          if (pass >= 2 && curDiff.files.length === 0 && !curDiff.patch.trim()) {
+            recordAndEmit(existing.id, {
+              kind: 'done',
+              title: '双 AI 互审已停止：本轮改动已全部撤回（Diff 归零）',
+              content:
+                '修复后相对本轮互审基线的代码变更已全部消失。为避免误判为 PASS，已自动停止互审循环，请核对工作区是否符合预期。',
+              meta: { isCrossDialogue: true, crossSessionId, reviewScope, revertedToEmpty: true },
+            });
+            updateAndBroadcastRun(existing.id, {
+              status: 'waiting_review',
+              error_message: '',
+              cross_state: '',
+            });
+            completedNormally = true;
+            resolveLoopDone({ exitCode: 0, summary: lastSummary });
+            return;
+          }
+
+          const curDiffHash = curDiff.truncated ? '' : hashDiffState(curDiff);
           const unchangedSinceLastReview =
             !curDiff.truncated &&
             pass >= 2 &&
@@ -687,6 +878,8 @@ async function launchCrossReviewLoop(
                   autoFix,
                   untilPass,
                   customPrompt,
+                  reviewScope,
+                  incrementalContext: checkpoint.incrementalContext,
                   workitemDescription: workitem?.descriptionMarkdown || '',
                   repoExtraRules: repo?.extra_rules || '',
                   userNotes: reviewUserNotes,
@@ -701,6 +894,8 @@ async function launchCrossReviewLoop(
                   isFinalCheck,
                   untilPass,
                   customPrompt,
+                  reviewScope,
+                  previousReviewSummary: lastSummary,
                 });
 
           const revRes = await runActorTurn({
@@ -761,15 +956,34 @@ async function launchCrossReviewLoop(
           persistCheckpoint({ lastDiffHash: curDiffHash });
           const verdict = parseReviewVerdict(revRes.summary);
 
+          let staleVerdict = false;
+          if (verdict === 'PASS' && curDiffHash) {
+            const postDiff = await getWorktreeDiff(existing.worktree_path, existing.base_branch, {
+              scope: reviewScope,
+              baseHeadOid: checkpoint.baseHeadOid,
+            });
+            if (!postDiff.truncated && hashDiffState(postDiff) !== curDiffHash) {
+              staleVerdict = true;
+            }
+          }
+
           if (!autoFix) {
             recordAndEmit(existing.id, {
               kind: 'done',
               title: `交叉 Code Review 完成（${initialCheckpoint.reviewerRunner.toUpperCase()} / ${revRes.actualModel} · ${(revRes.durationMs / 1000).toFixed(1)}s）`,
               content:
                 verdict === 'PASS'
-                  ? '结论：PASS（未发现阻塞问题，可直接验收提交）'
+                  ? staleVerdict
+                    ? '结论：PASS（⚠️ 注意：审查期间工作区发生了新改动，该结论仅针对送审前快照，建议核对或重新审查）'
+                    : '结论：PASS（未发现阻塞问题，可直接验收提交）'
                   : '结论：NEEDS_FIX（发现待修复项，可一键交由 Coder 自动修复）',
-              meta: { isCrossDialogue: true, crossSessionId, verdict },
+              meta: {
+                isCrossDialogue: true,
+                crossSessionId,
+                verdict,
+                reviewScope,
+                ...(staleVerdict ? { staleVerdict: true } : {}),
+              },
             });
             updateAndBroadcastRun(existing.id, {
               status: 'waiting_review',
@@ -784,9 +998,19 @@ async function launchCrossReviewLoop(
           if (verdict === 'PASS') {
             recordAndEmit(existing.id, {
               kind: 'done',
-              title: `双 AI 交叉验证通过（第 ${pass} 轮 Reviewer 复核 PASS）`,
-              content: `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 确认无阻塞问题，代码已可验收提交。`,
-              meta: { isCrossDialogue: true, crossSessionId, verdict: 'PASS' },
+              title: staleVerdict
+                ? `双 AI 交叉验证通过（第 ${pass} 轮 PASS · 审查期间工作区有新改动）`
+                : `双 AI 交叉验证通过（第 ${pass} 轮 Reviewer 复核 PASS）`,
+              content: staleVerdict
+                ? `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 对送审快照给出了 PASS，但审查期间工作区产生了新修改，建议核对后再提交。`
+                : `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 确认无阻塞问题，代码已可验收提交。`,
+              meta: {
+                isCrossDialogue: true,
+                crossSessionId,
+                verdict: 'PASS',
+                reviewScope,
+                ...(staleVerdict ? { staleVerdict: true } : {}),
+              },
             });
             updateAndBroadcastRun(existing.id, {
               status: 'waiting_review',
@@ -914,6 +1138,7 @@ async function launchCrossReviewLoop(
               round: pass,
               hasExistingSession: Boolean(coderSessionId),
               customPrompt,
+              reviewScope,
               updatedUserNotes: coderDelta.notesChanged ? coderDelta.latestNotes : undefined,
               newAttachments: coderDeltaAttachments,
               newImagesCount: coderDeltaImages.length,
@@ -923,6 +1148,7 @@ async function launchCrossReviewLoop(
               reviewerLabel,
               round: pass,
               customPrompt,
+              reviewScope,
               updatedUserNotes: coderDelta.notesChanged ? coderDelta.latestNotes : undefined,
               newAttachments: coderDeltaAttachments,
               newImagesCount: coderDeltaImages.length,
@@ -1079,6 +1305,7 @@ export async function startCrossReviewLoopSession(
     untilPass?: boolean;
     maxFixRounds?: number;
     customPrompt?: string;
+    reviewScope?: CrossReviewScope;
   },
   onDrainQueue?: (runId: string) => void
 ): Promise<{ run: RunRecord; crossSessionId: string }> {
@@ -1121,6 +1348,7 @@ export async function startCrossReviewLoopSession(
         untilPass,
         maxFixRounds,
         customPrompt: (input.customPrompt || '').trim(),
+        reviewScope: input.reviewScope === 'uncommitted' ? 'uncommitted' : 'full',
         reviewerSessionId: '',
         pass: 1,
         stage: 'reviewer',

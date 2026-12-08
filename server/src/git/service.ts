@@ -1112,62 +1112,132 @@ export interface DiffFileItem {
   deletions: number;
 }
 
+export type WorktreeDiffScope = 'full' | 'uncommitted';
+
 export interface WorktreeDiffResult {
   exists: boolean;
   branchName: string;
   hasUncommitted: boolean;
+  uncommittedFileCount?: number;
   commitCountAhead: number;
+  scope?: WorktreeDiffScope;
+  baseHeadOid?: string;
   files: DiffFileItem[];
   patch: string;
   statusText: string;
   truncated?: boolean;
 }
 
+export async function getGitHeadOid(worktreePath: string): Promise<string> {
+  if (!worktreePath || !fs.existsSync(worktreePath)) return '';
+  const res = await runGit(worktreePath, ['rev-parse', '--verify', 'HEAD'], 8_000);
+  return res.exitCode === 0 ? res.stdout.trim() : '';
+}
+
+export async function isGitAncestor(
+  worktreePath: string,
+  ancestorOid: string,
+  targetRef = 'HEAD'
+): Promise<boolean> {
+  if (!worktreePath || !ancestorOid || !fs.existsSync(worktreePath)) return false;
+  const res = await runGit(worktreePath, ['merge-base', '--is-ancestor', ancestorOid, targetRef], 8_000);
+  return res.exitCode === 0;
+}
+
 export async function getWorktreeDiff(
   worktreePath: string,
-  baseBranch: string
+  baseBranch: string,
+  options?: {
+    scope?: WorktreeDiffScope;
+    baseHeadOid?: string;
+  }
 ): Promise<WorktreeDiffResult> {
+  const scope: WorktreeDiffScope = options?.scope === 'uncommitted' ? 'uncommitted' : 'full';
   if (!worktreePath || !fs.existsSync(worktreePath)) {
     return {
       exists: false,
       branchName: '',
       hasUncommitted: false,
+      uncommittedFileCount: 0,
       commitCountAhead: 0,
+      scope,
       files: [],
       patch: '',
       statusText: '',
     };
   }
 
-  const [branchRes, statusRes] = await Promise.all([
+  const [branchRes, headRes, statusRes] = await Promise.all([
     runGit(worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD']),
-    runGit(worktreePath, ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-uall']),
+    runGit(worktreePath, ['rev-parse', '--verify', 'HEAD']),
+    runGit(worktreePath, ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall']),
   ]);
 
-  // Preserve leading status column space on line 1 (e.g. " M src/file.ts")
-  const statusText = statusRes.stdout.replace(/[\r\n]+$/, '');
-  const hasUncommitted = statusText.trim().length > 0;
+  const currentHeadOid = headRes.exitCode === 0 ? headRes.stdout.trim() : '';
 
-  // Determine merge base for full branch diff
-  let compareRef = 'HEAD';
+  // Parse NUL-delimited `git status --porcelain=v1 -z -uall` losslessly for Chinese/spaces/renames
+  const statusLines: string[] = [];
+  const untrackedPaths: string[] = [];
+  let uncommittedFileCount = 0;
+  const rawStatusTokens = statusRes.stdout.split('\0');
+  for (let i = 0; i < rawStatusTokens.length; ) {
+    const entry = rawStatusTokens[i++];
+    if (!entry) continue;
+    if (entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const filePath = entry.slice(3);
+    if (!filePath) continue;
+    uncommittedFileCount++;
+    if (xy === '??') {
+      untrackedPaths.push(filePath);
+      statusLines.push(`?? ${filePath}`);
+    } else if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
+      const origPath = rawStatusTokens[i++] || '';
+      statusLines.push(origPath ? `${xy} ${origPath} -> ${filePath}` : `${xy} ${filePath}`);
+    } else {
+      statusLines.push(`${xy} ${filePath}`);
+    }
+  }
+
+  const statusText = statusLines.join('\n');
+  const hasUncommitted = uncommittedFileCount > 0;
+
+  // Determine comparison ref & commit count ahead of baseBranch
+  let compareRef = currentHeadOid || 'HEAD';
   let commitCountAhead = 0;
   for (const candidate of [`origin/${baseBranch}`, baseBranch]) {
     const mb = await runGit(worktreePath, ['merge-base', candidate, 'HEAD']);
     if (mb.exitCode === 0 && mb.stdout.trim()) {
-      compareRef = mb.stdout.trim();
-      const cnt = await runGit(worktreePath, ['rev-list', '--count', `${compareRef}..HEAD`]);
+      const mergeBase = mb.stdout.trim();
+      const cnt = await runGit(worktreePath, ['rev-list', '--count', `${mergeBase}..HEAD`]);
       if (cnt.exitCode === 0) commitCountAhead = Number(cnt.stdout.trim()) || 0;
+      if (scope === 'full') {
+        compareRef = mergeBase;
+      }
       break;
     }
   }
 
-  // Tracked diff (committed + unstaged + staged relative to merge-base) using NUL-delimited -z output
-  // so paths with spaces, Chinese UTF-8 chars, and renames are parsed losslessly.
-  const [numstatRes, nameStatusRes, diffRes] = await Promise.all([
-    runGit(worktreePath, ['-c', 'core.quotepath=false', 'diff', '--numstat', '-z', compareRef]),
-    runGit(worktreePath, ['-c', 'core.quotepath=false', 'diff', '--name-status', '-z', compareRef]),
-    runGit(worktreePath, ['-c', 'core.quotepath=false', 'diff', '--no-color', compareRef]),
-  ]);
+  const effectiveBaseHeadOid =
+    scope === 'uncommitted' ? (options?.baseHeadOid?.trim() || currentHeadOid) : undefined;
+  if (scope === 'uncommitted') {
+    compareRef = effectiveBaseHeadOid || 'HEAD';
+  }
+
+  // Tracked diff using NUL-delimited -z output so paths with spaces, Chinese UTF-8 chars,
+  // and renames are parsed losslessly.
+  const canDiffAgainstRef = Boolean(currentHeadOid || (scope === 'uncommitted' && effectiveBaseHeadOid));
+  const [numstatRes, nameStatusRes, diffRes] = canDiffAgainstRef
+    ? await Promise.all([
+        runGit(worktreePath, ['-c', 'core.quotepath=false', 'diff', '--numstat', '-z', compareRef, '--']),
+        runGit(worktreePath, ['-c', 'core.quotepath=false', 'diff', '--name-status', '-z', compareRef, '--']),
+        runGit(worktreePath, ['-c', 'core.quotepath=false', 'diff', '--no-color', compareRef, '--']),
+      ])
+    : [
+        { stdout: '', stderr: '', exitCode: 0 },
+        { stdout: '', stderr: '', exitCode: 0 },
+        { stdout: '', stderr: '', exitCode: 0 },
+      ];
 
   const filesMap = new Map<string, DiffFileItem>();
   const numTokens = numstatRes.stdout.split('\0');
@@ -1238,13 +1308,8 @@ export async function getWorktreeDiff(
     patch = `... [Diff 过大或计算超时（${formatGitFailureOutput(diffRes, 300) || '超出 10MB 缓冲上限'}），完整改动请在 VS Code 或本地 Git 工具查看]`;
   }
 
-  // Include untracked files in file list & patch preview
-  const untrackedLines = statusText
-    .split(/\r?\n/)
-    .filter((l) => l.startsWith('?? '))
-    .map((l) => l.slice(3).trim().replace(/^"|"$/g, ''));
-
-  for (const rel of untrackedLines) {
+  // Include untracked files in file list & patch preview (losslessly from NUL-delimited status -z)
+  for (const rel of untrackedPaths) {
     const full = path.join(worktreePath, rel);
     let lineCount = 0;
     if (patch.length >= MAX_PATCH) {
@@ -1279,11 +1344,41 @@ export async function getWorktreeDiff(
     patch = `${patch.slice(0, MAX_PATCH)}\n\n... [Diff 过长，已截断前 250KB，完整改动请在本地 Git 工具查看]`;
   }
 
+  // Compute exact net uncommitted file count (matching `git diff HEAD --` + untracked files)
+  // so staged+unstaged edits that cancel back to HEAD never show a misleading count in UI.
+  let netUncommittedFileCount = untrackedPaths.length;
+  if (scope === 'uncommitted') {
+    netUncommittedFileCount = filesMap.size;
+  } else if (hasUncommitted && currentHeadOid) {
+    const netHeadRes = await runGit(worktreePath, [
+      '-c',
+      'core.quotepath=false',
+      'diff',
+      '--name-only',
+      '-z',
+      'HEAD',
+      '--',
+    ]);
+    const netTracked = new Set(
+      netHeadRes.stdout
+        .split('\0')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    );
+    for (const u of untrackedPaths) netTracked.add(u);
+    netUncommittedFileCount = netTracked.size;
+  } else if (hasUncommitted) {
+    netUncommittedFileCount = uncommittedFileCount;
+  }
+
   return {
     exists: true,
     branchName: branchRes.stdout.trim(),
-    hasUncommitted,
+    hasUncommitted: netUncommittedFileCount > 0,
+    uncommittedFileCount: netUncommittedFileCount,
     commitCountAhead,
+    scope,
+    ...(effectiveBaseHeadOid ? { baseHeadOid: effectiveBaseHeadOid } : {}),
     files: Array.from(filesMap.values()),
     patch,
     statusText,

@@ -47,6 +47,7 @@ import { DiffViewerSection } from './diff/DiffViewerSection';
 import type {
   CliInfo,
   CrossReviewCheckpoint,
+  CrossReviewScope,
   OpenWorktreeTarget,
   RepoBranchItem,
   RepoRecord,
@@ -124,6 +125,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const [reviewModel, setReviewModel] = useState('');
   const [reviewEffort, setReviewEffort] = useState('');
   const [dialogueMode, setDialogueMode] = useState<'single' | 'loop-2' | 'until-pass'>('until-pass');
+  const [reviewScope, setReviewScope] = useState<CrossReviewScope>('full');
   const [reviewCustomPrompt, setReviewCustomPrompt] = useState('');
   const [startingReview, setStartingReview] = useState(false);
   const [copiedReview, setCopiedReview] = useState(false);
@@ -336,6 +338,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
             : 'until-pass'
       );
       setReviewCustomPrompt(workitemPrefs?.review_custom_prompt || '');
+      setReviewScope(crossCheckpoint?.reviewScope === 'uncommitted' ? 'uncommitted' : 'full');
 
       const srcBranch = run.branch_name || run.base_branch || 'develop';
       setMergeSourceBranch(srcBranch);
@@ -435,6 +438,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     let latestVerdict: 'PASS' | 'NEEDS_FIX' | null = null;
     let latestRound = 0;
     let latestStagnated = false;
+    let latestReviewScope: CrossReviewScope = 'full';
 
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
@@ -443,6 +447,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       if (m.isCrossDialogue !== true) continue;
       if (typeof m.crossSessionId === 'string' && m.crossSessionId) {
         sessionIds.add(m.crossSessionId);
+      }
+      if (m.isCrossBanner === true) {
+        latestReviewScope = m.reviewScope === 'uncommitted' ? 'uncommitted' : 'full';
       }
       lastCrossKind = ev.kind;
       if (typeof m.round === 'number' && m.round > 0) {
@@ -475,6 +482,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       latestVerdict,
       latestRound,
       latestStagnated,
+      latestReviewScope,
     };
   }, [events]);
 
@@ -1028,6 +1036,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         untilPass,
         maxFixRounds,
         customPrompt: trimmedPrompt || undefined,
+        reviewScope,
       });
       // Jump straight to Tab 02 so the user watches the live Dual-AI dialogue full-screen with zero duplicate rendering!
       onGoToStream();
@@ -1056,6 +1065,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const effectiveReviewDefaultEffort =
     selectedReviewModelOpt?.defaultEffort ||
     (reviewRunnerEfforts.length > 0 ? reviewRunnerEfforts[reviewRunnerEfforts.length - 1] : '');
+  const effectiveUncommittedCount =
+    diff?.uncommittedFileCount ?? (diff?.hasUncommitted ? diff.files.length : 0);
+  const reviewScopeFileCount =
+    reviewScope === 'uncommitted' ? effectiveUncommittedCount : diff?.files.length ?? 0;
 
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-[#FAFAFA]">
@@ -1380,6 +1393,25 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 )}
 
                 <select
+                  value={reviewScope}
+                  onChange={(e) => setReviewScope(e.target.value as CrossReviewScope)}
+                  disabled={startingReview || run.status === 'running'}
+                  className="bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-2 py-1.5 text-[11px] font-medium text-[#111113] focus:outline-none focus:border-[#18181B] cursor-pointer transition"
+                  title={
+                    reviewScope === 'uncommitted'
+                      ? '仅审查当前工作区未提交的净改动（跳过原始大需求描述与历史附件，自动注入最近修改指令并锁定启动基线；适合已发版大需求的局部微调）'
+                      : '按完整云效需求描述与整分支改动进行全量审查'
+                  }
+                >
+                  <option value="full">
+                    范围: 全量需求{diff ? ` (${diff.files.length} 文件)` : ''}
+                  </option>
+                  <option value="uncommitted">
+                    范围: 仅未提交改动{diff ? ` (${effectiveUncommittedCount} 文件)` : ''}
+                  </option>
+                </select>
+
+                <select
                   value={dialogueMode}
                   onChange={(e) => {
                     const nextDm = e.target.value as 'single' | 'loop-2' | 'until-pass';
@@ -1415,8 +1447,13 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       startingReview ||
                       !run.worktree_path ||
                       !diff ||
-                      diff.files.length === 0 ||
+                      reviewScopeFileCount === 0 ||
                       run.status === 'running'
+                    }
+                    title={
+                      reviewScope === 'uncommitted' && diff && effectiveUncommittedCount === 0
+                        ? '当前工作区没有未提交改动，可切换到「全量需求」模式审查已提交改动'
+                        : undefined
                     }
                     onClick={() => void handleCrossReview()}
                     className="btn-primary px-3.5 py-1.5 text-xs"
@@ -1437,6 +1474,22 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 )}
               </div>
             </div>
+
+            {reviewScope === 'uncommitted' && diff && (
+              <div
+                className={`rounded-md border px-3 py-1.5 text-[11px] flex items-center justify-between gap-2 flex-wrap ${
+                  effectiveUncommittedCount === 0
+                    ? 'border-amber-200 bg-amber-50 text-amber-800'
+                    : 'border-[#E4E4E7] bg-[#FAFAFA] text-[#52525B]'
+                }`}
+              >
+                <span>
+                  {effectiveUncommittedCount === 0
+                    ? '当前工作区没有未提交净改动（所有改动均已 commit）。如需审查已提交分支改动，请切回「范围: 全量需求」。'
+                    : `增量微调模式：仅审当前未提交的 ${effectiveUncommittedCount} 个文件净改动（自动跳过原始大需求描述与历史附件，附带最近修改指令与实现说明，并锁定启动基线）。`}
+                </span>
+              </div>
+            )}
 
             {/* Custom User Prompt for Cross-Review & Follow-up Fix */}
             <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-3.5 space-y-2">
@@ -1520,6 +1573,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                         <RotateCcw className="w-3 h-3 text-amber-600" />
                         <span>
                           第 {crossCheckpoint.pass} 轮 ·{' '}
+                          {crossCheckpoint.reviewScope === 'uncommitted' ? '仅未提交改动 · ' : ''}
                           {crossCheckpoint.stage === 'coder' ? 'Coder 自动修复' : 'Reviewer 只读审查'} 中断（可断点续跑）
                         </span>
                       </span>
@@ -1527,6 +1581,11 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       <span className="inline-flex items-center gap-1.5 text-[#111113] font-medium flex-wrap">
                         <ArrowLeftRight className="w-3.5 h-3.5 text-[#52525B]" />
                         <span>已完成 {crossSummary.sessionCount} 次交叉验证</span>
+                        {crossSummary.latestReviewScope === 'uncommitted' && (
+                          <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] border border-[#E4E4E7] text-[10px] font-medium text-[#52525B]">
+                            仅未提交改动
+                          </span>
+                        )}
                         {crossSummary.latestRound > 0 && (
                           <span className="text-[10.5px] font-mono text-[#71717A]">
                             (第 {crossSummary.latestRound} 轮)

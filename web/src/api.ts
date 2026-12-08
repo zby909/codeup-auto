@@ -1,6 +1,7 @@
 import type {
   CliInfo,
   CrossReviewCheckpoint,
+  CrossReviewScope,
   DeliveryDraft,
   OpenWorktreeTarget,
   PermissionMode,
@@ -441,6 +442,7 @@ export const api = {
       untilPass?: boolean;
       maxFixRounds?: number;
       customPrompt?: string;
+      reviewScope?: CrossReviewScope;
     }
   ) =>
     request<{ ok: boolean; run: RunRecord; crossSessionId: string }>(

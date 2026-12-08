@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseYunxiaoRichText } from '../dist/yunxiao/richtext.js';
 import {
+  buildCoderFixFromReviewPrompt,
   buildCrossReverifyPrompt,
   buildCrossReviewPrompt,
   parseReviewVerdict,
@@ -185,6 +186,115 @@ test('until-pass cross-review prompts inject convergence guidance on round >= 3'
     untilPass: true,
   });
   assert.ok(p3.includes('收敛提示（第 3 轮'), 'round >= 3 prompt should inject convergence rule');
+});
+
+test('uncommitted reviewScope omits heavy legacy requirements and propagates causal scope constraints across all 3 prompts', () => {
+  const mockRun = {
+    id: 'run-inc-1',
+    workitem_id: 'wi-inc-1',
+    workitem_serial: 'FGWH-543',
+    workitem_subject: '重需求页面开发',
+    workitem_type: '需求',
+    repo_id: 'repo-1',
+    runner: 'codex',
+    model: 'gpt-5',
+    effort: 'high',
+    actual_model: 'gpt-5',
+    actual_effort: 'high',
+    last_usage: '{}',
+    permission_mode: 'workspace',
+    workspace_mode: 'worktree',
+    mode: 'execute',
+    status: 'waiting_review',
+    branch_name: 'ai/fgwh-543',
+    base_branch: 'develop',
+    worktree_path: '/tmp/wt',
+    session_id: 'sid-coder',
+    user_notes: 'OLD_USER_NOTES_SHOULD_NOT_LEAK',
+    summary: '',
+    error_message: '',
+    mr_url: '',
+    created_at: Date.now(),
+    updated_at: Date.now(),
+  };
+  const mockDiff = {
+    exists: true,
+    branchName: 'ai/fgwh-543',
+    hasUncommitted: true,
+    uncommittedFileCount: 1,
+    commitCountAhead: 3,
+    scope: 'uncommitted',
+    baseHeadOid: 'abcdef1234567890',
+    files: [{ path: 'src/Card.css', status: 'M', additions: 4, deletions: 2 }],
+    patch: 'diff --git a/src/Card.css b/src/Card.css\n+.card { gap: 12px; }',
+    statusText: ' M src/Card.css',
+  };
+
+  const pUncommitted = buildCrossReviewPrompt({
+    run: mockRun,
+    diff: mockDiff,
+    round: 1,
+    autoFix: true,
+    untilPass: true,
+    reviewScope: 'uncommitted',
+    incrementalContext: {
+      userInstructions: ['把卡片间距改成 12px'],
+      coderSummary: '已将 Card.css 中的 gap 调整为 12px',
+    },
+    workitemDescription: 'HUGE_LEGACY_PRD_SPEC_SHOULD_BE_OMITTED',
+    userNotes: 'OLD_USER_NOTES_SHOULD_NOT_LEAK',
+    repoExtraRules: 'KEEP_REPO_RULES_VISIBLE',
+    customPrompt: '重点看移动端换行',
+    attachments: [{ name: 'legacy-prd.pdf', localPath: '/tmp/legacy-prd.pdf', extractedText: 'LEGACY_ATT_CONTENT' }],
+    imageCount: 4,
+  });
+
+  assert.ok(!pUncommitted.includes('HUGE_LEGACY_PRD_SPEC_SHOULD_BE_OMITTED'));
+  assert.ok(!pUncommitted.includes('OLD_USER_NOTES_SHOULD_NOT_LEAK'));
+  assert.ok(!pUncommitted.includes('LEGACY_ATT_CONTENT'));
+  assert.ok(!pUncommitted.includes('遗漏需求点'));
+  assert.ok(pUncommitted.includes('把卡片间距改成 12px'));
+  assert.ok(pUncommitted.includes('已将 Card.css 中的 gap 调整为 12px'));
+  assert.ok(pUncommitted.includes('KEEP_REPO_RULES_VISIBLE'));
+  assert.ok(pUncommitted.includes('重点看移动端换行'));
+  assert.ok(pUncommitted.includes('用因果关系界定阻塞项'));
+  assert.ok(pUncommitted.includes('abcdef12'));
+
+  const pFull = buildCrossReviewPrompt({
+    run: mockRun,
+    diff: { ...mockDiff, scope: 'full' },
+    round: 1,
+    autoFix: true,
+    reviewScope: 'full',
+    workitemDescription: 'FULL_PRD_CONTENT_KEPT',
+    userNotes: 'FULL_USER_NOTES_KEPT',
+  });
+  assert.ok(pFull.includes('FULL_PRD_CONTENT_KEPT'));
+  assert.ok(pFull.includes('FULL_USER_NOTES_KEPT'));
+  assert.ok(pFull.includes('遗漏需求点'));
+
+  const pCoder = buildCoderFixFromReviewPrompt({
+    reviewMarkdown: '发现 1 个样式问题',
+    reviewerLabel: 'PI (Quasar)',
+    round: 1,
+    reviewScope: 'uncommitted',
+  });
+  assert.ok(pCoder.includes('严禁执行 `git commit`'));
+  assert.ok(pCoder.includes('增量微调模式约束'));
+
+  const pReverify = buildCrossReverifyPrompt({
+    run: mockRun,
+    diff: mockDiff,
+    round: 2,
+    coderReply: '原需求要求这里保留 12px',
+    isFinalCheck: false,
+    untilPass: true,
+    reviewScope: 'uncommitted',
+    previousReviewSummary: '第 1 轮提到卡片间距疑似过小',
+  });
+  assert.ok(pReverify.includes('仅当前未提交改动'));
+  assert.ok(pReverify.includes('第 1 轮提到卡片间距疑似过小'));
+  assert.ok(pReverify.includes('原需求要求这里保留 12px'));
 });
 
 test('buildAgyPlanSettings allows read-only directory/search commands while blocking writes and mutations', () => {

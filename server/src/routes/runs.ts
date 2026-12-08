@@ -421,7 +421,9 @@ runsRouter.get('/:id/diff', async (req, res, next) => {
       res.status(404).json({ error: '未找到执行记录' });
       return;
     }
-    const diff = await getWorktreeDiff(run.worktree_path, run.base_branch);
+    const rawScope = typeof req.query.scope === 'string' ? req.query.scope.trim() : 'full';
+    const scope = rawScope === 'uncommitted' ? 'uncommitted' : 'full';
+    const diff = await getWorktreeDiff(run.worktree_path, run.base_branch, { scope });
     res.json({ diff });
   } catch (err) {
     next(err);
@@ -858,6 +860,8 @@ runsRouter.post('/:id/review-diff', async (req, res, next) => {
       typeof req.body?.maxFixRounds === 'number' ? req.body.maxFixRounds : undefined;
     const customPrompt =
       typeof req.body?.customPrompt === 'string' ? req.body.customPrompt.trim() : undefined;
+    const reviewScope =
+      req.body?.reviewScope === 'uncommitted' ? 'uncommitted' : 'full';
 
     const result = await startCrossReviewSession({
       runId: run.id,
@@ -868,6 +872,7 @@ runsRouter.post('/:id/review-diff', async (req, res, next) => {
       untilPass,
       maxFixRounds,
       customPrompt,
+      reviewScope,
     });
 
     res.json({ ok: true, run: result.run, crossSessionId: result.crossSessionId });

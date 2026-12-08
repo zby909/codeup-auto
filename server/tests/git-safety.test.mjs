@@ -19,8 +19,10 @@ const {
   cleanupWorktree,
   commitAndPushWorktree,
   createTaskWorktree,
+  getGitHeadOid,
   getWorktreeDiff,
   hasDirtyWorktree,
+  isGitAncestor,
   isLinkedWorktreeDir,
   isSafeBranchName,
   mergeBranchesLocal,
@@ -668,5 +670,83 @@ test('revertWorktreeFile refuses to delete gitignored files and ignores unrelate
     } catch {
       // ignore Windows SQLite handle
     }
+  }
+});
+
+test('getWorktreeDiff uncommitted scope isolates net working-tree changes and survives accidental commits via baseHeadOid', async () => {
+  const isoRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-uncommitted-diff-'));
+  try {
+    git(isoRepo, ['init', '-b', 'develop']);
+    git(isoRepo, ['config', 'user.name', 'Test Bot']);
+    git(isoRepo, ['config', 'user.email', 'test@example.com']);
+    git(isoRepo, ['config', 'core.autocrlf', 'false']);
+    fs.writeFileSync(path.join(isoRepo, 'base.ts'), 'export const v = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(isoRepo, 'style.css'), '.box { gap: 4px; }\n', 'utf8');
+    git(isoRepo, ['add', '.']);
+    git(isoRepo, ['commit', '-m', 'init']);
+
+    // Create feature branch and commit a big shipped feature
+    git(isoRepo, ['checkout', '-b', 'ai/heavy-task']);
+    fs.writeFileSync(path.join(isoRepo, 'heavy-feature.ts'), 'export const heavy = true;\n', 'utf8');
+    git(isoRepo, ['add', '.']);
+    git(isoRepo, ['commit', '-m', 'feat: heavy shipped work']);
+
+    // 1. No uncommitted edits yet: full scope sees heavy-feature.ts, uncommitted scope sees 0 files!
+    const fullClean = await getWorktreeDiff(isoRepo, 'develop', { scope: 'full' });
+    assert.equal(fullClean.files.some((f) => f.path === 'heavy-feature.ts'), true);
+    assert.equal(fullClean.uncommittedFileCount, 0);
+    assert.equal(fullClean.hasUncommitted, false);
+
+    const uncClean = await getWorktreeDiff(isoRepo, 'develop', { scope: 'uncommitted' });
+    assert.equal(uncClean.files.length, 0);
+    assert.equal(uncClean.uncommittedFileCount, 0);
+
+    // 2. Staged edit reverted back to HEAD in working tree: net uncommitted change MUST be 0!
+    fs.writeFileSync(path.join(isoRepo, 'style.css'), '.box { gap: 8px; }\n', 'utf8');
+    git(isoRepo, ['add', 'style.css']);
+    fs.writeFileSync(path.join(isoRepo, 'style.css'), '.box { gap: 4px; }\n', 'utf8');
+    const netZeroFull = await getWorktreeDiff(isoRepo, 'develop', { scope: 'full' });
+    assert.equal(netZeroFull.uncommittedFileCount, 0, 'net-zero staged+unstaged cancel must report 0');
+    const netZeroUnc = await getWorktreeDiff(isoRepo, 'develop', { scope: 'uncommitted' });
+    assert.equal(netZeroUnc.files.length, 0);
+    git(isoRepo, ['reset', 'HEAD', '--', 'style.css']);
+
+    // 3. Make a small style tweak + Chinese untracked file, freeze baseHeadOid
+    const baseHeadOid = await getGitHeadOid(isoRepo);
+    assert.ok(baseHeadOid.length >= 7);
+    fs.writeFileSync(path.join(isoRepo, 'style.css'), '.box { gap: 12px; }\n', 'utf8');
+    fs.writeFileSync(path.join(isoRepo, '样式 补充.css'), '.extra { padding: 4px; }\n', 'utf8');
+
+    const fullWithEdit = await getWorktreeDiff(isoRepo, 'develop', { scope: 'full' });
+    assert.equal(fullWithEdit.files.length, 3);
+    assert.equal(fullWithEdit.uncommittedFileCount, 2);
+
+    const uncWithEdit = await getWorktreeDiff(isoRepo, 'develop', {
+      scope: 'uncommitted',
+      baseHeadOid,
+    });
+    assert.equal(uncWithEdit.files.length, 2);
+    assert.equal(uncWithEdit.files.some((f) => f.path === 'heavy-feature.ts'), false);
+    assert.equal(uncWithEdit.files.some((f) => f.path === 'style.css'), true);
+    assert.equal(uncWithEdit.files.some((f) => f.path === '样式 补充.css'), true);
+    assert.equal(uncWithEdit.baseHeadOid, baseHeadOid);
+
+    // 4. Even if Coder accidentally commits during round 1 fix, frozen baseHeadOid STILL tracks the changes!
+    git(isoRepo, ['add', 'style.css']);
+    git(isoRepo, ['commit', '-m', 'accidental coder commit']);
+    assert.equal(await isGitAncestor(isoRepo, baseHeadOid, 'HEAD'), true);
+
+    const uncAfterCommit = await getWorktreeDiff(isoRepo, 'develop', {
+      scope: 'uncommitted',
+      baseHeadOid,
+    });
+    assert.equal(uncAfterCommit.files.some((f) => f.path === 'style.css'), true, 'baseHeadOid must keep changes visible after commit');
+    assert.equal(uncAfterCommit.files.some((f) => f.path === 'heavy-feature.ts'), false);
+
+    // 5. Resetting behind baseHeadOid invalidates ancestry check
+    git(isoRepo, ['reset', '--hard', 'develop']);
+    assert.equal(await isGitAncestor(isoRepo, baseHeadOid, 'HEAD'), false);
+  } finally {
+    fs.rmSync(isoRepo, { recursive: true, force: true });
   }
 });

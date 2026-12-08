@@ -1129,6 +1129,7 @@ export async function startCrossReviewSession(input: {
   untilPass?: boolean;
   maxFixRounds?: number;
   customPrompt?: string;
+  reviewScope?: 'full' | 'uncommitted';
 }): Promise<{ run: RunRecord; crossSessionId: string }> {
   return startCrossReviewLoopSession(input, (id) => {
     void drainNextQueuedFollowup(id);

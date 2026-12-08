@@ -170,6 +170,8 @@ export interface YunxiaoWorkflowStatus {
   displayName: string;
 }
 
+export type CrossReviewScope = 'full' | 'uncommitted';
+
 export interface CrossReviewCheckpoint {
   crossSessionId: string;
   reviewerRunner: RunnerType;
@@ -179,6 +181,8 @@ export interface CrossReviewCheckpoint {
   untilPass?: boolean;
   maxFixRounds: number;
   customPrompt: string;
+  reviewScope?: CrossReviewScope;
+  baseHeadOid?: string;
   reviewerSessionId: string;
   pass: number;
   stage: 'reviewer' | 'coder';
@@ -418,7 +422,10 @@ export interface WorktreeDiffResult {
   exists: boolean;
   branchName: string;
   hasUncommitted: boolean;
+  uncommittedFileCount?: number;
   commitCountAhead: number;
+  scope?: CrossReviewScope;
+  baseHeadOid?: string;
   files: DiffFileItem[];
   patch: string;
   statusText: string;

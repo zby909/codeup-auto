@@ -12,6 +12,7 @@ const db = await import('../dist/db/index.js');
 const storage = await import('../dist/storage/service.js');
 const contextSync = await import('../dist/runners/context-sync.js');
 const uploads = await import('../dist/routes/uploads.js');
+const crossReview = await import('../dist/runners/cross-review.js');
 
 after(() => {
   try {
@@ -408,4 +409,45 @@ test('validateOptionalCliArg blocks leading dashes, non-strings, whitespace, and
   for (const badType of [123, { model: 'x' }, ['x'], true]) {
     assert.throws(() => contextSync.validateOptionalCliArg('模型', badType), /参数类型无效/);
   }
+});
+
+test('extractIncrementalContext skips trivial filler prompts and cross-dialogue events', () => {
+  makeRun('incctx1');
+  db.appendRunEvent({
+    run_id: 'incctx1',
+    kind: 'user',
+    title: '追问',
+    content: '调整卡片间距为 12px 并对齐标题',
+    meta: '{}',
+    created_at: 3001,
+  });
+  db.appendRunEvent({
+    run_id: 'incctx1',
+    kind: 'message',
+    title: 'Coder 回复',
+    content: '已修改 Card.css 的 gap 为 12px 并对齐标题基线。',
+    meta: '{}',
+    created_at: 3002,
+  });
+  db.appendRunEvent({
+    run_id: 'incctx1',
+    kind: 'user',
+    title: '追问',
+    content: '继续',
+    meta: '{}',
+    created_at: 3003,
+  });
+  db.appendRunEvent({
+    run_id: 'incctx1',
+    kind: 'message',
+    title: 'Reviewer',
+    content: 'CROSS_REVIEW_NOISE_SHOULD_BE_SKIPPED',
+    meta: JSON.stringify({ isCrossDialogue: true, actor: 'reviewer' }),
+    created_at: 3004,
+  });
+
+  const ctx = crossReview.extractIncrementalContext('incctx1');
+  assert.deepEqual(ctx.userInstructions, ['调整卡片间距为 12px 并对齐标题']);
+  assert.equal(ctx.coderSummary, '已修改 Card.css 的 gap 为 12px 并对齐标题基线。');
+  db.deleteRunRecord('incctx1');
 });

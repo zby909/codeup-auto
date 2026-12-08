@@ -403,6 +403,13 @@ export type RunStatus =
   | 'failed'
   | 'aborted';
 
+export type CrossReviewScope = 'full' | 'uncommitted';
+
+export interface CrossReviewIncrementalContext {
+  userInstructions: string[];
+  coderSummary: string;
+}
+
 export interface CrossReviewCheckpoint {
   crossSessionId: string;
   reviewerRunner: 'agy' | 'codex' | 'pi';
@@ -412,6 +419,9 @@ export interface CrossReviewCheckpoint {
   untilPass?: boolean;
   maxFixRounds: number;
   customPrompt: string;
+  reviewScope?: CrossReviewScope;
+  baseHeadOid?: string;
+  incrementalContext?: CrossReviewIncrementalContext;
   reviewerSessionId: string;
   pass: number;
   stage: 'reviewer' | 'coder';
