@@ -44,7 +44,7 @@ import type {
   WorkitemDetail,
 } from '../types';
 import { MarkdownView } from './MarkdownView';
-import { normalizePermissionForRunner, PermissionSelect } from './PermissionSelect';
+import { PermissionSelect } from './PermissionSelect';
 import { EventsTimelineList } from './stream/EventsTimelineList';
 import {
   clearRunComposerDraft,
@@ -277,13 +277,7 @@ const RunComposer = memo(function RunComposer({
   }, [nextEffort, runnerEfforts]);
 
   const isRunning = run.status === 'running';
-  const willSwitchConfig = Boolean(
-    nextRunner !== run.runner ||
-      nextModel !== (run.model || '') ||
-      nextEffort !== (run.effort || '') ||
-      normalizePermissionForRunner(nextRunner, nextPerm) !==
-        normalizePermissionForRunner(run.runner, run.permission_mode)
-  );
+  const willSwitchRunner = nextRunner !== run.runner;
 
   const handleUploadFiles = async (files: File[]) => {
     const imgFiles = files.filter((f) => f.type.startsWith('image/'));
@@ -620,10 +614,10 @@ const RunComposer = memo(function RunComposer({
                   disabled={Boolean(sending)}
                   onClick={() =>
                     void handleSendFollowup(
-                      run.mode === 'plan'
+                      nextMode === 'plan'
                         ? '请继续完成上一步未完成的只读分析，并输出完整清晰的技术方案（Markdown 格式）。'
                         : '请继续完成上一步未完成的代码修改并进行校验。',
-                      run.mode
+                      nextMode
                     )
                   }
                   className="btn-secondary px-3 py-1.5 text-xs shrink-0"
@@ -636,7 +630,7 @@ const RunComposer = memo(function RunComposer({
           </div>
         )}
 
-        {(willSwitchConfig || hasPendingContextSync) && (
+        {(willSwitchRunner || hasPendingContextSync) && (
           <div className="flex items-center gap-2 flex-wrap">
             {hasPendingContextSync && (
               <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-800">
@@ -644,14 +638,11 @@ const RunComposer = memo(function RunComposer({
                 <span>检测到「01 需求与补充」有新修改，下轮追问将自动同步给 AI</span>
               </div>
             )}
-            {willSwitchConfig && (
+            {willSwitchRunner && (
               <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#F4F4F5] border border-[#E4E4E7] text-[11px] text-[#3F3F46]">
                 <SlidersHorizontal className="w-3 h-3 text-[#71717A]" />
                 <span>
-                  下轮切换：{nextRunner.toUpperCase()} · {nextModel || runnerDefaultModel || '默认'} · 思考{' '}
-                  {nextEffort || (effectiveNextDefaultEffort ? `最高(${effectiveNextDefaultEffort})` : '最高')} ·{' '}
-                  {permissionLabel(nextRunner, nextPerm)}
-                  {nextRunner !== run.runner ? '（将自动交接任务上下文）' : ''}
+                  下轮将切换至 {nextRunner.toUpperCase()}（自动交接任务上下文）
                 </span>
               </div>
             )}
@@ -1378,40 +1369,27 @@ export const RunStreamPane = memo(function RunStreamPane({
             </span>
           </span>
 
-          <span className="text-[#D4D4D8] shrink-0">·</span>
-
-          {/* Engine / Model / Effort */}
-          <span
-            className="inline-flex items-center gap-1.5 min-w-0"
-            title={`${
-              usage.verified
-                ? 'CLI 运行时已回传确认当前模型'
-                : '当前请求/默认模型（CLI 完成后将同步实测确认）'
-            } · ${
-              run.mode === 'plan'
-                ? '只读规划'
-                : `编码 · ${permissionLabel(run.runner, run.permission_mode)}`
-            }`}
-          >
-            <span
-              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                usage.verified ? 'bg-emerald-500' : 'bg-[#A1A1AA]'
-              }`}
-            />
-            <span className="uppercase font-semibold text-[#52525B] shrink-0">{run.runner}</span>
-            <span className="font-mono text-[#111113] font-medium truncate max-w-[150px] 2xl:max-w-[220px]">
-              {displayedModel}
-            </span>
-            <span className="text-[#71717A] shrink-0">({displayedEffort})</span>
-          </span>
-
-          {/* Mode & Permission on ultra-wide */}
-          <span className="text-[#D4D4D8] hidden 2xl:inline shrink-0">·</span>
-          <span className="text-[#71717A] hidden 2xl:inline shrink-0">
-            {run.mode === 'plan'
-              ? '只读规划'
-              : `编码 · ${permissionLabel(run.runner, run.permission_mode)}`}
-          </span>
+          {/* Live Running Engine/Model (only shown while actively executing; idle config lives solely in the bottom composer) */}
+          {isRunning && (
+            <>
+              <span className="text-[#D4D4D8] shrink-0">·</span>
+              <span
+                className="inline-flex items-center gap-1.5 min-w-0"
+                title={`本轮实时执行中 · ${
+                  run.mode === 'plan'
+                    ? '只读规划'
+                    : `编码 · ${permissionLabel(run.runner, run.permission_mode)}`
+                }`}
+              >
+                <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-[#2563EB] animate-pulse" />
+                <span className="uppercase font-semibold text-[#52525B] shrink-0">{run.runner}</span>
+                <span className="font-mono text-[#111113] font-medium truncate max-w-[150px] 2xl:max-w-[220px]">
+                  {displayedModel}
+                </span>
+                <span className="text-[#71717A] shrink-0">({displayedEffort})</span>
+              </span>
+            </>
+          )}
 
           {/* Token Telemetry */}
           {hasUsageStats && (
