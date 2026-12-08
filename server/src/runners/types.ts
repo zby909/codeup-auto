@@ -68,7 +68,19 @@ export interface RunningHandle {
 export interface CliSkillItem {
   name: string;
   description: string;
-  source: 'user' | 'shared' | 'plugin' | 'config';
+  source: 'user' | 'shared' | 'config';
+  sourceLabel: string;
+  path: string;
+  fullPath: string;
+}
+
+export interface CliPluginItem {
+  id: string;
+  name: string;
+  version?: string;
+  description?: string;
+  enabled: boolean;
+  source: 'user' | 'remote' | 'bundled' | 'runtime' | 'extension';
   sourceLabel: string;
   path: string;
   fullPath: string;
@@ -87,7 +99,7 @@ export interface CliMcpItem {
 }
 
 export interface CliScannedLocation {
-  kind: 'skills' | 'mcp';
+  kind: 'skills' | 'mcp' | 'plugins';
   label: string;
   path: string;
   fullPath: string;
@@ -96,6 +108,7 @@ export interface CliScannedLocation {
 
 export interface CliCapabilities {
   skills: CliSkillItem[];
+  plugins: CliPluginItem[];
   mcps: CliMcpItem[];
   locations: CliScannedLocation[];
 }

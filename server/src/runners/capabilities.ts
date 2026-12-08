@@ -4,6 +4,7 @@ import path from 'node:path';
 import type {
   CliCapabilities,
   CliMcpItem,
+  CliPluginItem,
   CliScannedLocation,
   CliSkillItem,
   RunnerType,
@@ -590,6 +591,55 @@ export function parseCodexMcpServersToml(
   return items;
 }
 
+export function parseCodexPluginsToml(raw: string): Map<string, boolean> {
+  const states = new Map<string, boolean>();
+  let currentPluginId: string | null = null;
+
+  const lines = raw.replace(/^\uFEFF/, '').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = stripTomlInlineComment(rawLine).trim();
+    if (!line) continue;
+
+    if (line.startsWith('[')) {
+      if (line.startsWith('[[')) {
+        currentPluginId = null;
+        continue;
+      }
+      const endBracket = line.lastIndexOf(']');
+      if (endBracket <= 0) {
+        currentPluginId = null;
+        continue;
+      }
+      const parts = splitTomlHeaderParts(line.slice(1, endBracket).trim());
+      if (parts.length === 2 && parts[0] === 'plugins') {
+        currentPluginId = parts[1];
+        if (!states.has(currentPluginId)) {
+          states.set(currentPluginId, true);
+        }
+      } else {
+        currentPluginId = null;
+      }
+      continue;
+    }
+
+    if (currentPluginId) {
+      const eqIdx = line.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = line.slice(0, eqIdx).trim().replace(/^["']|["']$/g, '');
+      const val = line.slice(eqIdx + 1).trim();
+      if (key === 'enabled') {
+        if (val === 'true') states.set(currentPluginId, true);
+        else if (val === 'false') states.set(currentPluginId, false);
+      } else if (key === 'disabled') {
+        if (val === 'true') states.set(currentPluginId, false);
+        else if (val === 'false') states.set(currentPluginId, true);
+      }
+    }
+  }
+
+  return states;
+}
+
 function dedupeSkills(items: CliSkillItem[]): CliSkillItem[] {
   const seen = new Set<string>();
   const out: CliSkillItem[] = [];
@@ -603,12 +653,35 @@ function dedupeSkills(items: CliSkillItem[]): CliSkillItem[] {
     user: 0,
     shared: 1,
     config: 2,
-    plugin: 3,
   };
   return out.sort(
     (a, b) =>
       sourceRank[a.source] - sourceRank[b.source] ||
       a.sourceLabel.localeCompare(b.sourceLabel) ||
+      a.name.localeCompare(b.name)
+  );
+}
+
+function dedupePlugins(items: CliPluginItem[]): CliPluginItem[] {
+  const seen = new Set<string>();
+  const out: CliPluginItem[] = [];
+  for (const item of items) {
+    const key = item.id.trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  const sourceRank: Record<CliPluginItem['source'], number> = {
+    user: 0,
+    remote: 1,
+    extension: 2,
+    bundled: 3,
+    runtime: 4,
+  };
+  return out.sort(
+    (a, b) =>
+      Number(b.enabled) - Number(a.enabled) ||
+      sourceRank[a.source] - sourceRank[b.source] ||
       a.name.localeCompare(b.name)
   );
 }
@@ -661,7 +734,7 @@ function scanAgyCapabilities(homeDir: string): CliCapabilities {
   const locations: CliScannedLocation[] = [
     makeLocation('skills', '用户全局 Skills', skillsDir, homeDir, true),
     makeLocation('mcp', '用户全局 MCP', mcpConfigPath, homeDir, false),
-    makeLocation('skills', '已装插件目录', pluginsDir, homeDir, true),
+    makeLocation('plugins', '已装插件目录', pluginsDir, homeDir, true),
   ];
 
   const skills: CliSkillItem[] = scanSkillsDirectory(skillsDir, {
@@ -669,6 +742,7 @@ function scanAgyCapabilities(homeDir: string): CliCapabilities {
     source: 'user',
     sourceLabel: '用户全局',
   });
+  const plugins: CliPluginItem[] = [];
   const mcps: CliMcpItem[] = parseJsonMcpServers(mcpConfigPath, homeDir, 'user', '用户配置');
 
   const configJson = readJsonSafe<{
@@ -688,25 +762,40 @@ function scanAgyCapabilities(homeDir: string): CliCapabilities {
       const pluginDir = path.join(pluginsDir, entry.name);
       if (!(entry.isDirectory() || (entry.isSymbolicLink() && isDirSafe(pluginDir)))) continue;
       if (entry.name.startsWith('.')) continue;
-      if (pluginStates[entry.name]?.enabled === false) continue;
 
-      const manifest = readJsonSafe<{ displayName?: string; name?: string; mcpServers?: string }>(
-        path.join(pluginDir, 'plugin.json')
-      );
+      const enabled = pluginStates[entry.name]?.enabled !== false;
+      const manifest = readJsonSafe<{
+        displayName?: string;
+        name?: string;
+        version?: string;
+        description?: string;
+        mcpServers?: string;
+      }>(path.join(pluginDir, 'plugin.json'));
       const displayName = (manifest?.displayName || manifest?.name || entry.name).trim();
+      const version = typeof manifest?.version === 'string' && manifest.version.trim()
+        ? manifest.version.trim()
+        : undefined;
+      const description =
+        typeof manifest?.description === 'string' && manifest.description.trim()
+          ? truncateText(manifest.description, 140)
+          : undefined;
+      const resolvedPluginDir = path.resolve(pluginDir);
+
+      plugins.push({
+        id: entry.name,
+        name: displayName,
+        ...(version ? { version } : {}),
+        ...(description ? { description } : {}),
+        enabled,
+        source: 'user',
+        sourceLabel: '已装插件',
+        path: formatDisplayPath(resolvedPluginDir, homeDir),
+        fullPath: resolvedPluginDir,
+      });
+
+      if (!enabled) continue;
+
       const sourceLabel = `插件 · ${displayName}`;
-
-      const pluginSkillsDir = path.join(pluginDir, 'skills');
-      if (isDirSafe(pluginSkillsDir)) {
-        skills.push(
-          ...scanSkillsDirectory(pluginSkillsDir, {
-            homeDir,
-            source: 'plugin',
-            sourceLabel,
-          })
-        );
-      }
-
       const mcpCandidates: string[] = [];
       if (typeof manifest?.mcpServers === 'string' && manifest.mcpServers.trim()) {
         mcpCandidates.push(path.resolve(pluginDir, manifest.mcpServers.trim()));
@@ -730,9 +819,62 @@ function scanAgyCapabilities(homeDir: string): CliCapabilities {
 
   return {
     skills: dedupeSkills(skills),
+    plugins: dedupePlugins(plugins),
     mcps: dedupeMcps(mcps),
     locations,
   };
+}
+
+function classifyCodexMarketplace(marketplace: string): {
+  source: CliPluginItem['source'];
+  sourceLabel: string;
+} {
+  if (marketplace === 'openai-curated-remote') {
+    return { source: 'remote', sourceLabel: '云端插件' };
+  }
+  if (marketplace === 'created-by-me-remote') {
+    return { source: 'user', sourceLabel: '自建插件' };
+  }
+  if (marketplace === 'openai-bundled') {
+    return { source: 'bundled', sourceLabel: '内置插件' };
+  }
+  if (marketplace === 'openai-primary-runtime') {
+    return { source: 'runtime', sourceLabel: '运行时插件' };
+  }
+  return { source: 'user', sourceLabel: marketplace };
+}
+
+function pickLatestCodexPluginVersionDir(pluginRootDir: string): {
+  versionDir: string;
+  versionName: string;
+  manifestPath: string;
+} | null {
+  let entries: fs.Dirent[] = [];
+  try {
+    entries = fs.readdirSync(pluginRootDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+
+  const candidates: Array<{ versionDir: string; versionName: string; manifestPath: string }> = [];
+  for (const entry of entries) {
+    if (entry.name.startsWith('.') || entry.name.startsWith('plugin-backup-')) continue;
+    const candidateDir = path.join(pluginRootDir, entry.name);
+    if (!(entry.isDirectory() || (entry.isSymbolicLink() && isDirSafe(candidateDir)))) continue;
+    const nestedManifest = path.join(candidateDir, '.codex-plugin', 'plugin.json');
+    const rootManifest = path.join(candidateDir, 'plugin.json');
+    if (isFileSafe(nestedManifest)) {
+      candidates.push({ versionDir: candidateDir, versionName: entry.name, manifestPath: nestedManifest });
+    } else if (isFileSafe(rootManifest)) {
+      candidates.push({ versionDir: candidateDir, versionName: entry.name, manifestPath: rootManifest });
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  const nonLatest = candidates.filter((c) => c.versionName.toLowerCase() !== 'latest');
+  const pool = nonLatest.length > 0 ? nonLatest : candidates;
+  pool.sort((a, b) => b.versionName.localeCompare(a.versionName, undefined, { numeric: true }));
+  return pool[0];
 }
 
 function scanCodexCapabilities(homeDir: string): CliCapabilities {
@@ -740,11 +882,13 @@ function scanCodexCapabilities(homeDir: string): CliCapabilities {
   const codexSkillsDir = path.join(codexRoot, 'skills');
   const sharedSkillsDir = path.join(homeDir, '.agents', 'skills');
   const configTomlPath = path.join(codexRoot, 'config.toml');
+  const pluginsCacheDir = path.join(codexRoot, 'plugins', 'cache');
 
   const locations: CliScannedLocation[] = [
     makeLocation('skills', 'Codex 全局 Skills', codexSkillsDir, homeDir, true),
     makeLocation('skills', '通用 Agent Skills', sharedSkillsDir, homeDir, true),
-    makeLocation('mcp', 'Codex MCP 配置', configTomlPath, homeDir, false),
+    makeLocation('mcp', 'Codex 配置文件', configTomlPath, homeDir, false),
+    makeLocation('plugins', 'Codex 插件目录', pluginsCacheDir, homeDir, true),
   ];
 
   const skills: CliSkillItem[] = [
@@ -763,9 +907,137 @@ function scanCodexCapabilities(homeDir: string): CliCapabilities {
 
   const tomlRaw = isFileSafe(configTomlPath) ? readTextCapped(configTomlPath, 256 * 1024) : '';
   const mcps = tomlRaw ? parseCodexMcpServersToml(tomlRaw, configTomlPath, homeDir) : [];
+  const pluginStates = tomlRaw ? parseCodexPluginsToml(tomlRaw) : new Map<string, boolean>();
+  const plugins: CliPluginItem[] = [];
+  const seenPluginIds = new Set<string>();
+
+  if (isDirSafe(pluginsCacheDir)) {
+    let marketplaces: fs.Dirent[] = [];
+    try {
+      marketplaces = fs.readdirSync(pluginsCacheDir, { withFileTypes: true });
+    } catch {
+      marketplaces = [];
+    }
+
+    for (const mkt of marketplaces.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (mkt.name.startsWith('.')) continue;
+      const mktDir = path.join(pluginsCacheDir, mkt.name);
+      if (!(mkt.isDirectory() || (mkt.isSymbolicLink() && isDirSafe(mktDir)))) continue;
+
+      let pluginDirs: fs.Dirent[] = [];
+      try {
+        pluginDirs = fs.readdirSync(mktDir, { withFileTypes: true });
+      } catch {
+        pluginDirs = [];
+      }
+
+      const { source, sourceLabel } = classifyCodexMarketplace(mkt.name);
+
+      for (const pDir of pluginDirs.sort((a, b) => a.name.localeCompare(b.name))) {
+        if (pDir.name.startsWith('.') || pDir.name.startsWith('plugin-backup-')) continue;
+        const pluginRootDir = path.join(mktDir, pDir.name);
+        if (!(pDir.isDirectory() || (pDir.isSymbolicLink() && isDirSafe(pluginRootDir)))) continue;
+
+        const pluginId = `${pDir.name}@${mkt.name}`;
+        const hasConfigEntry = pluginStates.has(pluginId);
+        const hasRemoteInstallMarker = isFileSafe(
+          path.join(pluginRootDir, '.codex-remote-plugin-install.json')
+        );
+        if (!hasConfigEntry && !hasRemoteInstallMarker) continue;
+
+        const enabled = hasConfigEntry ? pluginStates.get(pluginId) !== false : true;
+        const picked = pickLatestCodexPluginVersionDir(pluginRootDir);
+        const manifest = picked
+          ? readJsonSafe<{
+              name?: string;
+              version?: string;
+              description?: string;
+              mcpServers?: string;
+              interface?: { displayName?: string; shortDescription?: string };
+            }>(picked.manifestPath)
+          : null;
+
+        const displayName = (
+          manifest?.interface?.displayName ||
+          manifest?.name ||
+          pDir.name
+        ).trim();
+        const version =
+          (typeof manifest?.version === 'string' && manifest.version.trim()) ||
+          picked?.versionName ||
+          undefined;
+        const rawDesc =
+          manifest?.interface?.shortDescription ||
+          (typeof manifest?.description === 'string' ? manifest.description.split(/\r?\n/)[0] : '');
+        const description = rawDesc?.trim() ? truncateText(rawDesc, 140) : undefined;
+        const resolvedDir = path.resolve(picked?.versionDir || pluginRootDir);
+
+        seenPluginIds.add(pluginId.toLowerCase());
+        plugins.push({
+          id: pluginId,
+          name: displayName,
+          ...(version ? { version } : {}),
+          ...(description ? { description } : {}),
+          enabled,
+          source,
+          sourceLabel,
+          path: formatDisplayPath(resolvedDir, homeDir),
+          fullPath: resolvedDir,
+        });
+
+        // Include MCP servers from enabled user/remote plugins (skip internal bundled/runtime plumbing).
+        if (enabled && picked && (source === 'remote' || source === 'user')) {
+          const mcpCandidates: string[] = [];
+          if (typeof manifest?.mcpServers === 'string' && manifest.mcpServers.trim()) {
+            mcpCandidates.push(path.resolve(picked.versionDir, manifest.mcpServers.trim()));
+          }
+          mcpCandidates.push(
+            path.join(picked.versionDir, '.mcp.json'),
+            path.join(picked.versionDir, 'mcp_config.json')
+          );
+          for (const candidate of mcpCandidates) {
+            if (isFileSafe(candidate)) {
+              const found = parseJsonMcpServers(
+                candidate,
+                homeDir,
+                'plugin',
+                `插件 · ${displayName}`
+              );
+              if (found.length > 0) {
+                mcps.push(...found);
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Also include any [plugins."..."] entries declared in config.toml whose cache folder wasn't present.
+  for (const [pluginId, enabled] of pluginStates.entries()) {
+    if (seenPluginIds.has(pluginId.toLowerCase())) continue;
+    const atIdx = pluginId.lastIndexOf('@');
+    const namePart = atIdx > 0 ? pluginId.slice(0, atIdx) : pluginId;
+    const mktPart = atIdx > 0 ? pluginId.slice(atIdx + 1) : '';
+    const { source, sourceLabel } = mktPart
+      ? classifyCodexMarketplace(mktPart)
+      : { source: 'user' as const, sourceLabel: 'Codex 配置' };
+    const resolvedCfg = path.resolve(configTomlPath);
+    plugins.push({
+      id: pluginId,
+      name: namePart,
+      enabled,
+      source,
+      sourceLabel,
+      path: formatDisplayPath(resolvedCfg, homeDir),
+      fullPath: resolvedCfg,
+    });
+  }
 
   return {
     skills: dedupeSkills(skills),
+    plugins: dedupePlugins(plugins),
     mcps: dedupeMcps(mcps),
     locations,
   };
@@ -785,12 +1057,14 @@ function scanPiCapabilities(homeDir: string, explicitPiAgentDir?: string): CliCa
   const piSkillsDir = path.join(piAgentDir, 'skills');
   const sharedSkillsDir = path.join(homeDir, '.agents', 'skills');
   const mcpJsonPath = path.join(piAgentDir, 'mcp.json');
+  const extensionsDir = path.join(piAgentDir, 'extensions');
   const settingsJsonPath = path.join(piAgentDir, 'settings.json');
 
   const locations: CliScannedLocation[] = [
     makeLocation('skills', 'Pi 全局 Skills', piSkillsDir, homeDir, true),
     makeLocation('skills', '通用 Agent Skills', sharedSkillsDir, homeDir, true),
     makeLocation('mcp', 'Pi MCP 配置', mcpJsonPath, homeDir, false),
+    makeLocation('plugins', 'Pi 扩展目录', extensionsDir, homeDir, true),
   ];
 
   const skills: CliSkillItem[] = [
@@ -807,7 +1081,74 @@ function scanPiCapabilities(homeDir: string, explicitPiAgentDir?: string): CliCa
     }),
   ];
 
-  const settingsJson = readJsonSafe<{ skills?: unknown }>(settingsJsonPath);
+  const plugins: CliPluginItem[] = [];
+
+  if (isDirSafe(extensionsDir)) {
+    let extEntries: fs.Dirent[] = [];
+    try {
+      extEntries = fs.readdirSync(extensionsDir, { withFileTypes: true });
+    } catch {
+      extEntries = [];
+    }
+    for (const entry of extEntries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+      const fullEntry = path.resolve(extensionsDir, entry.name);
+      if (entry.isDirectory() || (entry.isSymbolicLink() && isDirSafe(fullEntry))) {
+        const pkg = readJsonSafe<{ name?: string; version?: string; description?: string }>(
+          path.join(fullEntry, 'package.json')
+        );
+        plugins.push({
+          id: `ext:${entry.name}`,
+          name: (pkg?.name || entry.name).trim(),
+          ...(pkg?.version ? { version: pkg.version } : {}),
+          ...(pkg?.description ? { description: truncateText(pkg.description, 140) } : {}),
+          enabled: true,
+          source: 'extension',
+          sourceLabel: 'Pi 扩展',
+          path: formatDisplayPath(fullEntry, homeDir),
+          fullPath: fullEntry,
+        });
+      } else if (/\.(?:[cm]?[tj]s)$/i.test(entry.name)) {
+        const baseName = entry.name.replace(/\.(?:[cm]?[tj]s)$/i, '');
+        plugins.push({
+          id: `ext:${entry.name}`,
+          name: baseName,
+          enabled: true,
+          source: 'extension',
+          sourceLabel: 'Pi 扩展',
+          path: formatDisplayPath(fullEntry, homeDir),
+          fullPath: fullEntry,
+        });
+      }
+    }
+  }
+
+  const settingsJson = readJsonSafe<{ skills?: unknown; packages?: unknown }>(settingsJsonPath);
+  if (Array.isArray(settingsJson?.packages)) {
+    const resolvedSettings = path.resolve(settingsJsonPath);
+    for (const rawPkg of settingsJson.packages) {
+      const pkgSpec =
+        typeof rawPkg === 'string'
+          ? rawPkg.trim()
+          : rawPkg && typeof rawPkg === 'object' && typeof (rawPkg as { source?: unknown }).source === 'string'
+            ? String((rawPkg as { source: string }).source).trim()
+            : '';
+      if (!pkgSpec) continue;
+      const isLocal = pkgSpec.startsWith('.') || pkgSpec.startsWith('~') || path.isAbsolute(pkgSpec);
+      const targetFull = isLocal ? path.resolve(expandHomePrefix(pkgSpec, homeDir, piAgentDir)) : resolvedSettings;
+      const cleanName = pkgSpec.replace(/^(?:npm|git):/i, '');
+      plugins.push({
+        id: `pkg:${pkgSpec}`,
+        name: cleanName,
+        enabled: true,
+        source: 'user',
+        sourceLabel: 'Pi 包',
+        path: formatDisplayPath(targetFull, homeDir),
+        fullPath: targetFull,
+      });
+    }
+  }
+
   if (Array.isArray(settingsJson?.skills)) {
     for (const rawEntry of settingsJson.skills) {
       if (typeof rawEntry !== 'string') continue;
@@ -848,6 +1189,7 @@ function scanPiCapabilities(homeDir: string, explicitPiAgentDir?: string): CliCa
 
   return {
     skills: dedupeSkills(skills),
+    plugins: dedupePlugins(plugins),
     mcps: dedupeMcps(mcps),
     locations,
   };

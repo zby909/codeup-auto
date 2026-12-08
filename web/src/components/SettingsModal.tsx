@@ -1162,9 +1162,7 @@ export function SettingsModal({
                   {cliList.map((c) => {
                     const isFocused = capPanelOpen && c.id === selectedCapCli;
                     const skillCount = c.capabilities?.skills.length ?? 0;
-                    const pluginSkillCount =
-                      c.capabilities?.skills.filter((s) => s.source === 'plugin').length ?? 0;
-                    const userSkillCount = skillCount - pluginSkillCount;
+                    const pluginCount = c.capabilities?.plugins.length ?? 0;
                     const mcpCount = c.capabilities?.mcps.length ?? 0;
                     return (
                       <button
@@ -1205,12 +1203,11 @@ export function SettingsModal({
                           <div className="text-[11px] text-[#71717A] leading-relaxed">{c.hint}</div>
                         </div>
 
-                        <div className="pt-2 border-t border-[#E4E4E7] flex items-center justify-between gap-2 text-[10.5px]">
-                          <div className="flex items-center gap-2 text-[#52525B] font-mono min-w-0 truncate">
-                            <span>
-                              Skills {userSkillCount}
-                              {pluginSkillCount > 0 ? `+${pluginSkillCount}` : ''}
-                            </span>
+                        <div className="pt-2 border-t border-[#E4E4E7] flex items-center justify-between gap-1.5 text-[10.5px]">
+                          <div className="flex items-center gap-1.5 text-[#52525B] font-mono min-w-0 truncate">
+                            <span>Skill {skillCount}</span>
+                            <span className="text-[#CBD5E1]">·</span>
+                            <span>插件 {pluginCount}</span>
                             <span className="text-[#CBD5E1]">·</span>
                             <span>MCP {mcpCount}</span>
                           </div>
@@ -1219,7 +1216,7 @@ export function SettingsModal({
                               isFocused ? 'text-[#0757F3]' : 'text-[#71717A]'
                             }`}
                           >
-                            {isFocused ? '正在查看' : '查看能力'}
+                            {isFocused ? '收起' : '查看'}
                           </span>
                         </div>
                       </button>
