@@ -502,11 +502,11 @@ const RunComposer = memo(function RunComposer({
     (runnerEfforts.length > 0 ? runnerEfforts[runnerEfforts.length - 1] : '');
 
   return (
-    <div className="bg-[#F8FAFC]/55 px-6 pb-3.5 pt-2 shrink-0">
+    <div className="bg-[#FAFAFA] px-6 pb-3.5 pt-2 shrink-0">
       <div className="w-full space-y-2">
         {!isRunning && run.mode === 'plan' && run.status === 'waiting_review' && (
-          <div className="flex items-center justify-between gap-3 rounded-2xl border border-[#DCE8FF] bg-[#EEF4FF]/80 px-4 py-2.5">
-            <div className="text-xs text-[#052563]">
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-2.5">
+            <div className="text-xs text-[#111113]">
               {run.workspace_mode === 'direct'
                 ? '方案已生成！认可上方方案即可一键切换为「编码执行」在主目录当前分支直接写代码。'
                 : '方案已生成！认可上方方案即可一键切换为「编码执行」在当前隔离分支直接写代码。'}
@@ -520,7 +520,7 @@ const RunComposer = memo(function RunComposer({
                   'execute'
                 )
               }
-              className="btn-jdix-primary px-4 py-1.5 text-xs shrink-0"
+              className="btn-primary px-3.5 py-1.5 text-xs shrink-0"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
               <span>确认方案 → 开始编码</span>
@@ -529,7 +529,7 @@ const RunComposer = memo(function RunComposer({
         )}
 
         {!isRunning && run.status === 'failed' && run.error_message && (
-          <div className="flex items-start gap-2 rounded-2xl border border-rose-200 bg-rose-50/90 px-4 py-2.5 text-xs text-rose-800">
+          <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">
             <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
             <div className="min-w-0 whitespace-pre-wrap break-words leading-relaxed max-h-28 overflow-y-auto">
               <span className="font-semibold">执行失败原因：</span>
@@ -539,7 +539,7 @@ const RunComposer = memo(function RunComposer({
         )}
 
         {!isRunning && (run.status === 'failed' || run.status === 'aborted') && run.worktree_path && (
-          <div className="flex items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-2.5 flex-wrap">
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 flex-wrap">
             {crossCheckpoint && onResumeCrossReview ? (
               <>
                 <div className="text-xs text-amber-950 min-w-0">
@@ -567,7 +567,7 @@ const RunComposer = memo(function RunComposer({
                         setResumingCross(false);
                       }
                     }}
-                    className="btn-jdix-primary px-3.5 py-1.5 text-xs shrink-0"
+                    className="btn-primary px-3 py-1.5 text-xs shrink-0"
                   >
                     {resumingCross ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -579,7 +579,7 @@ const RunComposer = memo(function RunComposer({
                   <button
                     type="button"
                     onClick={onGoToDiff}
-                    className="btn-jdix-secondary px-3 py-1.5 text-xs shrink-0"
+                    className="btn-secondary px-3 py-1.5 text-xs shrink-0"
                   >
                     <ArrowLeftRight className="w-3.5 h-3.5" />
                     <span>去审阅页重配</span>
@@ -594,7 +594,7 @@ const RunComposer = memo(function RunComposer({
                 <button
                   type="button"
                   onClick={onGoToDiff}
-                  className="btn-jdix-secondary px-3.5 py-1.5 text-xs shrink-0"
+                  className="btn-secondary px-3 py-1.5 text-xs shrink-0"
                 >
                   <ArrowLeftRight className="w-3.5 h-3.5" />
                   <span>去审阅页重跑互审</span>
@@ -618,7 +618,7 @@ const RunComposer = memo(function RunComposer({
                       run.mode
                     )
                   }
-                  className="btn-jdix-secondary px-3.5 py-1.5 text-xs shrink-0"
+                  className="btn-secondary px-3 py-1.5 text-xs shrink-0"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                   <span>一键重试本轮</span>
@@ -631,14 +631,14 @@ const RunComposer = memo(function RunComposer({
         {(willSwitchConfig || hasPendingContextSync) && (
           <div className="flex items-center gap-2 flex-wrap">
             {hasPendingContextSync && (
-              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-800">
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-800">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
                 <span>检测到「01 需求与补充」有新修改，下轮追问将自动同步给 AI</span>
               </div>
             )}
             {willSwitchConfig && (
-              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#EEF4FF] border border-[#DCE8FF] text-[11px] text-[#052563]">
-                <SlidersHorizontal className="w-3 h-3 text-[#0757F3]" />
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#F4F4F5] border border-[#E4E4E7] text-[11px] text-[#3F3F46]">
+                <SlidersHorizontal className="w-3 h-3 text-[#71717A]" />
                 <span>
                   下轮切换：{nextRunner.toUpperCase()} · {nextModel || runnerDefaultModel || '默认'} · 思考{' '}
                   {nextEffort || (effectiveNextDefaultEffort ? `最高(${effectiveNextDefaultEffort})` : '最高')} ·{' '}
@@ -650,8 +650,8 @@ const RunComposer = memo(function RunComposer({
           </div>
         )}
 
-        {/* Floating JDIX Composer Card */}
-        <div className="relative rounded-2xl bg-white border border-[#E5E7EB] shadow-[0_6px_24px_-6px_rgba(15,23,42,0.08)] focus-within:border-[#0757F3]/75 focus-within:shadow-[0_8px_28px_-6px_rgba(7,87,243,0.16)] transition">
+        {/* Crisp Floating Composer Card */}
+        <div className="relative rounded-xl bg-white border border-[#E4E4E7] shadow-xs focus-within:border-[#18181B] transition">
           {/* Subtle top drag-resize bar (double-click to reset) */}
           <div
             onMouseDown={handleStartInputResize}
@@ -662,8 +662,8 @@ const RunComposer = memo(function RunComposer({
             <div
               className={`w-10 h-1 rounded-full transition-colors ${
                 isResizingInput
-                  ? 'bg-[#0757F3]'
-                  : 'bg-[#CBD5E1] group-hover:bg-[#94A3B8]'
+                  ? 'bg-[#2563EB]'
+                  : 'bg-[#D4D4D8] group-hover:bg-[#A1A1AA]'
               }`}
             />
           </div>
@@ -671,19 +671,19 @@ const RunComposer = memo(function RunComposer({
           {/* Pending Follow-up Queue Tray */}
           {queuedFollowups.length > 0 && (
             <div
-              className={`rounded-t-2xl border-b px-3.5 py-2 space-y-1.5 ${
+              className={`rounded-t-xl border-b px-3.5 py-2 space-y-1.5 ${
                 isRunning
-                  ? 'bg-[#F8FAFC] border-[#E5E7EB]/80'
+                  ? 'bg-[#FAFAFA] border-[#E4E4E7]'
                   : 'bg-amber-50/75 border-amber-200/80'
               }`}
             >
               <div className="flex items-center justify-between gap-2 text-[11px]">
                 <span
                   className={`inline-flex items-center gap-1.5 font-medium ${
-                    isRunning ? 'text-[#052563]' : 'text-amber-900'
+                    isRunning ? 'text-[#111113]' : 'text-amber-900'
                   }`}
                 >
-                  <Clock className={`w-3 h-3 ${isRunning ? 'text-[#0757F3]' : 'text-amber-600'}`} />
+                  <Clock className={`w-3 h-3 ${isRunning ? 'text-[#2563EB]' : 'text-amber-600'}`} />
                   <span>
                     {isRunning
                       ? `待发送队列 (${queuedFollowups.length}) · 本轮完成后自动按序执行`
@@ -708,10 +708,10 @@ const RunComposer = memo(function RunComposer({
                   return (
                     <div
                       key={item.id}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-[#E5E7EB]/90 bg-white px-2.5 py-1.5 text-xs"
+                      className="flex items-center justify-between gap-2 rounded-lg border border-[#E4E4E7] bg-white px-2.5 py-1.5 text-xs"
                     >
                       <div className="flex items-center gap-2 min-w-0 flex-1">
-                        <span className="px-1.5 py-0.5 rounded-md bg-[#EEF4FF] text-[#052563] font-mono text-[10px] font-semibold shrink-0">
+                        <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#52525B] font-mono text-[10px] font-semibold shrink-0">
                           #{idx + 1}
                         </span>
                         <span
@@ -721,12 +721,12 @@ const RunComposer = memo(function RunComposer({
                           {item.message}
                         </span>
                         {item.mode && item.mode !== run.mode && (
-                          <span className="px-1.5 py-0.5 rounded-full bg-[#F4F5F7] text-[#52525B] text-[10px] shrink-0">
+                          <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#52525B] text-[10px] shrink-0">
                             {item.mode === 'plan' ? '只读规划' : '编码执行'}
                           </span>
                         )}
                         {item.runner && item.runner !== run.runner && (
-                          <span className="px-1.5 py-0.5 rounded-full bg-[#EEF4FF] text-[#052563] text-[10px] font-mono shrink-0">
+                          <span className="px-1.5 py-0.5 rounded bg-[#EFF6FF] text-[#2563EB] text-[10px] font-mono shrink-0">
                             {item.runner.toUpperCase()}
                           </span>
                         )}
@@ -739,7 +739,7 @@ const RunComposer = memo(function RunComposer({
                                   key={fn}
                                   type="button"
                                   onClick={() => onPreviewImage?.(url)}
-                                  className="rounded border border-emerald-200 hover:border-[#0757F3] overflow-hidden cursor-zoom-in transition"
+                                  className="rounded border border-[#E4E4E7] hover:border-[#18181B] overflow-hidden cursor-zoom-in transition"
                                   title="点击查看大图"
                                 >
                                   <img
@@ -751,7 +751,7 @@ const RunComposer = memo(function RunComposer({
                               );
                             })}
                             {item.userImageFiles.length > 3 && (
-                              <span className="px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px]">
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px]">
                                 +{item.userImageFiles.length - 3}
                               </span>
                             )}
@@ -769,7 +769,7 @@ const RunComposer = memo(function RunComposer({
                               ? '安全中止当前轮并立即插队执行此条追问'
                               : '立即执行此条追问'
                           }
-                          className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-[10.5px] font-medium cursor-pointer disabled:opacity-40 transition"
+                          className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-[10.5px] font-medium cursor-pointer disabled:opacity-40 transition"
                         >
                           {isBusy ? (
                             <Loader2 className="w-2.5 h-2.5 animate-spin" />
@@ -783,7 +783,7 @@ const RunComposer = memo(function RunComposer({
                           disabled={Boolean(busyQueueId || sending)}
                           onClick={() => void handleEditQueuedItem(item)}
                           title="移回输入框修改"
-                          className="p-1 rounded-full text-[#71717A] hover:text-[#052563] hover:bg-[#EEF4FF] cursor-pointer disabled:opacity-40 transition"
+                          className="p-1 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] cursor-pointer disabled:opacity-40 transition"
                         >
                           <Pencil className="w-3 h-3" />
                         </button>
@@ -792,7 +792,7 @@ const RunComposer = memo(function RunComposer({
                           disabled={Boolean(busyQueueId || sending)}
                           onClick={() => void handleDeleteQueuedItem(item.id)}
                           title="移出队列"
-                          className="p-1 rounded-full text-[#94A3B8] hover:text-rose-600 hover:bg-rose-50 cursor-pointer disabled:opacity-40 transition"
+                          className="p-1 rounded-md text-[#71717A] hover:text-rose-600 hover:bg-rose-50 cursor-pointer disabled:opacity-40 transition"
                         >
                           <X className="w-3 h-3" />
                         </button>
@@ -809,18 +809,18 @@ const RunComposer = memo(function RunComposer({
               {followupImages.map((img) => (
                 <div
                   key={img.filename}
-                  className="relative rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] p-0.5"
+                  className="relative rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-0.5"
                 >
                   <button
                     type="button"
                     onClick={() => onPreviewImage?.(img.url)}
-                    className="block rounded-lg overflow-hidden cursor-zoom-in"
+                    className="block rounded-md overflow-hidden cursor-zoom-in"
                     title={`点击查看大图 (${img.name})`}
                   >
                     <img
                       src={img.url}
                       alt={img.name}
-                      className="h-12 w-16 object-cover rounded-lg bg-white hover:opacity-90 transition"
+                      className="h-12 w-16 object-cover rounded-md bg-white hover:opacity-90 transition"
                     />
                   </button>
                   <button
@@ -829,7 +829,7 @@ const RunComposer = memo(function RunComposer({
                       setFollowupImages((prev) => prev.filter((x) => x.filename !== img.filename));
                       void api.deleteUploadedImage(img.filename).catch(() => {});
                     }}
-                    className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-[#052563] text-white hover:bg-rose-600 flex items-center justify-center cursor-pointer transition"
+                    className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-[#18181B] text-white hover:bg-rose-600 flex items-center justify-center cursor-pointer transition"
                   >
                     <X className="w-2.5 h-2.5" />
                   </button>
@@ -881,12 +881,12 @@ const RunComposer = memo(function RunComposer({
                   ? 'AI 正在回复中：可随时输入追问（Enter 加入排队 · Ctrl+Enter 立即打断执行 · Shift+Enter 换行）...'
                   : '继续追问、指出细节调整，或 Ctrl+V 粘贴截图（Enter 发送，Shift+Enter 换行，顶部横条可拖动调高）...'
             }
-            className="w-full bg-transparent px-4 pt-3 pb-2 text-[13px] leading-relaxed text-[#171717] placeholder:text-[#94A3B8] focus:outline-none disabled:opacity-50 resize-none overflow-y-auto"
+            className="w-full bg-transparent px-4 pt-3 pb-2 text-[13px] leading-relaxed text-[#111113] placeholder:text-[#71717A] focus:outline-none disabled:opacity-50 resize-none overflow-y-auto"
           />
 
           {/* Borderless Inline Controls Footer */}
-          <div className="px-3 py-2 border-t border-[#F1F5F9] flex items-center justify-between gap-2 flex-wrap">
-            <div className="flex items-center gap-1 flex-wrap">
+          <div className="px-3 py-1.5 border-t border-[#F0F0F2] flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-0.5 flex-wrap">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -903,17 +903,17 @@ const RunComposer = memo(function RunComposer({
                 type="button"
                 disabled={Boolean(sending) || uploadingImg || !run.worktree_path}
                 onClick={() => fileInputRef.current?.click()}
-                className="p-1.5 rounded-full text-[#71717A] hover:text-[#052563] hover:bg-[#EEF4FF] disabled:opacity-40 cursor-pointer shrink-0 transition"
+                className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] disabled:opacity-40 cursor-pointer shrink-0 transition"
                 title="上传或 Ctrl+V 粘贴截图"
               >
                 {uploadingImg ? (
-                  <Loader2 className="w-4 h-4 animate-spin text-[#0757F3]" />
+                  <Loader2 className="w-4 h-4 animate-spin text-[#2563EB]" />
                 ) : (
                   <ImagePlus className="w-4 h-4" />
                 )}
               </button>
 
-              <span className="h-3.5 w-px bg-[#E5E7EB] mx-0.5" />
+              <span className="h-3.5 w-px bg-[#E4E4E7] mx-1" />
 
               <select
                 value={nextRunner}
@@ -925,7 +925,7 @@ const RunComposer = memo(function RunComposer({
                   setNextEffort('');
                 }}
                 disabled={Boolean(sending)}
-                className="bg-transparent hover:bg-[#F4F5F7] focus:bg-[#F4F5F7] rounded-lg px-2 py-1 text-[11px] font-semibold text-[#171717] focus:outline-none cursor-pointer transition"
+                className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-semibold text-[#111113] focus:outline-none cursor-pointer transition"
                 title="本轮/下轮追问引擎"
               >
                 {clis.map((c) => (
@@ -944,7 +944,7 @@ const RunComposer = memo(function RunComposer({
                   setNextEffort('');
                 }}
                 disabled={Boolean(sending)}
-                className="bg-transparent hover:bg-[#F4F5F7] focus:bg-[#F4F5F7] rounded-lg px-2 py-1 text-[11px] font-mono text-[#52525B] max-w-[210px] truncate focus:outline-none cursor-pointer transition"
+                className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-mono text-[#52525B] max-w-[210px] truncate focus:outline-none cursor-pointer transition"
                 title="切换本轮/下轮模型"
               >
                 <option value="">
@@ -965,7 +965,7 @@ const RunComposer = memo(function RunComposer({
                     setNextEffort(e.target.value);
                   }}
                   disabled={Boolean(sending)}
-                  className="bg-transparent hover:bg-[#F4F5F7] focus:bg-[#F4F5F7] rounded-lg px-2 py-1 text-[11px] font-medium text-[#52525B] focus:outline-none cursor-pointer transition"
+                  className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-medium text-[#52525B] focus:outline-none cursor-pointer transition"
                   title="默认使用该模型真实支持的最高思考/推理档位"
                 >
                   <option value="">
@@ -1001,7 +1001,7 @@ const RunComposer = memo(function RunComposer({
                   setNextMode(e.target.value as RunMode);
                 }}
                 disabled={Boolean(sending)}
-                className="bg-transparent hover:bg-[#F4F5F7] focus:bg-[#F4F5F7] rounded-lg px-2 py-1 text-[11px] font-medium text-[#52525B] focus:outline-none cursor-pointer transition"
+                className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-medium text-[#52525B] focus:outline-none cursor-pointer transition"
                 title="本轮/下轮追问模式"
               >
                 <option value="plan">只读规划</option>
@@ -1020,7 +1020,7 @@ const RunComposer = memo(function RunComposer({
                   }
                   onClick={() => void handleSteerNow()}
                   title="安全中止当前轮并立即按此指令续跑 (Ctrl+Enter)"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-medium cursor-pointer transition shrink-0"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-medium cursor-pointer transition shrink-0"
                 >
                   {sending === 'steer' ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1038,7 +1038,7 @@ const RunComposer = memo(function RunComposer({
                   }
                   onClick={() => void handleQueueFollowup()}
                   title="加入待发送队列，当前轮结束后自动按序执行 (Enter)"
-                  className="btn-jdix-primary px-3.5 py-1.5 text-xs shrink-0"
+                  className="btn-primary px-3 py-1 text-xs shrink-0"
                 >
                   {sending === 'queue' ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1057,7 +1057,7 @@ const RunComposer = memo(function RunComposer({
                   !run.worktree_path
                 }
                 onClick={() => void handleSendFollowup()}
-                className="btn-jdix-primary px-4 py-1.5 text-xs shrink-0"
+                className="btn-primary px-3.5 py-1 text-xs shrink-0"
               >
                 <Send className="w-3.5 h-3.5" />
                 <span>{sending === 'send' ? '发送中' : '发送'}</span>
@@ -1287,11 +1287,11 @@ export const RunStreamPane = memo(function RunStreamPane({
 
   if (!run) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center p-10 text-center bg-[#F8FAFC]/55 space-y-3">
-        <div className="w-12 h-12 rounded-2xl bg-[#EEF4FF] border border-[#DCE8FF] flex items-center justify-center">
-          <Bot className="w-5 h-5 text-[#0757F3]" />
+      <div className="flex-1 flex flex-col items-center justify-center p-10 text-center bg-[#FAFAFA] space-y-3">
+        <div className="w-11 h-11 rounded-xl bg-white border border-[#E4E4E7] flex items-center justify-center shadow-xs">
+          <Bot className="w-5 h-5 text-[#52525B]" />
         </div>
-        <div className="font-serif text-[18px] font-medium tracking-[-0.015em] text-[#171717]">
+        <div className="text-[15px] font-semibold tracking-[-0.015em] text-[#111113]">
           尚未启动 AI 执行
         </div>
         <div className="text-xs text-[#71717A] max-w-md leading-relaxed">
@@ -1338,9 +1338,9 @@ export const RunStreamPane = memo(function RunStreamPane({
   };
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 bg-[#F8FAFC]/55">
+    <div className="flex-1 flex flex-col min-h-0 bg-[#FAFAFA]">
       {/* Crisp Single-line Telemetry & Action Ribbon */}
-      <div className="px-6 py-1.5 border-b border-[#E5E7EB] bg-white flex items-center justify-between gap-2 text-[11px] shrink-0 flex-wrap xl:flex-nowrap">
+      <div className="px-6 py-1.5 border-b border-[#E4E4E7] bg-white flex items-center justify-between gap-2 text-[11px] shrink-0 flex-wrap xl:flex-nowrap">
         <div className="flex items-center gap-1.5 text-[#71717A] min-w-0 overflow-hidden">
           {/* Branch */}
           <span
@@ -1357,7 +1357,7 @@ export const RunStreamPane = memo(function RunStreamPane({
             </span>
           </span>
 
-          <span className="text-[#CBD5E1] shrink-0">·</span>
+          <span className="text-[#D4D4D8] shrink-0">·</span>
 
           {/* Engine / Model / Effort */}
           <span
@@ -1374,18 +1374,18 @@ export const RunStreamPane = memo(function RunStreamPane({
           >
             <span
               className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                usage.verified ? 'bg-emerald-500' : 'bg-[#94A3B8]'
+                usage.verified ? 'bg-emerald-500' : 'bg-[#A1A1AA]'
               }`}
             />
             <span className="uppercase font-semibold text-[#52525B] shrink-0">{run.runner}</span>
-            <span className="font-mono text-[#052563] font-medium truncate max-w-[150px] 2xl:max-w-[220px]">
+            <span className="font-mono text-[#111113] font-medium truncate max-w-[150px] 2xl:max-w-[220px]">
               {displayedModel}
             </span>
             <span className="text-[#71717A] shrink-0">({displayedEffort})</span>
           </span>
 
           {/* Mode & Permission on ultra-wide */}
-          <span className="text-[#CBD5E1] hidden 2xl:inline shrink-0">·</span>
+          <span className="text-[#D4D4D8] hidden 2xl:inline shrink-0">·</span>
           <span className="text-[#71717A] hidden 2xl:inline shrink-0">
             {run.mode === 'plan'
               ? '只读规划'
@@ -1395,13 +1395,13 @@ export const RunStreamPane = memo(function RunStreamPane({
           {/* Token Telemetry */}
           {hasUsageStats && (
             <>
-              <span className="text-[#CBD5E1] hidden lg:inline shrink-0">·</span>
+              <span className="text-[#D4D4D8] hidden lg:inline shrink-0">·</span>
               <span
                 className="hidden lg:inline-flex items-center gap-1.5 font-mono text-[10.5px] text-[#71717A] tabular-nums shrink-0"
                 title={`输入: ${usage.input_tokens ?? '-'} | 缓存命中: ${usage.cache_read_tokens ?? '-'} | 思考: ${usage.thinking_tokens ?? '-'} | 输出: ${usage.output_tokens ?? '-'}`}
               >
                 {typeof usage.thinking_tokens === 'number' && (
-                  <span className="text-[#052563] font-medium">
+                  <span className="text-[#111113] font-medium">
                     思考 {formatTok(usage.thinking_tokens)}
                   </span>
                 )}
@@ -1409,7 +1409,7 @@ export const RunStreamPane = memo(function RunStreamPane({
                   入 {formatTok(usage.input_tokens)} / 出 {formatTok(usage.output_tokens)}
                 </span>
                 {typeof usage.duration_seconds === 'number' && (
-                  <span className="text-[#94A3B8] hidden 2xl:inline">
+                  <span className="text-[#71717A] hidden 2xl:inline">
                     {formatDuration(usage.duration_seconds)}
                   </span>
                 )}
@@ -1419,15 +1419,15 @@ export const RunStreamPane = memo(function RunStreamPane({
         </div>
 
         {/* Quiet Ghost Actions */}
-        <div className="flex items-center gap-1 flex-wrap shrink-0">
+        <div className="flex items-center gap-0.5 flex-wrap shrink-0">
           {events.length > 0 && (
             <button
               type="button"
               onClick={() => setExpandAllProcess((v) => !v)}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium transition cursor-pointer ${
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition cursor-pointer ${
                 expandAllProcess
-                  ? 'bg-[#EEF4FF] text-[#052563] border border-[#DCE8FF]'
-                  : 'text-[#52525B] hover:text-[#171717] hover:bg-[#F4F5F7]'
+                  ? 'bg-[#F4F4F5] text-[#111113]'
+                  : 'text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5]'
               }`}
               title={expandAllProcess ? '折叠连续的工具调用与命令记录' : '展开全部工具调用与命令记录'}
             >
@@ -1442,12 +1442,12 @@ export const RunStreamPane = memo(function RunStreamPane({
 
           {run.worktree_path && (
             <>
-              {events.length > 0 && <span className="h-3.5 w-px bg-[#E5E7EB] mx-0.5" />}
+              {events.length > 0 && <span className="h-3.5 w-px bg-[#E4E4E7] mx-1" />}
               <button
                 type="button"
                 disabled={openingTarget !== null}
                 onClick={() => void handleOpenExternal('vscode')}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium text-[#52525B] hover:text-[#171717] hover:bg-[#F4F5F7] transition cursor-pointer disabled:opacity-45"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer disabled:opacity-45"
                 title={`在 VS Code 中打开 ${run.worktree_path}`}
               >
                 <Code2 className="w-3 h-3 text-[#71717A]" />
@@ -1457,7 +1457,7 @@ export const RunStreamPane = memo(function RunStreamPane({
                 type="button"
                 disabled={openingTarget !== null}
                 onClick={() => void handleOpenExternal('explorer')}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium text-[#52525B] hover:text-[#171717] hover:bg-[#F4F5F7] transition cursor-pointer disabled:opacity-45"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer disabled:opacity-45"
                 title={`在资源管理器中打开 ${run.worktree_path}`}
               >
                 <FolderOpen className="w-3 h-3 text-[#71717A]" />
@@ -1467,7 +1467,7 @@ export const RunStreamPane = memo(function RunStreamPane({
                 type="button"
                 disabled={openingTarget !== null}
                 onClick={() => void handleOpenExternal('terminal')}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium text-[#52525B] hover:text-[#171717] hover:bg-[#F4F5F7] transition cursor-pointer disabled:opacity-45"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer disabled:opacity-45"
                 title={`在终端中打开 ${run.worktree_path}`}
               >
                 <TerminalSquare className="w-3 h-3 text-[#71717A]" />
@@ -1487,7 +1487,7 @@ export const RunStreamPane = memo(function RunStreamPane({
                       setOpenErr('浏览器剪贴板写入失败，请手动复制路径');
                     });
                 }}
-                className="p-1.5 rounded-full text-[#71717A] hover:text-[#171717] hover:bg-[#F4F5F7] transition cursor-pointer"
+                className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
                 title={`复制目录路径：${run.worktree_path}`}
               >
                 <Copy className="w-3 h-3" />
@@ -1499,7 +1499,7 @@ export const RunStreamPane = memo(function RunStreamPane({
             <button
               type="button"
               onClick={() => void onAbort()}
-              className="ml-1 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-[11px] font-medium cursor-pointer transition"
+              className="ml-1 inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-[11px] font-medium cursor-pointer transition"
             >
               <Square className="w-2.5 h-2.5 fill-current" />
               <span>中止</span>
@@ -1509,10 +1509,10 @@ export const RunStreamPane = memo(function RunStreamPane({
             <button
               type="button"
               onClick={onGoToDiff}
-              className="group ml-1 btn-jdix-secondary px-3 py-1 text-[11px] !rounded-full"
+              className="group ml-1 btn-secondary px-2.5 py-1 text-[11px]"
             >
               <span>去审阅 Diff</span>
-              <ArrowRight className="w-3 h-3 transition-transform duration-200 group-hover:translate-x-0.5" />
+              <ArrowRight className="w-3 h-3 text-[#71717A] transition-transform duration-150 group-hover:translate-x-0.5" />
             </button>
           )}
         </div>
@@ -1545,12 +1545,12 @@ export const RunStreamPane = memo(function RunStreamPane({
         >
           <div className="w-full space-y-3 animate-panel-enter">
             {eventsMeta?.hasMore && eventsMeta.omittedCount > 0 && onLoadOlderEvents && (
-              <div className="flex items-center justify-between gap-3 flex-wrap rounded-xl border border-[#DCE8FF] bg-[#EEF4FF]/70 px-3.5 py-2 text-xs text-[#052563]">
+              <div className="flex items-center justify-between gap-3 flex-wrap rounded-lg border border-[#E4E4E7] bg-white px-3.5 py-2 text-xs text-[#3F3F46]">
                 <div className="flex items-center gap-2 min-w-0">
-                  <Clock className="w-3.5 h-3.5 text-[#0757F3] shrink-0" />
+                  <Clock className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
                   <span className="leading-snug">
                     已完整保留全部对话与互审结论，已按需折叠更早的{' '}
-                    <strong className="font-mono tabular-nums">{eventsMeta.omittedCount}</strong>{' '}
+                    <strong className="font-mono tabular-nums text-[#111113]">{eventsMeta.omittedCount}</strong>{' '}
                     条过程事件（当前 {events.length} / {eventsMeta.total} 条）
                   </span>
                 </div>
@@ -1559,12 +1559,12 @@ export const RunStreamPane = memo(function RunStreamPane({
                     type="button"
                     disabled={loadingOlderEvents}
                     onClick={() => void handleLoadOlderWithAnchor(false)}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white hover:bg-[#F8FAFC] border border-[#DCE8FF] text-[#052563] text-[11px] font-medium cursor-pointer transition disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white hover:bg-[#F4F4F5] border border-[#E4E4E7] text-[#111113] text-[11px] font-medium cursor-pointer transition disabled:opacity-50"
                   >
                     {loadingOlderEvents ? (
-                      <Loader2 className="w-3 h-3 animate-spin text-[#0757F3]" />
+                      <Loader2 className="w-3 h-3 animate-spin text-[#2563EB]" />
                     ) : (
-                      <ChevronsUpDown className="w-3 h-3 text-[#0757F3]" />
+                      <ChevronsUpDown className="w-3 h-3 text-[#71717A]" />
                     )}
                     <span>{loadingOlderEvents ? '加载中...' : '加载更早 400 条'}</span>
                   </button>
@@ -1572,7 +1572,7 @@ export const RunStreamPane = memo(function RunStreamPane({
                     type="button"
                     disabled={loadingOlderEvents}
                     onClick={() => void handleLoadOlderWithAnchor(true)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[#52525B] hover:text-[#052563] hover:bg-white/80 text-[11px] font-medium cursor-pointer transition disabled:opacity-50"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] text-[11px] font-medium cursor-pointer transition disabled:opacity-50"
                     title="一次性展开该任务全部历史工具与命令记录"
                   >
                     <span>全部展开</span>
@@ -1595,30 +1595,30 @@ export const RunStreamPane = memo(function RunStreamPane({
             {/* Live streaming Markdown preview while AI is typing */}
             {isRunning && streamingText.trim() && (
               <div
-                className={`animate-msg-enter mr-auto w-full max-w-[92%] overflow-hidden rounded-2xl rounded-tl-[6px] border bg-white shadow-[0_4px_18px_-6px_rgba(7,87,243,0.14)] ${
+                className={`animate-msg-enter mr-auto w-full max-w-[92%] overflow-hidden rounded-xl border bg-white ${
                   streamingDelta?.actor === 'reviewer'
-                    ? 'border-[#DCE8FF] border-l-[3px] border-l-[#052563]'
+                    ? 'border-[#E4E4E7] border-l-[3px] border-l-[#18181B]'
                     : streamingDelta?.actor === 'coder'
                       ? 'border-emerald-200 border-l-[3px] border-l-emerald-600'
-                      : 'border-[#DCE8FF]'
+                      : 'border-[#E4E4E7]'
                 }`}
               >
                 <div className="h-[2px] w-full jdix-live-filament" />
                 <div className="px-5 py-4 space-y-2.5">
                   <div
-                    className={`flex items-center justify-between text-[11.5px] font-semibold border-b border-[#F1F5F9] pb-2 ${
-                      streamingDelta?.actor === 'coder' ? 'text-emerald-700' : 'text-[#052563]'
+                    className={`flex items-center justify-between text-[11.5px] font-semibold border-b border-[#F0F0F2] pb-2 ${
+                      streamingDelta?.actor === 'coder' ? 'text-emerald-700' : 'text-[#111113]'
                     }`}
                   >
                     <span className="inline-flex items-center gap-1.5">
                       <Loader2
                         className={`w-3.5 h-3.5 animate-spin ${
-                          streamingDelta?.actor === 'coder' ? 'text-emerald-600' : 'text-[#0757F3]'
+                          streamingDelta?.actor === 'coder' ? 'text-emerald-600' : 'text-[#2563EB]'
                         }`}
                       />
                       <span>{streamingDelta?.label || '正在实时输出...'}</span>
                     </span>
-                    <span className="font-mono text-[10.5px] text-[#94A3B8] tabular-nums">
+                    <span className="font-mono text-[10.5px] text-[#71717A] tabular-nums">
                       {streamingText.length} 字
                     </span>
                   </div>
@@ -1629,7 +1629,7 @@ export const RunStreamPane = memo(function RunStreamPane({
 
             {isRunning && !streamingText.trim() && (
               <div className="flex items-center gap-2.5 text-xs text-[#52525B] py-2 font-medium">
-                <Loader2 className="w-4 h-4 animate-spin text-[#0757F3] shrink-0" />
+                <Loader2 className="w-4 h-4 animate-spin text-[#2563EB] shrink-0" />
                 <span>
                   {liveActorLabel
                     ? `${liveActorLabel} 正在分析与处理中...`
@@ -1646,9 +1646,9 @@ export const RunStreamPane = memo(function RunStreamPane({
           <button
             type="button"
             onClick={() => scrollToBottom(!isRunning)}
-            className="animate-msg-enter absolute bottom-3 right-6 z-10 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/95 backdrop-blur-xs hover:bg-white border border-[#E5E7EB] shadow-[0_8px_24px_-6px_rgba(15,23,42,0.14)] text-xs font-medium text-[#171717] transition cursor-pointer"
+            className="animate-msg-enter absolute bottom-3 right-6 z-10 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white hover:bg-[#FAFAFA] border border-[#E4E4E7] shadow-sm text-xs font-medium text-[#111113] transition cursor-pointer"
           >
-            {isRunning && <span className="w-1.5 h-1.5 rounded-full bg-[#0757F3] animate-pulse" />}
+            {isRunning && <span className="w-1.5 h-1.5 rounded-full bg-[#2563EB] animate-pulse" />}
             <ArrowDown className="w-3.5 h-3.5 text-[#71717A]" />
             <span>{isRunning ? '回到底部看实时输出' : '回到底部'}</span>
           </button>
@@ -1682,13 +1682,13 @@ export const RunStreamPane = memo(function RunStreamPane({
         createPortal(
           <div
             data-codeup-overlay="true"
-            className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-6"
+            className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-6"
             onClick={() => setPreviewImg(null)}
           >
             <button
               type="button"
               onClick={() => setPreviewImg(null)}
-              className="absolute top-4 right-4 p-2 rounded-full bg-white text-[#171717] hover:bg-[#F4F5F7] shadow-lg cursor-pointer"
+              className="absolute top-4 right-4 p-2 rounded-lg bg-white text-[#111113] hover:bg-[#F4F4F5] shadow-lg cursor-pointer"
               aria-label="关闭大图预览"
             >
               <X className="w-5 h-5" />
@@ -1696,7 +1696,7 @@ export const RunStreamPane = memo(function RunStreamPane({
             <img
               src={previewImg}
               alt="preview"
-              className="max-w-full max-h-full rounded-xl shadow-2xl border border-[#E5E7EB] bg-white"
+              className="max-w-full max-h-full rounded-xl shadow-2xl border border-[#E4E4E7] bg-white"
               onClick={(e) => e.stopPropagation()}
             />
           </div>,

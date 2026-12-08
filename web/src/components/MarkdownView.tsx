@@ -27,8 +27,8 @@ function CodeBlock({
   };
 
   return (
-    <div className="my-3 rounded-xl border border-[#1E293B] bg-[#0F172A] text-[#F1F5F9] overflow-hidden shadow-[0_2px_10px_-2px_rgba(15,23,42,0.16)]">
-      <div className="px-3.5 py-1.5 border-b border-[#1E293B] bg-[#0B1120] flex items-center justify-between text-[10.5px] font-mono text-[#94A3B8]">
+    <div className="my-3 rounded-lg border border-[#27272A] bg-[#141417] text-[#F4F4F5] overflow-hidden">
+      <div className="px-3.5 py-1.5 border-b border-[#27272A] bg-[#0E0E11] flex items-center justify-between text-[10.5px] font-mono text-[#A1A1AA]">
         <span>{lang || 'code'}</span>
         <button
           type="button"
@@ -48,17 +48,17 @@ function CodeBlock({
 
 const MARKDOWN_COMPONENTS: Components = {
   h1: ({ children }) => (
-    <h1 className="font-serif text-[18px] font-medium tracking-[-0.02em] text-[#171717] mt-4 mb-2 pb-1.5 border-b border-[#E5E7EB]">
+    <h1 className="text-[16px] font-semibold tracking-[-0.02em] text-[#111113] mt-4 mb-2 pb-1.5 border-b border-[#E4E4E7]">
       {children}
     </h1>
   ),
   h2: ({ children }) => (
-    <h2 className="font-serif text-[15.5px] font-medium tracking-[-0.015em] text-[#171717] mt-3.5 mb-1.5 pb-1 border-b border-[#F1F5F9]">
+    <h2 className="text-[14.5px] font-semibold tracking-[-0.015em] text-[#111113] mt-3.5 mb-1.5 pb-1 border-b border-[#F0F0F2]">
       {children}
     </h2>
   ),
   h3: ({ children }) => (
-    <h3 className="text-[13.5px] font-semibold text-[#171717] mt-3 mb-1">
+    <h3 className="text-[13.5px] font-semibold text-[#111113] mt-3 mb-1">
       {children}
     </h3>
   ),
@@ -76,42 +76,42 @@ const MARKDOWN_COMPONENTS: Components = {
   ),
   li: ({ children }) => <li className="leading-[1.7]">{children}</li>,
   blockquote: ({ children }) => (
-    <blockquote className="my-2.5 pl-3.5 py-1.5 border-l-2 border-[#0757F3]/40 bg-[#F8FAFC] text-[#52525B] rounded-r-lg">
+    <blockquote className="my-2.5 pl-3.5 py-1.5 border-l-2 border-[#D4D4D8] bg-[#FAFAFA] text-[#52525B] rounded-r-md">
       {children}
     </blockquote>
   ),
-  hr: () => <hr className="my-3.5 border-[#E5E7EB]" />,
+  hr: () => <hr className="my-3.5 border-[#E4E4E7]" />,
   a: ({ href, children }) => (
     <a
       href={href}
       target="_blank"
       rel="noreferrer"
-      className="text-[#0757F3] underline decoration-[#0757F3]/35 hover:text-[#052563] hover:decoration-[#052563] underline-offset-[3px] transition"
+      className="text-[#2563EB] underline decoration-[#2563EB]/35 hover:text-[#1D4ED8] hover:decoration-[#1D4ED8] underline-offset-[3px] transition"
     >
       {children}
     </a>
   ),
   table: ({ children }) => (
-    <div className="my-3 overflow-x-auto rounded-xl border border-[#E5E7EB]">
+    <div className="my-3 overflow-x-auto rounded-lg border border-[#E4E4E7]">
       <table className="min-w-full border-collapse text-xs">{children}</table>
     </div>
   ),
   thead: ({ children }) => (
-    <thead className="bg-[#F8FAFC] text-[#3F3F46] font-semibold border-b border-[#E5E7EB]">
+    <thead className="bg-[#FAFAFA] text-[#3F3F46] font-semibold border-b border-[#E4E4E7]">
       {children}
     </thead>
   ),
   tbody: ({ children }) => (
-    <tbody className="divide-y divide-[#F1F5F9] bg-white">{children}</tbody>
+    <tbody className="divide-y divide-[#F0F0F2] bg-white">{children}</tbody>
   ),
-  tr: ({ children }) => <tr className="hover:bg-[#F8FAFC]">{children}</tr>,
+  tr: ({ children }) => <tr className="hover:bg-[#FAFAFA]">{children}</tr>,
   th: ({ children }) => (
-    <th className="px-3 py-2 text-left font-semibold text-[#171717] border-r border-[#F1F5F9] last:border-r-0">
+    <th className="px-3 py-2 text-left font-semibold text-[#111113] border-r border-[#F0F0F2] last:border-r-0">
       {children}
     </th>
   ),
   td: ({ children }) => (
-    <td className="px-3 py-2 text-[#3F3F46] align-top border-r border-[#F1F5F9] last:border-r-0">
+    <td className="px-3 py-2 text-[#3F3F46] align-top border-r border-[#F0F0F2] last:border-r-0">
       {children}
     </td>
   ),
@@ -121,7 +121,7 @@ const MARKDOWN_COMPONENTS: Components = {
       src={src}
       alt={alt || ''}
       loading="lazy"
-      className="max-w-full max-h-96 rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] my-2 object-contain"
+      className="max-w-full max-h-96 rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] my-2 object-contain"
     />
   ),
   code: ({ node: _node, className, children, ...rest }) => {
@@ -133,14 +133,14 @@ const MARKDOWN_COMPONENTS: Components = {
     return (
       <code
         {...rest}
-        className="px-1.5 py-0.5 rounded-md bg-[#F4F5F7] border border-[#E5E7EB] text-[#052563] font-mono text-[11.5px]"
+        className="px-1.5 py-0.5 rounded bg-[#F4F4F5] border border-[#E4E4E7] text-[#111113] font-mono text-[11.5px]"
       >
         {children}
       </code>
     );
   },
   strong: ({ children }) => (
-    <strong className="font-semibold text-[#171717]">{children}</strong>
+    <strong className="font-semibold text-[#111113]">{children}</strong>
   ),
 };
 

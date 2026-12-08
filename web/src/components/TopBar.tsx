@@ -172,41 +172,45 @@ export const TopBar = memo(function TopBar({
   const userInitial = identity?.user?.name?.trim().slice(-1) || 'U';
 
   return (
-    <header className="h-12 shrink-0 bg-white/95 backdrop-blur-md border-b border-[#E5E7EB] px-4 flex items-center justify-between gap-3 relative z-30 select-none">
-      {/* Left: JDIX-style Brand Wordmark + Pill Source Selector */}
-      <div className="flex items-center gap-2.5 min-w-0">
-        <div className="flex items-center gap-2 shrink-0">
-          <span className="text-[15px] font-black tracking-[-0.045em] text-[#052563] leading-none">
+    <header className="h-11 shrink-0 bg-white border-b border-[#E4E4E7] px-3.5 flex items-center justify-between gap-3 relative z-30 select-none">
+      {/* Left: Minimal Brand Wordmark + Inline Breadcrumb Selectors */}
+      <div className="flex items-center gap-1.5 min-w-0">
+        <div className="flex items-center gap-1.5 shrink-0 pr-1">
+          <span className="text-[13.5px] font-bold tracking-[-0.03em] text-[#111113] leading-none">
             CODEUP
           </span>
-          <span className="h-3.5 w-px bg-[#E5E7EB]" />
-          <span className="text-[12.5px] font-medium text-[#171717] tracking-[-0.01em] hidden sm:inline">
-            AI Workbench
+          <span className="text-[11.5px] font-medium text-[#71717A] hidden sm:inline">
+            Workbench
           </span>
         </div>
 
-        {/* JDIX Rounded-Full Pill Selector for Company Entity, Project & Sprint */}
-        <div className="flex items-center gap-0.5 rounded-full border border-[#EAECEF] bg-[#F4F5F7] p-0.5 min-w-0 ml-0.5">
+        <span className="h-3.5 w-px bg-[#E4E4E7] shrink-0" />
+
+        {/* Clean Borderless Inline Source Selectors */}
+        <div className="flex items-center gap-0.5 min-w-0">
           {yunxiaoProfiles.length > 1 && (
-            <select
-              value={activeProfile?.id || ''}
-              disabled={switchingProfile || loading}
-              onChange={(e) => void handleSelectProfile(e.target.value)}
-              className="bg-[#EEF4FF] hover:bg-[#E1ECFF] rounded-full px-2.5 py-1 text-[11.5px] font-semibold text-[#052563] border border-[#DCE8FF] focus:outline-none max-w-[130px] truncate transition cursor-pointer disabled:opacity-50"
-              title="切换公司云效主体"
-            >
-              {yunxiaoProfiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+            <>
+              <select
+                value={activeProfile?.id || ''}
+                disabled={switchingProfile || loading}
+                onChange={(e) => void handleSelectProfile(e.target.value)}
+                className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[12px] font-medium text-[#111113] focus:outline-none max-w-[130px] truncate transition cursor-pointer disabled:opacity-50"
+                title="切换公司云效主体"
+              >
+                {yunxiaoProfiles.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              <span className="text-[#D4D4D8] text-xs select-none">/</span>
+            </>
           )}
 
           <select
             value={projectId}
             onChange={(e) => onChangeProject(e.target.value)}
-            className="bg-white hover:bg-white rounded-full px-2.5 py-1 text-[11.5px] font-medium text-[#052563] shadow-[0_1px_2px_rgba(15,23,42,0.05)] focus:outline-none max-w-[155px] truncate transition cursor-pointer"
+            className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[12px] font-medium text-[#111113] focus:outline-none max-w-[165px] truncate transition cursor-pointer"
             title="选择云效项目"
           >
             {projects.length === 0 && (
@@ -219,10 +223,12 @@ export const TopBar = memo(function TopBar({
             ))}
           </select>
 
+          <span className="text-[#D4D4D8] text-xs select-none">/</span>
+
           <select
             value={sprintId}
             onChange={(e) => onChangeSprint(e.target.value)}
-            className="bg-transparent hover:bg-white/75 focus:bg-white rounded-full px-2.5 py-1 text-[11.5px] font-medium text-[#52525B] hover:text-[#171717] focus:outline-none max-w-[165px] truncate transition cursor-pointer"
+            className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[12px] font-normal text-[#52525B] hover:text-[#111113] focus:outline-none max-w-[165px] truncate transition cursor-pointer"
             title="选择云效迭代"
           >
             <option value="">全部迭代</option>
@@ -234,8 +240,10 @@ export const TopBar = memo(function TopBar({
           </select>
         </div>
 
-        {/* Subtle Utility Actions */}
-        <div className="flex items-center gap-1">
+        <span className="h-3.5 w-px bg-[#E4E4E7] mx-0.5 shrink-0 hidden sm:inline-block" />
+
+        {/* Quiet Ghost Utility Actions */}
+        <div className="flex items-center gap-0.5">
           <div className="relative" ref={urlMenuRef}>
             <button
               type="button"
@@ -243,10 +251,10 @@ export const TopBar = memo(function TopBar({
                 setUrlOpen((v) => !v);
                 setUrlError('');
               }}
-              className={`inline-flex h-7 items-center gap-1.5 px-2.5 rounded-full border text-[11.5px] font-medium transition cursor-pointer ${
+              className={`inline-flex h-7 items-center gap-1.5 px-2 rounded-md text-[12px] font-medium transition cursor-pointer ${
                 urlOpen
-                  ? 'border-[#0757F3] bg-[#EEF4FF] text-[#052563]'
-                  : 'border-[#E5E7EB] bg-[#F8FAFC] hover:bg-[#F1F5F9] text-[#52525B] hover:text-[#171717]'
+                  ? 'bg-[#F4F4F5] text-[#111113]'
+                  : 'text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5]'
               }`}
               title="粘贴云效迭代或工作项链接快速定位"
             >
@@ -255,8 +263,8 @@ export const TopBar = memo(function TopBar({
             </button>
 
             {urlOpen && (
-              <div className="absolute left-0 top-9 w-96 rounded-2xl border border-[#E5E7EB] bg-white shadow-[0_16px_44px_-8px_rgba(15,23,42,0.14)] p-4 z-50">
-                <div className="text-xs font-semibold text-[#171717] mb-2">
+              <div className="absolute left-0 top-9 w-96 rounded-xl border border-[#E4E4E7] bg-white shadow-xl p-4 z-50">
+                <div className="text-xs font-semibold text-[#111113] mb-2">
                   粘贴云效迭代或任务页面 URL
                 </div>
                 <input
@@ -268,7 +276,7 @@ export const TopBar = memo(function TopBar({
                     if (e.key === 'Escape') setUrlOpen(false);
                   }}
                   placeholder="https://devops.aliyun.com/projex/project/.../sprint/..."
-                  className="w-full bg-[#F8FAFC] border border-[#E5E7EB] rounded-lg px-3 py-2 text-xs text-[#171717] focus:outline-none focus:border-[#0757F3] focus:bg-white transition"
+                  className="w-full bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-3 py-2 text-xs text-[#111113] focus:outline-none focus:border-[#18181B] focus:bg-white transition"
                   autoFocus
                 />
                 {urlError && <div className="text-[11px] text-rose-600 mt-1.5">{urlError}</div>}
@@ -276,7 +284,7 @@ export const TopBar = memo(function TopBar({
                   <button
                     type="button"
                     onClick={() => setUrlOpen(false)}
-                    className="px-3 py-1.5 rounded-lg text-xs text-[#52525B] hover:text-[#171717] hover:bg-[#F4F5F7] cursor-pointer transition"
+                    className="px-3 py-1.5 rounded-md text-xs text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] cursor-pointer transition"
                   >
                     取消
                   </button>
@@ -284,7 +292,7 @@ export const TopBar = memo(function TopBar({
                     type="button"
                     disabled={parsing || !urlInput.trim()}
                     onClick={() => void handleParse()}
-                    className="btn-jdix-primary px-3.5 py-1.5 text-xs"
+                    className="btn-primary px-3 py-1.5 text-xs"
                   >
                     {parsing ? '解析中...' : '识别并切换'}
                   </button>
@@ -297,33 +305,33 @@ export const TopBar = memo(function TopBar({
             type="button"
             onClick={onRefresh}
             disabled={loading}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-[#E5E7EB] bg-[#F8FAFC] hover:bg-[#F1F5F9] text-[#52525B] hover:text-[#171717] disabled:opacity-40 transition cursor-pointer"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] disabled:opacity-40 transition cursor-pointer"
             title="刷新云效任务列表"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-[#0757F3]' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-[#2563EB]' : ''}`} />
           </button>
         </div>
       </div>
 
-      {/* Right: JDIX Rounded-Full Status & Utility Pills */}
-      <div className="flex items-center gap-1.5 shrink-0">
-        {/* Runs Center Pill */}
+      {/* Right: Quiet Borderless Toolbar */}
+      <div className="flex items-center gap-1 shrink-0">
+        {/* Runs Center */}
         <button
           type="button"
           onClick={onOpenRunsDrawer}
-          className={`inline-flex h-7 items-center gap-1.5 px-2.5 rounded-full border text-[11.5px] font-medium transition cursor-pointer ${
+          className={`inline-flex h-7 items-center gap-1.5 px-2.5 rounded-md text-[12px] font-medium transition cursor-pointer ${
             activeRunCount > 0
-              ? 'border-[#DCE8FF] bg-[#EEF4FF] text-[#052563] hover:bg-[#E1ECFF]'
+              ? 'bg-[#EFF6FF] text-[#2563EB] hover:bg-[#EFF6FF]'
               : waitingReviewCount > 0
-                ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100/70'
-                : 'border-[#E5E7EB] bg-[#F8FAFC] text-[#52525B] hover:bg-[#F1F5F9] hover:text-[#171717]'
+                ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100/70'
+                : 'text-[#52525B] hover:bg-[#F4F4F5] hover:text-[#111113]'
           }`}
           title="打开全局运行中心：查看所有并行/历史任务、一键跳转与批量清理 Worktree"
         >
           {activeRunCount > 0 ? (
             <span className="relative flex h-2 w-2">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#0757F3] opacity-65" />
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-[#0757F3]" />
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#2563EB] opacity-60" />
+              <span className="relative inline-flex rounded-full h-2 w-2 bg-[#2563EB]" />
             </span>
           ) : waitingReviewCount > 0 ? (
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
@@ -348,7 +356,7 @@ export const TopBar = memo(function TopBar({
           <button
             type="button"
             onClick={() => onOpenSettings('repos')}
-            className="inline-flex h-7 items-center gap-1 px-2.5 rounded-full border border-amber-300/85 bg-amber-50/90 text-amber-800 hover:bg-amber-100/80 text-[11.5px] font-medium transition cursor-pointer"
+            className="inline-flex h-7 items-center gap-1 px-2.5 rounded-md border border-amber-300/80 bg-amber-50 text-amber-800 hover:bg-amber-100/80 text-[12px] font-medium transition cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>绑定仓库</span>
@@ -358,21 +366,23 @@ export const TopBar = memo(function TopBar({
         <button
           type="button"
           onClick={onOpenNewLocalTask}
-          className="inline-flex h-7 items-center gap-1 px-2.5 rounded-full border border-[#E5E7EB] bg-[#F8FAFC] hover:bg-[#F1F5F9] text-[11.5px] text-[#52525B] hover:text-[#171717] font-medium transition cursor-pointer"
+          className="inline-flex h-7 items-center gap-1 px-2 rounded-md text-[12px] text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] font-medium transition cursor-pointer"
           title="新建本地自定义任务"
         >
           <Plus className="w-3.5 h-3.5" />
           <span className="hidden lg:inline">本地任务</span>
         </button>
 
+        <span className="h-3.5 w-px bg-[#E4E4E7] mx-0.5" />
+
         {notificationSupported && (
           <button
             type="button"
             onClick={onToggleNotifications}
-            className={`inline-flex h-7 w-7 items-center justify-center rounded-full border transition cursor-pointer ${
+            className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition cursor-pointer ${
               notificationsEnabled
-                ? 'border-[#DCE8FF] bg-[#EEF4FF] text-[#052563]'
-                : 'border-[#E5E7EB] bg-[#F8FAFC] text-[#71717A] hover:text-[#171717] hover:bg-[#F1F5F9]'
+                ? 'text-[#2563EB] bg-[#EFF6FF]'
+                : 'text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5]'
             }`}
             title={
               notificationsEnabled
@@ -391,11 +401,7 @@ export const TopBar = memo(function TopBar({
         <button
           type="button"
           onClick={onToggleTheme}
-          className={`inline-flex h-7 w-7 items-center justify-center rounded-full border transition cursor-pointer ${
-            isDark
-              ? 'border-[#DCE8FF] bg-[#EEF4FF] text-amber-400 hover:bg-[#E1ECFF]'
-              : 'border-[#E5E7EB] bg-[#F8FAFC] text-[#52525B] hover:text-[#171717] hover:bg-[#F1F5F9]'
-          }`}
+          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
           title={
             isDark
               ? `当前暗色模式${themeMode === 'system' ? '（跟随系统）' : ''} · 点击切换为浅色模式`
@@ -410,22 +416,22 @@ export const TopBar = memo(function TopBar({
           <button
             type="button"
             onClick={onOpenUpdateModal}
-            className="inline-flex h-7 items-center gap-1.5 px-2.5 rounded-full border border-[#DCE8FF] bg-[#EEF4FF] hover:bg-[#E1ECFF] text-[11.5px] font-semibold text-[#052563] transition cursor-pointer"
+            className="inline-flex h-7 items-center gap-1.5 px-2 rounded-md bg-[#EFF6FF] text-[12px] font-medium text-[#2563EB] transition cursor-pointer"
             title={
               updateBusy
                 ? '正在更新工作台，点击查看进度'
                 : `发现新版本${updateLatestVersion ? ` v${updateLatestVersion}` : ''}，点击查看更新内容并一键升级`
             }
           >
-            <ArrowUpCircle className={`w-3.5 h-3.5 text-[#0757F3] ${updateBusy ? 'animate-pulse' : ''}`} />
-            <span className="hidden lg:inline">{updateBusy ? '更新中...' : '有新版本'}</span>
+            <ArrowUpCircle className={`w-3.5 h-3.5 ${updateBusy ? 'animate-pulse' : ''}`} />
+            <span className="hidden lg:inline">{updateBusy ? '更新中...' : '更新'}</span>
           </button>
         )}
 
         <button
           type="button"
           onClick={onOpenHelp}
-          className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-[#E5E7EB] bg-[#F8FAFC] hover:bg-[#F1F5F9] text-[#52525B] hover:text-[#171717] transition cursor-pointer"
+          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
           title="使用说明与配置手册（含云效 Token 获取与权限清单）"
           aria-label="打开使用说明与配置手册"
         >
@@ -435,7 +441,7 @@ export const TopBar = memo(function TopBar({
         <button
           type="button"
           onClick={() => onOpenSettings('repos')}
-          className="inline-flex h-7 items-center gap-1.5 px-2.5 rounded-full border border-[#E5E7EB] bg-[#F8FAFC] hover:bg-[#F1F5F9] text-[11.5px] text-[#52525B] hover:text-[#171717] font-medium transition cursor-pointer"
+          className="inline-flex h-7 items-center gap-1.5 px-2 rounded-md text-[12px] text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] font-medium transition cursor-pointer"
           title="打开工作台设置"
         >
           <Settings className="w-3.5 h-3.5" />
@@ -447,14 +453,14 @@ export const TopBar = memo(function TopBar({
             <button
               type="button"
               onClick={() => setProfileMenuOpen((v) => !v)}
-              className={`inline-flex h-7 items-center gap-1.5 pl-0.5 pr-2 rounded-full border text-[11.5px] transition cursor-pointer ${
+              className={`inline-flex h-7 items-center gap-1.5 pl-1 pr-1.5 rounded-md text-[12px] transition cursor-pointer ${
                 profileMenuOpen
-                  ? 'border-[#0757F3] bg-[#EEF4FF] text-[#052563]'
-                  : 'border-[#E5E7EB] bg-[#F8FAFC] hover:bg-[#F1F5F9] text-[#3F3F46]'
+                  ? 'bg-[#F4F4F5] text-[#111113]'
+                  : 'hover:bg-[#F4F4F5] text-[#3F3F46]'
               }`}
               title={`${identity?.user?.name || activeProfile?.name || '云效连接'} · ${activeProfile ? `当前主体: ${activeProfile.name}` : `凭证来源: ${identity?.tokenSource || '未连接'}`}（点击切换或新增公司云效主体）`}
             >
-              <span className="w-5 h-5 rounded-full bg-[#EEF4FF] text-[#052563] text-[10px] font-semibold flex items-center justify-center shrink-0">
+              <span className="w-5 h-5 rounded-md bg-[#F4F4F5] border border-[#E4E4E7] text-[#111113] text-[10px] font-semibold flex items-center justify-center shrink-0">
                 {userInitial}
               </span>
               <span className="font-medium hidden xl:inline max-w-[96px] truncate">
@@ -471,18 +477,18 @@ export const TopBar = memo(function TopBar({
                       : 'bg-rose-500'
                 }`}
               />
-              <ChevronDown className="w-3 h-3 text-[#94A3B8] shrink-0" />
+              <ChevronDown className="w-3 h-3 text-[#71717A] shrink-0" />
             </button>
 
             {profileMenuOpen && (
-              <div className="absolute right-0 top-9 w-72 rounded-2xl border border-[#E5E7EB] bg-white shadow-[0_16px_44px_-8px_rgba(15,23,42,0.16)] p-2 z-50 space-y-1.5">
-                <div className="px-2.5 py-1.5 border-b border-[#F1F5F9]">
+              <div className="absolute right-0 top-9 w-72 rounded-xl border border-[#E4E4E7] bg-white shadow-xl p-1.5 z-50 space-y-1">
+                <div className="px-2.5 py-1.5 border-b border-[#F0F0F2]">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[#171717] truncate">
+                    <span className="text-xs font-semibold text-[#111113] truncate">
                       {identity?.user?.name || activeProfile?.name || '云效主体'}
                     </span>
                     <span
-                      className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium ${
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
                         identity?.mode === 'live'
                           ? 'bg-emerald-50 text-emerald-700'
                           : identity?.mode === 'mock'
@@ -516,40 +522,40 @@ export const TopBar = memo(function TopBar({
                           type="button"
                           disabled={switchingProfile}
                           onClick={() => void handleSelectProfile(p.id)}
-                          className={`w-full text-left px-2.5 py-2 rounded-xl flex items-center justify-between gap-2 transition cursor-pointer disabled:opacity-50 ${
+                          className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 transition cursor-pointer disabled:opacity-50 ${
                             isCur
-                              ? 'bg-[#EEF4FF] text-[#052563]'
-                              : 'hover:bg-[#F8FAFC] text-[#3F3F46]'
+                              ? 'bg-[#F4F4F5] text-[#111113]'
+                              : 'hover:bg-[#FAFAFA] text-[#3F3F46]'
                           }`}
                         >
                           <div className="min-w-0 flex items-center gap-2">
                             <Building2
                               className={`w-3.5 h-3.5 shrink-0 ${
-                                isCur ? 'text-[#0757F3]' : 'text-[#94A3B8]'
+                                isCur ? 'text-[#111113]' : 'text-[#71717A]'
                               }`}
                             />
                             <div className="min-w-0">
                               <div className="text-xs font-medium truncate">{p.name}</div>
-                              <div className="text-[10px] font-mono text-[#94A3B8] truncate">
+                              <div className="text-[10px] font-mono text-[#71717A] truncate">
                                 {p.has_token ? p.token_masked : '未配置 Token'}
                               </div>
                             </div>
                           </div>
-                          {isCur && <Check className="w-3.5 h-3.5 text-[#0757F3] shrink-0" />}
+                          {isCur && <Check className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />}
                         </button>
                       );
                     })}
                   </div>
                 )}
 
-                <div className="pt-1 border-t border-[#F1F5F9]">
+                <div className="pt-1 border-t border-[#F0F0F2]">
                   <button
                     type="button"
                     onClick={() => {
                       setProfileMenuOpen(false);
                       onOpenSettings('yunxiao');
                     }}
-                    className="w-full px-2.5 py-1.5 rounded-xl text-left text-[11.5px] font-medium text-[#0757F3] hover:bg-[#EEF4FF] flex items-center gap-1.5 transition cursor-pointer"
+                    className="w-full px-2.5 py-1.5 rounded-lg text-left text-[11.5px] font-medium text-[#2563EB] hover:bg-[#F4F4F5] flex items-center gap-1.5 transition cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     <span>管理 / 新增其他公司主体...</span>

@@ -238,26 +238,25 @@ export function UpdateModal({
       }}
     >
       <div
-        className="w-full max-w-2xl max-h-[86vh] rounded-2xl border border-[#E5E7EB] bg-white shadow-[0_24px_64px_-12px_rgba(15,23,42,0.2)] flex flex-col overflow-hidden"
+        className="w-full max-w-2xl max-h-[86vh] rounded-xl border border-[#E4E4E7] bg-white shadow-2xl flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-6 py-4 border-b border-[#E5E7EB] bg-white flex items-center justify-between gap-3 shrink-0">
+        <div className="px-6 py-3.5 border-b border-[#E4E4E7] bg-white flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
-            <span className="jdix-section-dot" />
-            <h2 className="font-serif text-[18px] font-medium tracking-[-0.015em] text-[#171717]">
+            <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[#111113]">
               工作台版本与在线更新
             </h2>
             {updateInfo && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#F4F5F7] border border-[#E5E7EB] text-[10.5px] font-mono text-[#52525B]">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#F4F4F5] border border-[#E4E4E7] text-[10.5px] font-mono text-[#52525B]">
                 {updateInfo.installMode === 'git' ? (
                   <>
-                    <GitBranch className="w-3 h-3 text-[#0757F3]" />
+                    <GitBranch className="w-3 h-3 text-[#71717A]" />
                     <span>Git 仓库</span>
                   </>
                 ) : (
                   <>
-                    <Package className="w-3 h-3 text-[#0757F3]" />
+                    <Package className="w-3 h-3 text-[#71717A]" />
                     <span>发布包</span>
                   </>
                 )}
@@ -268,7 +267,7 @@ export function UpdateModal({
             type="button"
             disabled={isBusy}
             onClick={onClose}
-            className="p-1.5 rounded-full text-[#94A3B8] hover:text-[#171717] hover:bg-[#F4F5F7] cursor-pointer disabled:opacity-40 transition"
+            className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] cursor-pointer disabled:opacity-40 transition"
             aria-label="关闭更新弹窗"
           >
             <X className="w-4 h-4" />
@@ -427,7 +426,7 @@ export function UpdateModal({
               </div>
 
               {updateJob.logs.length > 0 && (
-                <div className="rounded-xl border border-[#1E293B] bg-[#0F172A] text-[#CBD5E1] p-3 font-mono text-[11px] leading-relaxed max-h-44 overflow-y-auto space-y-0.5">
+                <div className="rounded-lg border border-[#27272A] bg-[#141417] text-[#D4D4D8] p-3 font-mono text-[11px] leading-relaxed max-h-44 overflow-y-auto space-y-0.5">
                   {updateJob.logs.map((line, idx) => (
                     <div key={idx} className="break-all">
                       {line}

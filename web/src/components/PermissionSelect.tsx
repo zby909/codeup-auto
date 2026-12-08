@@ -176,10 +176,10 @@ export function PermissionSelect({
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className={`rounded-full transition cursor-pointer flex items-center justify-center p-1 ${
+        className={`rounded-md transition cursor-pointer flex items-center justify-center p-1 ${
           open
-            ? 'bg-[#EEF4FF] text-[#0757F3]'
-            : 'text-[#94A3B8] hover:text-[#052563] hover:bg-white'
+            ? 'bg-[#F4F4F5] text-[#111113]'
+            : 'text-[#71717A] hover:text-[#111113] hover:bg-white'
         }`}
         title="查看当前引擎各权限档位的具体说明与客户端对照"
         aria-label="查看权限档位说明"
@@ -189,28 +189,28 @@ export function PermissionSelect({
 
       {open && (
         <div
-          className={`absolute z-50 w-[356px] max-w-[92vw] rounded-2xl border border-[#E5E7EB] bg-white shadow-[0_16px_44px_-8px_rgba(15,23,42,0.16)] p-4 space-y-2.5 text-left ${
+          className={`absolute z-50 w-[356px] max-w-[92vw] rounded-xl border border-[#E4E4E7] bg-white shadow-xl p-4 space-y-2.5 text-left ${
             popoverDirection === 'up'
               ? 'bottom-full mb-2 left-0'
               : 'top-full mt-2 right-0'
           }`}
         >
-          <div className="flex items-center justify-between gap-2 border-b border-[#F1F5F9] pb-2.5">
-            <div className="flex items-center gap-2 text-xs font-semibold text-[#171717]">
-              <Shield className="w-3.5 h-3.5 text-[#0757F3]" />
+          <div className="flex items-center justify-between gap-2 border-b border-[#F0F0F2] pb-2.5">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#111113]">
+              <Shield className="w-3.5 h-3.5 text-[#52525B]" />
               <span>{runnerTitle} 权限模式对照</span>
             </div>
             <button
               type="button"
               onClick={() => setOpen(false)}
-              className="p-1 rounded-full text-[#94A3B8] hover:text-[#171717] hover:bg-[#F4F5F7] cursor-pointer transition"
+              className="p-1 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] cursor-pointer transition"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
 
           {forcedReadonly && (
-            <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-[10.5px] text-amber-800 leading-relaxed">
+            <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[10.5px] text-amber-800 leading-relaxed">
               当前模式为 <strong>「只读规划」</strong>，本轮将强制使用只读权限；如需修改代码，请先把右侧模式切为「编码执行」。
             </div>
           )}
@@ -227,23 +227,23 @@ export function PermissionSelect({
                     onChange(opt.mode);
                     setOpen(false);
                   }}
-                  className={`w-full text-left rounded-xl border p-2.5 space-y-1 transition cursor-pointer disabled:cursor-default ${
+                  className={`w-full text-left rounded-lg border p-2.5 space-y-1 transition cursor-pointer disabled:cursor-default ${
                     selected
-                      ? 'border-[#BFDBFE] bg-[#EEF4FF]/75'
-                      : 'border-[#E5E7EB] bg-[#F8FAFC] hover:bg-white hover:border-[#CBD5E1]'
+                      ? 'border-[#BFDBFE] bg-[#EFF6FF]'
+                      : 'border-[#E4E4E7] bg-[#FAFAFA] hover:bg-white hover:border-[#D4D4D8]'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11.5px] font-semibold text-[#171717]">
+                    <span className="text-[11.5px] font-semibold text-[#111113]">
                       {opt.optionLabel.replace(/^权限:\s*/, '')}
                     </span>
                     {selected && (
-                      <span className="px-2 py-0.5 rounded-full bg-[#0757F3] text-white text-[9.5px] font-medium">
+                      <span className="px-1.5 py-0.5 rounded bg-[#2563EB] text-white text-[9.5px] font-medium">
                         当前选中
                       </span>
                     )}
                   </div>
-                  <div className="text-[10.5px] font-medium text-[#052563]">
+                  <div className="text-[10.5px] font-medium text-[#2563EB]">
                     {opt.clientEquivalent}
                   </div>
                   <div className="text-[11px] text-[#52525B] leading-relaxed">
@@ -254,8 +254,8 @@ export function PermissionSelect({
             })}
           </div>
 
-          <div className="rounded-xl bg-[#F8FAFC] border border-[#E5E7EB] px-3 py-2 text-[10.5px] text-[#71717A] leading-relaxed">
-            提示：<strong className="text-[#171717]">「只读出方案」</strong>
+          <div className="rounded-lg bg-[#FAFAFA] border border-[#E4E4E7] px-3 py-2 text-[10.5px] text-[#71717A] leading-relaxed">
+            提示：<strong className="text-[#111113]">「只读出方案」</strong>
             下无论选哪一档都会强制只读；日常编码保持第一档即可，仅 Codex 需要联网装包或访问本地服务时切「完全访问」。
           </div>
         </div>

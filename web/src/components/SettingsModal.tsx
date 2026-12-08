@@ -54,7 +54,7 @@ interface SettingsModalProps {
 }
 
 const INPUT_CLS =
-  'w-full bg-white border border-[#E5E7EB] rounded-lg px-3 py-1.5 text-xs text-[#171717] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0757F3] transition';
+  'w-full bg-white border border-[#E4E4E7] rounded-md px-3 py-1.5 text-xs text-[#111113] placeholder:text-[#71717A] focus:outline-none focus:border-[#18181B] transition';
 
 export function SettingsModal({
   open,
@@ -429,140 +429,140 @@ export function SettingsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/30 backdrop-blur-[2px] flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-4xl max-h-[88vh] rounded-2xl border border-[#E5E7EB] bg-white shadow-[0_24px_64px_-12px_rgba(15,23,42,0.2)] flex flex-col overflow-hidden"
+        className="w-full max-w-4xl max-h-[88vh] rounded-xl border border-[#E4E4E7] bg-white shadow-2xl flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header */}
-        <div className="px-6 py-4 border-b border-[#E5E7EB] bg-white flex items-center justify-between gap-3 flex-wrap">
-          <div className="flex items-center gap-4 flex-wrap">
-            <h2 className="flex items-center gap-2.5 font-serif text-[18px] font-medium tracking-[-0.015em] text-[#171717]">
-              <span className="jdix-section-dot" />
-              <span>工作台设置</span>
+        {/* Header — Clean Single-Row Title Bar + Flush Underline Tabs */}
+        <div className="border-b border-[#E4E4E7] bg-white shrink-0">
+          <div className="px-6 pt-3.5 pb-2.5 flex items-center justify-between gap-3">
+            <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[#111113]">
+              工作台设置
             </h2>
-            <div className="flex items-center gap-1 rounded-full border border-[#EAECEF] bg-[#F4F5F7] p-1 text-xs">
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => {
-                  setTab('repos');
-                  setMsg(null);
+                  onClose();
+                  onOpenUpdateModal();
                 }}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full transition cursor-pointer ${
-                  tab === 'repos'
-                    ? 'bg-white text-[#052563] font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                    : 'text-[#52525B] hover:text-[#171717]'
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium transition cursor-pointer ${
+                  hasUpdate
+                    ? 'border-[#BFDBFE] bg-[#EFF6FF] text-[#2563EB]'
+                    : 'border-[#E4E4E7] bg-white text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5]'
                 }`}
+                title="检查工作台新版本并支持一键原地升级"
               >
-                <FolderGit2 className="w-3.5 h-3.5" />
-                <span>本地代码仓库 ({repos.length})</span>
+                <ArrowUpCircle className={`w-3.5 h-3.5 ${hasUpdate ? 'text-[#2563EB]' : ''}`} />
+                <span>{hasUpdate ? '有新版本' : '检查更新'}</span>
               </button>
+              <div
+                className="inline-flex items-center gap-0.5 rounded-md border border-[#E4E4E7] bg-[#F4F4F5] p-0.5 text-[11px]"
+                role="group"
+                aria-label="外观主题"
+              >
+                {(
+                  [
+                    { id: 'light', label: '浅色', Icon: Sun },
+                    { id: 'dark', label: '暗色', Icon: Moon },
+                    { id: 'system', label: '自动', Icon: Monitor },
+                  ] as const
+                ).map(({ id, label, Icon }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => onChangeThemeMode(id)}
+                    title={
+                      id === 'light'
+                        ? '始终使用浅色模式'
+                        : id === 'dark'
+                          ? '始终使用暗色模式'
+                          : '跟随操作系统外观自动切换'
+                    }
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-[4px] transition cursor-pointer ${
+                      themeMode === id
+                        ? 'bg-white text-[#111113] font-semibold shadow-xs'
+                        : 'text-[#52525B] hover:text-[#111113]'
+                    }`}
+                  >
+                    <Icon className="w-3 h-3" />
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
               <button
                 type="button"
-                onClick={() => {
-                  setTab('yunxiao');
-                  setMsg(null);
-                }}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full transition cursor-pointer ${
-                  tab === 'yunxiao'
-                    ? 'bg-white text-[#052563] font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                    : 'text-[#52525B] hover:text-[#171717]'
-                }`}
+                onClick={onClose}
+                className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] cursor-pointer transition"
               >
-                <KeyRound className="w-3.5 h-3.5" />
-                <span>云效连接</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setTab('ai');
-                  setMsg(null);
-                }}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full transition cursor-pointer ${
-                  tab === 'ai'
-                    ? 'bg-white text-[#052563] font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                    : 'text-[#52525B] hover:text-[#171717]'
-                }`}
-              >
-                <Cpu className="w-3.5 h-3.5" />
-                <span>AI 引擎与公司 API</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setTab('storage');
-                  setMsg(null);
-                }}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full transition cursor-pointer ${
-                  tab === 'storage'
-                    ? 'bg-white text-[#052563] font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                    : 'text-[#52525B] hover:text-[#171717]'
-                }`}
-              >
-                <HardDrive className="w-3.5 h-3.5" />
-                <span>存储清理</span>
+                <X className="w-4 h-4" />
               </button>
             </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+
+          <div className="px-6 flex items-center gap-5 text-xs">
             <button
               type="button"
               onClick={() => {
-                onClose();
-                onOpenUpdateModal();
+                setTab('repos');
+                setMsg(null);
               }}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-medium transition cursor-pointer ${
-                hasUpdate
-                  ? 'border-[#DCE8FF] bg-[#EEF4FF] text-[#052563] hover:bg-[#E1ECFF]'
-                  : 'border-[#E5E7EB] bg-[#F8FAFC] text-[#52525B] hover:text-[#171717] hover:bg-[#F1F5F9]'
+              className={`inline-flex items-center gap-1.5 pb-2.5 pt-0.5 border-b-2 -mb-px transition-colors cursor-pointer ${
+                tab === 'repos'
+                  ? 'border-[#18181B] text-[#111113] font-semibold'
+                  : 'border-transparent text-[#71717A] hover:text-[#111113] font-medium'
               }`}
-              title="检查工作台新版本并支持一键原地升级"
             >
-              <ArrowUpCircle className={`w-3.5 h-3.5 ${hasUpdate ? 'text-[#0757F3]' : ''}`} />
-              <span>{hasUpdate ? '有新版本' : '检查更新'}</span>
+              <FolderGit2 className="w-3.5 h-3.5" />
+              <span>本地代码仓库 ({repos.length})</span>
             </button>
-            <div
-              className="inline-flex items-center gap-0.5 rounded-full border border-[#EAECEF] bg-[#F4F5F7] p-0.5 text-[11px]"
-              role="group"
-              aria-label="外观主题"
-            >
-              {(
-                [
-                  { id: 'light', label: '浅色', Icon: Sun },
-                  { id: 'dark', label: '暗色', Icon: Moon },
-                  { id: 'system', label: '自动', Icon: Monitor },
-                ] as const
-              ).map(({ id, label, Icon }) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => onChangeThemeMode(id)}
-                  title={
-                    id === 'light'
-                      ? '始终使用浅色模式'
-                      : id === 'dark'
-                        ? '始终使用暗色模式'
-                        : '跟随操作系统外观自动切换'
-                  }
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full transition cursor-pointer ${
-                    themeMode === id
-                      ? 'bg-white text-[#052563] font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                      : 'text-[#52525B] hover:text-[#171717]'
-                  }`}
-                >
-                  <Icon className="w-3 h-3" />
-                  <span>{label}</span>
-                </button>
-              ))}
-            </div>
             <button
               type="button"
-              onClick={onClose}
-              className="p-1.5 rounded-full text-[#94A3B8] hover:text-[#171717] hover:bg-[#F4F5F7] cursor-pointer transition"
+              onClick={() => {
+                setTab('yunxiao');
+                setMsg(null);
+              }}
+              className={`inline-flex items-center gap-1.5 pb-2.5 pt-0.5 border-b-2 -mb-px transition-colors cursor-pointer ${
+                tab === 'yunxiao'
+                  ? 'border-[#18181B] text-[#111113] font-semibold'
+                  : 'border-transparent text-[#71717A] hover:text-[#111113] font-medium'
+              }`}
             >
-              <X className="w-4 h-4" />
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>云效连接</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTab('ai');
+                setMsg(null);
+              }}
+              className={`inline-flex items-center gap-1.5 pb-2.5 pt-0.5 border-b-2 -mb-px transition-colors cursor-pointer ${
+                tab === 'ai'
+                  ? 'border-[#18181B] text-[#111113] font-semibold'
+                  : 'border-transparent text-[#71717A] hover:text-[#111113] font-medium'
+              }`}
+            >
+              <Cpu className="w-3.5 h-3.5" />
+              <span>AI 引擎与公司 API</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTab('storage');
+                setMsg(null);
+              }}
+              className={`inline-flex items-center gap-1.5 pb-2.5 pt-0.5 border-b-2 -mb-px transition-colors cursor-pointer ${
+                tab === 'storage'
+                  ? 'border-[#18181B] text-[#111113] font-semibold'
+                  : 'border-transparent text-[#71717A] hover:text-[#111113] font-medium'
+              }`}
+            >
+              <HardDrive className="w-3.5 h-3.5" />
+              <span>存储清理</span>
             </button>
           </div>
         </div>
@@ -1023,19 +1023,19 @@ export function SettingsModal({
               </div>
 
               {/* Inline Yunxiao Token Acquisition & Minimum Permission Guide */}
-              <div className="rounded-2xl border border-[#DCE8FF] bg-[#EEF4FF]/60 overflow-hidden">
+              <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] overflow-hidden">
                 <div className="px-4 py-2.5 flex items-center justify-between gap-2 flex-wrap">
                   <button
                     type="button"
                     onClick={() => setTokenGuideOpen((v) => !v)}
-                    className="inline-flex items-center gap-2 text-xs font-semibold text-[#052563] cursor-pointer"
+                    className="inline-flex items-center gap-2 text-xs font-semibold text-[#111113] cursor-pointer"
                   >
-                    <ShieldCheck className="w-4 h-4 text-[#0757F3] shrink-0" />
+                    <ShieldCheck className="w-4 h-4 text-[#52525B] shrink-0" />
                     <span>云效 Token 获取方式与推荐最小权限说明</span>
                     {tokenGuideOpen ? (
-                      <ChevronUp className="w-3.5 h-3.5 text-[#0757F3]" />
+                      <ChevronUp className="w-3.5 h-3.5 text-[#71717A]" />
                     ) : (
-                      <ChevronDown className="w-3.5 h-3.5 text-[#0757F3]" />
+                      <ChevronDown className="w-3.5 h-3.5 text-[#71717A]" />
                     )}
                   </button>
                   <div className="flex items-center gap-2 shrink-0">
@@ -1043,7 +1043,7 @@ export function SettingsModal({
                       href={YUNXIAO_PAT_URL}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-[#C7DAFE] bg-white hover:bg-[#0757F3] text-[#052563] hover:text-white text-[11px] font-medium transition"
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[#111113] text-[11px] font-medium transition"
                     >
                       <span>打开云效令牌页</span>
                       <ExternalLink className="w-3 h-3" />
@@ -1054,7 +1054,7 @@ export function SettingsModal({
                         onClose();
                         onOpenHelp('yunxiao');
                       }}
-                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-[#DCE8FF] bg-white/75 hover:bg-white text-[#0757F3] text-[11px] font-medium transition cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[#2563EB] text-[11px] font-medium transition cursor-pointer"
                     >
                       <BookOpen className="w-3 h-3" />
                       <span>完整使用说明</span>
@@ -1063,15 +1063,15 @@ export function SettingsModal({
                 </div>
 
                 {tokenGuideOpen && (
-                  <div className="px-4 pb-3.5 pt-1 border-t border-[#DCE8FF] grid grid-cols-1 md:grid-cols-12 gap-3.5 text-[11.5px] leading-relaxed">
+                  <div className="px-4 pb-3.5 pt-2 border-t border-[#E4E4E7] grid grid-cols-1 md:grid-cols-12 gap-3.5 text-[11.5px] leading-relaxed">
                     <div className="md:col-span-5 space-y-1.5">
-                      <div className="font-semibold text-[#171717]">1. 获取路径</div>
+                      <div className="font-semibold text-[#111113]">1. 获取路径</div>
                       <ol className="list-decimal pl-4 space-y-1 text-[#3F3F46]">
                         <li>
                           登录云效，右上角<strong>头像 → 个人设置 → 个人访问令牌</strong>（或点上方按钮直达）。
                         </li>
                         <li>
-                          点击<strong>新建令牌</strong>，按右侧勾选权限并设置过期时间，<strong>立即复制 <code className="font-mono text-[#052563]">pt-...</code></strong>（仅显示一次）。
+                          点击<strong>新建令牌</strong>，按右侧勾选权限并设置过期时间，<strong>立即复制 <code className="font-mono text-[#111113]">pt-...</code></strong>（仅显示一次）。
                         </li>
                         <li>
                           粘贴至上方输入框后点<strong>测试连接</strong>，会自动校验并识别组织 ID。
@@ -1080,22 +1080,22 @@ export function SettingsModal({
                     </div>
 
                     <div className="md:col-span-7 space-y-1.5">
-                      <div className="font-semibold text-[#171717]">
+                      <div className="font-semibold text-[#111113]">
                         2. 推荐权限（仅以下 2 项需「读写」，其余「只读」即可）
                       </div>
                       <div className="space-y-1.5 text-[#3F3F46]">
                         <div className="flex items-start gap-2">
-                          <span className="px-1.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-semibold shrink-0 mt-0.5">
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-semibold shrink-0 mt-0.5">
                             读写
                           </span>
                           <span>
                             <strong>项目协作：</strong>
-                            <strong className="text-[#171717]">工作项</strong>（拉取详情与切换状态）、
-                            <strong className="text-[#171717]">工作项评论</strong>（读取与回写评论）
+                            <strong className="text-[#111113]">工作项</strong>（拉取详情与切换状态）、
+                            <strong className="text-[#111113]">工作项评论</strong>（读取与回写评论）
                           </span>
                         </div>
                         <div className="flex items-start gap-2">
-                          <span className="px-1.5 py-0.5 rounded-full bg-[#EEF4FF] border border-[#C7DAFE] text-[#052563] text-[10px] font-semibold shrink-0 mt-0.5">
+                          <span className="px-1.5 py-0.5 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[#2563EB] text-[10px] font-semibold shrink-0 mt-0.5">
                             只读
                           </span>
                           <span>
@@ -1103,7 +1103,7 @@ export function SettingsModal({
                           </span>
                         </div>
                         <div className="flex items-start gap-2">
-                          <span className="px-1.5 py-0.5 rounded-full bg-[#F4F5F7] border border-[#E5E7EB] text-[#52525B] text-[10px] font-semibold shrink-0 mt-0.5">
+                          <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] border border-[#E4E4E7] text-[#52525B] text-[10px] font-semibold shrink-0 mt-0.5">
                             可选
                           </span>
                           <span>
@@ -1200,16 +1200,16 @@ export function SettingsModal({
                     <select
                       value={defaultPermMode}
                       onChange={(e) => setDefaultPermMode(e.target.value as PermissionMode)}
-                      className={INPUT_CLS}
+                      className={`${INPUT_CLS} pr-6`}
                     >
                       <option value="workspace">
-                        默认读写（推荐：Codex「帮我批准」/ AGY「Turbo」/ Pi「默认读写」）
+                        默认读写（Codex 帮我批准 / AGY Turbo / Pi 默认）
                       </option>
                       <option value="full">
-                        完全放行（仅 Codex 生效「完全访问权限」，允许联网与跨目录；AGY/Pi 同默认读写）
+                        完全放行（Codex 完全访问 / AGY 与 Pi 同默认）
                       </option>
                       <option value="readonly">
-                        严格只读（禁止任何文件写入，仅允许只读排查）
+                        严格只读（禁止文件写入，仅只读分析）
                       </option>
                     </select>
                   </div>

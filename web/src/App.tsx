@@ -2095,7 +2095,7 @@ export default function App() {
   );
 
   return (
-    <div className="h-screen flex flex-col bg-white text-[#171717] overflow-hidden">
+    <div className="h-screen flex flex-col bg-white text-[#111113] overflow-hidden">
       <TopBar
         identity={identity}
         yunxiaoProfiles={yunxiaoProfiles}
@@ -2132,10 +2132,10 @@ export default function App() {
       {!onboardingDismissed &&
         identity &&
         (identity.mode === 'mock' || repos.length === 0 || !clis.some((c) => c.available)) && (
-          <div className="px-5 py-2 bg-[#EEF4FF]/85 border-b border-[#DCE8FF] flex items-center justify-between gap-3 flex-wrap text-xs shrink-0">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <span className="inline-flex items-center gap-1.5 font-semibold text-[#052563]">
-                <Sparkles className="w-3.5 h-3.5 text-[#0757F3]" />
+          <div className="px-4 py-2 bg-[#FAFAFA] border-b border-[#E4E4E7] flex items-center justify-between gap-3 flex-wrap text-xs shrink-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="inline-flex items-center gap-1.5 font-medium text-[#111113]">
+                <Sparkles className="w-3.5 h-3.5 text-[#2563EB]" />
                 <span>首次使用 3 步就绪：</span>
               </span>
 
@@ -2145,10 +2145,10 @@ export default function App() {
                   setSettingsTab('yunxiao');
                   setSettingsOpen(true);
                 }}
-                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[11px] font-medium transition cursor-pointer ${
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium transition cursor-pointer ${
                   identity.mode === 'live'
                     ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                    : 'bg-white border-[#C7DAFE] text-[#052563] hover:bg-[#0757F3] hover:text-white'
+                    : 'bg-white border-[#E4E4E7] text-[#111113] hover:bg-[#F4F4F5]'
                 }`}
               >
                 <span>{identity.mode === 'live' ? '✓ ① 云效已连接' : '① 配置云效 Token（当前演示模式）'}</span>
@@ -2160,10 +2160,10 @@ export default function App() {
                   setSettingsTab('repos');
                   setSettingsOpen(true);
                 }}
-                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[11px] font-medium transition cursor-pointer ${
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium transition cursor-pointer ${
                   repos.length > 0
                     ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                    : 'bg-white border-[#C7DAFE] text-[#052563] hover:bg-[#0757F3] hover:text-white'
+                    : 'bg-white border-[#E4E4E7] text-[#111113] hover:bg-[#F4F4F5]'
                 }`}
               >
                 <span>{repos.length > 0 ? `✓ ② 已绑定 ${repos.length} 个仓库` : '② 绑定本地代码仓库'}</span>
@@ -2175,10 +2175,10 @@ export default function App() {
                   setSettingsTab('ai');
                   setSettingsOpen(true);
                 }}
-                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[11px] font-medium transition cursor-pointer ${
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium transition cursor-pointer ${
                   clis.some((c) => c.available)
                     ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                    : 'bg-white border-amber-300 text-amber-800 hover:bg-amber-600 hover:text-white'
+                    : 'bg-white border-amber-300 text-amber-800 hover:bg-amber-50'
                 }`}
               >
                 <span>
@@ -2196,7 +2196,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => handleOpenHelp('yunxiao')}
-                className="text-[11px] font-medium text-[#0757F3] hover:text-[#052563] hover:underline cursor-pointer transition"
+                className="text-[11px] font-medium text-[#2563EB] hover:underline cursor-pointer transition"
               >
                 使用说明 / Token 权限
               </button>
@@ -2210,7 +2210,7 @@ export default function App() {
                     // ignore
                   }
                 }}
-                className="text-[11px] text-[#64748B] hover:text-[#171717] cursor-pointer transition"
+                className="text-[11px] text-[#71717A] hover:text-[#111113] cursor-pointer transition"
               >
                 暂不提示
               </button>
@@ -2219,7 +2219,7 @@ export default function App() {
         )}
 
       {listError && (
-        <div className="mx-5 mt-2 px-4 py-2 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 flex items-center justify-between">
+        <div className="mx-5 mt-2 px-3.5 py-2 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700 flex items-center justify-between">
           <span>云效数据加载异常：{listError}</span>
           <button
             type="button"
@@ -2259,28 +2259,24 @@ export default function App() {
           onResetWidth={handleResetSidebarWidth}
         />
 
-        {/* JDIX Pure White Editorial Workspace with Subtle Ambient Top Glow */}
+        {/* Crisp Minimalist Workspace */}
         <main className="relative flex-1 flex flex-col min-w-0 min-h-0 bg-white overflow-hidden">
           {loadingDetail && !detail ? (
-            <div className="flex-1 flex items-center justify-center gap-2 text-xs text-[#71717A]">
-              <Loader2 className="w-4 h-4 animate-spin text-[#0757F3]" />
+            <div className="flex-1 flex items-center justify-center gap-2 text-xs text-[#71717A] bg-[#FAFAFA]">
+              <Loader2 className="w-4 h-4 animate-spin text-[#2563EB]" />
               <span>正在加载工作项详情、评论与缓存配置...</span>
             </div>
           ) : !detail ? (
-            <div className="relative flex-1 flex flex-col items-center justify-center text-[#71717A] gap-3 p-10 text-center">
-              <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-72 overflow-hidden">
-                <div className="absolute -top-20 left-[18%] h-56 w-96 rounded-full bg-[radial-gradient(ellipse_at_center,rgba(7,87,243,0.07),transparent_70%)] blur-2xl" />
-                <div className="absolute inset-0 jdix-grid-overlay" />
+            <div className="relative flex-1 flex flex-col items-center justify-center text-[#71717A] gap-3 p-10 text-center bg-[#FAFAFA]">
+              <div className="w-11 h-11 rounded-xl bg-white border border-[#E4E4E7] flex items-center justify-center shadow-xs">
+                <Bot className="w-5 h-5 text-[#52525B]" />
               </div>
-              <div className="relative w-12 h-12 rounded-2xl bg-[#EEF4FF] border border-[#DCE8FF] flex items-center justify-center">
-                <Bot className="w-5 h-5 text-[#0757F3]" />
-              </div>
-              <div className="relative font-serif text-[20px] font-medium text-[#171717] tracking-[-0.02em]">
+              <div className="text-[16px] font-semibold text-[#111113] tracking-[-0.02em]">
                 从左侧选择一条研发任务开始
               </div>
-              <div className="relative text-xs max-w-md text-[#71717A] leading-relaxed">
+              <div className="text-xs max-w-md text-[#71717A] leading-relaxed">
                 工作台会为你自动创建基于{' '}
-                <code className="px-1.5 py-0.5 rounded bg-[#F4F5F7] border border-[#E5E7EB] text-[#052563] font-mono">
+                <code className="px-1.5 py-0.5 rounded bg-white border border-[#E4E4E7] text-[#111113] font-mono text-[11px]">
                   develop
                 </code>{' '}
                 的隔离 Git Worktree，并自动记住每条任务选择的仓库、引擎、最高思考档位与互审配置。
@@ -2288,84 +2284,90 @@ export default function App() {
             </div>
           ) : (
             <>
-              {/* JDIX Hero Task Header — Compact, Crisp, Single-Line Config Bar */}
-              <div className="relative px-6 pt-3.5 pb-3 bg-white border-b border-[#E5E7EB] space-y-2.5 shrink-0 overflow-visible">
-                {/* Ambient JDIX Background Glow + Subtle 48px Grid */}
-                <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
-                  <div className="animate-ambient-drift absolute -top-20 left-[6%] h-40 w-[440px] rounded-full bg-[radial-gradient(ellipse_at_center,rgba(7,87,243,0.07),transparent_70%)] blur-2xl" />
-                  <div
-                    className="animate-ambient-drift absolute -top-16 right-[8%] h-36 w-[360px] rounded-full bg-[radial-gradient(ellipse_at_center,rgba(5,37,99,0.05),transparent_70%)] blur-2xl"
-                    style={{ animationDelay: '-6s' }}
-                  />
-                  <div className="absolute inset-0 jdix-grid-overlay" />
-                </div>
-
-                {/* Line 1: JDIX Ice-Blue Eyebrow Pill + Right Primary/Secondary CTAs */}
-                <div className="relative z-10 flex items-center justify-between gap-3 flex-wrap">
-                  <div className="flex items-center gap-2.5 flex-wrap min-w-0">
-                    <div className="inline-flex items-center gap-1.5 rounded-full border border-[#DCE8FF] bg-[#EEF4FF]/90 px-2.5 py-0.5 text-[11px] font-medium text-[#052563]">
+              {/* Clean Engineering Task Header — Zero Bloat, Flush Underline Tabs */}
+              <div className="px-6 pt-3.5 pb-0 bg-white border-b border-[#E4E4E7] space-y-2.5 shrink-0">
+                {/* Line 1: Clean Inline Meta Breadcrumb + Right Primary/Secondary CTAs */}
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <div className="flex items-center gap-2 flex-wrap min-w-0 text-[12px] text-[#71717A]">
+                    <span className="inline-flex items-center gap-1.5 text-[#111113]">
                       <span className="relative flex h-1.5 w-1.5 shrink-0">
                         {isStep2Running && (
-                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#0757F3] opacity-65" />
+                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#2563EB] opacity-65" />
                         )}
-                        <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-[#0757F3]" />
+                        <span
+                          className={`relative inline-flex rounded-full h-1.5 w-1.5 ${
+                            isStep2Running ? 'bg-[#2563EB]' : 'bg-[#A1A1AA]'
+                          }`}
+                        />
                       </span>
-                      <span className="font-mono font-semibold">{detail.serialNumber}</span>
-                      <span className="text-[#93B4F8]">·</span>
-                      <span>{detail.workitemTypeName}</span>
-                      <span className="text-[#93B4F8]">·</span>
-                      <span title={`负责人：${detail.assignedToName}`}>{detail.assignedToName}</span>
-                    </div>
+                      <span className="font-mono text-[11.5px] font-semibold tracking-tight">
+                        {detail.serialNumber}
+                      </span>
+                    </span>
+                    <span className="text-[#D4D4D8]">·</span>
+                    <span>{detail.workitemTypeName}</span>
+                    <span className="text-[#D4D4D8]">·</span>
+                    <span className="text-[#3F3F46]" title={`负责人：${detail.assignedToName}`}>
+                      {detail.assignedToName}
+                    </span>
 
                     {detail.verifierName && (
-                      <span
-                        className="inline-flex items-center gap-1 rounded-full border border-emerald-200/80 bg-emerald-50/85 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800 max-w-[200px]"
-                        title={`验证人 / 测试负责：${detail.verifierName}`}
-                      >
-                        <UserCheck className="w-3 h-3 text-emerald-600 shrink-0" />
-                        <span className="truncate">验证: {detail.verifierName}</span>
-                      </span>
+                      <>
+                        <span className="text-[#D4D4D8]">·</span>
+                        <span
+                          className="inline-flex items-center gap-1 text-emerald-700 max-w-[180px]"
+                          title={`验证人 / 测试负责：${detail.verifierName}`}
+                        >
+                          <UserCheck className="w-3 h-3 shrink-0" />
+                          <span className="truncate">验: {detail.verifierName}</span>
+                        </span>
+                      </>
                     )}
 
                     {detail.participantNames && detail.participantNames.length > 0 && (
-                      <span
-                        className="inline-flex items-center gap-1 rounded-full border border-[#E5E7EB] bg-[#F8FAFC] px-2.5 py-0.5 text-[11px] font-medium text-[#52525B] max-w-[220px]"
-                        title={`参与者：${detail.participantNames.join('、')}`}
-                      >
-                        <Users className="w-3 h-3 text-[#71717A] shrink-0" />
-                        <span className="truncate">
-                          参与:{' '}
-                          {detail.participantNames.length <= 2
-                            ? detail.participantNames.join('、')
-                            : `${detail.participantNames.slice(0, 2).join('、')} +${detail.participantNames.length - 2}`}
+                      <>
+                        <span className="text-[#D4D4D8]">·</span>
+                        <span
+                          className="inline-flex items-center gap-1 text-[#71717A] max-w-[200px]"
+                          title={`参与者：${detail.participantNames.join('、')}`}
+                        >
+                          <Users className="w-3 h-3 shrink-0" />
+                          <span className="truncate">
+                            {detail.participantNames.length <= 2
+                              ? detail.participantNames.join('、')
+                              : `${detail.participantNames.slice(0, 2).join('、')} +${detail.participantNames.length - 2}`}
+                          </span>
                         </span>
-                      </span>
+                      </>
                     )}
 
                     {detail.webUrl && (
-                      <a
-                        href={detail.webUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="group inline-flex items-center gap-1 text-[11.5px] text-[#0757F3] hover:text-[#052563] hover:underline underline-offset-2 transition font-medium"
-                      >
-                        <span>云效原单</span>
-                        <ExternalLink className="w-3 h-3 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
-                      </a>
+                      <>
+                        <span className="text-[#D4D4D8]">·</span>
+                        <a
+                          href={detail.webUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="group inline-flex items-center gap-1 text-[11.5px] text-[#52525B] hover:text-[#2563EB] transition font-medium"
+                        >
+                          <span>云效原单</span>
+                          <ExternalLink className="w-3 h-3 opacity-70" />
+                        </a>
+                      </>
                     )}
                   </div>
 
-                  {/* Right Actions: Status + Config Toggle + JDIX Secondary + JDIX Primary Gradient */}
+                  {/* Right Actions: Quiet Secondary Controls + Clear Solid Primary CTA */}
                   <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
                     {detail.isLocal && (
                       <button
                         type="button"
                         onClick={() => void handleDeleteLocalTask(detail)}
-                        className="inline-flex h-7 items-center gap-1 px-2.5 rounded-full border border-[#E5E7EB] bg-white hover:bg-rose-50 hover:border-rose-200 text-[11.5px] font-medium text-[#71717A] hover:text-rose-700 transition cursor-pointer"
+                        className="inline-flex h-7 items-center gap-1 px-2 rounded-md text-[11.5px] font-medium text-[#71717A] hover:text-rose-700 hover:bg-rose-50 transition cursor-pointer"
                         title="删除此本地自建任务"
                       >
                         <Trash2 className="w-3 h-3" />
-                        <span className="hidden sm:inline">删除任务</span>
+                        <span className="hidden sm:inline">删除</span>
                       </button>
                     )}
 
@@ -2373,7 +2375,7 @@ export default function App() {
                       <select
                         value={detail.statusId}
                         onChange={(e) => void handleStatusChange(e.target.value)}
-                        className="h-7 rounded-full border border-[#E5E7EB] bg-[#F8FAFC] hover:bg-[#F1F5F9] px-2.5 text-[11.5px] font-medium text-[#3F3F46] focus:outline-none focus:border-[#0757F3] transition cursor-pointer"
+                        className="h-7 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#FAFAFA] px-2 text-[11.5px] font-medium text-[#3F3F46] focus:outline-none focus:border-[#18181B] transition cursor-pointer"
                         title="直接切换云效任务状态"
                       >
                         {detail.workflowStatuses.map((st) => (
@@ -2387,10 +2389,10 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setLauncherCollapsed((v) => !v)}
-                      className={`inline-flex h-7 items-center gap-1 px-2.5 rounded-full border text-[11.5px] font-medium transition cursor-pointer ${
+                      className={`inline-flex h-7 items-center gap-1 px-2 rounded-md border text-[11.5px] font-medium transition cursor-pointer ${
                         launcherCollapsed
-                          ? 'border-[#DCE8FF] bg-[#EEF4FF] text-[#052563]'
-                          : 'border-[#E5E7EB] bg-white hover:bg-[#F8FAFC] text-[#52525B] hover:text-[#171717]'
+                          ? 'border-[#D4D4D8] bg-[#F4F4F5] text-[#111113]'
+                          : 'border-[#E4E4E7] bg-white hover:bg-[#FAFAFA] text-[#52525B] hover:text-[#111113]'
                       }`}
                       title={
                         launcherCollapsed
@@ -2407,16 +2409,16 @@ export default function App() {
                       )}
                     </button>
 
-                    <div className="h-3.5 w-px bg-[#E5E7EB] mx-0.5 hidden sm:block" />
+                    <div className="h-4 w-px bg-[#E4E4E7] mx-0.5 hidden sm:block" />
 
                     <button
                       type="button"
                       disabled={launching || loadingDetail || Boolean(selectedWorkitemId && detail.id !== selectedWorkitemId)}
                       onClick={() => void handleLaunchRun('plan')}
-                      className="btn-jdix-secondary px-3 py-1 text-xs"
+                      className="btn-secondary h-7 px-2.5 text-xs"
                       title="只读分析代码并输出改造方案，不会修改任何文件"
                     >
-                      <Compass className="w-3.5 h-3.5" />
+                      <Compass className="w-3.5 h-3.5 text-[#71717A]" />
                       <span>{launching ? '启动中...' : '只读出方案'}</span>
                     </button>
 
@@ -2424,7 +2426,7 @@ export default function App() {
                       type="button"
                       disabled={launching || loadingDetail || Boolean(selectedWorkitemId && detail.id !== selectedWorkitemId)}
                       onClick={() => void handleLaunchRun('execute')}
-                      className="btn-jdix-primary px-3.5 py-1 text-xs"
+                      className="btn-primary h-7 px-3 text-xs"
                       title="立即让 AI 编写代码并自动执行校验"
                     >
                       <Play className="w-3 h-3 fill-current" />
@@ -2433,16 +2435,16 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Line 2: JDIX Signature Editorial Serif Display Title */}
-                <h1 className="relative z-10 font-serif text-[20px] font-medium text-[#171717] leading-[1.3] tracking-[-0.02em]">
+                {/* Line 2: Clean Modern Sans-Serif Task Title */}
+                <h1 className="text-[18px] font-semibold text-[#111113] leading-[1.35] tracking-[-0.02em]">
                   {detail.subject}
                 </h1>
 
-                {/* Line 3: Single-Row Property Strip (Compact so it never wraps at 1440px!) */}
+                {/* Line 3: Compact Hairline Execution Config Bar */}
                 {!launcherCollapsed && (
-                  <div className="relative z-20 flex items-center gap-0.5 flex-wrap rounded-xl border border-[#E5E7EB] bg-[#F8FAFC]/90 backdrop-blur-xs px-2 py-0.5 text-[11.5px]">
+                  <div className="flex items-center gap-0.5 flex-wrap rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-1.5 py-0.5 text-[11px]">
                     {/* Workspace Properties */}
-                    <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg hover:bg-white transition">
+                    <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-white transition">
                       <FolderGit2 className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
                       {repos.length === 0 ? (
                         <button
@@ -2451,9 +2453,9 @@ export default function App() {
                             setSettingsTab('repos');
                             setSettingsOpen(true);
                           }}
-                          className="text-[#0757F3] font-medium hover:underline cursor-pointer"
+                          className="text-[#2563EB] font-medium hover:underline cursor-pointer whitespace-nowrap"
                         >
-                          绑定本地仓库 →
+                          绑定仓库 →
                         </button>
                       ) : (
                         <select
@@ -2470,7 +2472,7 @@ export default function App() {
                               updateLastUsed: true,
                             });
                           }}
-                          className="bg-transparent text-[#171717] font-medium focus:outline-none max-w-[140px] truncate cursor-pointer"
+                          className="bg-transparent text-[#111113] font-medium focus:outline-none max-w-[132px] truncate cursor-pointer"
                           title="该任务绑定的本地仓库（自动记忆）"
                         >
                           {repos.map((r) => (
@@ -2489,10 +2491,10 @@ export default function App() {
                         setSelectedWorkspaceMode(nextMode);
                         persistPrefs(detail.id, { workspace_mode: nextMode });
                       }}
-                      className={`rounded-lg px-1.5 py-1 text-[11.5px] font-medium focus:outline-none transition cursor-pointer ${
+                      className={`rounded-md px-1.5 py-1 text-[11px] font-medium focus:outline-none transition cursor-pointer ${
                         selectedWorkspaceMode === 'direct'
                           ? 'bg-amber-50 text-amber-800 ring-1 ring-amber-300/80'
-                          : 'bg-transparent text-[#52525B] hover:text-[#171717] hover:bg-white'
+                          : 'bg-transparent text-[#52525B] hover:text-[#111113] hover:bg-white'
                       }`}
                       title={
                         selectedWorkspaceMode === 'direct'
@@ -2505,8 +2507,8 @@ export default function App() {
                     </select>
 
                     {selectedWorkspaceMode === 'worktree' ? (
-                      <div className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg hover:bg-white transition text-[11.5px]">
-                        <span className="text-[11px] text-[#94A3B8]">←</span>
+                      <div className="inline-flex items-center gap-1 px-1 py-1 rounded-md hover:bg-white transition text-[11px]">
+                        <span className="text-[11px] text-[#71717A]">←</span>
                         <input
                           type="text"
                           value={baseBranchOverride}
@@ -2516,13 +2518,13 @@ export default function App() {
                               base_branch: baseBranchOverride.trim() || 'develop',
                             })
                           }
-                          className="w-[62px] bg-transparent font-mono text-[11px] font-medium text-[#3F3F46] focus:outline-none"
+                          className="w-[56px] bg-transparent font-mono text-[11px] font-medium text-[#3F3F46] focus:outline-none"
                           title="从该开发分支创建独立 Worktree 分支（默认 develop）"
                         />
                       </div>
                     ) : (
                       <span
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-50 text-[11px] font-mono text-amber-800"
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-50 text-[11px] font-mono text-amber-800"
                         title={`将直接工作在 ${selectedRepoObj?.local_path || '主仓库'} 的当前分支`}
                       >
                         <span className="font-sans opacity-75">当前</span>
@@ -2532,9 +2534,9 @@ export default function App() {
                       </span>
                     )}
 
-                    <span className="w-px h-3.5 bg-[#E5E7EB] mx-1 hidden md:inline-block" />
+                    <span className="w-px h-3.5 bg-[#E4E4E7] mx-0.5 hidden md:inline-block" />
 
-                    {/* AI Engine Properties — concise labels so all controls stay on 1 line at 1440px */}
+                    {/* AI Engine Properties */}
                     <select
                       value={selectedRunner}
                       onChange={(e) => {
@@ -2549,15 +2551,15 @@ export default function App() {
                           updateLastUsed: true,
                         });
                       }}
-                      className="bg-transparent hover:bg-white focus:bg-white rounded-lg px-1.5 py-1 text-[11.5px] font-medium text-[#171717] focus:outline-none transition cursor-pointer"
+                      className="bg-transparent hover:bg-white focus:bg-white rounded-md px-1.5 py-1 text-[11px] font-medium text-[#111113] focus:outline-none transition cursor-pointer"
                       title="选择 AI 执行引擎"
                     >
                       {clis.map((c) => {
                         const shortName =
                           c.id === 'agy'
-                            ? 'Antigravity (agy)'
+                            ? 'AGY'
                             : c.id === 'codex'
-                              ? 'Codex CLI'
+                              ? 'Codex'
                               : c.id === 'pi'
                                 ? 'Pi CLI'
                                 : c.name;
@@ -2583,7 +2585,7 @@ export default function App() {
                           updateLastUsed: true,
                         });
                       }}
-                      className="bg-transparent hover:bg-white focus:bg-white rounded-lg px-1.5 py-1 text-[11.5px] font-mono text-[#3F3F46] max-w-[168px] truncate focus:outline-none transition cursor-pointer"
+                      className="bg-transparent hover:bg-white focus:bg-white rounded-md px-1.5 py-1 text-[11px] font-mono text-[#3F3F46] max-w-[152px] truncate focus:outline-none transition cursor-pointer"
                       title="选择本次执行使用的具体模型（自动记忆）"
                     >
                       <option value="">
@@ -2612,15 +2614,11 @@ export default function App() {
                             updateLastUsed: true,
                           });
                         }}
-                        className={`rounded-lg px-1.5 py-1 text-[11.5px] font-medium focus:outline-none transition cursor-pointer ${
-                          !selectedEffort
-                            ? 'bg-[#EEF4FF] text-[#052563] border border-[#DCE8FF]'
-                            : 'bg-transparent hover:bg-white text-[#52525B]'
-                        }`}
+                        className="bg-transparent hover:bg-white focus:bg-white rounded-md px-1.5 py-1 text-[11px] font-medium text-[#52525B] hover:text-[#111113] focus:outline-none transition cursor-pointer"
                         title="默认自动启用该模型真实支持的最高思考/推理档位，也可手动下调"
                       >
                         <option value="">
-                          ✦ 思考: 最高
+                          思考: 最高
                           {effectiveDefaultEffort ? ` (${effectiveDefaultEffort})` : ''}
                         </option>
                         {selectedRunnerEfforts.map((ef) => (
@@ -2649,24 +2647,24 @@ export default function App() {
                 )}
 
                 {launcherCollapsed && (
-                  <div className="relative z-10 flex items-center gap-2 flex-wrap text-[11.5px] text-[#71717A]">
-                    <span className="font-medium text-[#171717]">
+                  <div className="flex items-center gap-2 flex-wrap text-[11.5px] text-[#71717A]">
+                    <span className="font-medium text-[#111113]">
                       {selectedRepoObj?.name || '未选仓库'}
                     </span>
-                    <span className="text-[#CBD5E1]">·</span>
+                    <span className="text-[#D4D4D8]">·</span>
                     <span className="font-mono text-[11px]">
                       {selectedWorkspaceMode === 'direct'
                         ? `主目录 (${selectedRepoObj?.inspection?.currentBranch || '当前分支'})`
                         : `Worktree ← ${baseBranchOverride}`}
                     </span>
-                    <span className="text-[#CBD5E1]">·</span>
+                    <span className="text-[#D4D4D8]">·</span>
                     <span>{activeRunnerObj?.name || selectedRunner.toUpperCase()}</span>
                     <span className="font-mono text-[11px] text-[#3F3F46] truncate max-w-[180px]">
                       {effectiveModelLabel}
                     </span>
                     {selectedRunnerEfforts.length > 0 && (
-                      <span className="inline-flex items-center gap-0.5 text-[#052563] font-medium">
-                        <Sparkles className="w-3 h-3 text-[#0757F3]" />
+                      <span className="inline-flex items-center gap-0.5 text-[#52525B] font-medium">
+                        <Sparkles className="w-3 h-3 text-[#71717A]" />
                         {selectedEffort || `最高(${effectiveDefaultEffort})`}
                       </span>
                     )}
@@ -2674,41 +2672,35 @@ export default function App() {
                 )}
 
                 {bannerError && (
-                  <div className="relative z-10 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-700">
+                  <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-700">
                     {bannerError}
                   </div>
                 )}
 
-                {/* JDIX Iconic Rounded-Full Pill Stepper with Deep Cobalt Active Underline */}
-                <div className="relative z-10 flex items-center justify-between gap-3 flex-wrap">
+                {/* Flush Minimalist Underline Tabs + Run History Selector */}
+                <div className="flex items-center justify-between gap-3 flex-wrap pt-0.5">
                   <nav
                     aria-label="AI 研发工作流步骤"
-                    className="inline-flex items-center rounded-full border border-[#EAECEF] bg-[#F4F5F7] p-0.5 gap-0.5 overflow-x-auto"
+                    className="flex items-center gap-5 flex-wrap"
                   >
                     {/* Step 01 */}
                     <button
                       type="button"
                       onClick={() => setWorkspaceTab('context')}
-                      className={`relative inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full text-xs transition-all duration-200 cursor-pointer whitespace-nowrap ${
+                      className={`relative inline-flex items-center gap-1.5 pt-1 pb-2.5 text-xs border-b-2 -mb-px transition-colors cursor-pointer whitespace-nowrap ${
                         workspaceTab === 'context'
-                          ? 'jdix-tab-active bg-white text-[#052563] font-semibold shadow-[0_1px_3px_rgba(15,23,42,0.06)]'
-                          : 'text-[#52525B] hover:text-[#171717] font-medium'
+                          ? 'border-[#18181B] text-[#111113] font-semibold'
+                          : 'border-transparent text-[#71717A] hover:text-[#111113] font-medium'
                       }`}
                     >
                       {taskRuns.length > 0 && workspaceTab !== 'context' ? (
                         <Check className="w-3 h-3 text-emerald-600" />
                       ) : (
-                        <span
-                          className={`font-mono text-[10.5px] ${
-                            workspaceTab === 'context' ? 'text-[#0757F3]' : 'text-[#94A3B8]'
-                          }`}
-                        >
-                          01
-                        </span>
+                        <span className="font-mono text-[10.5px] text-[#71717A]">01</span>
                       )}
                       <span>需求与补充</span>
                       {currentSupplementsCount > 0 && (
-                        <span className="px-1.5 py-0.5 rounded-full bg-[#EEF4FF] text-[#052563] text-[10px] font-mono tabular-nums">
+                        <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#52525B] text-[10px] font-mono tabular-nums">
                           +{currentSupplementsCount}
                         </span>
                       )}
@@ -2718,34 +2710,28 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setWorkspaceTab('stream')}
-                      className={`relative inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full text-xs transition-all duration-200 cursor-pointer whitespace-nowrap ${
+                      className={`relative inline-flex items-center gap-1.5 pt-1 pb-2.5 text-xs border-b-2 -mb-px transition-colors cursor-pointer whitespace-nowrap ${
                         workspaceTab === 'stream'
-                          ? 'jdix-tab-active bg-white text-[#052563] font-semibold shadow-[0_1px_3px_rgba(15,23,42,0.06)]'
-                          : 'text-[#52525B] hover:text-[#171717] font-medium'
+                          ? 'border-[#18181B] text-[#111113] font-semibold'
+                          : 'border-transparent text-[#71717A] hover:text-[#111113] font-medium'
                       }`}
                     >
                       {isStep2Running ? (
                         <span className="relative flex h-2 w-2">
-                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#0757F3] opacity-65" />
-                          <span className="relative inline-flex rounded-full h-2 w-2 bg-[#0757F3]" />
+                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#2563EB] opacity-65" />
+                          <span className="relative inline-flex rounded-full h-2 w-2 bg-[#2563EB]" />
                         </span>
                       ) : isStep2Completed && workspaceTab !== 'stream' ? (
                         <Check className="w-3 h-3 text-emerald-600" />
                       ) : (
-                        <span
-                          className={`font-mono text-[10.5px] ${
-                            workspaceTab === 'stream' ? 'text-[#0757F3]' : 'text-[#94A3B8]'
-                          }`}
-                        >
-                          02
-                        </span>
+                        <span className="font-mono text-[10.5px] text-[#71717A]">02</span>
                       )}
                       <span>AI 规划与编码</span>
                       {isStep2Running ? (
-                        <span className="text-[10.5px] font-medium text-[#0757F3]">运行中</span>
+                        <span className="text-[10.5px] font-medium text-[#2563EB]">运行中</span>
                       ) : (
                         (runEventsMeta?.total || runEvents.length) > 0 && (
-                          <span className="text-[10.5px] font-mono text-[#94A3B8] tabular-nums">
+                          <span className="text-[10.5px] font-mono text-[#71717A] tabular-nums">
                             {runEventsMeta?.total || runEvents.length}
                           </span>
                         )
@@ -2756,31 +2742,25 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setWorkspaceTab('diff')}
-                      className={`relative inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full text-xs transition-all duration-200 cursor-pointer whitespace-nowrap ${
+                      className={`relative inline-flex items-center gap-1.5 pt-1 pb-2.5 text-xs border-b-2 -mb-px transition-colors cursor-pointer whitespace-nowrap ${
                         workspaceTab === 'diff'
-                          ? 'jdix-tab-active bg-white text-[#052563] font-semibold shadow-[0_1px_3px_rgba(15,23,42,0.06)]'
-                          : 'text-[#52525B] hover:text-[#171717] font-medium'
+                          ? 'border-[#18181B] text-[#111113] font-semibold'
+                          : 'border-transparent text-[#71717A] hover:text-[#111113] font-medium'
                       }`}
                     >
                       {isStep3Delivered && workspaceTab !== 'diff' ? (
                         <Check className="w-3 h-3 text-emerald-600" />
                       ) : (
-                        <span
-                          className={`font-mono text-[10.5px] ${
-                            workspaceTab === 'diff' ? 'text-[#0757F3]' : 'text-[#94A3B8]'
-                          }`}
-                        >
-                          03
-                        </span>
+                        <span className="font-mono text-[10.5px] text-[#71717A]">03</span>
                       )}
                       <span>审阅与交付</span>
                       {isStep3Ready && (
-                        <span className="px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-medium">
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-medium">
                           待验收
                         </span>
                       )}
                       {isStep3Delivered && (
-                        <span className="px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-medium">
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-medium">
                           已交付
                         </span>
                       )}
@@ -2788,11 +2768,11 @@ export default function App() {
                   </nav>
 
                   {taskRuns.length > 0 && (
-                    <div className="flex items-center gap-1 shrink-0">
+                    <div className="flex items-center gap-1 shrink-0 pb-1.5">
                       <select
                         value={activeRunId || ''}
                         onChange={(e) => setActiveRunId(e.target.value)}
-                        className="rounded-full border border-[#E5E7EB] bg-[#F8FAFC] hover:bg-white px-2.5 py-1 text-[11px] font-mono text-[#52525B] hover:text-[#171717] max-w-[270px] truncate focus:outline-none focus:border-[#0757F3] transition cursor-pointer"
+                        className="h-7 rounded-md border border-[#E4E4E7] bg-[#FAFAFA] hover:bg-white px-2 text-[11px] font-mono text-[#52525B] hover:text-[#111113] max-w-[260px] truncate focus:outline-none focus:border-[#18181B] transition cursor-pointer"
                         title="切换历史运行记录"
                       >
                         {taskRuns.map((r) => (
@@ -2807,7 +2787,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => void handleDeleteRun(activeRunId)}
-                          className="p-1 rounded-full text-[#94A3B8] hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
+                          className="h-7 w-7 inline-flex items-center justify-center rounded-md text-[#71717A] hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
                           title="删除本次运行记录"
                         >
                           <Trash2 className="w-3.5 h-3.5" />

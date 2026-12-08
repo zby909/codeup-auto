@@ -98,7 +98,7 @@ function getStatusBadgeMeta(status: string): { label: string; cls: string; title
   }
   return {
     label: 'M',
-    cls: 'bg-[#EEF4FF] text-[#052563] border-[#DCE8FF]',
+    cls: 'bg-[#F4F4F5] text-[#3F3F46] border-[#E4E4E7]',
     title: '修改文件',
   };
 }
@@ -184,22 +184,22 @@ const PatchLinesView = memo(function PatchLinesView({
           let rowCls = 'text-[#3F3F46]';
           if (row.kind === 'file') {
             rowCls =
-              'bg-[#F4F5F7] text-[#052563] font-semibold py-1.5 mt-2 border-y border-[#E5E7EB]';
+              'bg-[#F4F4F5] text-[#111113] font-semibold py-1.5 mt-2 border-y border-[#E4E4E7]';
           } else if (row.kind === 'hunk') {
-            rowCls = 'bg-[#F8FAFC] text-[#64748B] py-0.5 font-semibold';
+            rowCls = 'bg-[#FAFAFA] text-[#71717A] py-0.5 font-semibold';
           } else if (row.kind === 'add') {
             rowCls = 'bg-emerald-50 text-emerald-800';
           } else if (row.kind === 'del') {
             rowCls = 'bg-rose-50 text-rose-800';
           } else if (row.kind === 'meta') {
-            rowCls = 'text-[#94A3B8]';
+            rowCls = 'text-[#71717A]';
           }
           return (
             <div key={idx} className={`${rowCls} flex`}>
-              <span className="w-10 shrink-0 select-none text-right pr-2 text-[10px] text-[#52647A] border-r border-[#F1F5F9] tabular-nums">
+              <span className="w-10 shrink-0 select-none text-right pr-2 text-[10px] text-[#71717A] border-r border-[#F0F0F2] tabular-nums">
                 {row.oldNum}
               </span>
-              <span className="w-10 shrink-0 select-none text-right pr-2 text-[10px] text-[#52647A] border-r border-[#F1F5F9] tabular-nums">
+              <span className="w-10 shrink-0 select-none text-right pr-2 text-[10px] text-[#71717A] border-r border-[#F0F0F2] tabular-nums">
                 {row.newNum}
               </span>
               <span className="px-3 whitespace-pre flex-1">{row.text || ' '}</span>
@@ -209,18 +209,18 @@ const PatchLinesView = memo(function PatchLinesView({
       </div>
 
       {remaining > 0 && (
-        <div className="px-4 py-3 border-t border-[#F1F5F9] bg-[#F8FAFC] flex items-center justify-center gap-2 font-sans sticky left-0">
+        <div className="px-4 py-3 border-t border-[#F0F0F2] bg-[#FAFAFA] flex items-center justify-center gap-2 font-sans sticky left-0">
           <button
             type="button"
             onClick={() => setLineLimit((n) => n + 500)}
-            className="px-3 py-1 rounded-full border border-[#E5E7EB] bg-white hover:bg-[#EEF4FF] hover:border-[#DCE8FF] text-xs font-medium text-[#052563] transition cursor-pointer"
+            className="px-3 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-xs font-medium text-[#111113] transition cursor-pointer"
           >
             继续显示 +500 行（剩余 {remaining} 行）
           </button>
           <button
             type="button"
             onClick={() => setLineLimit(parsedLines.length)}
-            className="px-2.5 py-1 rounded-full text-xs text-[#71717A] hover:text-[#171717] cursor-pointer"
+            className="px-2.5 py-1 rounded-md text-xs text-[#71717A] hover:text-[#111113] cursor-pointer"
           >
             全部展开
           </button>
@@ -344,8 +344,8 @@ export const DiffViewerSection = memo(function DiffViewerSection({
     <section
       className={
         fullscreen
-          ? 'w-full h-full rounded-2xl border border-[#E5E7EB] bg-white overflow-hidden flex flex-col shadow-2xl'
-          : 'rounded-2xl border border-[#E5E7EB] bg-white overflow-hidden transition-colors hover:border-[#D6DCE6]'
+          ? 'w-full h-full rounded-xl border border-[#E4E4E7] bg-white overflow-hidden flex flex-col shadow-2xl'
+          : 'rounded-xl border border-[#E4E4E7] bg-white overflow-hidden'
       }
     >
       <div
@@ -356,34 +356,33 @@ export const DiffViewerSection = memo(function DiffViewerSection({
           }
           setExpanded((v) => !v);
         }}
-        className={`px-5 py-3.5 flex items-center justify-between gap-3 flex-wrap select-none shrink-0 ${
-          fullscreen ? 'border-b border-[#E5E7EB] bg-white' : 'cursor-pointer hover:bg-[#F8FAFC]/80 transition'
+        className={`px-5 py-3 flex items-center justify-between gap-3 flex-wrap select-none shrink-0 ${
+          fullscreen ? 'border-b border-[#E4E4E7] bg-white' : 'cursor-pointer hover:bg-[#FAFAFA] transition'
         }`}
       >
         <div className="flex items-center gap-2.5 flex-wrap min-w-0">
-          <span className="jdix-section-dot" />
-          <h3 className="font-serif text-[15.5px] font-medium text-[#171717] tracking-[-0.015em]">
+          <h3 className="text-[13.5px] font-semibold text-[#111113] tracking-[-0.01em]">
             变更文件与 Diff
           </h3>
           {loadingDiff ? (
             <span className="inline-flex items-center gap-1.5 text-xs text-[#71717A]">
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0757F3]" />
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2563EB]" />
               <span>计算中...</span>
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border border-[#E5E7EB] bg-[#F8FAFC] text-[11px] font-mono text-[#52525B] tabular-nums">
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#F4F4F5] text-[11px] font-mono text-[#52525B] tabular-nums">
               <span>{files.length} 个文件</span>
               <span className="text-emerald-600 font-semibold">+{totalStats.adds}</span>
               <span className="text-rose-600 font-semibold">-{totalStats.dels}</span>
             </span>
           )}
           {isPatchTruncated && (
-            <span className="px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[10.5px] font-medium">
+            <span className="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10.5px] font-medium">
               已截断至前 250KB
             </span>
           )}
           {!expanded && files.length > 0 && (
-            <span className="text-[11px] text-[#94A3B8] hidden sm:inline">
+            <span className="text-[11px] text-[#71717A] hidden sm:inline">
               默认折叠以节省渲染开销 · 点击文件或展开按需查看
             </span>
           )}
@@ -397,7 +396,7 @@ export const DiffViewerSection = memo(function DiffViewerSection({
                 e.stopPropagation();
                 setFullscreen((v) => !v);
               }}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-[#E5E7EB] bg-[#F8FAFC] hover:bg-white text-[11.5px] font-medium text-[#52525B] hover:text-[#171717] transition cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11.5px] font-medium text-[#52525B] hover:text-[#111113] transition cursor-pointer"
               title={fullscreen ? '退出大窗模式 (Esc)' : '大窗全屏审阅 Diff'}
             >
               {fullscreen ? (
@@ -424,10 +423,10 @@ export const DiffViewerSection = memo(function DiffViewerSection({
                 }
                 setExpanded((v) => !v);
               }}
-              className={`inline-flex items-center gap-1 px-3 py-1 rounded-full border text-[11.5px] font-medium transition cursor-pointer ${
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11.5px] font-medium transition cursor-pointer ${
                 expanded
-                  ? 'border-[#DCE8FF] bg-[#EEF4FF] text-[#052563]'
-                  : 'border-[#E5E7EB] bg-[#F8FAFC] hover:bg-white text-[#52525B] hover:text-[#171717]'
+                  ? 'border-[#D4D4D8] bg-[#F4F4F5] text-[#111113]'
+                  : 'border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[#52525B] hover:text-[#111113]'
               }`}
             >
               <span>{expanded ? '收起 Diff' : '展开查看 Diff'}</span>
@@ -453,7 +452,7 @@ export const DiffViewerSection = memo(function DiffViewerSection({
                 type="button"
                 onClick={() => openFileInDiff(f.path)}
                 title={f.oldPath ? `${f.oldPath} → ${f.path}` : f.path}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#E5E7EB] bg-[#F8FAFC] hover:bg-[#EEF4FF] hover:border-[#C7DAFE] text-[11px] font-mono text-[#27272A] hover:text-[#052563] transition cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border border-[#E4E4E7] bg-[#FAFAFA] hover:bg-[#F4F4F5] text-[11px] font-mono text-[#27272A] hover:text-[#111113] transition cursor-pointer"
               >
                 <span
                   className={`px-1 py-0 rounded border text-[9.5px] font-semibold leading-tight ${badge.cls}`}
@@ -477,7 +476,7 @@ export const DiffViewerSection = memo(function DiffViewerSection({
                 setShowAllFiles(true);
                 setExpanded(true);
               }}
-              className="px-2.5 py-1 rounded-lg text-[11px] font-medium text-[#0757F3] hover:text-[#052563] hover:bg-[#EEF4FF] transition cursor-pointer"
+              className="px-2.5 py-1 rounded-md text-[11px] font-medium text-[#2563EB] hover:bg-[#EFF6FF] transition cursor-pointer"
             >
               +{files.length - previewFiles.length} 个更多文件 →
             </button>
@@ -490,11 +489,11 @@ export const DiffViewerSection = memo(function DiffViewerSection({
           className={
             fullscreen
               ? 'flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12'
-              : 'border-t border-[#E5E7EB] grid grid-cols-1 lg:grid-cols-12 min-h-[340px] max-h-[580px]'
+              : 'border-t border-[#E4E4E7] grid grid-cols-1 lg:grid-cols-12 min-h-[340px] max-h-[580px]'
           }
         >
-          <div className="lg:col-span-4 2xl:col-span-3 border-b lg:border-b-0 lg:border-r border-[#E5E7EB] flex flex-col min-h-0 bg-[#F8FAFC]">
-            <div className="px-3.5 py-2 border-b border-[#E5E7EB] space-y-2 shrink-0">
+          <div className="lg:col-span-4 2xl:col-span-3 border-b lg:border-b-0 lg:border-r border-[#E4E4E7] flex flex-col min-h-0 bg-[#FAFAFA]">
+            <div className="px-3.5 py-2 border-b border-[#E4E4E7] space-y-2 shrink-0">
               <div className="flex items-center justify-between gap-2 text-[11px]">
                 <span className="font-medium text-[#52525B]">
                   变更文件 ({filteredFiles.length}/{files.length})
@@ -503,7 +502,7 @@ export const DiffViewerSection = memo(function DiffViewerSection({
                   <button
                     type="button"
                     onClick={() => setShowAllPatch((v) => !v)}
-                    className="text-[#0757F3] hover:text-[#052563] hover:underline font-medium cursor-pointer shrink-0"
+                    className="text-[#2563EB] hover:underline font-medium cursor-pointer shrink-0"
                   >
                     {showAllPatch ? '切回单文件' : '合并看全部'}
                   </button>
@@ -511,19 +510,19 @@ export const DiffViewerSection = memo(function DiffViewerSection({
               </div>
               {files.length > 5 && (
                 <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-[#94A3B8] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="text"
                     value={fileFilter}
                     onChange={(e) => setFileFilter(e.target.value)}
                     placeholder="过滤文件名或路径..."
-                    className="w-full bg-white border border-[#E5E7EB] rounded-lg pl-8 pr-7 py-1 text-[11px] font-mono text-[#171717] placeholder:text-[#52647A] focus:outline-none focus:border-[#0757F3]"
+                    className="w-full bg-white border border-[#E4E4E7] rounded-md pl-8 pr-7 py-1 text-[11px] font-mono text-[#111113] placeholder:text-[#71717A] focus:outline-none focus:border-[#18181B]"
                   />
                   {fileFilter && (
                     <button
                       type="button"
                       onClick={() => setFileFilter('')}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[#94A3B8] hover:text-[#171717] cursor-pointer"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[#71717A] hover:text-[#111113] cursor-pointer"
                     >
                       <X className="w-3 h-3" />
                     </button>
@@ -534,12 +533,12 @@ export const DiffViewerSection = memo(function DiffViewerSection({
 
             <div className="flex-1 overflow-y-auto min-h-0">
               {filteredFiles.length === 0 ? (
-                <div className="p-5 text-xs text-[#94A3B8]">
+                <div className="p-5 text-xs text-[#71717A]">
                   {files.length === 0 ? '暂无改动文件' : '无匹配文件'}
                 </div>
               ) : (
                 <>
-                  <div className="divide-y divide-[#F1F5F9]">
+                  <div className="divide-y divide-[#F0F0F2]">
                     {visibleFiles.map((f) => {
                       const slashIdx = f.path.lastIndexOf('/');
                       const fileName = slashIdx >= 0 ? f.path.slice(slashIdx + 1) : f.path;
@@ -555,8 +554,8 @@ export const DiffViewerSection = memo(function DiffViewerSection({
                           }}
                           className={`group w-full text-left px-3 py-2 flex items-center justify-between gap-2 text-xs transition cursor-pointer ${
                             isActive
-                              ? 'bg-[#EEF4FF] text-[#052563] font-medium border-l-2 border-l-[#0757F3]'
-                              : 'hover:bg-white text-[#3F3F46]'
+                              ? 'bg-white text-[#111113] font-medium border-l-2 border-l-[#2563EB]'
+                              : 'hover:bg-[#F4F4F5] text-[#3F3F46]'
                           }`}
                         >
                           <div className="flex items-start gap-2 min-w-0">
@@ -570,11 +569,11 @@ export const DiffViewerSection = memo(function DiffViewerSection({
                               className="min-w-0 leading-tight"
                               title={f.oldPath ? `${f.oldPath} → ${f.path}` : f.path}
                             >
-                              <div className="font-mono text-[11.5px] font-medium text-[#171717] truncate">
+                              <div className="font-mono text-[11.5px] font-medium text-[#111113] truncate">
                                 {fileName}
                               </div>
                               {(dirPath || f.oldPath) && (
-                                <div className="font-mono text-[10px] text-[#94A3B8] truncate mt-0.5">
+                                <div className="font-mono text-[10px] text-[#71717A] truncate mt-0.5">
                                   {f.oldPath ? `← ${f.oldPath}` : dirPath}
                                 </div>
                               )}
@@ -593,7 +592,7 @@ export const DiffViewerSection = memo(function DiffViewerSection({
                                   e.stopPropagation();
                                   onRevertFile(f.path, f.status, f.oldPath);
                                 }}
-                                className="p-1 rounded-md text-[#94A3B8] hover:text-rose-600 hover:bg-white opacity-70 group-hover:opacity-100 transition cursor-pointer disabled:opacity-40"
+                                className="p-1 rounded text-[#71717A] hover:text-rose-600 hover:bg-white opacity-70 group-hover:opacity-100 transition cursor-pointer disabled:opacity-40"
                                 title={`撤销此文件改动 (${f.path})`}
                               >
                                 {revertingPath === f.path ? (
@@ -610,11 +609,11 @@ export const DiffViewerSection = memo(function DiffViewerSection({
                   </div>
 
                   {!showAllFiles && !fileFilter.trim() && filteredFiles.length > INITIAL_FILE_LIST_LIMIT && (
-                    <div className="p-2.5 border-t border-[#E5E7EB] bg-white text-center">
+                    <div className="p-2.5 border-t border-[#E4E4E7] bg-white text-center">
                       <button
                         type="button"
                         onClick={() => setShowAllFiles(true)}
-                        className="text-[11px] font-medium text-[#0757F3] hover:text-[#052563] hover:underline cursor-pointer"
+                        className="text-[11px] font-medium text-[#2563EB] hover:underline cursor-pointer"
                       >
                         展开全部 {filteredFiles.length} 个变更文件（还有{' '}
                         {filteredFiles.length - INITIAL_FILE_LIST_LIMIT} 个）
@@ -629,15 +628,15 @@ export const DiffViewerSection = memo(function DiffViewerSection({
           <div className="lg:col-span-8 2xl:col-span-9 overflow-y-auto min-h-0 bg-white">
             {loadingDiff ? (
               <div className="p-10 flex items-center justify-center gap-2 text-xs text-[#71717A]">
-                <Loader2 className="w-4 h-4 animate-spin text-[#0757F3]" />
+                <Loader2 className="w-4 h-4 animate-spin text-[#2563EB]" />
                 <span>正在计算 Git Diff...</span>
               </div>
             ) : (
               <>
                 {activeFile && !showAllPatch && (
-                  <div className="px-4 py-1.5 border-b border-[#F1F5F9] bg-[#F8FAFC] flex items-center justify-between gap-2 text-[11px] font-mono text-[#52525B] sticky top-0 z-10">
+                  <div className="px-4 py-1.5 border-b border-[#F0F0F2] bg-[#FAFAFA] flex items-center justify-between gap-2 text-[11px] font-mono text-[#52525B] sticky top-0 z-10">
                     <span className="inline-flex items-center gap-1.5 truncate">
-                      <FileCode2 className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
+                      <FileCode2 className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
                       <span className="truncate">{activeFile}</span>
                     </span>
                     {activeFileItem?.oldPath && (
@@ -669,7 +668,7 @@ export const DiffViewerSection = memo(function DiffViewerSection({
     return createPortal(
       <div
         data-codeup-overlay="true"
-        className="fixed inset-0 z-50 bg-slate-950/45 backdrop-blur-[2px] p-4 sm:p-6 flex items-center justify-center"
+        className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] p-4 sm:p-6 flex items-center justify-center"
         onClick={() => setFullscreen(false)}
       >
         <div className="w-full h-full max-w-[1600px]" onClick={(e) => e.stopPropagation()}>

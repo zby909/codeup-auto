@@ -62,7 +62,7 @@ const UserMessageImageStrip = memo(function UserMessageImageStrip({
             key={fn}
             type="button"
             onClick={() => onPreviewImage?.(url)}
-            className="group relative rounded-xl border border-[#C7DAFE] hover:border-[#0757F3] bg-white p-0.5 overflow-hidden shadow-[0_1px_3px_rgba(15,23,42,0.06)] transition cursor-zoom-in"
+            className="group relative rounded-lg border border-[#E4E4E7] hover:border-[#18181B] bg-white p-0.5 overflow-hidden transition cursor-zoom-in"
             title="点击查看大图"
           >
             <img
@@ -72,7 +72,7 @@ const UserMessageImageStrip = memo(function UserMessageImageStrip({
               onError={() =>
                 setBrokenSet((prev) => (prev[fn] ? prev : { ...prev, [fn]: true }))
               }
-              className="h-20 max-w-[168px] min-w-[56px] object-cover rounded-[10px] bg-white group-hover:opacity-95 transition"
+              className="h-20 max-w-[168px] min-w-[56px] object-cover rounded-md bg-white group-hover:opacity-95 transition"
             />
           </button>
         );
@@ -145,29 +145,29 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
   const actor = meta.actor === 'reviewer' ? 'reviewer' : meta.actor === 'coder' ? 'coder' : null;
   const cardBorderCls =
     actor === 'reviewer'
-      ? 'border-[#E5E7EB] border-l-[3px] border-l-[#052563] bg-white'
+      ? 'border-[#E4E4E7] border-l-[3px] border-l-[#18181B] bg-white'
       : actor === 'coder' && isCrossDialogue
-        ? 'border-[#E5E7EB] border-l-[3px] border-l-emerald-600 bg-white'
-        : 'border-[#E5E7EB] bg-white';
+        ? 'border-[#E4E4E7] border-l-[3px] border-l-emerald-600 bg-white'
+        : 'border-[#E4E4E7] bg-white';
 
   return (
     <div
-      className={`jdix-cv-auto animate-msg-enter mr-auto w-full max-w-[92%] rounded-2xl rounded-tl-[6px] border ${cardBorderCls} px-5 py-4 space-y-3 transition-colors hover:border-[#D6DCE6]`}
+      className={`jdix-cv-auto animate-msg-enter mr-auto w-full max-w-[92%] rounded-xl border ${cardBorderCls} px-5 py-4 space-y-3`}
     >
-      <div className="flex items-center justify-between text-[11.5px] text-[#171717] font-semibold border-b border-[#F1F5F9] pb-2.5 gap-2 flex-wrap">
+      <div className="flex items-center justify-between text-[11.5px] text-[#111113] font-semibold border-b border-[#F0F0F2] pb-2.5 gap-2 flex-wrap">
         <span className="inline-flex items-center gap-2 flex-wrap">
           {actor === 'reviewer' ? (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#052563] text-white text-[10px] font-semibold">
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#18181B] text-white text-[10px] font-semibold">
               <ScanSearch className="w-3 h-3" />
               Reviewer
             </span>
           ) : actor === 'coder' && isCrossDialogue ? (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-semibold">
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-semibold">
               <Wrench className="w-3 h-3" />
               Coder
             </span>
           ) : (
-            <span className="w-5 h-5 rounded-md bg-[#EEF4FF] text-[#0757F3] inline-flex items-center justify-center">
+            <span className="w-5 h-5 rounded-md bg-[#F4F4F5] text-[#52525B] inline-flex items-center justify-center">
               <Bot className="w-3.5 h-3.5" />
             </span>
           )}
@@ -176,11 +176,11 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
             <span className="font-mono text-[10.5px] font-normal text-[#71717A]">{meta.model}</span>
           )}
         </span>
-        <div className="flex items-center gap-1 font-normal flex-wrap">
+        <div className="flex items-center gap-0.5 font-normal flex-wrap">
           <button
             type="button"
             onClick={() => setShowRaw((v) => !v)}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] text-[#71717A] hover:text-[#171717] hover:bg-[#F4F5F7] transition cursor-pointer"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10.5px] text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
           >
             <Code2 className="w-3 h-3" />
             <span>{showRaw ? '渲染视图' : '原文'}</span>
@@ -188,7 +188,7 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
           <button
             type="button"
             onClick={() => void handleCopy()}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] text-[#71717A] hover:text-[#171717] hover:bg-[#F4F5F7] transition cursor-pointer"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10.5px] text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
           >
             {copied ? (
               <Check className="w-3 h-3 text-emerald-600 animate-pop-spring" />
@@ -200,7 +200,7 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
           <button
             type="button"
             onClick={handleExportMd}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] text-[#71717A] hover:text-[#171717] hover:bg-[#F4F5F7] transition cursor-pointer"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10.5px] text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
             title="导出为本地 .md Markdown 文件"
           >
             <Download className="w-3 h-3" />
@@ -211,7 +211,7 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
               type="button"
               disabled={posting}
               onClick={() => void handlePostToYunxiao()}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] text-[#052563] hover:bg-[#EEF4FF] font-medium cursor-pointer disabled:opacity-50 transition"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10.5px] text-[#2563EB] hover:bg-[#EFF6FF] font-medium cursor-pointer disabled:opacity-50 transition"
               title="直接同步发表为当前云效工作项的评论"
             >
               {posting ? (
@@ -219,25 +219,25 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
               ) : posted ? (
                 <Check className="w-3 h-3 text-emerald-600" />
               ) : (
-                <MessageSquarePlus className="w-3 h-3 text-[#0757F3]" />
+                <MessageSquarePlus className="w-3 h-3" />
               )}
               <span>{posting ? '同步中...' : posted ? '已发云效' : '发到云效'}</span>
             </button>
           )}
-          <span className="text-[#94A3B8] font-mono text-[10.5px] ml-1 tabular-nums">
+          <span className="text-[#71717A] font-mono text-[10.5px] ml-1 tabular-nums">
             {new Date(ev.created_at).toLocaleTimeString('zh-CN')}
           </span>
         </div>
       </div>
 
       {postErr && (
-        <div className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-1.5">
+        <div className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-1.5">
           同步云效失败：{postErr}
         </div>
       )}
 
       {showRaw ? (
-        <pre className="text-xs font-mono text-[#3F3F46] whitespace-pre-wrap break-words leading-relaxed bg-[#F8FAFC] p-3.5 rounded-xl border border-[#E5E7EB]">
+        <pre className="text-xs font-mono text-[#3F3F46] whitespace-pre-wrap break-words leading-relaxed bg-[#FAFAFA] p-3.5 rounded-lg border border-[#E4E4E7]">
           {ev.content}
         </pre>
       ) : (
@@ -272,26 +272,26 @@ const CollapsibleBlock = memo(function CollapsibleBlock({
   }, [forceExpanded]);
   const toneClass =
     tone === 'rose'
-      ? 'border-rose-200 bg-rose-50/75 text-rose-800'
-      : 'border-[#E5E7EB] bg-white text-[#52525B]';
+      ? 'border-rose-200 bg-rose-50 text-rose-800'
+      : 'border-[#E4E4E7] bg-white text-[#52525B]';
 
   const icon =
     iconKind === 'thinking' ? (
-      <Brain className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
+      <Brain className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
     ) : iconKind === 'command' ? (
-      <Terminal className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
+      <Terminal className="w-3.5 h-3.5 text-[#52525B] shrink-0" />
     ) : iconKind === 'tool' ? (
-      <Wrench className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
+      <Wrench className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
     ) : (
       <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
     );
 
   return (
-    <div className={`rounded-xl border ${toneClass} overflow-hidden`}>
+    <div className={`rounded-lg border ${toneClass} overflow-hidden`}>
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className={`w-full flex items-center justify-between gap-2 text-left hover:bg-[#F8FAFC] transition cursor-pointer ${
+        className={`w-full flex items-center justify-between gap-2 text-left hover:bg-[#FAFAFA] transition cursor-pointer ${
           compact ? 'px-3 py-1.5 text-[11px]' : 'px-3.5 py-2 text-xs'
         }`}
       >
@@ -306,7 +306,7 @@ const CollapsibleBlock = memo(function CollapsibleBlock({
         )}
       </button>
       {open && content && (
-        <pre className="px-3.5 pb-3 pt-2 text-[11px] font-mono whitespace-pre-wrap break-words border-t border-[#F1F5F9] max-h-72 overflow-y-auto bg-[#F8FAFC] text-[#3F3F46]">
+        <pre className="px-3.5 pb-3 pt-2 text-[11px] font-mono whitespace-pre-wrap break-words border-t border-[#F0F0F2] max-h-72 overflow-y-auto bg-[#FAFAFA] text-[#3F3F46]">
           {content}
         </pre>
       )}
@@ -338,34 +338,34 @@ const ActivityGroupBlock = memo(function ActivityGroupBlock({
 
   return (
     <div
-      className={`relative mr-auto w-full max-w-[92%] rounded-xl border overflow-hidden transition ${
+      className={`relative mr-auto w-full max-w-[92%] rounded-lg border overflow-hidden transition ${
         isLive
-          ? 'border-[#DCE8FF] bg-white shadow-[0_2px_10px_-4px_rgba(7,87,243,0.12)]'
-          : 'border-dashed border-[#CBD5E1] bg-white/75 hover:bg-white hover:border-[#94A3B8]'
+          ? 'border-[#BFDBFE] bg-white'
+          : 'border-dashed border-[#D4D4D8] bg-white/80 hover:bg-white hover:border-[#A1A1AA]'
       }`}
     >
       {isLive && <div className="h-[2px] w-full jdix-live-filament" />}
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
-        className="w-full px-3.5 py-2 flex items-center justify-between gap-2 text-left text-[11px] text-[#64748B] transition cursor-pointer"
+        className="w-full px-3.5 py-2 flex items-center justify-between gap-2 text-left text-[11px] text-[#71717A] transition cursor-pointer"
         title="点击展开查看期间的工具调用、命令执行与思考详情"
       >
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
           {isLive ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0757F3] shrink-0" />
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2563EB] shrink-0" />
           ) : (
-            <Wrench className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
+            <Wrench className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
           )}
 
           {stats.actorPrefix && (
-            <span className="px-2 py-0.5 rounded-full bg-[#EEF4FF] text-[#052563] text-[10px] font-medium shrink-0">
+            <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#3F3F46] text-[10px] font-medium shrink-0">
               {stats.actorPrefix}
             </span>
           )}
 
           {isLive ? (
-            <span className="font-medium text-[#171717] truncate">
+            <span className="font-medium text-[#111113] truncate">
               正在执行：{stats.latestTitle || '工具调用'}
             </span>
           ) : (
@@ -375,7 +375,7 @@ const ActivityGroupBlock = memo(function ActivityGroupBlock({
           )}
 
           {breakdownParts.length > 0 && (
-            <span className="text-[10.5px] text-[#94A3B8] font-mono tabular-nums shrink-0">
+            <span className="text-[10.5px] text-[#71717A] font-mono tabular-nums shrink-0">
               · {breakdownParts.join(' · ')}
             </span>
           )}
@@ -385,7 +385,7 @@ const ActivityGroupBlock = memo(function ActivityGroupBlock({
               {stats.touchedFiles.map((f) => (
                 <span
                   key={f}
-                  className="px-1.5 py-0.5 rounded-md bg-[#F8FAFC] border border-[#E5E7EB] font-mono text-[10px] text-[#64748B] truncate max-w-[140px]"
+                  className="px-1.5 py-0.5 rounded bg-[#FAFAFA] border border-[#E4E4E7] font-mono text-[10px] text-[#52525B] truncate max-w-[140px]"
                 >
                   {f}
                 </span>
@@ -394,14 +394,14 @@ const ActivityGroupBlock = memo(function ActivityGroupBlock({
           )}
         </div>
 
-        <div className="inline-flex items-center gap-1 text-[10.5px] text-[#94A3B8] shrink-0">
+        <div className="inline-flex items-center gap-1 text-[10.5px] text-[#71717A] shrink-0">
           <span>{isOpen ? '收起' : '展开'}</span>
           {isOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
         </div>
       </button>
 
       {isOpen && (
-        <div className="border-t border-[#E5E7EB] bg-[#F8FAFC] px-3 py-2.5 space-y-1.5">
+        <div className="border-t border-[#E4E4E7] bg-[#FAFAFA] px-3 py-2.5 space-y-1.5">
           {events.map((ev) => {
             if (ev.kind === 'thinking') {
               return (
@@ -562,7 +562,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
           <button
             type="button"
             onClick={() => setVisibleLimit((n) => n + 50)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full border border-[#E5E7EB] bg-white hover:bg-[#F8FAFC] hover:border-[#CBD5E1] text-[11px] font-medium text-[#52525B] hover:text-[#052563] shadow-[0_1px_2px_rgba(15,23,42,0.04)] transition cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11px] font-medium text-[#52525B] hover:text-[#111113] transition cursor-pointer"
           >
             <span>加载更早 50 条记录（还有 {hiddenCount} 条已折叠）</span>
           </button>
@@ -570,7 +570,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
             <button
               type="button"
               onClick={() => setVisibleLimit(segments.length)}
-              className="px-2.5 py-1 rounded-full text-[11px] font-medium text-[#71717A] hover:text-[#052563] hover:bg-[#EEF4FF] transition cursor-pointer"
+              className="px-2.5 py-1 rounded-md text-[11px] font-medium text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
             >
               全部展开
             </button>
@@ -598,16 +598,16 @@ export const EventsTimelineList = memo(function EventsTimelineList({
           return (
             <div
               key={ev.seq}
-              className="jdix-banner-sheen animate-msg-enter mr-auto w-full max-w-[92%] rounded-2xl bg-gradient-to-r from-[#052563] to-[#0A41B3] text-white px-4 py-3 flex items-center justify-between gap-3 text-xs shadow-[0_4px_16px_-4px_rgba(7,87,243,0.3)]"
+              className="animate-msg-enter mr-auto w-full max-w-[92%] rounded-xl border border-[#27272A] bg-[#141417] text-[#F4F4F5] px-4 py-3 flex items-center justify-between gap-3 text-xs"
             >
               <div className="flex items-center gap-2.5 min-w-0">
-                <ArrowLeftRight className="w-4 h-4 text-[#93C5FD] shrink-0" />
+                <ArrowLeftRight className="w-4 h-4 text-[#60A5FA] shrink-0" />
                 <div className="min-w-0">
                   <div className="font-semibold truncate">{ev.title}</div>
-                  <div className="text-[11px] text-blue-100/85 font-mono truncate">{ev.content}</div>
+                  <div className="text-[11px] text-[#A1A1AA] font-mono truncate">{ev.content}</div>
                 </div>
               </div>
-              <span className="text-[10.5px] font-mono text-blue-200/80 shrink-0 tabular-nums">
+              <span className="text-[10.5px] font-mono text-[#A1A1AA] shrink-0 tabular-nums">
                 {new Date(ev.created_at).toLocaleTimeString('zh-CN')}
               </span>
             </div>
@@ -619,22 +619,22 @@ export const EventsTimelineList = memo(function EventsTimelineList({
           return (
             <div
               key={ev.seq}
-              className={`mr-auto w-full max-w-[92%] rounded-xl border px-4 py-2.5 flex items-center justify-between gap-3 text-xs ${
+              className={`mr-auto w-full max-w-[92%] rounded-lg border px-4 py-2.5 flex items-center justify-between gap-3 text-xs ${
                 toCoder
-                  ? 'border-emerald-200 bg-emerald-50/75 text-emerald-800'
-                  : 'border-[#DCE8FF] bg-[#EEF4FF]/80 text-[#052563]'
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                  : 'border-[#E4E4E7] bg-white text-[#111113]'
               }`}
             >
               <div className="flex items-center gap-2 min-w-0">
                 <ArrowLeftRight
-                  className={`w-3.5 h-3.5 shrink-0 ${toCoder ? 'text-emerald-600' : 'text-[#0757F3]'}`}
+                  className={`w-3.5 h-3.5 shrink-0 ${toCoder ? 'text-emerald-600' : 'text-[#2563EB]'}`}
                 />
                 <div className="min-w-0">
                   <div className="font-semibold">{ev.title}</div>
                   {ev.content && <div className="text-[11px] opacity-80">{ev.content}</div>}
                 </div>
               </div>
-              <span className="text-[10px] font-mono opacity-60 shrink-0 tabular-nums">
+              <span className="text-[10px] font-mono opacity-65 shrink-0 tabular-nums">
                 {new Date(ev.created_at).toLocaleTimeString('zh-CN')}
               </span>
             </div>
@@ -645,16 +645,16 @@ export const EventsTimelineList = memo(function EventsTimelineList({
           return (
             <div
               key={ev.seq}
-              className="mr-auto w-full max-w-[92%] rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] px-4 py-2.5 flex items-start justify-between gap-3 text-xs text-[#3F3F46]"
+              className="mr-auto w-full max-w-[92%] rounded-lg border border-[#E4E4E7] bg-white px-4 py-2.5 flex items-start justify-between gap-3 text-xs text-[#3F3F46]"
             >
               <div className="flex items-start gap-2">
-                <SlidersHorizontal className="w-3.5 h-3.5 text-[#0757F3] shrink-0 mt-0.5" />
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[#71717A] shrink-0 mt-0.5" />
                 <div className="space-y-0.5">
-                  <div className="font-semibold text-[#171717]">{ev.title}</div>
+                  <div className="font-semibold text-[#111113]">{ev.title}</div>
                   <div className="font-mono text-[11px] text-[#71717A]">{ev.content}</div>
                 </div>
               </div>
-              <span className="text-[10.5px] font-mono text-[#94A3B8] shrink-0 tabular-nums">
+              <span className="text-[10.5px] font-mono text-[#71717A] shrink-0 tabular-nums">
                 {new Date(ev.created_at).toLocaleTimeString('zh-CN')}
               </span>
             </div>
@@ -669,19 +669,19 @@ export const EventsTimelineList = memo(function EventsTimelineList({
             : [];
           return (
             <div key={ev.seq} className="flex justify-end w-full">
-              <div className="jdix-cv-auto animate-msg-enter w-fit max-w-[78%] min-w-[240px] rounded-2xl rounded-tr-[6px] border border-[#C7DAFE] bg-[#EEF4FF]/95 text-[#171717] px-4 py-3 space-y-1.5 shadow-[0_2px_10px_-4px_rgba(7,87,243,0.14)]">
+              <div className="jdix-cv-auto animate-msg-enter w-fit max-w-[78%] min-w-[240px] rounded-xl rounded-tr-[4px] border border-[#E4E4E7] bg-[#F4F4F5] text-[#111113] px-4 py-3 space-y-1.5">
                 <div className="flex items-center justify-between gap-4 text-[11px] text-[#52525B] font-medium">
                   <span className="text-[#71717A] font-mono text-[10.5px] tabular-nums">
                     {new Date(ev.created_at).toLocaleTimeString('zh-CN')}
                   </span>
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="text-[#052563] font-semibold">{ev.title}</span>
-                    <span className="w-4 h-4 rounded-full bg-[#052563] text-white inline-flex items-center justify-center">
+                    <span className="text-[#111113] font-semibold">{ev.title}</span>
+                    <span className="w-4 h-4 rounded-md bg-[#18181B] text-white inline-flex items-center justify-center">
                       <User className="w-2.5 h-2.5" />
                     </span>
                   </span>
                 </div>
-                <div className="text-[13px] text-[#171717] whitespace-pre-wrap break-words leading-[1.68]">
+                <div className="text-[13px] text-[#111113] whitespace-pre-wrap break-words leading-[1.68]">
                   {ev.content}
                 </div>
                 {userImageFiles.length > 0 && (

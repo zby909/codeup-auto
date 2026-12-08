@@ -99,15 +99,15 @@ function CopyableCommand({ label, cmd }: { label: string; cmd: string }) {
   };
 
   return (
-    <div className="rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] px-3.5 py-2.5 flex items-center justify-between gap-3">
+    <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 py-2.5 flex items-center justify-between gap-3">
       <div className="min-w-0">
         <div className="text-[11px] text-[#71717A] mb-0.5">{label}</div>
-        <code className="block text-[11.5px] font-mono text-[#052563] break-all">{cmd}</code>
+        <code className="block text-[11.5px] font-mono text-[#111113] break-all">{cmd}</code>
       </div>
       <button
         type="button"
         onClick={() => void handleCopy()}
-        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-[#E5E7EB] bg-white hover:bg-[#EEF4FF] hover:border-[#DCE8FF] text-[11px] font-medium text-[#52525B] hover:text-[#052563] shrink-0 cursor-pointer transition"
+        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11px] font-medium text-[#52525B] hover:text-[#111113] shrink-0 cursor-pointer transition"
       >
         {copied ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
         <span>{copied ? '已复制' : '复制'}</span>
@@ -152,25 +152,24 @@ export function HelpGuideModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-4xl max-h-[88vh] rounded-2xl border border-[#E5E7EB] bg-white shadow-[0_24px_64px_-12px_rgba(15,23,42,0.2)] flex flex-col overflow-hidden"
+        className="w-full max-w-4xl max-h-[88vh] rounded-xl border border-[#E4E4E7] bg-white shadow-2xl flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-6 py-4 border-b border-[#E5E7EB] bg-white flex items-center justify-between gap-3 shrink-0">
+        <div className="px-6 py-3.5 border-b border-[#E4E4E7] bg-white flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
-            <span className="jdix-section-dot" />
-            <h2 className="font-serif text-[18px] font-medium tracking-[-0.015em] text-[#171717]">
+            <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[#111113]">
               工作台使用说明与配置手册
             </h2>
-            <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#EEF4FF] border border-[#DCE8FF] text-[#052563] text-[10.5px] font-medium">
-              <BookOpen className="w-3 h-3 text-[#0757F3]" />
+            <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#F4F4F5] border border-[#E4E4E7] text-[#52525B] text-[10.5px] font-medium">
+              <BookOpen className="w-3 h-3 text-[#71717A]" />
               <span>Codeup Auto</span>
             </span>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-full text-[#94A3B8] hover:text-[#171717] hover:bg-[#F4F5F7] cursor-pointer transition"
+            className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] cursor-pointer transition"
             aria-label="关闭使用说明"
           >
             <X className="w-4 h-4" />
@@ -181,7 +180,7 @@ export function HelpGuideModal({
         <div className="flex-1 flex min-h-0 overflow-hidden flex-col md:flex-row">
           <nav
             aria-label="使用说明目录"
-            className="md:w-56 shrink-0 border-b md:border-b-0 md:border-r border-[#E5E7EB] bg-[#F8FAFC] p-2.5 flex md:flex-col gap-1 overflow-x-auto md:overflow-y-auto"
+            className="md:w-56 shrink-0 border-b md:border-b-0 md:border-r border-[#E4E4E7] bg-[#FAFAFA] p-2 flex md:flex-col gap-0.5 overflow-x-auto md:overflow-y-auto"
           >
             {NAV_ITEMS.map(({ id, label, desc, Icon }) => {
               const active = section === id;
@@ -190,15 +189,15 @@ export function HelpGuideModal({
                   key={id}
                   type="button"
                   onClick={() => setSection(id)}
-                  className={`text-left px-3 py-2.5 rounded-xl border transition cursor-pointer shrink-0 md:shrink flex items-start gap-2.5 ${
+                  className={`text-left px-3 py-2 rounded-lg border transition cursor-pointer shrink-0 md:shrink flex items-start gap-2.5 ${
                     active
-                      ? 'border-[#DCE8FF] bg-[#EEF4FF] text-[#052563] shadow-[0_1px_2px_rgba(15,23,42,0.04)]'
-                      : 'border-transparent hover:bg-white text-[#52525B] hover:text-[#171717]'
+                      ? 'border-[#E4E4E7] bg-white text-[#111113] shadow-xs'
+                      : 'border-transparent hover:bg-[#F4F4F5] text-[#52525B] hover:text-[#111113]'
                   }`}
                 >
                   <Icon
                     className={`w-4 h-4 mt-0.5 shrink-0 ${
-                      active ? 'text-[#0757F3]' : 'text-[#94A3B8]'
+                      active ? 'text-[#111113]' : 'text-[#71717A]'
                     }`}
                   />
                   <div className="min-w-0">
@@ -216,7 +215,7 @@ export function HelpGuideModal({
             {section === 'quickstart' && (
               <>
                 <div className="space-y-1.5">
-                  <h3 className="font-serif text-[17px] font-medium text-[#171717] tracking-[-0.015em]">
+                  <h3 className="text-[15px] font-semibold text-[#111113] tracking-[-0.015em]">
                     3 步完成首次配置
                   </h3>
                   <p className="text-[#52525B]">
@@ -321,7 +320,7 @@ export function HelpGuideModal({
               <>
                 <div className="flex items-start justify-between gap-3 flex-wrap">
                   <div className="space-y-1">
-                    <h3 className="font-serif text-[17px] font-medium text-[#171717] tracking-[-0.015em]">
+                    <h3 className="text-[15px] font-semibold text-[#111113] tracking-[-0.015em]">
                       云效个人访问令牌（Token）获取与权限建议
                     </h3>
                     <p className="text-[#52525B]">
@@ -436,7 +435,7 @@ export function HelpGuideModal({
             {section === 'workflow' && (
               <>
                 <div className="space-y-1.5">
-                  <h3 className="font-serif text-[17px] font-medium text-[#171717] tracking-[-0.015em]">
+                  <h3 className="text-[15px] font-semibold text-[#111113] tracking-[-0.015em]">
                     三阶段 AI 研发闭环
                   </h3>
                   <p className="text-[#52525B]">
@@ -513,7 +512,7 @@ export function HelpGuideModal({
             {section === 'cli' && (
               <>
                 <div className="space-y-1.5">
-                  <h3 className="font-serif text-[17px] font-medium text-[#171717] tracking-[-0.015em]">
+                  <h3 className="text-[15px] font-semibold text-[#111113] tracking-[-0.015em]">
                     本机 AI CLI 与公司 GPT API 配置
                   </h3>
                   <p className="text-[#52525B]">
@@ -568,7 +567,7 @@ export function HelpGuideModal({
             {section === 'faq' && (
               <>
                 <div className="space-y-1.5">
-                  <h3 className="font-serif text-[17px] font-medium text-[#171717] tracking-[-0.015em]">
+                  <h3 className="text-[15px] font-semibold text-[#111113] tracking-[-0.015em]">
                     快捷键、同事分享与常见问题
                   </h3>
                 </div>

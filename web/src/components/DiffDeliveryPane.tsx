@@ -635,7 +635,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
   if (!run) {
     return (
-      <div className="flex-1 flex items-center justify-center text-xs text-[#71717A] bg-[#F8FAFC]/55">
+      <div className="flex-1 flex items-center justify-center text-xs text-[#71717A] bg-[#FAFAFA]">
         请先启动一次 AI 运行后再审阅代码 Diff 与交付。
       </div>
     );
@@ -1058,13 +1058,13 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     (reviewRunnerEfforts.length > 0 ? reviewRunnerEfforts[reviewRunnerEfforts.length - 1] : '');
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-[#F8FAFC]/55">
+    <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-[#FAFAFA]">
       {/* Crisp Single-line Header Ribbon */}
-      <div className="px-6 py-1.5 border-b border-[#E5E7EB] bg-white flex items-center justify-between gap-3 flex-wrap shrink-0 text-[11px]">
+      <div className="px-6 py-1.5 border-b border-[#E4E4E7] bg-white flex items-center justify-between gap-3 flex-wrap shrink-0 text-[11px]">
         <div className="flex items-center gap-2.5 flex-wrap text-[#71717A]">
           <span
             className={`inline-flex items-center gap-1 font-mono ${
-              run.workspace_mode === 'direct' ? 'text-amber-700 font-medium' : 'text-[#052563] font-medium'
+              run.workspace_mode === 'direct' ? 'text-amber-700 font-medium' : 'text-[#111113] font-medium'
             }`}
             title={run.worktree_path || ''}
           >
@@ -1076,7 +1076,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
           {diff && (
             <>
-              <span className="text-[#CBD5E1]">·</span>
+              <span className="text-[#D4D4D8]">·</span>
               <span className="tabular-nums">
                 {diff.files.length} 个文件 (
                 <span className="text-emerald-600 font-semibold">+{totalStats.adds}</span> /{' '}
@@ -1087,7 +1087,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
             </>
           )}
 
-          <span className="text-[#CBD5E1] hidden md:inline">·</span>
+          <span className="text-[#D4D4D8] hidden md:inline">·</span>
           <span
             className="hidden md:inline-flex items-center gap-1 text-emerald-700 font-medium"
             title="AI 禁止直改 main / master / prod/* / release/*；人工合并到 release/* 需二次确认，main/master/prod/* 始终锁定"
@@ -1097,14 +1097,14 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           </span>
         </div>
 
-        <div className="flex items-center gap-1 flex-wrap">
+        <div className="flex items-center gap-0.5 flex-wrap">
           {run.worktree_path && (
             <>
               <button
                 type="button"
                 disabled={openingTarget !== null}
                 onClick={() => void handleOpenExternal('vscode')}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium text-[#52525B] hover:text-[#171717] hover:bg-[#F4F5F7] transition cursor-pointer disabled:opacity-45"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer disabled:opacity-45"
                 title={`在 VS Code 中打开 ${run.worktree_path}`}
               >
                 <Code2 className="w-3 h-3 text-[#71717A]" />
@@ -1114,7 +1114,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 type="button"
                 disabled={openingTarget !== null}
                 onClick={() => void handleOpenExternal('explorer')}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium text-[#52525B] hover:text-[#171717] hover:bg-[#F4F5F7] transition cursor-pointer disabled:opacity-45"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer disabled:opacity-45"
                 title={`在资源管理器中打开 ${run.worktree_path}`}
               >
                 <FolderOpen className="w-3 h-3 text-[#71717A]" />
@@ -1124,7 +1124,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 type="button"
                 disabled={openingTarget !== null}
                 onClick={() => void handleOpenExternal('terminal')}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium text-[#52525B] hover:text-[#171717] hover:bg-[#F4F5F7] transition cursor-pointer disabled:opacity-45"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer disabled:opacity-45"
                 title={`在终端中打开 ${run.worktree_path}`}
               >
                 <TerminalSquare className="w-3 h-3 text-[#71717A]" />
@@ -1142,12 +1142,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       setFeedback({ type: 'err', text: '浏览器剪贴板写入失败，请手动复制路径' });
                     });
                 }}
-                className="p-1.5 rounded-full text-[#71717A] hover:text-[#171717] hover:bg-[#F4F5F7] transition cursor-pointer"
+                className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
                 title={`复制目录路径：${run.worktree_path}`}
               >
                 <Copy className="w-3 h-3" />
               </button>
-              <span className="h-3.5 w-px bg-[#E5E7EB] mx-0.5" />
+              <span className="h-3.5 w-px bg-[#E4E4E7] mx-1" />
             </>
           )}
 
@@ -1155,9 +1155,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
             type="button"
             disabled={loadingDiff}
             onClick={() => void loadDiff(run.id)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium text-[#52525B] hover:text-[#052563] hover:bg-[#EEF4FF] cursor-pointer transition"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] cursor-pointer transition"
           >
-            <RefreshCw className={`w-3 h-3 ${loadingDiff ? 'animate-spin text-[#0757F3]' : ''}`} />
+            <RefreshCw className={`w-3 h-3 ${loadingDiff ? 'animate-spin text-[#2563EB]' : ''}`} />
             <span>刷新 Diff</span>
           </button>
           {run.worktree_path && run.workspace_mode !== 'direct' && (
@@ -1165,7 +1165,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
               type="button"
               disabled={submitting === 'cleanup' || run.status === 'running'}
               onClick={() => void handleCleanup()}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium text-[#71717A] hover:text-rose-600 hover:bg-rose-50 disabled:opacity-40 cursor-pointer transition"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-[#71717A] hover:text-rose-600 hover:bg-rose-50 disabled:opacity-40 cursor-pointer transition"
             >
               <Trash2 className="w-3 h-3" />
               <span>清理目录</span>
@@ -1174,7 +1174,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         </div>
       </div>
 
-      {/* Full-Width Rail JDIX Delivery Scroll Body */}
+      {/* Full-Width Rail Delivery Scroll Body */}
       <div
         ref={scrollContainerRef}
         onScroll={(e) => {
@@ -1185,10 +1185,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         }}
         className="flex-1 overflow-y-auto px-6 py-4"
       >
-        <div className="w-full space-y-4 animate-panel-enter">
+        <div className="w-full space-y-3.5 animate-panel-enter">
           {feedback && (
             <div
-              className={`animate-msg-enter rounded-2xl border px-4 py-2.5 text-xs font-medium whitespace-pre-wrap max-h-64 overflow-y-auto ${
+              className={`animate-msg-enter rounded-xl border px-4 py-2.5 text-xs font-medium whitespace-pre-wrap max-h-64 overflow-y-auto ${
                 feedback.type === 'ok'
                   ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
                   : 'border-rose-200 bg-rose-50 text-rose-700'
@@ -1199,11 +1199,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           )}
 
           {/* Sub-step 1: Check Command Runner */}
-          <section className="rounded-2xl border border-[#E5E7EB] bg-white p-4 sm:px-5 space-y-3 transition-colors hover:border-[#D6DCE6]">
+          <section className="rounded-xl border border-[#E4E4E7] bg-white p-4 sm:px-5 space-y-3">
             <div className="flex items-center gap-3 flex-wrap">
-              <h3 className="flex items-center gap-2 font-serif text-[15.5px] font-medium text-[#171717] tracking-[-0.015em] shrink-0">
-                <span className="jdix-section-dot" />
-                <span>验收校验命令</span>
+              <h3 className="text-[13.5px] font-semibold text-[#111113] tracking-[-0.01em] shrink-0">
+                验收校验命令
               </h3>
               <input
                 type="text"
@@ -1223,28 +1222,28 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   }
                 }}
                 placeholder="例如：pnpm typecheck && pnpm build（回车运行）"
-                className="flex-1 min-w-[220px] bg-[#F8FAFC] border border-[#E5E7EB] rounded-lg px-3.5 py-1.5 text-xs font-mono text-[#171717] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0757F3] focus:bg-white transition"
+                className="flex-1 min-w-[220px] bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-3 py-1.5 text-xs font-mono text-[#111113] placeholder:text-[#71717A] focus:outline-none focus:border-[#18181B] focus:bg-white transition"
               />
               <button
                 type="button"
                 disabled={checking || !checkCmd.trim() || !run.worktree_path || run.status === 'running'}
                 onClick={() => void handleRunCheck()}
-                className="btn-jdix-secondary px-3.5 py-1.5 text-xs shrink-0"
+                className="btn-secondary px-3 py-1.5 text-xs shrink-0"
               >
                 {checking ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
-                  <Play className="w-3.5 h-3.5" />
+                  <Play className="w-3.5 h-3.5 text-[#71717A]" />
                 )}
                 <span>{checking ? '校验中...' : '运行校验'}</span>
               </button>
             </div>
             {checkResult && (
               <div
-                className={`rounded-xl border p-3 text-[11px] font-mono ${
+                className={`rounded-lg border p-3 text-[11px] font-mono ${
                   checkResult.exitCode === 0
-                    ? 'border-emerald-200 bg-emerald-50/75 text-emerald-900'
-                    : 'border-rose-200 bg-rose-50/80 text-rose-900'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                    : 'border-rose-200 bg-rose-50 text-rose-900'
                 }`}
               >
                 <div className="font-sans font-semibold mb-1.5 flex items-center justify-between gap-2 flex-wrap">
@@ -1257,7 +1256,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       type="button"
                       disabled={sendingCheckFix || run.status === 'running'}
                       onClick={() => void handleSendCheckErrorFix()}
-                      className="btn-jdix-primary px-3 py-1 text-[11px] font-medium"
+                      className="btn-primary px-3 py-1 text-[11px] font-medium"
                     >
                       {sendingCheckFix ? (
                         <Loader2 className="w-3 h-3 animate-spin" />
@@ -1287,15 +1286,14 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
             onRevertFile={handleRevertFile}
           />
 
-          {/* Sub-step 3: Cross-Engine Dual-AI Trigger & Lightweight Control Strip (Full dialogue lives in Tab 02!) */}
-          <section className="jdix-card-sheen rounded-2xl border border-[#E5E7EB] bg-white p-5 space-y-3.5 transition-colors hover:border-[#D6DCE6]">
-            <div className="relative z-10 flex items-start justify-between gap-3 flex-wrap">
+          {/* Sub-step 3: Cross-Engine Dual-AI Trigger & Lightweight Control Strip */}
+          <section className="rounded-xl border border-[#E4E4E7] bg-white p-5 space-y-3.5">
+            <div className="flex items-start justify-between gap-3 flex-wrap">
               <div className="space-y-0.5">
-                <h3 className="font-serif text-[16px] font-medium text-[#171717] tracking-[-0.015em] flex items-center gap-2">
-                  <span className="jdix-section-dot" />
-                  <span>双 AI 实时交叉验证（Reviewer ⇄ Coder）</span>
+                <h3 className="text-[13.5px] font-semibold text-[#111113] tracking-[-0.01em]">
+                  双 AI 实时交叉验证（Reviewer ⇄ Coder）
                 </h3>
-                <p className="text-xs text-[#71717A] pl-[17px]">
+                <p className="text-xs text-[#71717A]">
                   启动后自动跳转至「02 AI 规划与编码」观看 Reviewer ({reviewRunner.toUpperCase()}) 与 Coder ({run.runner.toUpperCase()}) 实时对话（自动记住本任务互审配置）。
                 </p>
               </div>
@@ -1315,7 +1313,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     });
                   }}
                   disabled={startingReview || run.status === 'running'}
-                  className="bg-[#F8FAFC] border border-[#E5E7EB] rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-[#171717] focus:outline-none focus:border-[#0757F3] cursor-pointer transition"
+                  className="bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-2 py-1.5 text-[11px] font-medium text-[#111113] focus:outline-none focus:border-[#18181B] cursor-pointer transition"
                   title="选择 Reviewer 引擎（按任务自动记忆）"
                 >
                   {clis.map((c) => (
@@ -1340,7 +1338,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     });
                   }}
                   disabled={startingReview || run.status === 'running'}
-                  className="bg-[#F8FAFC] border border-[#E5E7EB] rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-[#171717] max-w-[190px] truncate focus:outline-none focus:border-[#0757F3] cursor-pointer transition"
+                  className="bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-2 py-1.5 text-[11px] font-mono text-[#111113] max-w-[190px] truncate focus:outline-none focus:border-[#18181B] cursor-pointer transition"
                   title="选择 Reviewer 模型（按任务自动记忆）"
                 >
                   <option value="">
@@ -1366,11 +1364,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       });
                     }}
                     disabled={startingReview || run.status === 'running'}
-                    className={`rounded-lg px-2.5 py-1.5 text-[11px] font-medium focus:outline-none border transition cursor-pointer ${
-                      !reviewEffort
-                        ? 'bg-[#EEF4FF] border-[#DCE8FF] text-[#052563]'
-                        : 'bg-[#F8FAFC] border-[#E5E7EB] text-[#171717]'
-                    }`}
+                    className="bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-2 py-1.5 text-[11px] font-medium text-[#111113] focus:outline-none focus:border-[#18181B] transition cursor-pointer"
                     title="默认启用 Reviewer 模型的最高思考强度（按任务自动记忆）"
                   >
                     <option value="">
@@ -1393,11 +1387,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     onSaveReviewPrefs(workitem.id, { review_dialogue_mode: nextDm });
                   }}
                   disabled={startingReview || run.status === 'running'}
-                  className={`rounded-lg px-2.5 py-1.5 text-[11px] font-medium focus:outline-none focus:border-[#0757F3] cursor-pointer transition border ${
-                    dialogueMode === 'until-pass'
-                      ? 'bg-[#EEF4FF] border-[#DCE8FF] text-[#052563]'
-                      : 'bg-[#F8FAFC] border-[#E5E7EB] text-[#171717]'
-                  }`}
+                  className="bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-2 py-1.5 text-[11px] font-medium text-[#111113] focus:outline-none focus:border-[#18181B] cursor-pointer transition"
                   title={
                     dialogueMode === 'until-pass'
                       ? '持续互审修复直到 Reviewer 给出 PASS 可提交结论（内置 8 轮安全上限 + 无改动分歧自动熔断 + 随时可中止）'
@@ -1413,7 +1403,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   <button
                     type="button"
                     onClick={() => void onAbort()}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-xs font-medium text-rose-700 transition cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-rose-50 hover:bg-rose-100 border border-rose-200 text-xs font-medium text-rose-700 transition cursor-pointer"
                   >
                     <Square className="w-3 h-3 fill-current" />
                     <span>中止对话</span>
@@ -1429,7 +1419,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       run.status === 'running'
                     }
                     onClick={() => void handleCrossReview()}
-                    className="btn-jdix-primary px-4 py-1.5 text-xs"
+                    className="btn-primary px-3.5 py-1.5 text-xs"
                   >
                     {startingReview ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1448,13 +1438,13 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
               </div>
             </div>
 
-            {/* Custom User Prompt for Cross-Review & Follow-up Fix (Highest Priority) */}
-            <div className="relative z-10 rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] p-3.5 space-y-2.5">
+            {/* Custom User Prompt for Cross-Review & Follow-up Fix */}
+            <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-3.5 space-y-2">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#52525B]">
-                    <Sparkles className="w-3 h-3 text-[#0757F3]" />
-                    <span>互审 / 修复补充 Prompt（可选，最高优先级，互审与发回修复均会携带）：</span>
+                    <Sparkles className="w-3 h-3 text-[#71717A]" />
+                    <span>互审 / 修复补充 Prompt（可选，最高优先级）：</span>
                   </span>
                   {REVIEW_PROMPT_PRESETS.map((preset) => {
                     const added = reviewCustomPrompt.includes(preset.text);
@@ -1470,10 +1460,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                           setReviewCustomPrompt(next);
                           persistReviewPrompt(next, true);
                         }}
-                        className={`px-2.5 py-0.5 rounded-full border text-[10.5px] transition cursor-pointer disabled:opacity-40 ${
+                        className={`px-2 py-0.5 rounded-md border text-[10.5px] transition cursor-pointer disabled:opacity-40 ${
                           added
-                            ? 'animate-pop-spring bg-[#EEF4FF] border-[#DCE8FF] text-[#052563] font-medium'
-                            : 'bg-white hover:bg-[#F4F5F7] border-[#E5E7EB] text-[#52525B] hover:text-[#171717]'
+                            ? 'animate-pop-spring bg-[#EFF6FF] border-[#BFDBFE] text-[#2563EB] font-medium'
+                            : 'bg-white hover:bg-[#F4F4F5] border-[#E4E4E7] text-[#52525B] hover:text-[#111113]'
                         }`}
                         title={preset.text}
                       >
@@ -1490,7 +1480,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       setReviewCustomPrompt('');
                       persistReviewPrompt('', true);
                     }}
-                    className="inline-flex items-center gap-1 text-[11px] text-[#94A3B8] hover:text-[#171717] cursor-pointer disabled:opacity-40 transition"
+                    className="inline-flex items-center gap-1 text-[11px] text-[#71717A] hover:text-[#111113] cursor-pointer disabled:opacity-40 transition"
                     title="清空互审补充 Prompt"
                   >
                     <Eraser className="w-3 h-3" />
@@ -1510,23 +1500,23 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 onBlur={() => persistReviewPrompt(reviewCustomPrompt, true)}
                 rows={2}
                 placeholder="可选：输入你希望 Reviewer 重点审查或 Coder 优先遵循的意见（例如：重点核查接口异常兜底、第 3 条建议先不改动、不要改某公共组件）..."
-                className="w-full bg-white border border-[#E5E7EB] rounded-lg px-3.5 py-2 text-xs text-[#171717] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0757F3] resize-y transition disabled:opacity-50"
+                className="w-full bg-white border border-[#E4E4E7] rounded-md px-3 py-2 text-xs text-[#111113] placeholder:text-[#71717A] focus:outline-none focus:border-[#18181B] resize-y transition disabled:opacity-50"
               />
             </div>
 
-            {/* Lightweight 1-Row Status & Action Strip (Full live stream rendered cleanly in Tab 02!) */}
+            {/* Lightweight 1-Row Status & Action Strip */}
             {(crossSummary.sessionCount > 0 || isCrossRunning || Boolean(crossCheckpoint)) && (
-              <div className="relative z-10 rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] overflow-hidden">
+              <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] overflow-hidden">
                 {isCrossRunning && <div className="h-[2px] w-full jdix-live-filament" />}
                 <div className="px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap">
                   <div className="flex items-center gap-2 text-xs">
                     {isCrossRunning ? (
-                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#EEF4FF] border border-[#DCE8FF] text-[#052563] text-[11px] font-medium">
-                        <Loader2 className="w-3 h-3 animate-spin text-[#0757F3]" />
+                      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[#2563EB] text-[11px] font-medium">
+                        <Loader2 className="w-3 h-3 animate-spin" />
                         <span>{crossStreamingLabel || '双 AI 实时对话进行中...'}</span>
                       </span>
                     ) : crossCheckpoint ? (
-                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-medium">
+                      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-medium">
                         <RotateCcw className="w-3 h-3 text-amber-600" />
                         <span>
                           第 {crossCheckpoint.pass} 轮 ·{' '}
@@ -1534,8 +1524,8 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                         </span>
                       </span>
                     ) : (
-                      <span className="inline-flex items-center gap-1.5 text-[#171717] font-medium flex-wrap">
-                        <ArrowLeftRight className="w-3.5 h-3.5 text-[#0757F3]" />
+                      <span className="inline-flex items-center gap-1.5 text-[#111113] font-medium flex-wrap">
+                        <ArrowLeftRight className="w-3.5 h-3.5 text-[#52525B]" />
                         <span>已完成 {crossSummary.sessionCount} 次交叉验证</span>
                         {crossSummary.latestRound > 0 && (
                           <span className="text-[10.5px] font-mono text-[#71717A]">
@@ -1543,13 +1533,13 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                           </span>
                         )}
                         {crossSummary.latestVerdict === 'PASS' && (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10.5px] font-semibold">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10.5px] font-semibold">
                             <CheckCircle2 className="w-3 h-3" />
                             <span>PASS · 可提交</span>
                           </span>
                         )}
                         {crossSummary.latestVerdict === 'NEEDS_FIX' && (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[10.5px] font-semibold">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10.5px] font-semibold">
                             <AlertTriangle className="w-3 h-3" />
                             <span>
                               {crossSummary.latestStagnated ? 'NEEDS_FIX · 分歧熔断' : 'NEEDS_FIX · 待处理'}
@@ -1580,7 +1570,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                             setStartingReview(false);
                           }
                         }}
-                        className="btn-jdix-primary px-3 py-1 !rounded-full text-[11px]"
+                        className="btn-primary px-2.5 py-1 text-[11px]"
                       >
                         {startingReview ? (
                           <Loader2 className="w-3 h-3 animate-spin" />
@@ -1594,10 +1584,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     <button
                       type="button"
                       onClick={onGoToStream}
-                      className="group inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-[#E5E7EB] bg-white hover:bg-[#EEF4FF] hover:border-[#DCE8FF] text-[11px] font-medium text-[#052563] cursor-pointer transition"
+                      className="group inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11px] font-medium text-[#111113] cursor-pointer transition"
                     >
                       <span>去执行流看完整对话</span>
-                      <ArrowRight className="w-3 h-3 transition-transform duration-200 group-hover:translate-x-0.5" />
+                      <ArrowRight className="w-3 h-3 text-[#71717A] transition-transform duration-150 group-hover:translate-x-0.5" />
                     </button>
 
                     {crossSummary.latestReviewerMarkdown && (
@@ -1605,10 +1595,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                         <button
                           type="button"
                           onClick={() => setShowReviewPreview((v) => !v)}
-                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-medium cursor-pointer transition ${
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer transition ${
                             showReviewPreview
-                              ? 'border-[#DCE8FF] bg-[#EEF4FF] text-[#052563]'
-                              : 'border-[#E5E7EB] bg-white hover:bg-[#F4F5F7] text-[#52525B] hover:text-[#171717]'
+                              ? 'border-[#D4D4D8] bg-[#F4F4F5] text-[#111113]'
+                              : 'border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[#52525B] hover:text-[#111113]'
                           }`}
                         >
                           <span>{showReviewPreview ? '收起结论' : '预览最新结论'}</span>
@@ -1627,7 +1617,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                                 setFeedback({ type: 'err', text: '浏览器剪贴板写入失败，请手动复制' });
                               });
                           }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-[#E5E7EB] bg-white hover:bg-[#F4F5F7] text-[11px] font-medium text-[#52525B] hover:text-[#171717] cursor-pointer transition"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11px] font-medium text-[#52525B] hover:text-[#111113] cursor-pointer transition"
                         >
                           {copiedReview ? (
                             <Check className="w-3 h-3 text-emerald-600 animate-pop-spring" />
@@ -1642,7 +1632,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                             type="button"
                             disabled={sendingFix || run.status === 'running'}
                             onClick={() => void handleSendReviewFix()}
-                            className="btn-jdix-secondary px-3 py-1 text-[11px]"
+                            className="btn-secondary px-2.5 py-1 text-[11px]"
                             title={
                               reviewCustomPrompt.trim()
                                 ? '将最新 Review 报告与上方补充 Prompt 一并发送给 Coder 修复'
@@ -1662,7 +1652,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   </div>
                 </div>
                 {showReviewPreview && crossSummary.latestReviewerMarkdown && (
-                  <div className="mt-3 pt-3 border-t border-[#E5E7EB] max-h-72 overflow-y-auto rounded-xl bg-white px-4 py-3 border">
+                  <div className="mx-3 mb-3 pt-3 border-t border-[#E4E4E7] max-h-72 overflow-y-auto rounded-lg bg-white px-4 py-3 border">
                     <MarkdownView content={crossSummary.latestReviewerMarkdown} />
                   </div>
                 )}
@@ -1671,25 +1661,24 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           </section>
 
           {/* Sub-step 4: Delivery Controls */}
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-3.5">
             {/* Git Commit / Push / Local Merge */}
-            <section className="rounded-2xl border border-[#E5E7EB] bg-white p-5 space-y-3.5 transition-colors hover:border-[#D6DCE6]">
+            <section className="rounded-xl border border-[#E4E4E7] bg-white p-5 space-y-3.5">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="font-serif text-[16px] font-medium text-[#171717] tracking-[-0.015em] flex items-center gap-2">
-                  <span className="jdix-section-dot" />
-                  <span>代码提交与合并</span>
+                <h3 className="text-[13.5px] font-semibold text-[#111113] tracking-[-0.01em]">
+                  代码提交与合并
                 </h3>
                 <button
                   type="button"
                   disabled={Boolean(draftingTarget)}
                   onClick={() => void handleGenerateDraft('commit')}
                   title="根据当前 Git Diff 自动提炼 Commit Message 与 MR 标题"
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-[#DCE8FF] bg-[#EEF4FF]/70 hover:bg-[#EEF4FF] disabled:opacity-50 disabled:cursor-not-allowed text-[#052563] text-[11px] font-medium cursor-pointer transition shrink-0"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] disabled:opacity-50 disabled:cursor-not-allowed text-[#3F3F46] hover:text-[#111113] text-[11px] font-medium cursor-pointer transition shrink-0"
                 >
                   {draftingTarget === 'commit' ? (
-                    <Loader2 className="w-3 h-3 text-[#0757F3] animate-spin" />
+                    <Loader2 className="w-3 h-3 text-[#2563EB] animate-spin" />
                   ) : (
-                    <Sparkles className="w-3 h-3 text-[#0757F3]" />
+                    <Sparkles className="w-3 h-3 text-[#71717A]" />
                   )}
                   <span>{draftingTarget === 'commit' ? '生成 Commit 中...' : 'AI 生成 Commit'}</span>
                 </button>
@@ -1702,7 +1691,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   </label>
                   {draftHint.commit && (
                     <span
-                      className={`text-[11px] px-2 py-0.5 rounded-full border ${
+                      className={`text-[11px] px-2 py-0.5 rounded border ${
                         draftHint.commit.isAi
                           ? 'text-emerald-700 bg-emerald-50 border-emerald-200/80'
                           : 'text-amber-700 bg-amber-50 border-amber-200/80'
@@ -1716,7 +1705,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   type="text"
                   value={commitMsg}
                   onChange={(e) => setCommitMsg(e.target.value)}
-                  className="w-full bg-[#F8FAFC] border border-[#E5E7EB] rounded-lg px-3.5 py-2 text-xs font-mono text-[#171717] focus:outline-none focus:border-[#0757F3] focus:bg-white transition"
+                  className="w-full bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-3 py-1.5 text-xs font-mono text-[#111113] focus:outline-none focus:border-[#18181B] focus:bg-white transition"
                 />
               </div>
 
@@ -1730,9 +1719,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     run.status === 'running'
                   }
                   onClick={() => void handleCommitPush(false)}
-                  className="btn-jdix-secondary px-3.5 py-1.5 text-xs"
+                  className="btn-secondary px-3 py-1.5 text-xs"
                 >
-                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <CheckCircle2 className="w-3.5 h-3.5 text-[#71717A]" />
                   <span>{submitting === 'commit' ? '提交中（含钩子校验）...' : '仅本地 Commit'}</span>
                 </button>
                 <button
@@ -1744,7 +1733,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     run.status === 'running'
                   }
                   onClick={() => void handleCommitPush(true)}
-                  className="btn-jdix-primary px-4 py-1.5 text-xs"
+                  className="btn-primary px-3.5 py-1.5 text-xs"
                 >
                   <Upload className="w-3.5 h-3.5" />
                   <span>
@@ -1756,7 +1745,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
               </div>
 
               {run.workspace_mode === 'direct' && (
-                <div className="text-[11px] text-amber-800 bg-amber-50/80 border border-amber-200/80 rounded-xl px-3.5 py-2 leading-relaxed">
+                <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3.5 py-2 leading-relaxed">
                   当前为「主目录当前分支」直连模式，Commit / Push 会直接作用在{' '}
                   <code className="px-1.5 py-0.5 rounded bg-white text-amber-900 font-mono">
                     {run.branch_name}
@@ -1765,10 +1754,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 </div>
               )}
 
-              <div className="pt-3 border-t border-[#F1F5F9] space-y-2.5">
+              <div className="pt-3 border-t border-[#F0F0F2] space-y-2.5">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div className="text-[11px] font-medium text-[#52525B] flex items-center gap-1.5">
-                    <GitMerge className="w-3.5 h-3.5 text-[#0757F3]" />
+                  <div className="text-[11.5px] font-medium text-[#3F3F46] flex items-center gap-1.5">
+                    <GitMerge className="w-3.5 h-3.5 text-[#71717A]" />
                     <span>合并到指定分支（支持触发测试 / 发版流水线）</span>
                   </div>
                   <button
@@ -1779,9 +1768,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       if (rid) void loadRepoBranches(rid, true);
                     }}
                     title="执行 git fetch --prune origin 刷新最新远程分支列表"
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] text-[#52525B] hover:text-[#052563] hover:bg-[#EEF4FF] disabled:opacity-45 cursor-pointer transition"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] disabled:opacity-45 cursor-pointer transition"
                   >
-                    <RefreshCw className={`w-3 h-3 ${loadingBranches ? 'animate-spin text-[#0757F3]' : ''}`} />
+                    <RefreshCw className={`w-3 h-3 ${loadingBranches ? 'animate-spin text-[#2563EB]' : ''}`} />
                     <span>{loadingBranches ? '同步中...' : '刷新分支'}</span>
                   </button>
                 </div>
@@ -1789,7 +1778,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 {/* Source Branch -> Target Branch */}
                 <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1.25fr)] items-end gap-2">
                   <div className="min-w-0">
-                    <label className="block text-[10px] font-medium text-[#71717A] mb-1">
+                    <label className="block text-[10.5px] font-medium text-[#71717A] mb-1">
                       源分支
                     </label>
                     <select
@@ -1805,7 +1794,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                           setMergeTargetBranch(alt || '');
                         }
                       }}
-                      className="w-full bg-[#F8FAFC] border border-[#E5E7EB] rounded-lg px-2.5 py-1.5 text-xs font-mono text-[#171717] focus:outline-none focus:border-[#0757F3] focus:bg-white cursor-pointer transition"
+                      className="w-full bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-2.5 py-1.5 text-xs font-mono text-[#111113] focus:outline-none focus:border-[#18181B] focus:bg-white cursor-pointer transition"
                     >
                       {run.branch_name && (
                         <option value={run.branch_name}>
@@ -1830,12 +1819,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     </select>
                   </div>
 
-                  <div className="hidden sm:flex items-center justify-center pb-2 text-[#94A3B8]">
+                  <div className="hidden sm:flex items-center justify-center pb-2 text-[#71717A]">
                     <ArrowRight className="w-3.5 h-3.5" />
                   </div>
 
                   <div className="min-w-0 relative" ref={targetPickerRef}>
-                    <label className="block text-[10px] font-medium text-[#71717A] mb-1">
+                    <label className="block text-[10.5px] font-medium text-[#71717A] mb-1">
                       目标分支（支持搜索或手动输入）
                     </label>
                     <div className="relative">
@@ -1870,7 +1859,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                             setTargetDropdownOpen(false);
                           }
                         }}
-                        className="w-full bg-[#F8FAFC] border border-[#E5E7EB] rounded-lg pl-2.5 pr-7 py-1.5 text-xs font-mono text-[#171717] focus:outline-none focus:border-[#0757F3] focus:bg-white transition"
+                        className="w-full bg-[#FAFAFA] border border-[#E4E4E7] rounded-md pl-2.5 pr-7 py-1.5 text-xs font-mono text-[#111113] focus:outline-none focus:border-[#18181B] focus:bg-white transition"
                       />
                       <button
                         type="button"
@@ -1881,7 +1870,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                             return !open;
                           });
                         }}
-                        className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-[#71717A] hover:text-[#171717] cursor-pointer"
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-[#71717A] hover:text-[#111113] cursor-pointer"
                         title="展开目标分支列表"
                       >
                         <ChevronDown className={`w-3.5 h-3.5 transition-transform ${targetDropdownOpen ? 'rotate-180' : ''}`} />
@@ -1889,8 +1878,8 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     </div>
 
                     {targetDropdownOpen && (
-                      <div className="absolute left-0 right-0 bottom-full mb-1.5 rounded-xl border border-[#E5E7EB] bg-white shadow-xl z-30 overflow-hidden">
-                        <div className="px-2.5 py-1.5 border-b border-[#F1F5F9] bg-[#F8FAFC] flex items-center gap-1.5 text-[11px] text-[#71717A]">
+                      <div className="absolute left-0 right-0 bottom-full mb-1.5 rounded-xl border border-[#E4E4E7] bg-white shadow-xl z-30 overflow-hidden">
+                        <div className="px-2.5 py-1.5 border-b border-[#F0F0F2] bg-[#FAFAFA] flex items-center gap-1.5 text-[11px] text-[#71717A]">
                           <Search className="w-3 h-3 shrink-0" />
                           <span>
                             {filteredTargetBranches.length > 0
@@ -1913,21 +1902,21 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                                   setTargetDropdownOpen(false);
                                   setMergeResult(null);
                                 }}
-                                className={`w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 text-xs hover:bg-[#EEF4FF]/70 cursor-pointer transition ${
-                                  isSelected ? 'bg-[#EEF4FF] text-[#052563] font-medium' : 'text-[#171717]'
+                                className={`w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 text-xs hover:bg-[#F4F4F5] cursor-pointer transition ${
+                                  isSelected ? 'bg-[#F4F4F5] text-[#111113] font-medium' : 'text-[#27272A]'
                                 }`}
                               >
                                 <span className="font-mono truncate flex items-center gap-1.5">
                                   {isSelected ? (
-                                    <Check className="w-3 h-3 text-[#0757F3] shrink-0" />
+                                    <Check className="w-3 h-3 text-[#2563EB] shrink-0" />
                                   ) : (
-                                    <GitBranch className="w-3 h-3 text-[#94A3B8] shrink-0" />
+                                    <GitBranch className="w-3 h-3 text-[#71717A] shrink-0" />
                                   )}
                                   <span className="truncate">{b.name}</span>
                                 </span>
                                 <span className="flex items-center gap-1 shrink-0">
                                   {b.isBase && (
-                                    <span className="px-1.5 py-0.5 rounded bg-[#EEF4FF] text-[#0757F3] text-[10px]">
+                                    <span className="px-1.5 py-0.5 rounded bg-[#EFF6FF] text-[#2563EB] text-[10px]">
                                       基准
                                     </span>
                                   )}
@@ -1942,7 +1931,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                                     </span>
                                   )}
                                   {!b.hasLocal && b.hasRemote && (
-                                    <span className="px-1.5 py-0.5 rounded bg-[#F4F5F7] text-[#71717A] text-[10px]">
+                                    <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#71717A] text-[10px]">
                                       远程
                                     </span>
                                   )}
@@ -1951,7 +1940,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                             );
                           })}
                         </div>
-                        <div className="px-2.5 py-1.5 border-t border-[#F1F5F9] bg-[#F8FAFC] text-[10px] text-[#94A3B8]">
+                        <div className="px-2.5 py-1.5 border-t border-[#F0F0F2] bg-[#FAFAFA] text-[10px] text-[#71717A]">
                           已自动保护 main / master / prod/* 主干与生产分支
                         </div>
                       </div>
@@ -1959,10 +1948,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   </div>
                 </div>
 
-                {/* Quick target branch pills */}
+                {/* Quick target branch buttons */}
                 {quickTargetBranches.length > 0 && (
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="text-[10px] text-[#71717A]">快捷目标:</span>
+                    <span className="text-[10.5px] text-[#71717A]">快捷目标:</span>
                     {quickTargetBranches.map((branchName) => {
                       const active = effectiveTargetBranch === branchName;
                       const isRel = isReleaseBranchName(branchName);
@@ -1976,12 +1965,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                             setTargetDropdownOpen(false);
                             setMergeResult(null);
                           }}
-                          className={`px-2 py-0.5 rounded-full text-[11px] font-mono border cursor-pointer transition ${
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-mono border cursor-pointer transition ${
                             active
                               ? isRel
                                 ? 'bg-amber-50 border-amber-300 text-amber-800 font-medium'
-                                : 'bg-[#EEF4FF] border-[#BFDBFE] text-[#052563] font-medium'
-                              : 'bg-[#F8FAFC] border-[#E5E7EB] text-[#52525B] hover:border-[#CBD5E1] hover:bg-white'
+                                : 'bg-[#F4F4F5] border-[#D4D4D8] text-[#111113] font-semibold'
+                              : 'bg-white border-[#E4E4E7] text-[#52525B] hover:border-[#D4D4D8] hover:text-[#111113]'
                           }`}
                         >
                           {branchName}
@@ -1996,7 +1985,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 )}
 
                 {selectedTargetIsHardProtected && (
-                  <div className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2 flex items-start gap-1.5">
+                  <div className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2 flex items-start gap-1.5">
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                     <span>
                       硬护栏拦截：禁止一键本地合并到受保护主干/生产分支{' '}
@@ -2006,7 +1995,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 )}
 
                 {selectedTargetIsRelease && (
-                  <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 flex items-start gap-1.5 leading-relaxed">
+                  <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 flex items-start gap-1.5 leading-relaxed">
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600" />
                     <span>
                       <code className="font-mono font-semibold">{effectiveTargetBranch}</code>{' '}
@@ -2021,7 +2010,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       type="checkbox"
                       checked={pushBaseOnMerge}
                       onChange={(e) => setPushBaseOnMerge(e.target.checked)}
-                      className="rounded border-[#CBD5E1] accent-[#0757F3]"
+                      className="rounded border-[#D4D4D8] accent-[#18181B]"
                     />
                     <span>
                       合并后同步 push origin/{effectiveTargetBranch || '目标分支'}
@@ -2038,7 +2027,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       selectedTargetIsHardProtected
                     }
                     onClick={() => void handleMergeLocal()}
-                    className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border disabled:opacity-40 disabled:cursor-not-allowed text-xs font-medium cursor-pointer transition ${
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border disabled:opacity-40 disabled:cursor-not-allowed text-xs font-medium cursor-pointer transition ${
                       selectedTargetIsRelease
                         ? 'bg-amber-50 hover:bg-amber-100 border-amber-300 text-amber-800'
                         : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-700'
@@ -2063,7 +2052,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
                 {mergeResult && (
                   <div
-                    className={`rounded-xl border px-3 py-2 text-[11px] flex items-center justify-between gap-2 flex-wrap ${
+                    className={`rounded-lg border px-3 py-2 text-[11px] flex items-center justify-between gap-2 flex-wrap ${
                       mergeResult.type === 'ok'
                         ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
                         : 'border-rose-200 bg-rose-50 text-rose-700'
@@ -2074,7 +2063,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       <button
                         type="button"
                         onClick={handlePromoteFromBase}
-                        className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-100/60 font-medium cursor-pointer transition shrink-0"
+                        className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-100/60 font-medium cursor-pointer transition shrink-0"
                       >
                         <span>继续从 {run.base_branch} 合并到发版/测试分支</span>
                         <ArrowRight className="w-3 h-3" />
@@ -2085,7 +2074,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
               </div>
 
               {repo?.codeup_repo_id && (
-                <div className="pt-3 border-t border-[#F1F5F9] space-y-2">
+                <div className="pt-3 border-t border-[#F0F0F2] space-y-2">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <span className="text-[11px] text-[#71717A]">
                       Codeup MR（{effectiveSourceBranch || run.branch_name} →{' '}
@@ -2099,7 +2088,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                         href={run.mr_url}
                         target="_blank"
                         rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-[11px] text-[#0757F3] hover:text-[#052563] underline"
+                        className="inline-flex items-center gap-1 text-[11px] text-[#2563EB] hover:underline"
                       >
                         打开 MR <ExternalLink className="w-3 h-3" />
                       </a>
@@ -2110,13 +2099,13 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       type="text"
                       value={mrTitle}
                       onChange={(e) => setMrTitle(e.target.value)}
-                      className="flex-1 bg-[#F8FAFC] border border-[#E5E7EB] rounded-lg px-3 py-1.5 text-xs text-[#171717]"
+                      className="flex-1 bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-3 py-1.5 text-xs text-[#111113]"
                     />
                     <button
                       type="button"
                       disabled={Boolean(submitting) || run.status === 'running' || !mrTitle.trim()}
                       onClick={() => void handleCreateMr()}
-                      className="btn-jdix-secondary px-3.5 py-1.5 text-xs shrink-0"
+                      className="btn-secondary px-3 py-1.5 text-xs shrink-0"
                     >
                       创建 MR
                     </button>
@@ -2126,11 +2115,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
             </section>
 
             {/* Yunxiao Comment & Status Writeback */}
-            <section className="rounded-2xl border border-[#E5E7EB] bg-white p-5 space-y-3.5 transition-colors hover:border-[#D6DCE6]">
+            <section className="rounded-xl border border-[#E4E4E7] bg-white p-5 space-y-3.5">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="font-serif text-[16px] font-medium text-[#171717] tracking-[-0.015em] flex items-center gap-2">
-                  <span className="jdix-section-dot" />
-                  <span>云效工作项回写（评论 + 状态流转）</span>
+                <h3 className="text-[13.5px] font-semibold text-[#111113] tracking-[-0.01em]">
+                  云效工作项回写（评论 + 状态流转）
                 </h3>
                 <button
                   type="button"
@@ -2141,12 +2129,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       ? '本地临时任务不支持云效评论回写'
                       : '根据当前代码改动与 AI 摘要自动生成云效工作项评论'
                   }
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-[#DCE8FF] bg-[#EEF4FF]/70 hover:bg-[#EEF4FF] disabled:opacity-50 disabled:cursor-not-allowed text-[#052563] text-[11px] font-medium cursor-pointer transition shrink-0"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] disabled:opacity-50 disabled:cursor-not-allowed text-[#3F3F46] hover:text-[#111113] text-[11px] font-medium cursor-pointer transition shrink-0"
                 >
                   {draftingTarget === 'comment' ? (
-                    <Loader2 className="w-3 h-3 text-[#0757F3] animate-spin" />
+                    <Loader2 className="w-3 h-3 text-[#2563EB] animate-spin" />
                   ) : (
-                    <Sparkles className="w-3 h-3 text-[#0757F3]" />
+                    <Sparkles className="w-3 h-3 text-[#71717A]" />
                   )}
                   <span>{draftingTarget === 'comment' ? '生成评论中...' : 'AI 生成评论'}</span>
                 </button>
@@ -2159,7 +2147,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       评论内容（Markdown）
                     </label>
                     {commentSynced && (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10.5px] font-medium">
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10.5px] font-medium">
                         <Check className="w-3 h-3" />
                         <span>已发表</span>
                       </span>
@@ -2173,7 +2161,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                           );
                           setCommentSynced(false);
                         }}
-                        className="text-[10.5px] text-[#0757F3] hover:text-[#052563] hover:underline cursor-pointer"
+                        className="text-[10.5px] text-[#2563EB] hover:underline cursor-pointer"
                       >
                         + 附带 MR 链接
                       </button>
@@ -2181,7 +2169,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   </div>
                   {draftHint.comment && (
                     <span
-                      className={`text-[11px] px-2 py-0.5 rounded-full border ${
+                      className={`text-[11px] px-2 py-0.5 rounded border ${
                         draftHint.comment.isAi
                           ? 'text-emerald-700 bg-emerald-50 border-emerald-200/80'
                           : 'text-amber-700 bg-amber-50 border-amber-200/80'
@@ -2198,7 +2186,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     if (commentSynced) setCommentSynced(false);
                   }}
                   rows={4}
-                  className="w-full bg-[#F8FAFC] border border-[#E5E7EB] rounded-lg px-3.5 py-2.5 text-xs text-[#171717] focus:outline-none focus:border-[#0757F3] focus:bg-white resize-y transition"
+                  className="w-full bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-3 py-2 text-xs text-[#111113] focus:outline-none focus:border-[#18181B] focus:bg-white resize-y transition"
                 />
               </div>
 
@@ -2209,7 +2197,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     value={nextStatusId}
                     onChange={(e) => setNextStatusId(e.target.value)}
                     disabled={workitem.isLocal || workitem.workflowStatuses.length === 0}
-                    className="bg-[#F8FAFC] border border-[#E5E7EB] rounded-lg px-2.5 py-1.5 text-xs text-[#171717] focus:outline-none focus:border-[#0757F3] cursor-pointer"
+                    className="bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-2.5 py-1.5 text-xs text-[#111113] focus:outline-none focus:border-[#18181B] cursor-pointer"
                   >
                     <option value="">（不修改状态）</option>
                     {workitem.workflowStatuses.map((s) => (
@@ -2224,7 +2212,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   type="button"
                   disabled={Boolean(submitting) || workitem.isLocal}
                   onClick={() => void handleSyncYunxiao()}
-                  className="btn-jdix-primary px-4 py-1.5 text-xs"
+                  className="btn-primary px-3.5 py-1.5 text-xs"
                 >
                   <MessageSquarePlus className="w-3.5 h-3.5" />
                   <span>{submitting === 'yunxiao' ? '同步中...' : '回写到云效'}</span>

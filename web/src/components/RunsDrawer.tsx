@@ -31,17 +31,17 @@ type FilterKey = 'all' | 'running' | 'waiting_review' | 'completed' | 'failed';
 function statusMeta(status: RunStatus): { label: string; cls: string } {
   switch (status) {
     case 'running':
-      return { label: '运行中', cls: 'bg-[#EEF4FF] border-[#DCE8FF] text-[#052563]' };
+      return { label: '运行中', cls: 'bg-[#EFF6FF] border-[#BFDBFE] text-[#2563EB]' };
     case 'waiting_review':
       return { label: '待验收', cls: 'bg-emerald-50 border-emerald-200 text-emerald-700' };
     case 'completed':
-      return { label: '已完成', cls: 'bg-[#F4F5F7] border-[#E5E7EB] text-[#52525B]' };
+      return { label: '已完成', cls: 'bg-[#F4F4F5] border-[#E4E4E7] text-[#52525B]' };
     case 'failed':
       return { label: '失败', cls: 'bg-rose-50 border-rose-200 text-rose-700' };
     case 'aborted':
       return { label: '已中止', cls: 'bg-amber-50 border-amber-200 text-amber-800' };
     default:
-      return { label: '排队中', cls: 'bg-[#F8FAFC] border-[#E5E7EB] text-[#71717A]' };
+      return { label: '排队中', cls: 'bg-[#FAFAFA] border-[#E4E4E7] text-[#71717A]' };
   }
 }
 
@@ -227,21 +227,20 @@ export function RunsDrawer({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/25 backdrop-blur-[2px] flex justify-end"
+      className="fixed inset-0 z-50 bg-black/30 backdrop-blur-[2px] flex justify-end"
       onClick={onClose}
     >
       <aside
-        className="w-full max-w-xl h-full bg-[#F8FAFC] border-l border-[#E5E7EB] shadow-[0_0_48px_rgba(15,23,42,0.14)] flex flex-col"
+        className="w-full max-w-xl h-full bg-[#FAFAFA] border-l border-[#E4E4E7] shadow-2xl flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-5 py-4 bg-white border-b border-[#E5E7EB] flex items-center justify-between gap-3 shrink-0">
+        <div className="px-5 py-3.5 bg-white border-b border-[#E4E4E7] flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0 space-y-0.5">
-            <div className="flex items-center gap-2.5 font-serif text-[18px] font-medium tracking-[-0.015em] text-[#171717]">
-              <span className="jdix-section-dot" />
-              <span>全局运行中心</span>
+            <div className="text-[15px] font-semibold tracking-[-0.015em] text-[#111113]">
+              全局运行中心
             </div>
-            <div className="text-[11px] text-[#71717A] tabular-nums pl-[19px]">
+            <div className="text-[11px] text-[#71717A] tabular-nums">
               共 {runs.length} 条记录 · {counts.running} 运行中 · {counts.waiting} 待验收
             </div>
           </div>
@@ -251,11 +250,11 @@ export function RunsDrawer({
               type="button"
               disabled={batchCleaning}
               onClick={() => void handleBatchCleanup()}
-              className="inline-flex h-8 items-center gap-1 px-3 rounded-full border border-[#E5E7EB] bg-[#F8FAFC] hover:bg-[#F1F5F9] disabled:opacity-45 text-[11px] font-medium text-[#52525B] hover:text-[#171717] transition cursor-pointer"
+              className="inline-flex h-7 items-center gap-1 px-2.5 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] disabled:opacity-45 text-[11px] font-medium text-[#52525B] hover:text-[#111113] transition cursor-pointer"
               title="清理所有已完成/失败任务的 Worktree（保留运行中与待验收目录）"
             >
               {batchCleaning ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0757F3]" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2563EB]" />
               ) : (
                 <Trash2 className="w-3.5 h-3.5 text-[#71717A]" />
               )}
@@ -269,16 +268,16 @@ export function RunsDrawer({
               type="button"
               disabled={refreshing}
               onClick={() => void handleRefresh()}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#E5E7EB] bg-[#F8FAFC] hover:bg-[#F1F5F9] text-[#52525B] hover:text-[#171717] cursor-pointer transition"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[#52525B] hover:text-[#111113] cursor-pointer transition"
               title="刷新运行列表"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-[#0757F3]' : ''}`} />
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin text-[#2563EB]' : ''}`} />
             </button>
 
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#E5E7EB] bg-white hover:bg-[#F4F5F7] text-[#71717A] hover:text-[#171717] cursor-pointer transition"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] cursor-pointer transition"
               title="关闭抽屉"
             >
               <X className="w-4 h-4" />
@@ -286,9 +285,9 @@ export function RunsDrawer({
           </div>
         </div>
 
-        {/* Filter bar — JDIX Rounded-Full Pill */}
-        <div className="px-5 py-3 bg-white border-b border-[#F1F5F9] shrink-0">
-          <div className="inline-flex items-center gap-0.5 p-1 rounded-full border border-[#EAECEF] bg-[#F4F5F7] flex-wrap">
+        {/* Filter bar — Crisp Segmented Control */}
+        <div className="px-5 py-2.5 bg-white border-b border-[#E4E4E7] shrink-0">
+          <div className="inline-flex items-center gap-0.5 p-0.5 rounded-md border border-[#E4E4E7] bg-[#F4F4F5] flex-wrap">
             {(
               [
                 { id: 'all', label: `全部 ${runs.length}` },
@@ -302,10 +301,10 @@ export function RunsDrawer({
                 key={f.id}
                 type="button"
                 onClick={() => setFilter(f.id)}
-                className={`px-3 py-1 rounded-full text-[11px] font-medium transition cursor-pointer tabular-nums ${
+                className={`px-2.5 py-1 rounded-[4px] text-[11px] font-medium transition cursor-pointer tabular-nums ${
                   filter === f.id
-                    ? 'bg-white text-[#052563] font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                    : 'text-[#52525B] hover:text-[#171717]'
+                    ? 'bg-white text-[#111113] font-semibold shadow-xs'
+                    : 'text-[#52525B] hover:text-[#111113]'
                 }`}
               >
                 {f.label}
@@ -316,7 +315,7 @@ export function RunsDrawer({
 
         {toast && (
           <div
-            className={`mx-5 mt-3 rounded-xl border px-3.5 py-2 text-xs flex items-center justify-between gap-2 ${
+            className={`mx-5 mt-3 rounded-lg border px-3.5 py-2 text-xs flex items-center justify-between gap-2 ${
               toast.type === 'ok'
                 ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
                 : 'border-rose-200 bg-rose-50 text-rose-700'
@@ -334,9 +333,9 @@ export function RunsDrawer({
         )}
 
         {/* Runs List */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-3">
+        <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
           {filtered.length === 0 ? (
-            <div className="rounded-2xl border border-[#E5E7EB] bg-white p-10 text-center text-xs text-[#94A3B8]">
+            <div className="rounded-xl border border-[#E4E4E7] bg-white p-10 text-center text-xs text-[#71717A]">
               当前筛选条件下暂无 AI 运行记录
             </div>
           ) : (
@@ -349,23 +348,23 @@ export function RunsDrawer({
               return (
                 <div
                   key={run.id}
-                  className={`rounded-2xl border bg-white p-4 space-y-2.5 transition ${
+                  className={`rounded-xl border bg-white p-4 space-y-2.5 transition ${
                     isCurrent
-                      ? 'border-[#0757F3]/50 ring-2 ring-[#0757F3]/10'
-                      : 'border-[#E5E7EB] hover:border-[#CBD5E1]'
+                      ? 'border-[#2563EB]/60 ring-1 ring-[#2563EB]/15'
+                      : 'border-[#E4E4E7] hover:border-[#D4D4D8]'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0 space-y-1.5">
+                    <div className="min-w-0 space-y-1">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="font-mono text-[11px] font-semibold text-[#052563]">
+                        <span className="font-mono text-[11px] font-semibold text-[#111113]">
                           {run.workitem_serial}
                         </span>
                         <span
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-medium ${st.cls}`}
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium ${st.cls}`}
                         >
                           {run.status === 'running' && (
-                            <span className="w-1.5 h-1.5 rounded-full bg-[#0757F3] animate-pulse" />
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#2563EB] animate-pulse" />
                           )}
                           {run.status === 'waiting_review' && (
                             <CheckCircle2 className="w-2.5 h-2.5" />
@@ -377,21 +376,21 @@ export function RunsDrawer({
                           {run.mode === 'plan' ? 'Plan' : 'Execute'}
                         </span>
                         {run.workspace_mode === 'direct' && (
-                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 font-medium">
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-medium">
                             主目录直连
                           </span>
                         )}
                       </div>
 
                       <div
-                        className="text-[13px] font-semibold text-[#171717] leading-snug line-clamp-2 cursor-pointer hover:text-[#0757F3] transition"
+                        className="text-[13px] font-semibold text-[#111113] leading-snug line-clamp-2 cursor-pointer hover:text-[#2563EB] transition"
                         onClick={() => onSelectRun(run, 'stream')}
                       >
                         {run.workitem_subject}
                       </div>
                     </div>
 
-                    <span className="text-[10.5px] font-mono text-[#94A3B8] shrink-0 tabular-nums">
+                    <span className="text-[10.5px] font-mono text-[#71717A] shrink-0 tabular-nums">
                       {formatTime(run.updated_at)}
                     </span>
                   </div>
@@ -399,40 +398,40 @@ export function RunsDrawer({
                   {/* Quiet inline metadata row */}
                   <div className="flex items-center gap-2 flex-wrap text-[11px] text-[#71717A]">
                     <span className="inline-flex items-center gap-1">
-                      <FolderGit2 className="w-3 h-3 text-[#94A3B8]" />
+                      <FolderGit2 className="w-3 h-3 text-[#71717A]" />
                       <span className="text-[#3F3F46] font-medium">{repoName}</span>
                     </span>
                     {run.branch_name && (
                       <>
-                        <span className="text-[#CBD5E1]">·</span>
+                        <span className="text-[#D4D4D8]">·</span>
                         <span className="inline-flex items-center gap-1 font-mono text-[10.5px]">
-                          <GitBranch className="w-3 h-3 text-[#94A3B8]" />
+                          <GitBranch className="w-3 h-3 text-[#71717A]" />
                           <span className="max-w-[160px] truncate">{run.branch_name}</span>
                         </span>
                       </>
                     )}
-                    <span className="text-[#CBD5E1]">·</span>
+                    <span className="text-[#D4D4D8]">·</span>
                     <span className="font-mono text-[10.5px] text-[#71717A]">
                       {run.runner.toUpperCase()} / {run.actual_model || run.model || '默认'}
                     </span>
                     {!run.worktree_path && (
-                      <span className="text-[10.5px] text-[#94A3B8]">· 目录已清理</span>
+                      <span className="text-[10.5px] text-[#71717A]">· 目录已清理</span>
                     )}
                   </div>
 
                   {run.error_message && (
-                    <div className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-1.5 line-clamp-2">
+                    <div className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-1.5 line-clamp-2">
                       {run.error_message}
                     </div>
                   )}
 
                   {/* Quick actions */}
-                  <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-[#F1F5F9]">
+                  <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-[#F0F0F2]">
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <button
                         type="button"
                         onClick={() => onSelectRun(run, 'stream')}
-                        className="btn-jdix-primary px-3 py-1 text-[11px]"
+                        className="btn-primary px-2.5 py-1 text-[11px]"
                       >
                         <ArrowUpRight className="w-3 h-3" />
                         <span>定位查看</span>
@@ -443,7 +442,7 @@ export function RunsDrawer({
                           <button
                             type="button"
                             onClick={() => onSelectRun(run, 'diff')}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#E5E7EB] bg-white hover:bg-[#F8FAFC] text-[11px] font-medium text-[#52525B] hover:text-[#171717] cursor-pointer transition"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11px] font-medium text-[#52525B] hover:text-[#111113] cursor-pointer transition"
                           >
                             <FileDiff className="w-3 h-3 text-[#71717A]" />
                             <span>Diff</span>
@@ -453,7 +452,7 @@ export function RunsDrawer({
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleOpenVscode(run)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#E5E7EB] bg-white hover:bg-[#F8FAFC] text-[11px] font-medium text-[#52525B] hover:text-[#171717] cursor-pointer disabled:opacity-45 transition"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11px] font-medium text-[#52525B] hover:text-[#111113] cursor-pointer disabled:opacity-45 transition"
                             title={
                               run.workspace_mode === 'direct'
                                 ? '在 VS Code 中打开本地主目录'
@@ -473,7 +472,7 @@ export function RunsDrawer({
                           type="button"
                           disabled={isBusy}
                           onClick={() => void handleAbort(run)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-[11px] font-medium text-rose-700 cursor-pointer disabled:opacity-45 transition"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-rose-200 bg-rose-50 hover:bg-rose-100 text-[11px] font-medium text-rose-700 cursor-pointer disabled:opacity-45 transition"
                         >
                           <Square className="w-2.5 h-2.5 fill-current" />
                           <span>中止</span>
@@ -484,7 +483,7 @@ export function RunsDrawer({
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleCleanupOne(run)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-[#71717A] hover:text-rose-600 hover:bg-rose-50 cursor-pointer disabled:opacity-45 transition"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-[#71717A] hover:text-rose-600 hover:bg-rose-50 cursor-pointer disabled:opacity-45 transition"
                             title="清理此运行的 Worktree 目录"
                           >
                             <Trash2 className="w-3 h-3" />

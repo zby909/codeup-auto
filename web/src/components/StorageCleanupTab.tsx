@@ -150,21 +150,21 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
   return (
     <div className="space-y-4">
       {/* Summary Header Card */}
-      <div className="rounded-xl border border-[#DCE8FF] bg-[#EEF4FF]/60 p-4 space-y-3">
+      <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-3">
         <div className="flex items-start justify-between gap-3 flex-wrap">
           <div className="space-y-1 min-w-0">
             <div className="flex items-center gap-2">
-              <HardDrive className="w-4 h-4 text-[#0757F3] shrink-0" />
-              <span className="text-sm font-semibold text-[#052563]">
+              <HardDrive className="w-4 h-4 text-[#52525B] shrink-0" />
+              <span className="text-sm font-semibold text-[#111113]">
                 工作台本地存储空间（.data/）
               </span>
               {overview && overview.activeRunCount > 0 && (
-                <span className="px-2 py-0.5 rounded-full bg-white border border-[#DCE8FF] text-[10.5px] font-medium text-[#0757F3]">
+                <span className="px-2 py-0.5 rounded bg-white border border-[#E4E4E7] text-[10.5px] font-medium text-[#2563EB]">
                   {overview.activeRunCount} 个任务运行中（受保护）
                 </span>
               )}
             </div>
-            <p className="text-[11px] text-[#52525B] font-mono truncate">
+            <p className="text-[11px] text-[#71717A] font-mono truncate">
               {overview?.dataDir || '.data'}
             </p>
           </div>
@@ -172,7 +172,7 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
             type="button"
             disabled={loading || cleaning}
             onClick={() => void fetchOverview()}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white hover:bg-[#F8FAFC] border border-[#DCE8FF] text-[11px] font-medium text-[#052563] cursor-pointer transition disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white hover:bg-[#F4F4F5] border border-[#E4E4E7] text-[11px] font-medium text-[#111113] cursor-pointer transition disabled:opacity-50"
           >
             <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
             <span>重新扫描</span>

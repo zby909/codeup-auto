@@ -51,23 +51,22 @@ export function LocalTaskModal({ open, onClose, onCreate }: LocalTaskModalProps)
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/30 backdrop-blur-[2px] flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-4"
       onClick={handleCloseSafe}
     >
       <div
-        className="w-full max-w-lg rounded-2xl border border-[#E5E7EB] bg-white shadow-[0_20px_60px_-10px_rgba(15,23,42,0.18)] overflow-hidden"
+        className="w-full max-w-lg rounded-xl border border-[#E4E4E7] bg-white shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 py-4 border-b border-[#E5E7EB] bg-[#F8FAFC] flex items-center justify-between">
-          <div className="flex items-center gap-2.5 font-serif text-[17px] font-medium tracking-[-0.015em] text-[#171717]">
-            <span className="jdix-section-dot" />
-            <span>新建本地研发任务</span>
+        <div className="px-5 py-3.5 border-b border-[#E4E4E7] bg-white flex items-center justify-between">
+          <div className="text-[15px] font-semibold tracking-[-0.015em] text-[#111113]">
+            新建本地研发任务
           </div>
           <button
             type="button"
             disabled={saving}
             onClick={handleCloseSafe}
-            className="p-1.5 rounded-full text-[#94A3B8] hover:text-[#171717] hover:bg-[#F1F5F9] cursor-pointer disabled:opacity-40 transition"
+            className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] cursor-pointer disabled:opacity-40 transition"
           >
             <X className="w-4 h-4" />
           </button>
@@ -79,7 +78,7 @@ export function LocalTaskModal({ open, onClose, onCreate }: LocalTaskModalProps)
             <select
               value={category}
               onChange={(e) => setCategory(e.target.value)}
-              className="w-full bg-[#F8FAFC] border border-[#E5E7EB] rounded-lg px-3 py-2 text-xs text-[#171717] focus:outline-none focus:border-[#0757F3] focus:bg-white transition cursor-pointer"
+              className="w-full bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-3 py-2 text-xs text-[#111113] focus:outline-none focus:border-[#18181B] focus:bg-white transition cursor-pointer"
             >
               <option value="Task">任务</option>
               <option value="Bug">缺陷</option>
@@ -94,7 +93,7 @@ export function LocalTaskModal({ open, onClose, onCreate }: LocalTaskModalProps)
               value={subject}
               onChange={(e) => setSubject(e.target.value)}
               placeholder="例如：排查导出 CSV 中文乱码问题"
-              className="w-full bg-[#F8FAFC] border border-[#E5E7EB] rounded-lg px-3 py-2 text-xs text-[#171717] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0757F3] focus:bg-white transition"
+              className="w-full bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-3 py-2 text-xs text-[#111113] placeholder:text-[#71717A] focus:outline-none focus:border-[#18181B] focus:bg-white transition"
               autoFocus
             />
           </div>
@@ -106,19 +105,19 @@ export function LocalTaskModal({ open, onClose, onCreate }: LocalTaskModalProps)
               onChange={(e) => setDescription(e.target.value)}
               rows={4}
               placeholder="补充预期行为、涉及页面或复现步骤..."
-              className="w-full bg-[#F8FAFC] border border-[#E5E7EB] rounded-lg px-3 py-2 text-xs text-[#171717] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0757F3] focus:bg-white transition"
+              className="w-full bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-3 py-2 text-xs text-[#111113] placeholder:text-[#71717A] focus:outline-none focus:border-[#18181B] focus:bg-white transition"
             />
           </div>
 
           {err && <div className="text-xs text-rose-600">{err}</div>}
         </div>
 
-        <div className="px-5 py-3.5 border-t border-[#F1F5F9] bg-[#F8FAFC] flex justify-end gap-2">
+        <div className="px-5 py-3 border-t border-[#F0F0F2] bg-[#FAFAFA] flex justify-end gap-2">
           <button
             type="button"
             disabled={saving}
             onClick={handleCloseSafe}
-            className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-[#52525B] hover:text-[#171717] hover:bg-[#EAECEF] cursor-pointer disabled:opacity-40 transition"
+            className="px-3 py-1.5 rounded-md text-xs font-medium text-[#52525B] hover:text-[#111113] hover:bg-[#ECECEF] cursor-pointer disabled:opacity-40 transition"
           >
             取消
           </button>
@@ -126,7 +125,7 @@ export function LocalTaskModal({ open, onClose, onCreate }: LocalTaskModalProps)
             type="button"
             disabled={saving || !subject.trim()}
             onClick={() => void handleSubmit()}
-            className="btn-jdix-primary px-4 py-1.5 text-xs"
+            className="btn-primary px-3.5 py-1.5 text-xs"
           >
             {saving ? '创建中...' : '创建任务'}
           </button>
