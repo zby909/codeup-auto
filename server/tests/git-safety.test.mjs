@@ -242,6 +242,7 @@ test('mergeBranchesLocal allows push-only retry when local target is already mer
     git(cloneDir, ['push', '-u', 'origin', 'ai/feat-retry']);
 
     // Step 1: Merge locally WITHOUT pushing (simulates prior merge succeeded locally, push failed)
+    const featSha = git(cloneDir, ['rev-parse', 'ai/feat-retry']);
     const localOnly = await mergeBranchesLocal({
       repoLocalPath: cloneDir,
       sourceBranch: 'ai/feat-retry',
@@ -249,6 +250,11 @@ test('mergeBranchesLocal allows push-only retry when local target is already mer
       pushTarget: false,
     });
     assert.equal(localOnly.pushed, false);
+    assert.equal(
+      git(cloneDir, ['rev-parse', 'develop']),
+      featSha,
+      'linear merge should fast-forward develop directly to source SHA without creating a redundant merge commit'
+    );
 
     // Step 2: Retry with pushTarget: true -> must push local develop instead of failing with 0 commits ahead
     const retried = await mergeBranchesLocal({

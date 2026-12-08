@@ -1801,11 +1801,13 @@ async function mergeBranchesLocalImpl(
   }
 
   if (!skippedMergePushOnly) {
+    // Use standard Git default `--ff`: fast-forward cleanly when target has not diverged,
+    // and only create a 3-way merge commit (with `-m`) when branches have truly diverged.
     const mergeRes = await runGit(
       repoLocalPath,
       [
         'merge',
-        '--no-ff',
+        '--ff',
         currentSourceSha,
         '-m',
         `Merge branch '${sourceBranch}' into ${targetBranch}`,
