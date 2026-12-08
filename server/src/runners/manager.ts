@@ -52,6 +52,7 @@ import {
   hasQueuedFollowups,
   peekQueuedFollowup,
   removeQueuedFollowup,
+  reserveQueuedFollowup,
   type QueuedFollowupItem,
 } from './queue-store.js';
 import {
@@ -111,11 +112,39 @@ export interface ContinueTaskInput {
   userAttachmentFiles?: string[];
   steeredFromAbort?: boolean;
   fromQueue?: boolean;
-  consumeQueueItemId?: string;
+  finishQueueDispatch?: ReturnType<typeof reserveQueuedFollowup>;
   holdsControlLock?: boolean;
 }
 
 const drainingQueueRuns = new Set<string>();
+
+async function startQueuedFollowup(
+  runId: string,
+  item: QueuedFollowupItem,
+  action: 'automatic' | 'immediate'
+): Promise<RunRecord> {
+  const finishQueueDispatch = reserveQueuedFollowup(runId, item.id);
+  const input: ContinueTaskInput = {
+    runId,
+    message: item.message,
+    mode: item.mode,
+    runner: item.runner,
+    model: item.model,
+    effort: item.effort,
+    permissionMode: item.permissionMode,
+    userImageFiles: item.userImageFiles,
+    userAttachmentFiles: item.userAttachmentFiles,
+    fromQueue: action === 'automatic',
+    finishQueueDispatch,
+  };
+  try {
+    if (action === 'immediate') return (await steerTaskRun(input)).run;
+    return await continueTaskRun(input);
+  } catch (err) {
+    finishQueueDispatch('retry');
+    throw err;
+  }
+}
 
 async function drainNextQueuedFollowup(runId: string): Promise<void> {
   if (activeHandles.has(runId) || steeringRuns.has(runId) || drainingQueueRuns.has(runId)) return;
@@ -124,19 +153,7 @@ async function drainNextQueuedFollowup(runId: string): Promise<void> {
 
   drainingQueueRuns.add(runId);
   try {
-    await continueTaskRun({
-      runId,
-      message: next.message,
-      mode: next.mode,
-      runner: next.runner,
-      model: next.model,
-      effort: next.effort,
-      permissionMode: next.permissionMode,
-      userImageFiles: next.userImageFiles,
-      userAttachmentFiles: next.userAttachmentFiles,
-      fromQueue: true,
-      consumeQueueItemId: next.id,
-    });
+    await startQueuedFollowup(runId, next, 'automatic');
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     recordAndEmit(runId, {
@@ -702,10 +719,11 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       meta: validComposerImages.length > 0 ? { userImageFiles: validComposerImages } : undefined,
     });
 
+    let turn: Promise<void>;
     if (needsHandoff) {
       const capturedExisting = existing;
       const capturedPending = pending;
-      void (async () => {
+      turn = (async () => {
         try {
           const [workitem, diff] = await Promise.all([
             getWorkitemDetail(capturedExisting.workitem_id).catch(() => null),
@@ -800,14 +818,12 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             resumeSessionId: undefined,
             expectedPending: capturedPending,
             onLaunched: () => {
+              input.finishQueueDispatch?.('delivered');
               updateAndBroadcastRun(capturedExisting.id, {
                 synced_user_notes: delta.latestNotes,
                 synced_user_images: JSON.stringify(nextSyncedImages),
                 synced_user_attachments: JSON.stringify(nextSyncedAttachments),
               });
-              if (input.consumeQueueItemId) {
-                removeQueuedFollowup(capturedExisting.id, input.consumeQueueItemId);
-              }
             },
           });
         } catch (err: unknown) {
@@ -875,7 +891,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
         steeredFromAbort: input.steeredFromAbort,
       });
 
-      void executeTurn({
+      turn = executeTurn({
         runId: capturedExisting.id,
         turnIndex,
         runner: nextRunner,
@@ -892,14 +908,12 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
         resumeSessionId: capturedExisting.session_id || undefined,
         expectedPending: capturedPending,
         onLaunched: () => {
+          input.finishQueueDispatch?.('delivered');
           updateAndBroadcastRun(capturedExisting.id, {
             synced_user_notes: delta.latestNotes,
             synced_user_images: JSON.stringify(nextSyncedImages),
             synced_user_attachments: JSON.stringify(nextSyncedAttachments),
           });
-          if (input.consumeQueueItemId) {
-            removeQueuedFollowup(capturedExisting.id, input.consumeQueueItemId);
-          }
         },
       }).catch((err: unknown) => {
         capturedPending.finish({ exitCode: 1, summary: '' });
@@ -909,6 +923,8 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       });
     }
 
+    // A turn can abort or fail asynchronously before its launch callback runs.
+    if (input.finishQueueDispatch) void turn.finally(() => input.finishQueueDispatch?.('retry'));
     return updated;
   } catch (err) {
     pending?.finish({ exitCode: 1, summary: '' });
@@ -1266,21 +1282,10 @@ export async function runQueuedFollowupNow(
 ): Promise<{ run: RunRecord; queue: QueuedFollowupItem[] }> {
   const item = getQueuedFollowupById(runId, itemId);
   if (!item) {
-    throw new Error('该排队追问已执行或不存在');
+    throw Object.assign(new Error('该排队追问已执行或不存在'), { status: 409 });
   }
-  const result = await steerTaskRun({
-    runId,
-    message: item.message,
-    mode: item.mode,
-    runner: item.runner,
-    model: item.model,
-    effort: item.effort,
-    permissionMode: item.permissionMode,
-    userImageFiles: item.userImageFiles,
-    userAttachmentFiles: item.userAttachmentFiles,
-    consumeQueueItemId: itemId,
-  });
-  return { run: result.run, queue: getRunQueue(runId) };
+  const run = await startQueuedFollowup(runId, item, 'immediate');
+  return { run, queue: getRunQueue(runId) };
 }
 
 export function abortTaskRun(runId: string): boolean {

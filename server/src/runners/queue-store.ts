@@ -1,10 +1,12 @@
 import {
   clearRunFollowupQueue,
   enqueueRunFollowupItem,
+  finishRunFollowupDispatch,
   listRunFollowupQueue,
   popNextRunFollowupItem,
   prependRunFollowupItem,
   removeRunFollowupItem,
+  reserveRunFollowupItem,
   type PersistedQueuedFollowupItem,
 } from '../db/index.js';
 import { broadcastToRun } from './stream-hub.js';
@@ -49,6 +51,21 @@ export function getQueuedFollowupById(runId: string, itemId: string): QueuedFoll
 export function broadcastRunQueue(runId: string, precomputed?: QueuedFollowupItem[]): void {
   const queue = precomputed ?? getRunQueue(runId);
   broadcastToRun(runId, 'queue_update', { runId, queue });
+}
+
+export function reserveQueuedFollowup(runId: string, itemId: string) {
+  if (!reserveRunFollowupItem(runId, itemId)) {
+    throw Object.assign(new Error('该排队追问已开始执行或已移出队列'), { status: 409 });
+  }
+  broadcastRunQueue(runId);
+
+  let settled = false;
+  return (outcome: 'delivered' | 'retry') => {
+    if (settled) return;
+    finishRunFollowupDispatch(runId, itemId, outcome);
+    settled = true;
+    broadcastRunQueue(runId);
+  };
 }
 
 export function enqueueQueuedFollowup(

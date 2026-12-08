@@ -11,6 +11,8 @@ const config = await import('../dist/config.js');
 const db = await import('../dist/db/index.js');
 const storage = await import('../dist/storage/service.js');
 const contextSync = await import('../dist/runners/context-sync.js');
+const queueStore = await import('../dist/runners/queue-store.js');
+const { runQueuedFollowupNow, subscribeRunStream } = await import('../dist/runners/manager.js');
 const uploads = await import('../dist/routes/uploads.js');
 const crossReview = await import('../dist/runners/cross-review.js');
 
@@ -98,6 +100,59 @@ test('SQLite followup queue supports enqueue, prepend, pop, remove, clear, and d
   // Cascade delete when run is deleted
   db.deleteRunRecord('qrun1');
   assert.equal(db.listRunFollowupQueue('qrun1').length, 0);
+});
+
+test('a dispatch hides only the selected ID from snapshots and updates until delivery is confirmed', async (t) => {
+  const runId = 'queue-delivery';
+  makeRun(runId);
+  const first = { id: 'delivery-1', message: 'same text', createdAt: 1 };
+  const next = { id: 'delivery-2', message: 'same text', createdAt: 2 };
+  queueStore.enqueueQueuedFollowup(runId, first);
+  const updates = [];
+  t.after(subscribeRunStream(runId, {
+    write(data) {
+      updates.push(JSON.parse(data.split('data: ')[1]).queue);
+    },
+  }));
+
+  const finish = queueStore.reserveQueuedFollowup(runId, first.id);
+  assert.deepEqual(updates.at(-1), []);
+  assert.deepEqual(queueStore.getRunQueue(runId), []);
+  assert.equal(db.hasStoredRunFollowups(runId), true);
+  await assert.rejects(runQueuedFollowupNow(runId, first.id), { status: 409 });
+  assert.deepEqual(queueStore.enqueueQueuedFollowup(runId, next), [next]);
+  assert.deepEqual(updates.at(-1), [next]);
+  assert.equal(queueStore.removeQueuedFollowup(runId, first.id).removed, null);
+  queueStore.clearRunQueue(runId);
+  assert.equal(db.hasStoredRunFollowups(runId), true);
+
+  finish('delivered');
+  finish('retry'); // the background turn finishes after the launch callback
+  assert.equal(db.hasStoredRunFollowups(runId), false);
+  assert.deepEqual(updates.at(-1), []);
+});
+
+test('an unsuccessful queued launch restores its original position and attachments for retry', async () => {
+  const runId = 'queue-retry';
+  makeRun(runId);
+  const first = { id: 'retry-1', message: 'first', createdAt: 1 };
+  const selected = { id: 'retry-2', message: 'second', createdAt: 2, userAttachmentFiles: ['notes.md'] };
+  const last = { id: 'retry-3', message: 'third', createdAt: 3 };
+  for (const item of [first, selected, last]) queueStore.enqueueQueuedFollowup(runId, item);
+
+  // This run has no worktree, so the real run-now path fails before launching a CLI.
+  await assert.rejects(runQueuedFollowupNow(runId, selected.id), /没有可用的工作目录/);
+  assert.deepEqual(queueStore.getRunQueue(runId), [first, selected, last]);
+
+  const failedLaunch = queueStore.reserveQueuedFollowup(runId, selected.id);
+  assert.deepEqual(queueStore.getRunQueue(runId), [first, last]);
+  failedLaunch('retry');
+  assert.deepEqual(queueStore.getRunQueue(runId), [first, selected, last]);
+  const retry = queueStore.reserveQueuedFollowup(runId, selected.id);
+  failedLaunch('retry');
+  assert.deepEqual(queueStore.getRunQueue(runId), [first, last]);
+  retry('delivered');
+  assert.deepEqual(queueStore.getRunQueue(runId), [first, last]);
 });
 
 test('listRunEventsWindow keeps all key conversation/cross-review events and paginates older chunks losslessly', () => {

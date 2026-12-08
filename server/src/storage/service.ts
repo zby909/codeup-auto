@@ -13,6 +13,7 @@ import {
   getDbStats,
   getRepoById,
   getRunById,
+  hasStoredRunFollowups,
   isUploadFilenameReferenced,
   listAllRunFollowupQueueItems,
   listAllRuns,
@@ -37,7 +38,6 @@ import {
 import {
   getActiveRunIds,
   getResumableCrossCheckpoint,
-  getRunQueue,
   isRunActive,
   updateAndBroadcastRun,
 } from '../runners/manager.js';
@@ -396,7 +396,7 @@ function isRunProtected(run: RunRecord, activeSet: Set<string>): boolean {
     return true;
   }
   if (hasProtectedCrossCheckpoint(run)) return true;
-  if (getRunQueue(run.id).length > 0) return true;
+  if (hasStoredRunFollowups(run.id)) return true;
   return false;
 }
 
@@ -451,7 +451,7 @@ export async function tryBatchCleanupWorktree(opts: {
       if (hasProtectedCrossCheckpoint(freshRun)) {
         return { removed: false, reason: 'resumable' };
       }
-      if (getRunQueue(freshRun.id).length > 0) {
+      if (hasStoredRunFollowups(freshRun.id)) {
         return { removed: false, reason: 'queued' };
       }
     }
@@ -661,7 +661,7 @@ async function scanStorageInternals() {
         protectionCode = 'resumable';
         protectionReason = '含可恢复的交叉审查断点';
         canManualForceDelete = true;
-      } else if (matchedRun && getRunQueue(matchedRun.id).length > 0) {
+      } else if (matchedRun && hasStoredRunFollowups(matchedRun.id)) {
         isProtected = true;
         protectionCode = 'queued';
         protectionReason = '存在待执行追问队列，请先处理队列';
@@ -1168,7 +1168,7 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
           `任务 ${run.workitem_serial || run.id} 正在运行中，请先中止任务后再清理该目录`
         );
       }
-      if (getRunQueue(run.id).length > 0) {
+      if (hasStoredRunFollowups(run.id)) {
         throw new StorageActionError(
           409,
           `任务 ${run.workitem_serial || run.id} 存在待执行追问队列，请先清空队列后再清理`

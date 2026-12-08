@@ -133,6 +133,12 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_run_followup_queue_run
     ON run_followup_queue (run_id, sort_order ASC, created_at ASC);
+
+  -- Keep the durable row in place until the CLI accepts it. Restarting the
+  -- server releases unconfirmed dispatches automatically with this connection.
+  CREATE TEMP TABLE dispatching_followups (id TEXT PRIMARY KEY);
+  CREATE TEMP VIEW pending_run_followups AS
+    SELECT * FROM run_followup_queue WHERE id NOT IN (SELECT id FROM dispatching_followups);
 `);
 
 // Safe schema migration for telemetry, permission & workspace_mode columns on existing DBs
@@ -883,7 +889,7 @@ function parseQueuedRow(row: { payload: string }): PersistedQueuedFollowupItem |
 export function listRunFollowupQueue(runId: string): PersistedQueuedFollowupItem[] {
   const rows = db
     .prepare(
-      'SELECT payload FROM run_followup_queue WHERE run_id = ? ORDER BY sort_order ASC, created_at ASC'
+      'SELECT payload FROM pending_run_followups WHERE run_id = ? ORDER BY sort_order ASC, created_at ASC'
     )
     .all(runId) as Array<{ payload: string }>;
   const out: PersistedQueuedFollowupItem[] = [];
@@ -892,6 +898,28 @@ export function listRunFollowupQueue(runId: string): PersistedQueuedFollowupItem
     if (item) out.push(item);
   }
   return out;
+}
+
+export function hasStoredRunFollowups(runId: string): boolean {
+  return Boolean(db.prepare('SELECT 1 FROM run_followup_queue WHERE run_id = ? LIMIT 1').get(runId));
+}
+
+export function reserveRunFollowupItem(runId: string, itemId: string): boolean {
+  const result = db.prepare(
+    'INSERT INTO dispatching_followups (id) SELECT id FROM pending_run_followups WHERE run_id = ? AND id = ?'
+  ).run(runId, itemId);
+  return result.changes === 1;
+}
+
+export function finishRunFollowupDispatch(
+  runId: string,
+  itemId: string,
+  outcome: 'delivered' | 'retry'
+): void {
+  if (outcome === 'delivered') {
+    db.prepare('DELETE FROM run_followup_queue WHERE run_id = ? AND id = ?').run(runId, itemId);
+  }
+  db.prepare('DELETE FROM dispatching_followups WHERE id = ?').run(itemId);
 }
 
 export function listAllRunFollowupQueueItems(): PersistedQueuedFollowupItem[] {
@@ -937,7 +965,7 @@ export function prependRunFollowupItem(
 export function popNextRunFollowupItem(runId: string): PersistedQueuedFollowupItem | null {
   const row = db
     .prepare(
-      'SELECT id, payload FROM run_followup_queue WHERE run_id = ? ORDER BY sort_order ASC, created_at ASC LIMIT 1'
+      'SELECT id, payload FROM pending_run_followups WHERE run_id = ? ORDER BY sort_order ASC, created_at ASC LIMIT 1'
     )
     .get(runId) as { id: string; payload: string } | undefined;
   if (!row) return null;
@@ -950,7 +978,7 @@ export function removeRunFollowupItem(
   itemId: string
 ): { removed: PersistedQueuedFollowupItem | null; queue: PersistedQueuedFollowupItem[] } {
   const row = db
-    .prepare('SELECT id, payload FROM run_followup_queue WHERE run_id = ? AND id = ?')
+    .prepare('SELECT id, payload FROM pending_run_followups WHERE run_id = ? AND id = ?')
     .get(runId, itemId) as { id: string; payload: string } | undefined;
   if (!row) {
     return { removed: null, queue: listRunFollowupQueue(runId) };
@@ -961,7 +989,9 @@ export function removeRunFollowupItem(
 
 export function clearRunFollowupQueue(runId: string): PersistedQueuedFollowupItem[] {
   const existing = listRunFollowupQueue(runId);
-  db.prepare('DELETE FROM run_followup_queue WHERE run_id = ?').run(runId);
+  db.prepare(
+    'DELETE FROM run_followup_queue WHERE id IN (SELECT id FROM pending_run_followups WHERE run_id = ?)'
+  ).run(runId);
   return existing;
 }
 

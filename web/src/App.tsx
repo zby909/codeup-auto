@@ -299,8 +299,10 @@ export default function App() {
   const runQueueRef = useRef<QueuedFollowupItem[]>([]);
   runQueueRef.current = runQueue;
   const optimisticHiddenQueueIdsRef = useRef<Map<string, Set<string>>>(new Map());
+  const latestQueueSnapshotRef = useRef<{ runId: string; queue: QueuedFollowupItem[] } | null>(null);
 
   const applyServerQueue = useCallback((runId: string, incoming: QueuedFollowupItem[]) => {
+    latestQueueSnapshotRef.current = { runId, queue: incoming };
     const hidden = optimisticHiddenQueueIdsRef.current.get(runId);
     if (!hidden || hidden.size === 0) {
       setRunQueue(incoming);
@@ -892,6 +894,7 @@ export default function App() {
       resyncInFlightRef.current.add(reqRunId);
       resyncPendingRef.current.delete(reqRunId);
       try {
+        const queueBeforeFetch = latestQueueSnapshotRef.current;
         const res = await api.getRun(reqRunId);
         if (activeRunIdRef.current !== reqRunId) return;
         opts?.onSnapshot?.(res.run);
@@ -900,7 +903,10 @@ export default function App() {
         }
         setActiveRun(res.run);
         setServerCrossCheckpoint({ runId: res.run.id, cp: res.crossCheckpoint ?? null });
-        applyServerQueue(reqRunId, Array.isArray(res.queue) ? res.queue : []);
+        // A slow detail request may predate a queue update or a completed run-now request.
+        if (latestQueueSnapshotRef.current === queueBeforeFetch) {
+          applyServerQueue(reqRunId, Array.isArray(res.queue) ? res.queue : []);
+        }
         syncRunSnapshotToLists(res.run);
         if (res.run.status !== 'running') {
           setStreamingDelta(null);
@@ -1022,7 +1028,7 @@ export default function App() {
         }
       }
     },
-    [mergeEventsBySeq, syncRunSnapshotToLists]
+    [applyServerQueue, mergeEventsBySeq, syncRunSnapshotToLists]
   );
 
   // Effect 1: Load initial snapshot when activeRunId changes
@@ -1584,6 +1590,7 @@ export default function App() {
       const reqRunId = activeRunIdRef.current;
       if (!reqRunId) return;
       const prevQueue = runQueueRef.current;
+      const queueBeforeDispatch = latestQueueSnapshotRef.current;
       let hidden = optimisticHiddenQueueIdsRef.current.get(reqRunId);
       if (!hidden) {
         hidden = new Set<string>();
@@ -1601,18 +1608,30 @@ export default function App() {
         syncRunSnapshotToLists(res.run);
         if (activeRunIdRef.current === reqRunId) {
           setActiveRun(res.run);
+          const latest = latestQueueSnapshotRef.current;
+          if (latest?.runId === reqRunId && latest !== queueBeforeDispatch) {
+            // A queue push can report a launch failure before the HTTP response arrives.
+            // Keep the selected item hidden until a fresh read resolves conflicting snapshots.
+            if (latest.queue.length !== res.queue.length ||
+                latest.queue.some((item, i) => item.id !== res.queue[i].id)) {
+              void resyncActiveRun(reqRunId);
+              return;
+            }
+          }
           applyServerQueue(reqRunId, res.queue);
         }
       } catch (err) {
         hidden.delete(itemId);
         if (hidden.size === 0) optimisticHiddenQueueIdsRef.current.delete(reqRunId);
         if (activeRunIdRef.current === reqRunId) {
-          applyServerQueue(reqRunId, prevQueue);
+          const latest = latestQueueSnapshotRef.current;
+          applyServerQueue(reqRunId, latest?.runId === reqRunId ? latest.queue : prevQueue);
+          void resyncActiveRun(reqRunId);
         }
         throw err;
       }
     },
-    [applyServerQueue, flushPendingNotesSave, syncRunSnapshotToLists]
+    [applyServerQueue, flushPendingNotesSave, resyncActiveRun, syncRunSnapshotToLists]
   );
 
   const handleRemoveQueuedItem = useCallback(
