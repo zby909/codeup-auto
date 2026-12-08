@@ -447,23 +447,47 @@ export async function isRegisteredWorktreeOfRepo(
 }
 
 /**
+ * Classifies the `.git` entry of a candidate managed worktree directory.
+ * - `linked`: regular `.git` file starting with `gitdir:` (normal git worktree)
+ * - `standalone_dir`: `.git` is a directory (independent git repository — NEVER delete!)
+ * - `missing`: no `.git` entry exists (e.g. broken/half-cleaned orphan directory)
+ * - `invalid`: top-level symlink, non-directory, symlinked `.git`, or malformed `.git`
+ */
+export function inspectWorktreeDotGit(
+  dirPath: string
+): 'linked' | 'standalone_dir' | 'missing' | 'invalid' {
+  if (!dirPath) return 'invalid';
+  try {
+    const dirStat = fs.lstatSync(dirPath);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return 'invalid';
+  } catch {
+    return 'invalid';
+  }
+  const dotGit = path.join(dirPath, '.git');
+  let gitStat: fs.Stats;
+  try {
+    gitStat = fs.lstatSync(dotGit);
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === 'ENOENT' ? 'missing' : 'invalid';
+  }
+  if (gitStat.isDirectory()) return 'standalone_dir';
+  if (gitStat.isSymbolicLink() || !gitStat.isFile()) return 'invalid';
+  try {
+    const header = fs.readFileSync(dotGit, 'utf8').trim();
+    return header.toLowerCase().startsWith('gitdir:') ? 'linked' : 'invalid';
+  } catch {
+    return 'invalid';
+  }
+}
+
+/**
  * Strictly verifies that a directory is a git linked worktree (its `.git` entry is a
  * regular file containing `gitdir: ...`, never a standalone repository `.git/` directory
  * or a top-level symlink).
  */
 export function isLinkedWorktreeDir(dirPath: string): boolean {
-  if (!dirPath) return false;
-  try {
-    const dirStat = fs.lstatSync(dirPath);
-    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false;
-    const dotGit = path.join(dirPath, '.git');
-    const gitStat = fs.lstatSync(dotGit);
-    if (!gitStat.isFile() || gitStat.isSymbolicLink()) return false;
-    const header = fs.readFileSync(dotGit, 'utf8').trim();
-    return header.toLowerCase().startsWith('gitdir:');
-  } catch {
-    return false;
-  }
+  return inspectWorktreeDotGit(dirPath) === 'linked';
 }
 
 export async function assertWorktreeBranchMatch(
@@ -828,7 +852,7 @@ function recordWorktreeRegistryEntry(worktreePath: string, entry: WorktreeRegist
   writeWorktreeRegistry(reg);
 }
 
-function deleteWorktreeRegistryEntry(worktreePath: string): void {
+export function deleteWorktreeRegistryEntry(worktreePath: string): void {
   const reg = readWorktreeRegistry();
   const key = normalizePathForCompare(worktreePath);
   if (reg[key]) {
@@ -2481,6 +2505,9 @@ export async function cleanupWorktree(
     // Only unlink the exact untracked `node_modules` junctions that Codeup Auto mounted (NEVER tracked symlinks!)
     if (regEntry && regEntry.linkedNodeModules.length > 0) {
       await unlinkRecordedWorktreeNodeModules(worktreePath, regEntry.linkedNodeModules);
+    } else if (force && !regEntry) {
+      // Legacy pre-registry worktree explicit force cleanup: safely unlink untracked root node_modules junction if present
+      await unlinkRecordedWorktreeNodeModules(worktreePath, ['node_modules']);
     }
 
     const removeArgs = force

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { Router } from 'express';
 import {
   deleteRunRecord,
@@ -15,6 +16,7 @@ import {
   commitAndPushWorktree,
   getRepoIdentityFingerprint,
   getWorktreeDiff,
+  getWorktreeRegistryEntry,
   isManagedWorktreePath,
   isSafeBranchName,
   mergeBranchesLocal,
@@ -907,12 +909,22 @@ runsRouter.post('/:id/cleanup', async (req, res, next) => {
     const deleteBranch = req.body?.deleteBranch === true;
     const releaseCleanupLock = acquireWorkspaceWriteLock(run.worktree_path, '清理 Worktree');
     try {
+      const existingReg = getWorktreeRegistryEntry(run.worktree_path);
+      const wtBaseName = path.basename(run.worktree_path);
+      const isLegacyPreRegistryMatch =
+        !existingReg &&
+        Boolean(run.id) &&
+        (wtBaseName.endsWith(`-${run.id}`) || wtBaseName.endsWith(`-${run.id.slice(0, 6)}`));
       const cleanRes = await cleanupWorktree(
         repo?.local_path || '',
         run.worktree_path,
         run.branch_name,
         deleteBranch,
-        { force: true, expectedRunId: run.id, requireRegistry: true }
+        {
+          force: true,
+          expectedRunId: run.id,
+          requireRegistry: !isLegacyPreRegistryMatch,
+        }
       );
       if (!cleanRes.removed) {
         res.status(409).json({
@@ -953,10 +965,16 @@ runsRouter.delete('/:id', async (req, res, next) => {
           let releaseWtLock: (() => void) | null = null;
           try {
             releaseWtLock = acquireWorkspaceWriteLock(run.worktree_path, '删除运行记录清理');
+            const existingReg = getWorktreeRegistryEntry(run.worktree_path);
+            const wtBaseName = path.basename(run.worktree_path);
+            const isLegacyPreRegistryMatch =
+              !existingReg &&
+              Boolean(run.id) &&
+              (wtBaseName.endsWith(`-${run.id}`) || wtBaseName.endsWith(`-${run.id.slice(0, 6)}`));
             await cleanupWorktree(repo?.local_path || '', run.worktree_path, run.branch_name, false, {
               force: true,
               expectedRunId: run.id,
-              requireRegistry: true,
+              requireRegistry: !isLegacyPreRegistryMatch,
             });
           } catch {
             // Do not block deleting DB record when Windows holds a lock (e.g. VS Code open)

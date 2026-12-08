@@ -1,0 +1,259 @@
+import test, { after, before } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+const testDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-storage-test-'));
+const dbFile = path.join(testDataRoot, 'storage-test.db');
+process.env.CODEUP_DB_PATH = dbFile;
+
+const config = await import('../dist/config.js');
+const db = await import('../dist/db/index.js');
+const gitSvc = await import('../dist/git/service.js');
+const storage = await import('../dist/storage/service.js');
+
+let mainRepo = '';
+let preciousTarget = '';
+let topSymlinkTarget = '';
+
+function git(cwd, args) {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+}
+
+function makeRunRow(id, repoId, overrides = {}) {
+  const now = Date.now();
+  return db.createRunRecord({
+    id,
+    workitem_id: `wi-${id}`,
+    workitem_serial: overrides.workitem_serial || `TEST-${id.slice(0, 6).toUpperCase()}`,
+    workitem_subject: `Test run ${id}`,
+    workitem_type: 'Task',
+    repo_id: repoId,
+    runner: 'codex',
+    model: 'gpt-5',
+    effort: 'medium',
+    actual_model: 'gpt-5',
+    actual_effort: 'medium',
+    last_usage: '{}',
+    permission_mode: 'balanced',
+    workspace_mode: 'worktree',
+    mode: 'execute',
+    status: overrides.status || 'completed',
+    branch_name: overrides.branch_name || '',
+    base_branch: 'develop',
+    worktree_path: overrides.worktree_path || '',
+    session_id: '',
+    user_notes: '',
+    summary: '',
+    error_message: '',
+    mr_url: '',
+    created_at: now,
+    updated_at: now,
+  });
+}
+
+before(() => {
+  const owner = config.ensureDataDirOwner(db.getDbPath());
+  assert.equal(owner.ok, true);
+
+  mainRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-storage-repo-'));
+  git(mainRepo, ['init', '-b', 'develop']);
+  git(mainRepo, ['config', 'user.name', 'Test Bot']);
+  git(mainRepo, ['config', 'user.email', 'test@example.com']);
+  git(mainRepo, ['config', 'core.autocrlf', 'false']);
+  fs.writeFileSync(path.join(mainRepo, 'index.ts'), 'export const ok = true;\n', 'utf8');
+  git(mainRepo, ['add', '.']);
+  git(mainRepo, ['commit', '-m', 'init']);
+
+  preciousTarget = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-precious-target-'));
+  fs.writeFileSync(path.join(preciousTarget, 'keep-me.txt'), 'NEVER_DELETE_THROUGH_JUNCTION\n', 'utf8');
+
+  topSymlinkTarget = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-top-symlink-target-'));
+  fs.writeFileSync(path.join(topSymlinkTarget, 'safe.txt'), 'NEVER_DELETE_TOP_SYMLINK\n', 'utf8');
+});
+
+after(() => {
+  for (const dir of [mainRepo, preciousTarget, topSymlinkTarget, testDataRoot]) {
+    if (!dir) continue;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore Windows SQLite handle cleanup timing
+    }
+  }
+});
+
+test('getStorageOverview classifies worktreeItems and removeStorageWorktree enforces safety rails', async () => {
+  const repo = db.upsertRepo({
+    id: 'repo-storage-1',
+    name: 'storage-test-repo',
+    local_path: mainRepo,
+    base_branch: 'develop',
+    branch_prefix: 'ai/',
+    check_command: '',
+    codeup_repo_id: '',
+    extra_rules: '',
+    created_at: Date.now(),
+  });
+
+  fs.mkdirSync(config.WORKTREES_DIR, { recursive: true });
+
+  // 1. Broken half-cleaned orphan (NO `.git` at all) + nested junction to preciousTarget
+  const brokenName = 'fgwh-543-broken99';
+  const brokenPath = path.join(config.WORKTREES_DIR, brokenName);
+  fs.mkdirSync(path.join(brokenPath, 'nested'), { recursive: true });
+  fs.writeFileSync(path.join(brokenPath, 'big-leftover.bin'), Buffer.alloc(64 * 1024, 0x61));
+  const nestedJunction = path.join(brokenPath, 'node_modules');
+  fs.symlinkSync(preciousTarget, nestedJunction, process.platform === 'win32' ? 'junction' : 'dir');
+
+  // 2. Legacy pre-registry linked worktree (NOT in worktree-registry.json)
+  const legacyRunId = 'ce8b2400dab942d1';
+  const legacyName = 'fgwh-543-ce8b24';
+  const legacyPath = path.join(config.WORKTREES_DIR, legacyName);
+  const legacyBranch = 'ai/fgwh-543-ce8b24';
+  git(mainRepo, ['worktree', 'add', '-b', legacyBranch, legacyPath, 'develop']);
+  makeRunRow(legacyRunId, repo.id, {
+    workitem_serial: 'FGWH-543',
+    status: 'completed',
+    branch_name: legacyBranch,
+    worktree_path: legacyPath,
+  });
+
+  // 3. Standalone independent `.git/` repo placed under WORKTREES_DIR — MUST NEVER be deletable
+  const standaloneName = 'standalone-precious-repo';
+  const standalonePath = path.join(config.WORKTREES_DIR, standaloneName);
+  fs.mkdirSync(standalonePath, { recursive: true });
+  git(standalonePath, ['init', '-b', 'develop']);
+  git(standalonePath, ['config', 'user.name', 'Test Bot']);
+  git(standalonePath, ['config', 'user.email', 'test@example.com']);
+  fs.writeFileSync(path.join(standalonePath, 'precious.ts'), 'export const precious = 42;\n', 'utf8');
+  git(standalonePath, ['add', '.']);
+  git(standalonePath, ['commit', '-m', 'keep']);
+
+  // 4. Top-level junction/symlink inside WORKTREES_DIR — MUST NEVER be deletable
+  const topLinkName = 'top-level-link-guard';
+  const topLinkPath = path.join(config.WORKTREES_DIR, topLinkName);
+  fs.symlinkSync(topSymlinkTarget, topLinkPath, process.platform === 'win32' ? 'junction' : 'dir');
+
+  // 5. Properly registered clean completed worktree — MUST be auto-cleanable
+  const cleanRunId = 'cleanrun12345678';
+  const cleanWt = await gitSvc.createTaskWorktree(repo, 'CLEAN-1', cleanRunId, 'develop');
+  const cleanName = path.basename(cleanWt.worktreePath);
+  makeRunRow(cleanRunId, repo.id, {
+    workitem_serial: 'CLEAN-1',
+    status: 'completed',
+    branch_name: cleanWt.branchName,
+    worktree_path: cleanWt.worktreePath,
+  });
+
+  // 6. Active running worktree — MUST NEVER be deletable
+  const activeRunId = 'activerun9876543';
+  const activeWt = await gitSvc.createTaskWorktree(repo, 'ACT-1', activeRunId, 'develop');
+  const activeName = path.basename(activeWt.worktreePath);
+  makeRunRow(activeRunId, repo.id, {
+    workitem_serial: 'ACT-1',
+    status: 'running',
+    branch_name: activeWt.branchName,
+    worktree_path: activeWt.worktreePath,
+  });
+
+  // Inspect storage overview
+  const overview = await storage.getStorageOverview();
+  const byName = new Map(overview.worktreeItems.map((it) => [it.name, it]));
+
+  assert.equal(overview.worktreeItems.length, 6);
+  // Broken orphan is largest (64KB payload) so should be first
+  assert.equal(overview.worktreeItems[0].name, brokenName);
+
+  assert.equal(byName.get(brokenName)?.protected, true);
+  assert.equal(byName.get(brokenName)?.protectionCode, 'broken_orphan');
+  assert.equal(byName.get(brokenName)?.canManualForceDelete, true);
+
+  assert.equal(byName.get(legacyName)?.protected, true);
+  assert.equal(byName.get(legacyName)?.protectionCode, 'legacy_unregistered');
+  assert.equal(byName.get(legacyName)?.canManualForceDelete, true);
+  assert.equal(byName.get(legacyName)?.runId, legacyRunId);
+  assert.equal(byName.get(legacyName)?.workitemSerial, 'FGWH-543');
+  assert.equal(byName.get(legacyName)?.branchName, legacyBranch);
+
+  assert.equal(byName.get(standaloneName)?.protected, true);
+  assert.equal(byName.get(standaloneName)?.protectionCode, 'protected_repo');
+  assert.equal(byName.get(standaloneName)?.canManualForceDelete, false);
+
+  assert.equal(byName.get(topLinkName)?.protected, true);
+  assert.equal(byName.get(topLinkName)?.protectionCode, 'protected_repo');
+  assert.equal(byName.get(topLinkName)?.canManualForceDelete, false);
+
+  assert.equal(byName.get(cleanName)?.protected, false);
+  assert.equal(byName.get(cleanName)?.protectionCode, 'cleanable');
+  assert.equal(byName.get(cleanName)?.canManualForceDelete, true);
+
+  assert.equal(byName.get(activeName)?.protected, true);
+  assert.equal(byName.get(activeName)?.protectionCode, 'active');
+  assert.equal(byName.get(activeName)?.canManualForceDelete, false);
+
+  // Automatic GC must ONLY delete the clean registered worktree — NEVER the protected ones!
+  const gcRes = await storage.cleanupStorage({ worktrees: true });
+  assert.equal(gcRes.removedWorktrees, 1);
+  assert.equal(fs.existsSync(cleanWt.worktreePath), false);
+  assert.equal(fs.existsSync(brokenPath), true);
+  assert.equal(fs.existsSync(legacyPath), true);
+  assert.equal(fs.existsSync(standalonePath), true);
+  assert.equal(fs.existsSync(activeWt.worktreePath), true);
+
+  // Security rejections for removeStorageWorktree
+  for (const badName of ['', '.', '..', '../escape', 'a/b', 'a\\b', 'C:evil']) {
+    await assert.rejects(() => storage.removeStorageWorktree(badName), /目录名称无效/);
+  }
+  await assert.rejects(
+    () => storage.removeStorageWorktree(standaloneName),
+    /独立 Git 仓库/
+  );
+  assert.equal(fs.existsSync(path.join(standalonePath, 'precious.ts')), true);
+
+  await assert.rejects(
+    () => storage.removeStorageWorktree(topLinkName),
+    /顶层符号链接/
+  );
+  assert.equal(fs.existsSync(path.join(topSymlinkTarget, 'safe.txt')), true);
+
+  await assert.rejects(
+    () => storage.removeStorageWorktree(activeName),
+    /正在运行中/
+  );
+  assert.equal(fs.existsSync(activeWt.worktreePath), true);
+
+  // Manual delete of broken_orphan MUST unlink nested junction WITHOUT harming preciousTarget!
+  const rmBroken = await storage.removeStorageWorktree(brokenName);
+  assert.equal(rmBroken.removed, true);
+  assert.equal(rmBroken.name, brokenName);
+  assert.ok(rmBroken.freedBytes >= 64 * 1024);
+  assert.equal(fs.existsSync(brokenPath), false);
+  assert.equal(
+    fs.readFileSync(path.join(preciousTarget, 'keep-me.txt'), 'utf8'),
+    'NEVER_DELETE_THROUGH_JUNCTION\n',
+    'nested junction target MUST remain completely untouched'
+  );
+
+  // Manual delete of legacy_unregistered MUST remove worktree, clear DB run worktree_path, and preserve git branch!
+  const rmLegacy = await storage.removeStorageWorktree(legacyName);
+  assert.equal(rmLegacy.removed, true);
+  assert.equal(rmLegacy.name, legacyName);
+  assert.equal(fs.existsSync(legacyPath), false);
+  assert.equal(db.getRunById(legacyRunId)?.worktree_path, '');
+  const branchVerify = git(mainRepo, ['rev-parse', '--verify', `refs/heads/${legacyBranch}`]);
+  assert.ok(branchVerify.length >= 7, 'git branch must be preserved after manual worktree deletion');
+
+  // Clean up test top-level junction safely before after()
+  try {
+    fs.unlinkSync(topLinkPath);
+  } catch {
+    fs.rmdirSync(topLinkPath);
+  }
+});

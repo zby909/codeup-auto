@@ -16,6 +16,7 @@ import type {
   RunRecord,
   SafeSettings,
   SafeYunxiaoProfile,
+  RemoveStorageWorktreeResult,
   StorageCleanupOptions,
   StorageCleanupResult,
   StorageOverview,
@@ -465,6 +466,11 @@ export const api = {
     request<StorageCleanupResult>('/api/settings/storage/cleanup', {
       method: 'POST',
       body: JSON.stringify(options),
+    }),
+  removeStorageWorktree: (name: string) =>
+    request<RemoveStorageWorktreeResult>('/api/settings/storage/worktree/remove', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
     }),
 
   // Self-updater (GitHub public repo / git pull dual-mode)

@@ -14,7 +14,12 @@ import {
 import { detectAvailableClis } from '../runners/detect.js';
 import { validateOptionalCliArg } from '../runners/context-sync.js';
 import { getRunnerModelsCatalog } from '../runners/models.js';
-import { cleanupStorage, getStorageOverview } from '../storage/service.js';
+import {
+  cleanupStorage,
+  getStorageOverview,
+  removeStorageWorktree,
+  StorageActionError,
+} from '../storage/service.js';
 import {
   clearYunxiaoCache,
   ensureDefaultYunxiaoProfile,
@@ -507,6 +512,25 @@ settingsRouter.post('/storage/cleanup', async (req, res, next) => {
     });
     res.json(result);
   } catch (err) {
+    next(err);
+  }
+});
+
+settingsRouter.post('/storage/worktree/remove', async (req, res, next) => {
+  try {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const name = typeof body.name === 'string' ? body.name : '';
+    if (!name.trim()) {
+      res.status(400).json({ error: '请提供要清理的 Worktree 目录名称' });
+      return;
+    }
+    const result = await removeStorageWorktree(name);
+    res.json(result);
+  } catch (err) {
+    if (err instanceof StorageActionError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
     next(err);
   }
 });

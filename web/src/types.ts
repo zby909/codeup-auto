@@ -272,12 +272,41 @@ export interface StorageCategoryStats {
   protectedCount: number;
 }
 
+export type StorageWorktreeProtectionCode =
+  | 'cleanable'
+  | 'active'
+  | 'waiting_review'
+  | 'resumable'
+  | 'queued'
+  | 'protected_repo'
+  | 'grace_period'
+  | 'broken_orphan'
+  | 'legacy_unregistered'
+  | 'ownership_mismatch'
+  | 'dirty'
+  | 'unverified_owner';
+
+export interface StorageWorktreeItem {
+  name: string;
+  fullPath: string;
+  bytes: number;
+  protected: boolean;
+  protectionCode: StorageWorktreeProtectionCode;
+  protectionReason: string;
+  canManualForceDelete: boolean;
+  runId?: string;
+  workitemSerial?: string;
+  runStatus?: string;
+  branchName?: string;
+}
+
 export interface StorageOverview {
   dataDir: string;
   totalBytes: number;
   cleanableBytes: number;
   activeRunCount: number;
   worktrees: StorageCategoryStats;
+  worktreeItems: StorageWorktreeItem[];
   piSessions: StorageCategoryStats;
   uploads: StorageCategoryStats;
   runAssets: StorageCategoryStats;
@@ -289,6 +318,13 @@ export interface StorageOverview {
     eventCount: number;
     queueCount: number;
   };
+}
+
+export interface RemoveStorageWorktreeResult {
+  removed: boolean;
+  name: string;
+  freedBytes: number;
+  overview: StorageOverview;
 }
 
 export interface StorageCleanupOptions {
