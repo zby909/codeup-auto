@@ -1091,11 +1091,11 @@ async function executeTurn(opts: {
     } else {
       recordAndEmit(opts.runId, {
         kind: 'done',
-        title: opts.mode === 'plan' ? '方案规划完成，待确认' : '编码执行完成，待验收 Diff',
+        title: opts.mode === 'plan' ? '本轮分析已结束' : '本轮执行已结束',
         content:
           opts.mode === 'plan'
-            ? '请审阅方案，确认后可一键切换为「编码执行」。'
-            : '请切换到「Diff 与交付」审阅改动并运行校验。',
+            ? '可继续追问细化方案，或确认后切换为「编码执行」。'
+            : '可继续追问调整，或前往「审阅与交付」查看代码改动与验证。',
       });
       updateAndBroadcastRun(opts.runId, {
         status: 'waiting_review',
