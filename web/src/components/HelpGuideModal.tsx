@@ -37,7 +37,7 @@ const NAV_ITEMS: Array<{
   { id: 'quickstart', label: '快速上手', desc: '3 步完成首次配置', Icon: Rocket },
   { id: 'yunxiao', label: '云效 Token 与权限', desc: '获取路径与最小授权', Icon: KeyRound },
   { id: 'workflow', label: '研发工作流', desc: '规划、追问与交付', Icon: Workflow },
-  { id: 'cli', label: 'AI 引擎与 API', desc: 'AGY / Codex / Pi 安装', Icon: Cpu },
+  { id: 'cli', label: 'AI 引擎', desc: 'AGY / Codex / Pi 安装', Icon: Cpu },
   { id: 'faq', label: '快捷键与常见问题', desc: '效率操作与排查', Icon: HelpCircle },
 ];
 
@@ -513,7 +513,7 @@ export function HelpGuideModal({
               <>
                 <div className="space-y-1.5">
                   <h3 className="text-[15px] font-semibold text-[#111113] tracking-[-0.015em]">
-                    本机 AI CLI 与公司 GPT API 配置
+                    本机 AI CLI 配置
                   </h3>
                   <p className="text-[#52525B]">
                     工作台直接调度你本机已登录的 Coding CLI，至少安装 1 款即可编码，装 2 款即可启用双 AI 互审。
@@ -526,7 +526,7 @@ export function HelpGuideModal({
                     cmd="npm install -g @openai/codex"
                   />
                   <CopyableCommand
-                    label="Pi CLI（支持对接公司 OpenAI 兼容网关与多模型切换）"
+                    label="Pi CLI（多模型，按本机 Pi 配置直接使用）"
                     cmd="npm install -g @mariozechner/pi-coding-agent"
                   />
                   <div className="rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] px-3.5 py-2.5">
@@ -539,15 +539,13 @@ export function HelpGuideModal({
                   </div>
                 </div>
 
-                <div className="rounded-2xl border border-[#DCE8FF] bg-[#EEF4FF]/60 p-4 space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-[#052563]">
-                    <Sparkles className="w-3.5 h-3.5 text-[#0757F3]" />
-                    <span>公司 GPT API（OpenAI 兼容接口）的作用</span>
+                <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-[#111113]">
+                    <Sparkles className="w-3.5 h-3.5 text-[#52525B]" />
+                    <span>交付草稿自动生成说明</span>
                   </div>
-                  <p className="text-[11.5px] text-[#3F3F46]">
-                    在「设置 → AI 引擎与公司 API」配置后，用于快速生成 Commit 信息与云效评论草稿（未配置时也会自动回退使用本机 Codex / Pi CLI 生成），并在运行 Pi CLI 时自动注入{' '}
-                    <code className="font-mono text-[#052563]">OPENAI_BASE_URL</code> 与{' '}
-                    <code className="font-mono text-[#052563]">OPENAI_API_KEY</code>。
+                  <p className="text-[11.5px] text-[#52525B]">
+                    在「审阅与交付」点击自动生成 Commit 信息或云效评论草稿时，工作台会优先调用你本机已配置好的 Pi CLI / Codex CLI 提炼改动；若未安装或离线则自动回退到内置模板。
                   </p>
                 </div>
 
@@ -557,7 +555,7 @@ export function HelpGuideModal({
                     onClick={() => jumpToSettings('ai')}
                     className="btn-jdix-primary px-4 py-1.5 text-xs"
                   >
-                    <span>前往「AI 引擎与公司 API」检查状态</span>
+                    <span>前往「AI 引擎」检查状态</span>
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                 </div>

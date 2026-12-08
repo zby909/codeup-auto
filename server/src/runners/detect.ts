@@ -31,8 +31,8 @@ const CLI_DEFS: Array<{
   {
     id: 'pi',
     bin: 'pi',
-    name: 'Pi CLI (多模型 / 公司 GPT API)',
-    hint: '支持接入公司 OpenAI 兼容接口或 Gemini/Claude 等多模型，支持只读工具集规划',
+    name: 'Pi CLI (多模型)',
+    hint: '支持多模型切换与只读工具集规划，直接使用本机已配置好的 Pi CLI',
     npmPkgs: ['@earendil-works/pi-coding-agent', '@mariozechner/pi-coding-agent', '@earendil-works/pi'],
   },
 ];

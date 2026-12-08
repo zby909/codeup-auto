@@ -11,18 +11,10 @@ import type { PromptAttachment } from './prompt.js';
 import { resolveSystemProxyEnv } from './proxy.js';
 import type { RunnerExecutionParams, RunnerType, RunningHandle } from './types.js';
 
-export function buildExtraEnv(runner: RunnerType): Record<string, string> {
-  const settings = getSettings();
-  const env: Record<string, string> = {
+export function buildExtraEnv(_runner: RunnerType): Record<string, string> {
+  return {
     ...resolveSystemProxyEnv(),
   };
-  if (runner === 'pi' && settings.openai_api_key.trim()) {
-    env.OPENAI_API_KEY = settings.openai_api_key.trim();
-    if (settings.openai_base_url.trim()) {
-      env.OPENAI_BASE_URL = settings.openai_base_url.trim();
-    }
-  }
-  return env;
 }
 
 export const SAFE_CLI_OPTION_RE = /^[a-zA-Z0-9@][a-zA-Z0-9._/:@+-]{0,119}$/;

@@ -2,7 +2,6 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getSettings } from '../db/index.js';
 import { validateOptionalCliArg } from '../runners/context-sync.js';
 import { resolveCliSpawnSpec } from '../runners/detect.js';
 import { getRunnerModelsCatalog } from '../runners/models.js';
@@ -322,68 +321,10 @@ export async function generateDeliveryDraft(
   input: DraftDeliveryInput
 ): Promise<DraftDeliveryOutput> {
   const target: DraftDeliveryTarget = input.target || 'all';
-  const settings = getSettings();
   const fallback = buildFallbackDraft(input, target);
   const prompt = buildDraftPrompt(input, target);
 
-  // 1. Prefer configured OpenAI-compatible API (fastest ~1-3s)
-  if (settings.openai_base_url.trim() && settings.openai_api_key.trim()) {
-    const baseUrl = settings.openai_base_url.trim().replace(/\/+$/, '');
-    const endpoint = baseUrl.endsWith('/chat/completions')
-      ? baseUrl
-      : `${baseUrl}/chat/completions`;
-    const model = settings.openai_model.trim() || 'gpt-4o';
-
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${settings.openai_api_key.trim()}`,
-        },
-        signal: AbortSignal.timeout(25_000),
-        body: JSON.stringify({
-          model,
-          temperature: 0.2,
-          response_format: { type: 'json_object' },
-          messages: [
-            {
-              role: 'system',
-              content:
-                target === 'commit'
-                  ? 'Always return valid JSON with keys commitMessage and mrTitle.'
-                  : target === 'comment'
-                    ? 'Always return valid JSON with key commentBody.'
-                    : 'Always return valid JSON with keys commitMessage, mrTitle, commentBody.',
-            },
-            { role: 'user', content: prompt },
-          ],
-        }),
-      });
-
-      if (res.ok) {
-        const data = (await res.json()) as {
-          choices?: Array<{ message?: { content?: string } }>;
-        };
-        const content = data.choices?.[0]?.message?.content;
-        const parsed = content ? extractJsonObject(content) : null;
-        if (hasTargetDraft(parsed, target)) {
-          return {
-            commitMessage: parsed.commitMessage || fallback.commitMessage,
-            mrTitle: parsed.mrTitle || fallback.mrTitle,
-            commentBody: parsed.commentBody || fallback.commentBody,
-            usedLlm: true,
-            source: 'openai',
-            target,
-          };
-        }
-      }
-    } catch {
-      // fall through to local CLI fallback
-    }
-  }
-
-  // 2. Fallback to local AI CLI (no-tools fast ephemeral generation) when OpenAI API is not configured
+  // 1. Prefer local AI CLI (no-tools fast ephemeral generation: Pi CLI -> Codex CLI)
   const piParsed = await runPiDraftLlm(prompt);
   if (hasTargetDraft(piParsed, target)) {
     return {
@@ -408,7 +349,7 @@ export async function generateDeliveryDraft(
     };
   }
 
-  // 3. Offline / no-CLI smart fallback template
+  // 2. Offline / no-CLI smart fallback template
   return fallback;
 }
 

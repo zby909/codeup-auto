@@ -21,7 +21,7 @@
 # 1. Codex CLI（OpenAI / ChatGPT Pro）
 npm install -g @openai/codex
 
-# 2. Pi CLI（多模型 / 公司 OpenAI 兼容接口）
+# 2. Pi CLI（多模型）
 npm install -g @mariozechner/pi-coding-agent
 
 # 3. Antigravity CLI (agy)：按公司/官方 Antigravity 客户端指引安装即可
@@ -74,7 +74,7 @@ pnpm dev
    - 在 **「设置 → 本地代码仓库」** 点击 **「选择目录」** 弹窗选取本地 Git 仓库（自动检测 `.git` 与 `develop` 分支），填写可选的验收命令（如 `pnpm typecheck && pnpm build`）和仓库规范即可。
 
 3. **③ 确认本机 AI 引擎**
-   - 在 **「设置 → AI 引擎与公司 API」** 可查看自动检测到的 `AGY / Codex / Pi` 版本状态；如使用 `Pi` 对接公司 GPT 接口，可在此填入 Base URL 与 API Key。
+   - 在 **「设置 → AI 引擎」** 可查看自动检测到的 `AGY / Codex / Pi` 版本状态，并按需配置默认执行引擎与模型；Pi CLI 直接沿用本机配置。
 
 ---
 
@@ -84,7 +84,7 @@ pnpm dev
 - **分级分支保护护栏**：AI 自主编码始终禁止直改 `main` / `master` / `prod/*` / `release/*`；人工交付合并时支持自由选择目标分支（如 `develop`、`uat/*`、`staging` 或经二次确认后的 `release/*` 流水线分支），合并推送后自动切回原开发分支。
 - **全过程上下文感知与运行中追问**：完整展示工作项负责人、验证人（测试负责）与参与者；支持任务级补充说明、粘贴多图、拖入蓝湖 `.html / .mhtml / .md` 文档并在下轮自动增量同步；AI 回复期间不锁输入框，支持 **「加入排队」（Enter）** 与 **「立即打断执行」（Ctrl+Enter）**，中途切换不同 AI 引擎会自动交接任务上下文。
 - **双 AI 实时交叉验证 + 断点续跑**：选定另一款引擎作为 Reviewer，与 Coder 实时来回审查与自动修复，并携带用户最高优先级补充意见；若中途中止、报错或服务重启，可一键从中断轮次/阶段无缝断点续跑。
-- **可控人工交付**：Diff 默认折叠按需单文件查看，一键运行校验命令、独立 **AI 生成 Commit** 与 **AI 生成云效评论**（自动走公司 GPT API 或本机 CLI 兜底）、指定目标分支一键合并推送与云效状态/评论回写。
+- **可控人工交付**：Diff 默认折叠按需单文件查看，一键运行校验命令、独立 **AI 生成 Commit** 与 **AI 生成云效评论**（优先使用本机 `Pi / Codex CLI` 生成，未安装时自动回退智能模板）、指定目标分支一键合并推送与云效状态/评论回写。
 - **内置在线检查与一键秒更**：每次推送自动由 GitHub Actions 构建预编译 Release 包（含 `server/dist` 与 `web/dist` 及 SHA-256 校验）；同事无论通过 `git clone` 还是解压 Release 包安装，点击「一键更新并重启」均可优先拉取预编译包免编译秒更（严格保留 `.data/`、`.local/` 与 Worktree），并在原桌面窗口平滑重启。
 
 ---

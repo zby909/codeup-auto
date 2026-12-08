@@ -699,15 +699,13 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       if (activeRunIdRef.current !== requestRunId) return;
 
       const sourceLabel =
-        draft.source === 'openai'
-          ? '公司 GPT API'
-          : draft.source === 'pi'
-            ? '本机 PI CLI'
-            : draft.source === 'codex'
-              ? '本机 Codex CLI'
-              : draft.usedLlm
-                ? 'AI 模型'
-                : '内置模板';
+        draft.source === 'pi'
+          ? '本机 Pi CLI'
+          : draft.source === 'codex'
+            ? '本机 Codex CLI'
+            : draft.usedLlm
+              ? 'AI 模型'
+              : '内置模板';
 
       if (target === 'commit') {
         if (draft.commitMessage) setCommitMsg(draft.commitMessage);
@@ -720,7 +718,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           type: 'ok',
           text:
             draft.source === 'template'
-              ? '已用内置模板生成 Commit Message（配置 GPT API 或本机 PI / Codex CLI 可启用智能提炼）'
+              ? '已用内置模板生成 Commit Message（安装并配置本机 Pi / Codex CLI 可启用智能提炼）'
               : `已通过 ${sourceLabel} 根据当前 Diff 生成 Commit Message 与 MR 标题`,
         });
       } else {
@@ -733,7 +731,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           type: 'ok',
           text:
             draft.source === 'template'
-              ? '已用内置模板生成云效评论草稿（配置 GPT API 或本机 PI / Codex CLI 可启用智能总结）'
+              ? '已用内置模板生成云效评论草稿（安装并配置本机 Pi / Codex CLI 可启用智能总结）'
               : `已通过 ${sourceLabel} 生成云效工作项评论草稿`,
         });
       }

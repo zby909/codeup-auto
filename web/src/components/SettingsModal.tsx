@@ -110,9 +110,6 @@ export function SettingsModal({
   const [codexModel, setCodexModel] = useState('');
   const [piProvider, setPiProvider] = useState('');
   const [piModel, setPiModel] = useState('');
-  const [openaiBaseUrl, setOpenaiBaseUrl] = useState('');
-  const [openaiApiKey, setOpenaiApiKey] = useState('');
-  const [openaiModel, setOpenaiModel] = useState('gpt-4o');
 
   const [saving, setSaving] = useState(false);
   const [refreshingClis, setRefreshingClis] = useState(false);
@@ -126,7 +123,6 @@ export function SettingsModal({
       setProfileTestResult(null);
       setInspection(null);
       setYunxiaoToken('');
-      setOpenaiApiKey('');
     }
   }, [initialTab, open]);
 
@@ -152,8 +148,6 @@ export function SettingsModal({
     setCodexModel(settings.codex_model || '');
     setPiProvider(settings.pi_provider || '');
     setPiModel(settings.pi_model || '');
-    setOpenaiBaseUrl(settings.openai_base_url || '');
-    setOpenaiModel(settings.openai_model || 'gpt-4o');
   }, [settings, open]);
 
   if (!open) return null;
@@ -408,13 +402,9 @@ export function SettingsModal({
         codex_model: codexModel,
         pi_provider: piProvider,
         pi_model: piModel,
-        openai_base_url: openaiBaseUrl,
-        openai_model: openaiModel,
-        ...(openaiApiKey.trim() ? { openai_api_key: openaiApiKey.trim() } : {}),
       });
-      setOpenaiApiKey('');
       await onSaved();
-      setMsg({ type: 'ok', text: 'AI 引擎与公司 GPT API 配置已保存' });
+      setMsg({ type: 'ok', text: 'AI 引擎配置已保存' });
     } catch (e) {
       setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -560,7 +550,7 @@ export function SettingsModal({
               }`}
             >
               <Cpu className="w-3.5 h-3.5" />
-              <span>AI 引擎与公司 API</span>
+              <span>AI 引擎</span>
             </button>
             <button
               type="button"
@@ -1190,10 +1180,15 @@ export function SettingsModal({
                 </div>
               </div>
 
-              {/* Engine defaults & company GPT API */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="rounded-2xl border border-[#E5E7EB] bg-[#F8FAFC] p-4 space-y-3">
-                  <div className="text-xs font-semibold text-[#171717]">CLI 默认参数</div>
+              {/* Engine defaults */}
+              <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="text-xs font-semibold text-[#111113]">CLI 默认参数</div>
+                  <span className="text-[11px] text-[#71717A]">
+                    各 CLI 直接复用本机登录与模型配置，此处可按需覆盖默认值
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-[11px] font-medium text-[#52525B] mb-1">默认执行引擎</label>
                     <select
@@ -1250,77 +1245,27 @@ export function SettingsModal({
                       className={`${INPUT_CLS} font-mono`}
                     />
                   </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="block text-[11px] font-medium text-[#52525B] mb-1">
-                        Pi Provider（可选）
-                      </label>
-                      <input
-                        type="text"
-                        value={piProvider}
-                        onChange={(e) => setPiProvider(e.target.value)}
-                        placeholder="如 openai / google"
-                        className={`${INPUT_CLS} font-mono`}
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-[#52525B] mb-1">
-                        Pi Model（可选）
-                      </label>
-                      <input
-                        type="text"
-                        value={piModel}
-                        onChange={(e) => setPiModel(e.target.value)}
-                        placeholder="如 gpt-4o"
-                        className={`${INPUT_CLS} font-mono`}
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <div className="rounded-2xl border border-[#E5E7EB] bg-[#F8FAFC] p-4 space-y-3">
-                  <div className="text-xs font-semibold text-[#171717]">
-                    公司 GPT API（OpenAI 兼容接口）
-                  </div>
-                  <div className="text-[11px] text-[#71717A] leading-relaxed">
-                    用于自动生成 Commit / 云效评论草稿，同时在运行 Pi CLI 时自动注入{' '}
-                    <code className="px-1.5 py-0.5 rounded bg-[#EEF4FF] text-[#052563]">OPENAI_BASE_URL</code> 与{' '}
-                    <code className="px-1.5 py-0.5 rounded bg-[#EEF4FF] text-[#052563]">OPENAI_API_KEY</code>。
-                  </div>
                   <div>
-                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">Base URL</label>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                      Pi Provider（可选，留空走本机 Pi 默认）
+                    </label>
                     <input
                       type="text"
-                      value={openaiBaseUrl}
-                      onChange={(e) => setOpenaiBaseUrl(e.target.value)}
-                      placeholder="https://your-company-gateway/v1"
+                      value={piProvider}
+                      onChange={(e) => setPiProvider(e.target.value)}
+                      placeholder="留空走本机配置"
                       className={`${INPUT_CLS} font-mono`}
                     />
                   </div>
                   <div>
                     <label className="block text-[11px] font-medium text-[#52525B] mb-1">
-                      API Key{' '}
-                      {settings?.has_openai_key && (
-                        <span className="text-emerald-700">
-                          (已配置 {settings.openai_api_key_masked})
-                        </span>
-                      )}
+                      Pi Model（可选，留空走本机 Pi 默认）
                     </label>
                     <input
-                      type="password"
-                      value={openaiApiKey}
-                      onChange={(e) => setOpenaiApiKey(e.target.value)}
-                      placeholder="留空保留已保存的 Key"
-                      className={`${INPUT_CLS} font-mono`}
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">Model</label>
-                    <input
                       type="text"
-                      value={openaiModel}
-                      onChange={(e) => setOpenaiModel(e.target.value)}
-                      placeholder="gpt-4o"
+                      value={piModel}
+                      onChange={(e) => setPiModel(e.target.value)}
+                      placeholder="留空走本机配置"
                       className={`${INPUT_CLS} font-mono`}
                     />
                   </div>
