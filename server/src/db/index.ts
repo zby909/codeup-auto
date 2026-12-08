@@ -614,6 +614,9 @@ export function getLatestRunsByWorkitem(): Map<string, RunRecord> {
 }
 
 export function deleteRunRecord(id: string): void {
+  db.prepare(
+    'DELETE FROM dispatching_followups WHERE id IN (SELECT id FROM run_followup_queue WHERE run_id = ?)'
+  ).run(id);
   db.prepare('DELETE FROM run_followup_queue WHERE run_id = ?').run(id);
   db.prepare('DELETE FROM run_events WHERE run_id = ?').run(id);
   db.prepare('DELETE FROM runs WHERE id = ?').run(id);

@@ -1033,6 +1033,7 @@ export default function App() {
 
   // Effect 1: Load initial snapshot when activeRunId changes
   useEffect(() => {
+    latestQueueSnapshotRef.current = null;
     if (!activeRunId) {
       prevStreamingRunIdRef.current = null;
       setActiveRun(null);
@@ -1610,10 +1611,11 @@ export default function App() {
           setActiveRun(res.run);
           const latest = latestQueueSnapshotRef.current;
           if (latest?.runId === reqRunId && latest !== queueBeforeDispatch) {
-            // A queue push can report a launch failure before the HTTP response arrives.
-            // Keep the selected item hidden until a fresh read resolves conflicting snapshots.
+            // A queue push can report a launch failure or concurrent edit before the HTTP response arrives.
+            // Immediately render the newer SSE snapshot now that optimistic hiding is cleared, then resync.
             if (latest.queue.length !== res.queue.length ||
                 latest.queue.some((item, i) => item.id !== res.queue[i].id)) {
+              applyServerQueue(reqRunId, latest.queue);
               void resyncActiveRun(reqRunId);
               return;
             }
@@ -1625,7 +1627,12 @@ export default function App() {
         if (hidden.size === 0) optimisticHiddenQueueIdsRef.current.delete(reqRunId);
         if (activeRunIdRef.current === reqRunId) {
           const latest = latestQueueSnapshotRef.current;
-          applyServerQueue(reqRunId, latest?.runId === reqRunId ? latest.queue : prevQueue);
+          const restoredQueue =
+            latest?.runId === reqRunId &&
+            (latest === queueBeforeDispatch || latest.queue.some((it) => it.id === itemId))
+              ? latest.queue
+              : prevQueue;
+          applyServerQueue(reqRunId, restoredQueue);
           void resyncActiveRun(reqRunId);
         }
         throw err;

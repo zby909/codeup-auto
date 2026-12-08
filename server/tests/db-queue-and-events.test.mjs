@@ -1,5 +1,6 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,7 +13,7 @@ const db = await import('../dist/db/index.js');
 const storage = await import('../dist/storage/service.js');
 const contextSync = await import('../dist/runners/context-sync.js');
 const queueStore = await import('../dist/runners/queue-store.js');
-const { runQueuedFollowupNow, subscribeRunStream } = await import('../dist/runners/manager.js');
+const { abortAndWaitRun, runQueuedFollowupNow, subscribeRunStream } = await import('../dist/runners/manager.js');
 const uploads = await import('../dist/routes/uploads.js');
 const crossReview = await import('../dist/runners/cross-review.js');
 
@@ -153,6 +154,59 @@ test('an unsuccessful queued launch restores its original position and attachmen
   assert.deepEqual(queueStore.getRunQueue(runId), [first, last]);
   retry('delivered');
   assert.deepEqual(queueStore.getRunQueue(runId), [first, last]);
+});
+
+test('manual pre-spawn abort discards queued follow-up and deleteRunRecord clears dispatching temp rows', async () => {
+  const workDir = fs.mkdtempSync(path.join(tmpDir, 'abort-wt-'));
+  execFileSync('git', ['init'], { cwd: workDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workDir, stdio: 'ignore' });
+  execFileSync('git', ['checkout', '-B', 'ai/test-abort'], { cwd: workDir, stdio: 'ignore' });
+  fs.writeFileSync(path.join(workDir, 'README.md'), 'init\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: workDir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: workDir, stdio: 'ignore' });
+
+  const runId = 'queue-manual-abort';
+  makeRun(runId);
+  db.updateRunRecord(runId, {
+    worktree_path: workDir,
+    branch_name: 'ai/test-abort',
+    base_branch: 'ai/test-abort',
+    mode: 'plan',
+    session_id: '',
+  });
+
+  const item = { id: 'abort-item-1', message: 'cancel me before spawn', mode: 'plan', createdAt: 1 };
+  queueStore.enqueueQueuedFollowup(runId, item);
+
+  // Start immediate dispatch (needsHandoff async worktree diff runs before CLI spawn), then abort immediately.
+  const started = await runQueuedFollowupNow(runId, item.id);
+  assert.equal(started.run.status, 'running');
+  const abortRes = await abortAndWaitRun(runId, 5_000);
+  assert.equal(abortRes.aborted, true);
+  assert.equal(abortRes.exited, true);
+
+  // Give turn.finally microtask a tick to settle queue dispatch.
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(db.getRunById(runId)?.status, 'aborted');
+  assert.deepEqual(queueStore.getRunQueue(runId), []);
+  assert.equal(db.hasStoredRunFollowups(runId), false);
+
+  // deleteRunRecord must also clear any reserved IDs from dispatching_followups temp table
+  const delRunId = 'queue-delete-cleanup';
+  makeRun(delRunId);
+  const sharedId = 'reusable-dispatch-id';
+  queueStore.enqueueQueuedFollowup(delRunId, { id: sharedId, message: 'temp', createdAt: 1 });
+  queueStore.reserveQueuedFollowup(delRunId, sharedId);
+  db.deleteRunRecord(delRunId);
+
+  const nextRunId = 'queue-after-delete';
+  makeRun(nextRunId);
+  queueStore.enqueueQueuedFollowup(nextRunId, { id: sharedId, message: 'reused', createdAt: 2 });
+  assert.equal(queueStore.getRunQueue(nextRunId).length, 1);
+  const finish = queueStore.reserveQueuedFollowup(nextRunId, sharedId);
+  finish('delivered');
+  assert.equal(db.hasStoredRunFollowups(nextRunId), false);
 });
 
 test('listRunEventsWindow keeps all key conversation/cross-review events and paginates older chunks losslessly', () => {

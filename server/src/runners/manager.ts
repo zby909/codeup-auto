@@ -924,7 +924,16 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
     }
 
     // A turn can abort or fail asynchronously before its launch callback runs.
-    if (input.finishQueueDispatch) void turn.finally(() => input.finishQueueDispatch?.('retry'));
+    // Manual aborts discard the item (the user bubble & abort event are already recorded);
+    // genuine launch failures or steering preemptions restore it to the queue for retry.
+    if (input.finishQueueDispatch) {
+      const capturedPending = pending;
+      void turn.finally(() => {
+        const manuallyAborted =
+          capturedPending.isAborted() && !steeredAbortHandles.has(capturedPending.handle);
+        input.finishQueueDispatch?.(manuallyAborted ? 'delivered' : 'retry');
+      });
+    }
     return updated;
   } catch (err) {
     pending?.finish({ exitCode: 1, summary: '' });
