@@ -22,6 +22,7 @@ const INCLUDE_FILES = [
   'scripts/start.mjs',
   'scripts/pack-share.mjs',
   'scripts/pack-release.mjs',
+  'scripts/pack-portable.mjs',
   'server/package.json',
   'server/tsconfig.json',
   'web/package.json',
@@ -35,6 +36,7 @@ const INCLUDE_DIRS = ['server/src', 'server/tests', 'web/src', 'web/public'];
 const FORBIDDEN_PATTERNS = [
   /(^|[\\/])\.data([\\/]|$)/i,
   /(^|[\\/])\.local([\\/]|$)/i,
+  /(^|[\\/])\.runtime([\\/]|$)/i,
   /(^|[\\/])node_modules([\\/]|$)/i,
   /(^|[\\/])\.env(\..+)?$/i,
   /workbench\.db/i,

@@ -8,12 +8,14 @@
 
 ## 环境要求（3 分钟就绪）
 
+> **电脑没装 Node.js？** 直接前往 [GitHub Releases](https://github.com/zby909/codeup-auto/releases/latest) 下载对应系统的 **免装 Node 便携版**（内置 Node 22 LTS + 预编译产物），解压双击即可启动，**跳过 Node / pnpm 安装**。
+
 | 依赖 | 最低要求 | 说明 |
 | --- | --- | --- |
-| **Node.js** | **>= 22.13.0**（推荐 22 LTS 或 24 LTS） | 使用 Node 内置 `node:sqlite`，无需额外装数据库或 C++ 编译环境 |
+| **Node.js** | **便携版无需安装**；源码版需 **>= 22.13.0**（推荐 22 LTS 或 24 LTS） | 使用 Node 内置 `node:sqlite`，无需额外装数据库或 C++ 编译环境 |
 | **Git** | >= 2.20 | 用于创建隔离 Worktree、计算 Diff 与分支交付 |
 | **AI CLI** | **至少安装以下 1 款**并完成登录 | `agy`（Antigravity CLI）、`codex`（OpenAI Codex CLI）、`pi`（Pi Coding Agent） |
-| **pnpm** | 可选 | 如未全局安装，一键启动脚本会自动通过 `corepack` / `npx` 调用 |
+| **pnpm** | 可选（便携版无需） | 源码版如未全局安装，一键启动脚本会自动通过 `corepack` / `npx` 调用 |
 
 ### 安装常用 AI CLI（按需装 1~2 款，装 2 款即可开启双 AI 互审）
 
@@ -31,13 +33,25 @@ npm install -g @mariozechner/pi-coding-agent
 
 ## 快速启动
 
-### 方式一：双击一键启动（推荐，自动装依赖、构建并在就绪后打开浏览器）
+### 方式一：免装 Node 便携版（推荐给未装 Node 的后端同事）
+
+前往 [GitHub Releases 最新版本](https://github.com/zby909/codeup-auto/releases/latest) 按系统下载，解压后双击即可启动（无需安装 Node.js / pnpm，无需编译）：
+
+| 系统平台 | 下载文件名 | 解压后启动方式 |
+| --- | --- | --- |
+| **Windows (x64)** | `codeup-auto-portable-win-x64.zip` | 双击 **`启动工作台.cmd`** |
+| **macOS Apple Silicon (M1~M4)** | `codeup-auto-portable-mac-arm64.tar.gz` | 双击 **`start.command`**（首次若遇安全提示，右键 →「打开」） |
+| **macOS Intel (x64)** | `codeup-auto-portable-mac-x64.tar.gz` | 双击 **`start.command`**（首次若遇安全提示，右键 →「打开」） |
+
+- 便携版内置 `.runtime/node`（Node 22 LTS），同时**完整支持工作台内「一键更新并重启」**——更新时只拉取轻量预编译包（约几百 KB），自动保留 `.data/`、`.local/` 与 `.runtime/`，无需重下大包。
+- 默认访问地址：http://127.0.0.1:4318（如端口被占用，可在启动前设置环境变量 `PORT=4319`）
+
+### 方式二：源码双击一键启动（本机已有 Node >= 22.13.0）
 
 - **Windows**：直接双击项目根目录的 **`启动工作台.cmd`**
 - **macOS**：首次右键 →「打开」或终端执行 `chmod +x start.command && ./start.command`，之后可直接双击 **`start.command`**
-- 默认访问地址：http://127.0.0.1:4318（如端口被占用，可在启动前设置环境变量 `PORT=4319`）
 
-### 方式二：命令行启动
+### 方式三：命令行启动（开发 / 源码调试）
 
 ```bash
 # 首次安装依赖并构建
@@ -85,19 +99,28 @@ pnpm dev
 - **全过程上下文感知与运行中追问**：完整展示工作项负责人、验证人（测试负责）与参与者；支持任务级补充说明、粘贴多图、拖入蓝湖 `.html / .mhtml / .md` 文档并在下轮自动增量同步；AI 回复期间不锁输入框，支持 **「加入排队」（Enter）** 与 **「立即打断执行」（Ctrl+Enter）**，中途切换不同 AI 引擎会自动交接任务上下文。
 - **双 AI 实时交叉验证 + 断点续跑**：选定另一款引擎作为 Reviewer，与 Coder 实时来回审查与自动修复，并携带用户最高优先级补充意见；若中途中止、报错或服务重启，可一键从中断轮次/阶段无缝断点续跑。
 - **可控人工交付**：Diff 默认折叠按需单文件查看，一键运行校验命令、独立 **AI 生成 Commit** 与 **AI 生成云效评论**（优先使用本机 `Pi / Codex CLI` 生成，未安装时自动回退智能模板）、指定目标分支一键合并推送与云效状态/评论回写。
-- **内置在线检查与一键秒更**：每次推送自动由 GitHub Actions 构建预编译 Release 包（含 `server/dist` 与 `web/dist` 及 SHA-256 校验）；同事无论通过 `git clone` 还是解压 Release 包安装，点击「一键更新并重启」均可优先拉取预编译包免编译秒更（严格保留 `.data/`、`.local/` 与 Worktree），并在原桌面窗口平滑重启。
+- **内置在线检查与一键秒更**：每次推送自动由 GitHub Actions 构建轻量预编译 Release 包（`codeup-auto-prebuilt.zip`）以及三大平台的免装 Node 便携包（含 SHA-256 校验）；同事无论通过 **便携版**、`git clone` 还是源码包安装，点击「一键更新并重启」均可优先拉取预编译包免编译秒更（严格保留 `.data/`、`.local/`、`.runtime/` 与 Worktree），并在原桌面窗口平滑重启。
 
 ---
 
 ## 安全分享给同事
 
-切勿直接手动打包整个文件夹（容易把 `.data/` 个人数据库或 `.local/` 令牌一起发出去）。直接运行内置打包命令即可生成干净的分享压缩包：
+切勿直接手动打包整个文件夹（容易把 `.data/` 个人数据库或 `.local/` 令牌一起发出去）。推荐以下两种方式：
+
+1. **直接发 GitHub Release 链接（最省心，免装 Node）**：让同事前往 [Releases 最新版](https://github.com/zby909/codeup-auto/releases/latest) 下载对应系统的便携包即可。
+2. **本地打包分享压缩包**：
 
 ```bash
+# 轻量源码包（约几百 KB，需同事本机有 Node >= 22.13）
 pnpm pack:share
+
+# 或在本地直接打出免装 Node 便携包（需先 pnpm build）
+pnpm pack:portable -- --target=win-x64        # Windows x64（约 37 MB）
+pnpm pack:portable -- --target=mac-arm64      # macOS M 芯片
+pnpm pack:portable -- --all                   # 一次打包全部平台
 ```
 
-命令会在 `release/codeup-auto-share-YYYYMMDD.zip` 生成约几百 KB 的纯源码包，**自动剔除 `.data/`、`.local/`、`node_modules/`、`.env*` 并执行隐私自检**。同事解压后双击 `启动工作台.cmd`（Windows）或 `start.command`（macOS）即可使用。
+所有打包脚本均会**自动剔除 `.data/`、`.local/`、`node_modules/`、`.env*` 并执行隐私自检**。同事解压后双击 `启动工作台.cmd`（Windows）或 `start.command`（macOS）即可使用。
 
 ---
 

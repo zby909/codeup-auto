@@ -21,6 +21,7 @@ const UPDATE_PENDING_FILE = path.join(ROOT_DIR, '.codeup-update-pending.json');
 const PROTECTED_TOP_ENTRIES = new Set([
   '.data',
   '.local',
+  '.runtime',
   'node_modules',
   'release',
   '.git',
@@ -40,6 +41,7 @@ const PROTECTED_NESTED_NAMES = new Set([
   '.env.development',
   '.data',
   '.local',
+  '.runtime',
 ]);
 
 export interface UpdateCommitItem {
@@ -716,6 +718,39 @@ function runCommandStreaming(
   });
 }
 
+function hashServerRuntimeDeps(): string {
+  const hash = crypto.createHash('sha256');
+  const serverPkgPath = path.join(ROOT_DIR, 'server', 'package.json');
+  if (fs.existsSync(serverPkgPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(serverPkgPath, 'utf8')) as Record<string, unknown>;
+      hash.update(JSON.stringify(parsed.dependencies || {}));
+    } catch {
+      hash.update('err');
+    }
+  }
+  return hash.digest('hex');
+}
+
+function resolveNpmExec(): { command: string; prefixArgs: string[]; shell: boolean } {
+  const nodeDir = path.dirname(process.execPath);
+  const bundledCliCandidates = [
+    path.join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    path.resolve(nodeDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+  ];
+  for (const cliPath of bundledCliCandidates) {
+    if (fs.existsSync(cliPath)) {
+      return { command: process.execPath, prefixArgs: [cliPath], shell: false };
+    }
+  }
+  const npmSpec = resolveCliSpawnSpec('npm');
+  if (npmSpec) {
+    return { command: npmSpec.command, prefixArgs: npmSpec.prefixArgs, shell: npmSpec.shell };
+  }
+  const isWin = process.platform === 'win32';
+  return { command: isWin ? 'npm.cmd' : 'npm', prefixArgs: [], shell: isWin };
+}
+
 function resolvePnpmExec(): { command: string; prefixArgs: string[]; shell: boolean } {
   const pnpmSpec = resolveCliSpawnSpec('pnpm');
   if (pnpmSpec) {
@@ -881,7 +916,7 @@ async function applyPrebuiltReleaseZip(
     setPhase(
       'applying',
       mode === 'full'
-        ? '正在解压并同步源码与预编译产物（自动保留 .data / .local / node_modules）...'
+        ? '正在解压并同步源码与预编译产物（自动保留 .data / .local / .runtime / node_modules）...'
         : '正在解压并覆写预编译产物 server/dist 与 web/dist（免本机编译）...'
     );
     const extractedRoot = await extractZipToDir(zipFile, extractDir, tmpDir);
@@ -934,7 +969,7 @@ async function applyArchiveUpdate(check: UpdateCheckResult): Promise<void> {
     setPhase('downloading', `正在从 GitHub 下载最新源码包（${check.latestCommitShort || check.latestCommit.slice(0, 7)}）...`);
     await httpDownloadFile(zipUrl, zipFile);
 
-    setPhase('applying', '正在解压并安全同步源码（自动保留 .data / .local / node_modules）...');
+    setPhase('applying', '正在解压并安全同步源码（自动保留 .data / .local / .runtime / node_modules）...');
     const extractedRoot = await extractZipToDir(zipFile, extractDir, tmpDir);
     if (
       !fs.existsSync(path.join(extractedRoot, 'package.json')) ||
@@ -1030,6 +1065,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
     try {
       const hadPendingIncompleteUpdate = fs.existsSync(UPDATE_PENDING_FILE);
       const depsBefore = hashDependencyManifests();
+      const serverDepsBefore = hashServerRuntimeDeps();
       let prebuiltApplied = false;
 
       // Mark update transaction pending BEFORE modifying files so if install/build fails mid-way,
@@ -1078,37 +1114,66 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
       }
 
       const depsAfter = hashDependencyManifests();
-      const pnpm = resolvePnpmExec();
-      const needsInstall =
-        hadPendingIncompleteUpdate ||
-        depsBefore !== depsAfter ||
-        !fs.existsSync(path.join(ROOT_DIR, 'node_modules')) ||
-        !fs.existsSync(path.join(ROOT_DIR, 'server', 'node_modules')) ||
-        !fs.existsSync(path.join(ROOT_DIR, 'web', 'node_modules'));
+      const serverDepsAfter = hashServerRuntimeDeps();
+      const isPortableRuntime =
+        fs.existsSync(path.join(ROOT_DIR, '.runtime', 'node')) ||
+        (prebuiltApplied && !fs.existsSync(path.join(ROOT_DIR, 'web', 'node_modules')));
 
-      if (needsInstall) {
-        setPhase(
-          'installing',
-          hadPendingIncompleteUpdate
-            ? '检测到上次更新未完整结束，正在执行 pnpm install 确保依赖一致...'
-            : '检测到依赖变更，正在执行 pnpm install...'
-        );
-        await runCommandStreaming(pnpm.command, [...pnpm.prefixArgs, 'install'], {
-          cwd: ROOT_DIR,
-          shell: pnpm.shell,
-          env: getProxyAwareEnv(),
-          timeoutMs: 240_000,
-        });
-      }
+      if (prebuiltApplied && isPortableRuntime) {
+        const needsServerRuntimeInstall =
+          hadPendingIncompleteUpdate ||
+          serverDepsBefore !== serverDepsAfter ||
+          !fs.existsSync(path.join(ROOT_DIR, 'server', 'node_modules', 'express', 'package.json'));
+        if (needsServerRuntimeInstall) {
+          const npm = resolveNpmExec();
+          setPhase(
+            'installing',
+            '检测到服务端运行依赖变更，正在通过内置 npm 同步轻量依赖...'
+          );
+          await runCommandStreaming(
+            npm.command,
+            [...npm.prefixArgs, 'install', '--omit=dev', '--no-audit', '--no-fund', '--no-package-lock'],
+            {
+              cwd: path.join(ROOT_DIR, 'server'),
+              shell: npm.shell,
+              env: getProxyAwareEnv(),
+              timeoutMs: 180_000,
+            }
+          );
+        }
+      } else {
+        const pnpm = resolvePnpmExec();
+        const needsInstall =
+          hadPendingIncompleteUpdate ||
+          depsBefore !== depsAfter ||
+          !fs.existsSync(path.join(ROOT_DIR, 'node_modules')) ||
+          !fs.existsSync(path.join(ROOT_DIR, 'server', 'node_modules')) ||
+          !fs.existsSync(path.join(ROOT_DIR, 'web', 'node_modules'));
 
-      if (!prebuiltApplied) {
-        setPhase('building', '正在重新构建前后端（pnpm build）...');
-        await runCommandStreaming(pnpm.command, [...pnpm.prefixArgs, 'build'], {
-          cwd: ROOT_DIR,
-          shell: pnpm.shell,
-          env: getProxyAwareEnv(),
-          timeoutMs: 240_000,
-        });
+        if (needsInstall) {
+          setPhase(
+            'installing',
+            hadPendingIncompleteUpdate
+              ? '检测到上次更新未完整结束，正在执行 pnpm install 确保依赖一致...'
+              : '检测到依赖变更，正在执行 pnpm install...'
+          );
+          await runCommandStreaming(pnpm.command, [...pnpm.prefixArgs, 'install'], {
+            cwd: ROOT_DIR,
+            shell: pnpm.shell,
+            env: getProxyAwareEnv(),
+            timeoutMs: 240_000,
+          });
+        }
+
+        if (!prebuiltApplied) {
+          setPhase('building', '正在重新构建前后端（pnpm build）...');
+          await runCommandStreaming(pnpm.command, [...pnpm.prefixArgs, 'build'], {
+            cwd: ROOT_DIR,
+            shell: pnpm.shell,
+            env: getProxyAwareEnv(),
+            timeoutMs: 240_000,
+          });
+        }
       }
 
       // Only persist .codeup-release.json & clear pending marker AFTER install & build succeed

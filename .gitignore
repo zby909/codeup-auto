@@ -2,6 +2,7 @@ node_modules/
 dist/
 .local/
 .data/
+.runtime/
 release/
 *.zip
 *.log

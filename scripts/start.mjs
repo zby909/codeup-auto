@@ -213,16 +213,30 @@ async function main() {
     process.exit(1);
   }
 
-  const rootNm = path.join(ROOT_DIR, 'node_modules');
-  const serverNm = path.join(ROOT_DIR, 'server', 'node_modules');
-  if (!fs.existsSync(rootNm) || !fs.existsSync(serverNm)) {
-    runPnpm(['install'], '[1/3] 首次启动：正在安装依赖');
-  }
-
   const serverEntry = path.join(ROOT_DIR, 'server', 'dist', 'index.js');
   const webEntry = path.join(ROOT_DIR, 'web', 'dist', 'index.html');
-  if (!fs.existsSync(serverEntry) || !fs.existsSync(webEntry)) {
-    runPnpm(['build'], '[2/3] 未找到构建产物，正在构建前后端');
+  const serverExpressEntry = path.join(
+    ROOT_DIR,
+    'server',
+    'node_modules',
+    'express',
+    'package.json'
+  );
+  const hasPrebuiltRuntime =
+    fs.existsSync(serverEntry) &&
+    fs.existsSync(webEntry) &&
+    fs.existsSync(serverExpressEntry);
+
+  if (!hasPrebuiltRuntime) {
+    const rootNm = path.join(ROOT_DIR, 'node_modules');
+    const serverNm = path.join(ROOT_DIR, 'server', 'node_modules');
+    if (!fs.existsSync(rootNm) || !fs.existsSync(serverNm)) {
+      runPnpm(['install'], '[1/3] 首次启动：正在安装依赖');
+    }
+
+    if (!fs.existsSync(serverEntry) || !fs.existsSync(webEntry)) {
+      runPnpm(['build'], '[2/3] 未找到构建产物，正在构建前后端');
+    }
   }
 
   await freeListeningPort(PORT);

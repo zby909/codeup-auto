@@ -10,14 +10,22 @@ if [ -s "$HOME/.nvm/nvm.sh" ]; then
   source "$HOME/.nvm/nvm.sh" >/dev/null 2>&1 || true
 fi
 
-if ! command -v node >/dev/null 2>&1; then
-  echo "[错误] 未检测到 Node.js！请先安装 Node.js >= 22.13.0（推荐 22 LTS 或 24 LTS）：https://nodejs.org/"
+NODE_BIN=""
+if [ -x "$PWD/.runtime/node/bin/node" ]; then
+  NODE_BIN="$PWD/.runtime/node/bin/node"
+  export PATH="$PWD/.runtime/node/bin:$PATH"
+elif command -v node >/dev/null 2>&1; then
+  NODE_BIN="$(command -v node)"
+fi
+
+if [ -z "$NODE_BIN" ]; then
+  echo "[错误] 未检测到 Node.js！请下载带内置 Node 的 GitHub Release 便携包，或安装 Node.js >= 22.13.0（推荐 22 LTS 或 24 LTS）：https://nodejs.org/"
   read -r -p "按回车键退出..." _
   exit 1
 fi
 
 set +e
-node scripts/start.mjs "$@"
+"$NODE_BIN" scripts/start.mjs "$@"
 EXIT_CODE=$?
 set -e
 

@@ -23,7 +23,8 @@
     "typecheck": "pnpm --filter server typecheck && pnpm --filter web typecheck",
     "test": "node --test \"server/tests/*.test.mjs\"",
     "pack:share": "node scripts/pack-share.mjs",
-    "pack:release": "node scripts/pack-release.mjs"
+    "pack:release": "node scripts/pack-release.mjs",
+    "pack:portable": "node scripts/pack-portable.mjs"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"

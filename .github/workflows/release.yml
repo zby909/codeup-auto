@@ -84,6 +84,9 @@ jobs:
       - name: Pack pre-built release archive
         run: pnpm pack:release
 
+      - name: Pack standalone portable bundles (Windows x64 / macOS arm64 / macOS x64 with Node 22 LTS)
+        run: node scripts/pack-portable.mjs --all
+
       - name: Compute release metadata
         id: meta
         shell: bash
@@ -93,6 +96,7 @@ jobs:
             const { execFileSync } = require("node:child_process");
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
             const manifest = JSON.parse(fs.readFileSync("release/release-manifest.json", "utf8"));
+            const portableManifest = JSON.parse(fs.readFileSync("release/portable-manifest.json", "utf8"));
             const ref = process.env.GITHUB_REF || "";
             const sha = process.env.GITHUB_SHA || "";
             const shortSha = sha.slice(0, 7);
@@ -111,16 +115,30 @@ jobs:
             fs.appendFileSync(out, `is_main=${isMain}\n`);
             fs.appendFileSync(out, `should_publish=${shouldPublish}\n`);
 
+            const portableRows = (portableManifest.items || []).map((item) => {
+              const mb = (item.sizeBytes / (1024 * 1024)).toFixed(1);
+              return `| **${item.label}** | \`${item.assetName}\` | ${mb} MB | 解压后双击 \`${item.launcher}\` |`;
+            });
+
             const notes = [
               `## ${title}`,
               "",
               `- **最新提交**：\`${shortSha}\` — ${commitMsg}`,
-              `- **预编译产物**：\`${manifest.assetName}\`（${sizeKb} KB，已内置编译好的 \`server/dist\` 与 \`web/dist\`）`,
-              `- **SHA-256**：\`${manifest.sha256}\``,
+              `- **内置 Node 版本（便携版）**：\`${portableManifest.nodeVersion}\`（免装 Node / 免装 pnpm / 解压双击即启）`,
+              `- **轻量预编译包**：\`${manifest.assetName}\`（${sizeKb} KB，用于工作台「一键在线更新」或已有 Node 22+ 环境）`,
               "",
-              "### 快速使用 / 更新方式",
-              "- **已有工作台用户**：在工作台顶栏点击 **「有新版本」**（或「设置 → 检查更新」），点击 **「一键更新并重启」** 即可自动拉取此预编译包并完成 SHA-256 校验与原地秒更（无需本机重新编译，严格保留 `.data/` 与 `.local/`）。",
-              "- **新同事首次使用**：下载下方 `codeup-auto-prebuilt.zip` 解压，Windows 双击 `启动工作台.cmd`（macOS 双击 `start.command`）即可自动启动。",
+              "### 免装 Node 便携版下载（推荐给未装 Node 的后端/全栈同事）",
+              "",
+              "| 系统平台 | 下载包 | 体积 | 启动方式 |",
+              "| --- | --- | --- | --- |",
+              ...portableRows,
+              "",
+              "> macOS 首次双击 `start.command` 如遇系统安全提示，右键点击该文件 → **「打开」** 即可（便携版已保留可执行权限）。",
+              "",
+              "### 已有用户一键更新",
+              "- 无论你是通过 **便携版** 还是 **源码/Git** 安装，在工作台顶栏点击 **「有新版本」**（或「设置 → 检查更新」→ **「一键更新并重启」**）即可自动拉取轻量 `codeup-auto-prebuilt.zip` 原地秒更（自动保留 `.data/`、`.local/` 与 `.runtime/` 内置 Node，无需重下大包）。",
+              "",
+              `- 预编译包 SHA-256：\`${manifest.sha256}\``,
               "",
             ].join("\n");
             fs.writeFileSync("release/RELEASE_NOTES.md", notes, "utf8");
@@ -148,3 +166,10 @@ jobs:
             release/codeup-auto-prebuilt.zip
             release/codeup-auto-prebuilt.zip.sha256
             release/release-manifest.json
+            release/codeup-auto-portable-win-x64.zip
+            release/codeup-auto-portable-win-x64.zip.sha256
+            release/codeup-auto-portable-mac-arm64.tar.gz
+            release/codeup-auto-portable-mac-arm64.tar.gz.sha256
+            release/codeup-auto-portable-mac-x64.tar.gz
+            release/codeup-auto-portable-mac-x64.tar.gz.sha256
+            release/portable-manifest.json
