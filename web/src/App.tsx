@@ -2603,13 +2603,17 @@ export default function App() {
                         className="h-7 rounded-md border border-[#E4E4E7] bg-[#FAFAFA] hover:bg-white px-2 text-[11px] font-mono text-[#52525B] hover:text-[#111113] max-w-[260px] truncate focus:outline-none focus:border-[#18181B] transition cursor-pointer"
                         title="切换历史运行记录"
                       >
-                        {taskRuns.map((r) => (
-                          <option key={r.id} value={r.id}>
-                            {r.runner.toUpperCase()}
-                            {r.actual_model || r.model ? `/${r.actual_model || r.model}` : ''} · {r.mode} ·{' '}
-                            {r.branch_name || r.id.slice(0, 6)} ({r.status})
-                          </option>
-                        ))}
+                        {taskRuns.map((r) => {
+                          const runRepoName = repos.find((repo) => repo.id === r.repo_id)?.name;
+                          return (
+                            <option key={r.id} value={r.id}>
+                              {runRepoName ? `${runRepoName} · ` : ''}
+                              {r.runner.toUpperCase()}
+                              {r.actual_model || r.model ? `/${r.actual_model || r.model}` : ''} · {r.mode} ·{' '}
+                              {r.branch_name || r.id.slice(0, 6)} ({r.status})
+                            </option>
+                          );
+                        })}
                       </select>
                       {activeRunId && (
                         <button
@@ -2764,6 +2768,7 @@ export default function App() {
                     >
                       <RunStreamPane
                         run={activeRun}
+                        repo={activeRepo}
                         visible={workspaceTab === 'stream'}
                         events={runEvents}
                         eventsMeta={runEventsMeta}

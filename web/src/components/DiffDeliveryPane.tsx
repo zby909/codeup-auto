@@ -10,6 +10,7 @@ import {
   Copy,
   Eraser,
   ExternalLink,
+  FolderGit2,
   FolderOpen,
   GitBranch,
   GitMerge,
@@ -1105,7 +1106,27 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-[#FAFAFA]">
       {/* Crisp Single-line Header Ribbon */}
       <div className="px-6 py-1.5 border-b border-[#E4E4E7] bg-white flex items-center justify-between gap-3 flex-wrap shrink-0 text-[11px]">
-        <div className="flex items-center gap-2.5 flex-wrap text-[#71717A]">
+        <div className="flex items-center gap-2 flex-wrap text-[#71717A]">
+          {(() => {
+            const repoDisplayName =
+              repo?.name ||
+              (run.workspace_mode === 'direct' && run.worktree_path
+                ? run.worktree_path.split(/[\\/]/).filter(Boolean).pop() || ''
+                : '');
+            if (!repoDisplayName) return null;
+            return (
+              <>
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#111113] font-medium shrink-0 max-w-[180px]"
+                  title={repo?.local_path || run.worktree_path || repoDisplayName}
+                >
+                  <FolderGit2 className="w-3 h-3 shrink-0 text-[#52525B]" />
+                  <span className="truncate">{repoDisplayName}</span>
+                </span>
+                <span className="text-[#D4D4D8]">·</span>
+              </>
+            );
+          })()}
           <span
             className={`inline-flex items-center gap-1 font-mono ${
               run.workspace_mode === 'direct' ? 'text-amber-700 font-medium' : 'text-[#111113] font-medium'

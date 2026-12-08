@@ -10,6 +10,7 @@ import {
   Clock,
   Code2,
   Copy,
+  FolderGit2,
   FolderOpen,
   GitBranch,
   ImagePlus,
@@ -33,6 +34,7 @@ import type {
   OpenWorktreeTarget,
   PermissionMode,
   QueuedFollowupItem,
+  RepoRecord,
   RunEventRecord,
   RunEventsMeta,
   RunMode,
@@ -62,6 +64,7 @@ export { clearRunComposerDraft };
 
 interface RunStreamPaneProps {
   run: RunRecord | null;
+  repo?: RepoRecord;
   events: RunEventRecord[];
   eventsMeta?: RunEventsMeta | null;
   loadingOlderEvents?: boolean;
@@ -1073,6 +1076,7 @@ const RunComposer = memo(function RunComposer({
 
 export const RunStreamPane = memo(function RunStreamPane({
   run,
+  repo,
   events,
   eventsMeta = null,
   loadingOlderEvents = false,
@@ -1354,6 +1358,28 @@ export const RunStreamPane = memo(function RunStreamPane({
       {/* Crisp Single-line Telemetry & Action Ribbon */}
       <div className="px-6 py-1.5 border-b border-[#E4E4E7] bg-white flex items-center justify-between gap-2 text-[11px] shrink-0 flex-wrap xl:flex-nowrap">
         <div className="flex items-center gap-1.5 text-[#71717A] min-w-0 overflow-hidden">
+          {/* Active Local Repository */}
+          {(() => {
+            const repoDisplayName =
+              repo?.name ||
+              (run.workspace_mode === 'direct' && run.worktree_path
+                ? run.worktree_path.split(/[\\/]/).filter(Boolean).pop() || ''
+                : '');
+            if (!repoDisplayName) return null;
+            return (
+              <>
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#111113] font-medium shrink-0 max-w-[160px] 2xl:max-w-[220px]"
+                  title={repo?.local_path || run.worktree_path || repoDisplayName}
+                >
+                  <FolderGit2 className="w-3 h-3 shrink-0 text-[#52525B]" />
+                  <span className="truncate">{repoDisplayName}</span>
+                </span>
+                <span className="text-[#D4D4D8] shrink-0">·</span>
+              </>
+            );
+          })()}
+
           {/* Branch */}
           <span
             className={`inline-flex items-center gap-1 font-mono shrink-0 ${
@@ -1394,9 +1420,9 @@ export const RunStreamPane = memo(function RunStreamPane({
           {/* Token Telemetry */}
           {hasUsageStats && (
             <>
-              <span className="text-[#D4D4D8] hidden lg:inline shrink-0">·</span>
+              <span className="text-[#D4D4D8] hidden 2xl:inline shrink-0">·</span>
               <span
-                className="hidden lg:inline-flex items-center gap-1.5 font-mono text-[10.5px] text-[#71717A] tabular-nums shrink-0"
+                className="hidden 2xl:inline-flex items-center gap-1.5 font-mono text-[10.5px] text-[#71717A] tabular-nums shrink-0"
                 title={`输入: ${usage.input_tokens ?? '-'} | 缓存命中: ${usage.cache_read_tokens ?? '-'} | 思考: ${usage.thinking_tokens ?? '-'} | 输出: ${usage.output_tokens ?? '-'}`}
               >
                 {typeof usage.thinking_tokens === 'number' && (

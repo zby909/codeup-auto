@@ -103,6 +103,7 @@ export function StepOneLaunchBar(props: StepOneLaunchBarProps) {
 
   if (activeRun) {
     const runModel = activeRun.actual_model || activeRun.model || activeRun.runner.toUpperCase();
+    const activeRunRepo = repos.find((r) => r.id === activeRun.repo_id);
     return (
       <div className="shrink-0 border-t border-[#E4E4E7] bg-white px-5 py-2.5 flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-2 min-w-0 text-xs">
@@ -112,13 +113,22 @@ export function StepOneLaunchBar(props: StepOneLaunchBarProps) {
               <span>已更新补充说明或附件，回到会话继续追问时将自动同步给 AI</span>
             </span>
           ) : (
-            <span className="text-[#52525B] truncate">
-              已有进行中的会话：
-              <span className="font-mono font-medium text-[#111113] ml-1">
+            <span className="inline-flex items-center gap-1.5 text-[#52525B] min-w-0 flex-wrap">
+              <span>已有进行中的会话：</span>
+              {activeRunRepo?.name && (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#111113] text-[11px] font-medium"
+                  title={activeRunRepo.local_path}
+                >
+                  <FolderGit2 className="w-3 h-3 shrink-0 text-[#52525B]" />
+                  <span>{activeRunRepo.name}</span>
+                </span>
+              )}
+              <span className="font-mono font-medium text-[#111113]">
                 {activeRun.runner.toUpperCase()} / {runModel}
               </span>
               {activeRun.branch_name && (
-                <span className="font-mono text-[#71717A] ml-1.5">· {activeRun.branch_name}</span>
+                <span className="font-mono text-[#71717A]">· {activeRun.branch_name}</span>
               )}
             </span>
           )}

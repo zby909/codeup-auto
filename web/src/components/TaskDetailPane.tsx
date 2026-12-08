@@ -123,7 +123,7 @@ const DescriptionSection = memo(function DescriptionSection({
         <MarkdownView content={detail.descriptionMarkdown} onPreviewImg={onPreviewImg} />
       ) : (
         <div className="text-xs text-[#71717A] italic">
-          该工作项正文为空，可查看下方评论或在上方「人工补充要求」中补充说明、粘贴截图或上传蓝湖导出的 HTML 文档。
+          该工作项正文为空，可查看下方评论或在上方「人工补充要求」中补充说明、粘贴截图或上传附件。
         </div>
       )}
 
@@ -530,7 +530,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
                 disabled={uploading}
                 onClick={() => docInputRef.current?.click()}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11.5px] font-medium text-[#3F3F46] transition cursor-pointer disabled:opacity-50"
-                title="上传蓝湖另存为的 .html / .mhtml 页面或 .md / .txt / .json 文档"
+                title="上传 .html / .mhtml / .md / .txt / .json 等需求文档"
               >
                 {uploading ? (
                   <Loader2 className="w-3 h-3 animate-spin text-[#2563EB]" />
@@ -621,7 +621,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
             }}
             onBlur={() => flushNotes(notesDraft, true)}
             rows={2}
-            placeholder="补充修改约束或需求重点；可直接 Ctrl+V 粘贴截图，或拖入蓝湖另存为的 .html / .mhtml 需求文档（自动清洗表格为 Markdown）..."
+            placeholder="补充修改约束或需求重点；可直接 Ctrl+V 粘贴截图..."
             className="w-full bg-[#FAFAFA] border border-[#E4E4E7] rounded-lg px-3 py-2 text-xs text-[#111113] placeholder:text-[#71717A] focus:outline-none focus:border-[#18181B] focus:bg-white resize-y transition leading-relaxed"
           />
 
