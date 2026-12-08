@@ -2,14 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bot,
   Check,
-  ChevronDown,
-  ChevronUp,
-  Compass,
   ExternalLink,
-  FolderGit2,
   Loader2,
-  Play,
-  SlidersHorizontal,
+  Plus,
   Sparkles,
   Trash2,
   UserCheck,
@@ -20,7 +15,7 @@ import { confirmDialog } from './components/ConfirmDialogHost';
 import { clearRunDeliveryDraft, DiffDeliveryPane } from './components/DiffDeliveryPane';
 import { HelpGuideModal, type HelpGuideSection } from './components/HelpGuideModal';
 import { LocalTaskModal } from './components/LocalTaskModal';
-import { PermissionSelect } from './components/PermissionSelect';
+import { NewRunModal, StepOneLaunchBar, type LaunchConfigProps } from './components/RunLaunchControls';
 import { RunsDrawer } from './components/RunsDrawer';
 import { clearRunComposerDraft, RunStreamPane } from './components/RunStreamPane';
 import { SettingsModal } from './components/SettingsModal';
@@ -343,22 +338,11 @@ export default function App() {
   >({});
   const [launching, setLaunching] = useState(false);
   const [workspaceTab, setWorkspaceTab] = useState<'context' | 'stream' | 'diff'>('context');
-  const [launcherCollapsed, setLauncherCollapsed] = useState(() =>
-    readStoredBool('codeup_launcherCollapsed', false)
-  );
-  const [newRunConfigOpen, setNewRunConfigOpen] = useState(false);
+  const [newRunModalOpen, setNewRunModalOpen] = useState(false);
 
   useEffect(() => {
-    setNewRunConfigOpen(false);
-  }, [selectedWorkitemId, activeRunId, workspaceTab]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('codeup_launcherCollapsed', String(launcherCollapsed));
-    } catch {
-      // ignore
-    }
-  }, [launcherCollapsed]);
+    setNewRunModalOpen(false);
+  }, [selectedWorkitemId]);
 
   // Modals & notifications
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -374,7 +358,7 @@ export default function App() {
     readStoredBool('codeup_onboardingDismissed', false)
   );
   hasOpenOverlayRef.current =
-    settingsOpen || helpOpen || updateModalOpen || localTaskOpen || runsDrawerOpen;
+    settingsOpen || helpOpen || updateModalOpen || localTaskOpen || runsDrawerOpen || newRunModalOpen;
 
   // Keep refs to latest settings/repos/filters for clean hydration & stable callbacks
   const projectIdRef = useRef(projectId);
@@ -2081,9 +2065,6 @@ export default function App() {
     return null;
   }, [activeRun, serverCrossCheckpoint]);
 
-  const activeRunnerObj = clis.find((c) => c.id === selectedRunner);
-  const effectiveModelLabel =
-    selectedModel || modelsCatalog?.defaults?.[selectedRunner] || '默认模型';
   const isStep2Running = activeRun?.status === 'running';
   const isStep2Completed = Boolean(
     activeRun && activeRun.status !== 'running' && activeRun.status !== 'queued'
@@ -2092,9 +2073,18 @@ export default function App() {
     activeRun && activeRun.mode === 'execute' && activeRun.status === 'waiting_review'
   );
   const isStep3Delivered = Boolean(activeRun && activeRun.status === 'completed');
-  const inActiveRunView = Boolean(activeRun) && workspaceTab !== 'context';
-  const showLaunchBar = inActiveRunView ? newRunConfigOpen : !launcherCollapsed;
-  const showCollapsedLaunchSummary = !inActiveRunView && launcherCollapsed;
+
+  const handleGoToContext = useCallback(() => {
+    setWorkspaceTab('context');
+  }, []);
+
+  const handleOpenNewRunModal = useCallback(() => {
+    setNewRunModalOpen(true);
+  }, []);
+
+  const handleCloseNewRunModal = useCallback(() => {
+    setNewRunModalOpen(false);
+  }, []);
 
   // Keep memo(TopBar) completely insulated from live SSE token streaming re-renders
   const topBarActionsRef = useRef({
@@ -2471,85 +2461,6 @@ export default function App() {
                         ))}
                       </select>
                     )}
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (inActiveRunView) {
-                          setNewRunConfigOpen((v) => !v);
-                        } else {
-                          setLauncherCollapsed((v) => !v);
-                        }
-                      }}
-                      className={`inline-flex h-7 items-center gap-1 px-2 rounded-md border text-[11.5px] font-medium transition cursor-pointer ${
-                        inActiveRunView
-                          ? newRunConfigOpen
-                            ? 'border-[#BFDBFE] bg-[#EFF6FF] text-[#2563EB]'
-                            : 'border-[#E4E4E7] bg-white hover:bg-[#FAFAFA] text-[#52525B] hover:text-[#111113]'
-                          : launcherCollapsed
-                            ? 'border-[#D4D4D8] bg-[#F4F4F5] text-[#111113]'
-                            : 'border-[#E4E4E7] bg-white hover:bg-[#FAFAFA] text-[#52525B] hover:text-[#111113]'
-                      }`}
-                      title={
-                        inActiveRunView
-                          ? newRunConfigOpen
-                            ? '收起新会话配置栏'
-                            : '展开新会话配置栏（仅用于右上角「新开方案 / 新开编码」，当前会话追问请改底部输入框配置）'
-                          : launcherCollapsed
-                            ? '展开执行配置条（仓库、目录模式、AI 引擎与模型）'
-                            : '收起执行配置条以获得更大阅读视野'
-                      }
-                    >
-                      <SlidersHorizontal className="w-3 h-3" />
-                      <span className="hidden sm:inline">
-                        {inActiveRunView
-                          ? newRunConfigOpen
-                            ? '收起配置'
-                            : '新开配置'
-                          : launcherCollapsed
-                            ? '配置'
-                            : '收起'}
-                      </span>
-                      {showLaunchBar ? (
-                        <ChevronUp className="w-3 h-3" />
-                      ) : (
-                        <ChevronDown className="w-3 h-3" />
-                      )}
-                    </button>
-
-                    <div className="h-4 w-px bg-[#E4E4E7] mx-0.5 hidden sm:block" />
-
-                    <button
-                      type="button"
-                      disabled={launching || loadingDetail || Boolean(selectedWorkitemId && detail.id !== selectedWorkitemId)}
-                      onClick={() => void handleLaunchRun('plan')}
-                      className="btn-secondary h-7 px-2.5 text-xs"
-                      title={
-                        inActiveRunView
-                          ? '按顶部「新开配置」另起一个全新的只读方案会话（不影响当前会话）'
-                          : '只读分析代码并输出改造方案，不会修改任何文件'
-                      }
-                    >
-                      <Compass className="w-3.5 h-3.5 text-[#71717A]" />
-                      <span>
-                        {launching ? '启动中...' : inActiveRunView ? '新开方案' : '只读出方案'}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={launching || loadingDetail || Boolean(selectedWorkitemId && detail.id !== selectedWorkitemId)}
-                      onClick={() => void handleLaunchRun('execute')}
-                      className="btn-primary h-7 px-3 text-xs"
-                      title={
-                        inActiveRunView
-                          ? '按顶部「新开配置」另起一个全新的编码会话（不影响当前会话）'
-                          : '立即让 AI 编写代码并自动执行校验'
-                      }
-                    >
-                      <Play className="w-3 h-3 fill-current" />
-                      <span>{inActiveRunView ? '新开编码' : '开始编码'}</span>
-                    </button>
                   </div>
                 </div>
 
@@ -2557,245 +2468,6 @@ export default function App() {
                 <h1 className="text-[18px] font-semibold text-[#111113] leading-[1.35] tracking-[-0.02em]">
                   {detail.subject}
                 </h1>
-
-                {/* Line 3: Compact Hairline Execution Config Bar */}
-                {showLaunchBar && (
-                  <div className="flex items-center gap-0.5 flex-wrap rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-1.5 py-0.5 text-[11px]">
-                    {inActiveRunView && (
-                      <span
-                        className="px-1.5 py-0.5 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[#2563EB] text-[10px] font-medium shrink-0 mr-0.5"
-                        title="仅用于右上角「新开方案 / 新开编码」；当前会话追问请使用底部输入框的 AI 配置"
-                      >
-                        新会话配置
-                      </span>
-                    )}
-                    {/* Workspace Properties */}
-                    <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-white transition">
-                      <FolderGit2 className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
-                      {repos.length === 0 ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSettingsTab('repos');
-                            setSettingsOpen(true);
-                          }}
-                          className="text-[#2563EB] font-medium hover:underline cursor-pointer whitespace-nowrap"
-                        >
-                          绑定仓库 →
-                        </button>
-                      ) : (
-                        <select
-                          value={selectedRepoId}
-                          onChange={(e) => {
-                            const nextRepoId = e.target.value;
-                            setSelectedRepoId(nextRepoId);
-                            const rObj = repos.find((r) => r.id === nextRepoId);
-                            const nextBase = rObj?.base_branch || 'develop';
-                            setBaseBranchOverride(nextBase);
-                            persistPrefs(detail.id, {
-                              repo_id: nextRepoId,
-                              base_branch: nextBase,
-                              updateLastUsed: true,
-                            });
-                          }}
-                          className="bg-transparent text-[#111113] font-medium focus:outline-none max-w-[132px] truncate cursor-pointer"
-                          title="该任务绑定的本地仓库（自动记忆）"
-                        >
-                          {repos.map((r) => (
-                            <option key={r.id} value={r.id}>
-                              {r.name}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                    </div>
-
-                    <select
-                      value={selectedWorkspaceMode}
-                      onChange={(e) => {
-                        const nextMode = e.target.value as WorkspaceMode;
-                        setSelectedWorkspaceMode(nextMode);
-                        persistPrefs(detail.id, { workspace_mode: nextMode });
-                      }}
-                      className={`rounded-md px-1.5 py-1 text-[11px] font-medium focus:outline-none transition cursor-pointer ${
-                        selectedWorkspaceMode === 'direct'
-                          ? 'bg-amber-50 text-amber-800 ring-1 ring-amber-300/80'
-                          : 'bg-transparent text-[#52525B] hover:text-[#111113] hover:bg-white'
-                      }`}
-                      title={
-                        selectedWorkspaceMode === 'direct'
-                          ? '主目录直连：直接在本地项目目录当前分支执行，完整保留所有未入 Git 的本地忽略文件'
-                          : '隔离 Worktree（默认推荐）：从基准分支创建独立目录并行开发，自动挂载全仓 node_modules 并拷贝非缓存的 Git 忽略文件'
-                      }
-                    >
-                      <option value="worktree">隔离 Worktree</option>
-                      <option value="direct">主目录当前分支</option>
-                    </select>
-
-                    {selectedWorkspaceMode === 'worktree' ? (
-                      <div className="inline-flex items-center gap-1 px-1 py-1 rounded-md hover:bg-white transition text-[11px]">
-                        <span className="text-[11px] text-[#71717A]">←</span>
-                        <input
-                          type="text"
-                          value={baseBranchOverride}
-                          onChange={(e) => setBaseBranchOverride(e.target.value)}
-                          onBlur={() =>
-                            persistPrefs(detail.id, {
-                              base_branch: baseBranchOverride.trim() || 'develop',
-                            })
-                          }
-                          className="w-[56px] bg-transparent font-mono text-[11px] font-medium text-[#3F3F46] focus:outline-none"
-                          title="从该开发分支创建独立 Worktree 分支（默认 develop）"
-                        />
-                      </div>
-                    ) : (
-                      <span
-                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-50 text-[11px] font-mono text-amber-800"
-                        title={`将直接工作在 ${selectedRepoObj?.local_path || '主仓库'} 的当前分支`}
-                      >
-                        <span className="font-sans opacity-75">当前</span>
-                        <span className="font-semibold">
-                          {selectedRepoObj?.inspection?.currentBranch || '主目录'}
-                        </span>
-                      </span>
-                    )}
-
-                    <span className="w-px h-3.5 bg-[#E4E4E7] mx-0.5 hidden md:inline-block" />
-
-                    {/* AI Engine Properties */}
-                    <select
-                      value={selectedRunner}
-                      onChange={(e) => {
-                        const r = e.target.value as RunnerType;
-                        setSelectedRunner(r);
-                        setSelectedModel('');
-                        setSelectedEffort('');
-                        persistPrefs(detail.id, {
-                          runner: r,
-                          model: '',
-                          effort: '',
-                          updateLastUsed: true,
-                        });
-                      }}
-                      className="bg-transparent hover:bg-white focus:bg-white rounded-md px-1.5 py-1 text-[11px] font-medium text-[#111113] focus:outline-none transition cursor-pointer"
-                      title="选择 AI 执行引擎"
-                    >
-                      {clis.map((c) => {
-                        const shortName =
-                          c.id === 'agy'
-                            ? 'AGY'
-                            : c.id === 'codex'
-                              ? 'Codex'
-                              : c.id === 'pi'
-                                ? 'Pi CLI'
-                                : c.name;
-                        return (
-                          <option key={c.id} value={c.id} disabled={!c.available}>
-                            {c.available ? '● ' : '○ '}
-                            {shortName}
-                          </option>
-                        );
-                      })}
-                    </select>
-
-                    <select
-                      value={selectedModel}
-                      onChange={(e) => {
-                        const m = e.target.value;
-                        setSelectedModel(m);
-                        setSelectedEffort('');
-                        persistPrefs(detail.id, {
-                          runner: selectedRunner,
-                          model: m,
-                          effort: '',
-                          updateLastUsed: true,
-                        });
-                      }}
-                      className="bg-transparent hover:bg-white focus:bg-white rounded-md px-1.5 py-1 text-[11px] font-mono text-[#3F3F46] max-w-[152px] truncate focus:outline-none transition cursor-pointer"
-                      title="选择本次执行使用的具体模型（自动记忆）"
-                    >
-                      <option value="">
-                        默认
-                        {modelsCatalog?.defaults?.[selectedRunner]
-                          ? ` (${modelsCatalog.defaults[selectedRunner]})`
-                          : ''}
-                      </option>
-                      {selectedRunnerModels.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
-
-                    {selectedRunnerEfforts.length > 0 && (
-                      <select
-                        value={selectedEffort}
-                        onChange={(e) => {
-                          const ef = e.target.value;
-                          setSelectedEffort(ef);
-                          persistPrefs(detail.id, {
-                            runner: selectedRunner,
-                            model: selectedModel,
-                            effort: ef,
-                            updateLastUsed: true,
-                          });
-                        }}
-                        className="bg-transparent hover:bg-white focus:bg-white rounded-md px-1.5 py-1 text-[11px] font-medium text-[#52525B] hover:text-[#111113] focus:outline-none transition cursor-pointer"
-                        title="默认自动启用该模型真实支持的最高思考/推理档位，也可手动下调"
-                      >
-                        <option value="">
-                          思考: 最高
-                          {effectiveDefaultEffort ? ` (${effectiveDefaultEffort})` : ''}
-                        </option>
-                        {selectedRunnerEfforts.map((ef) => (
-                          <option key={ef} value={ef}>
-                            思考: {ef}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-
-                    <PermissionSelect
-                      runner={selectedRunner}
-                      value={selectedPermission}
-                      onChange={(p) => {
-                        setSelectedPermission(p);
-                        persistPrefs(detail.id, {
-                          permission_mode: p,
-                          updateLastUsed: true,
-                        });
-                      }}
-                      size="xs"
-                      variant="ghost"
-                      popoverDirection="down"
-                    />
-                  </div>
-                )}
-
-                {showCollapsedLaunchSummary && (
-                  <div className="flex items-center gap-2 flex-wrap text-[11.5px] text-[#71717A]">
-                    <span className="font-medium text-[#111113]">
-                      {selectedRepoObj?.name || '未选仓库'}
-                    </span>
-                    <span className="text-[#D4D4D8]">·</span>
-                    <span className="font-mono text-[11px]">
-                      {selectedWorkspaceMode === 'direct'
-                        ? `主目录 (${selectedRepoObj?.inspection?.currentBranch || '当前分支'})`
-                        : `Worktree ← ${baseBranchOverride}`}
-                    </span>
-                    <span className="text-[#D4D4D8]">·</span>
-                    <span>{activeRunnerObj?.name || selectedRunner.toUpperCase()}</span>
-                    <span className="font-mono text-[11px] text-[#3F3F46] truncate max-w-[180px]">
-                      {effectiveModelLabel}
-                    </span>
-                    {selectedRunnerEfforts.length > 0 && (
-                      <span className="inline-flex items-center gap-0.5 text-[#52525B] font-medium">
-                        <Sparkles className="w-3 h-3 text-[#71717A]" />
-                        {selectedEffort || `最高(${effectiveDefaultEffort})`}
-                      </span>
-                    )}
-                  </div>
-                )}
 
                 {bannerError && (
                   <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-700">
@@ -2919,103 +2591,220 @@ export default function App() {
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={handleOpenNewRunModal}
+                        className="inline-flex h-7 items-center gap-1 px-2 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#FAFAFA] text-[11px] font-medium text-[#3F3F46] hover:text-[#111113] transition cursor-pointer shrink-0"
+                        title="新建独立的 AI 会话（可选仓库、目录模式、引擎与模型，不影响当前会话）"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>新会话</span>
+                      </button>
                     </div>
                   )}
                 </div>
               </div>
 
               {/* Tab Content (keep mounted via CSS hidden so switching 01/02/03 preserves scroll, Diff selection, & check results) */}
-              <div
-                className={
-                  workspaceTab === 'context'
-                    ? 'flex-1 flex flex-col min-h-0 overflow-hidden'
-                    : 'hidden'
-                }
-              >
-                <TaskDetailPane
-                  detail={detail}
-                  visible={workspaceTab === 'context'}
-                  userNotes={userNotesMap[detail.id] || ''}
-                  userImages={userImagesMap[detail.id] || []}
-                  userAttachments={userAttachmentsMap[detail.id] || []}
-                  hasPendingContextSync={hasPendingContextSync}
-                  onUserNotesChange={handleUserNotesChange}
-                  onAddUserImages={handleAddUserImages}
-                  onRemoveUserImage={handleRemoveUserImage}
-                  onAddUserAttachments={handleAddUserAttachments}
-                  onRemoveUserAttachment={handleRemoveUserAttachment}
-                  onPostComment={handlePostComment}
-                />
-              </div>
+              {(() => {
+                const launchConfig: LaunchConfigProps = {
+                  repos,
+                  selectedRepoId,
+                  selectedRepoObj,
+                  selectedWorkspaceMode,
+                  baseBranchOverride,
+                  clis,
+                  selectedRunner,
+                  selectedModel,
+                  selectedEffort,
+                  selectedPermission,
+                  modelsCatalog,
+                  selectedRunnerModels,
+                  selectedRunnerEfforts,
+                  effectiveDefaultEffort,
+                  launching,
+                  launchDisabled:
+                    launching ||
+                    loadingDetail ||
+                    Boolean(selectedWorkitemId && detail.id !== selectedWorkitemId),
+                  onChangeRepo: (nextRepoId) => {
+                    setSelectedRepoId(nextRepoId);
+                    const rObj = repos.find((r) => r.id === nextRepoId);
+                    const nextBase = rObj?.base_branch || 'develop';
+                    setBaseBranchOverride(nextBase);
+                    persistPrefs(detail.id, {
+                      repo_id: nextRepoId,
+                      base_branch: nextBase,
+                      updateLastUsed: true,
+                    });
+                  },
+                  onChangeWorkspaceMode: (nextMode) => {
+                    setSelectedWorkspaceMode(nextMode);
+                    persistPrefs(detail.id, { workspace_mode: nextMode });
+                  },
+                  onChangeBaseBranch: (nextBranch) => setBaseBranchOverride(nextBranch),
+                  onBlurBaseBranch: () =>
+                    persistPrefs(detail.id, {
+                      base_branch: baseBranchOverride.trim() || 'develop',
+                    }),
+                  onChangeRunner: (r) => {
+                    setSelectedRunner(r);
+                    setSelectedModel('');
+                    setSelectedEffort('');
+                    persistPrefs(detail.id, {
+                      runner: r,
+                      model: '',
+                      effort: '',
+                      updateLastUsed: true,
+                    });
+                  },
+                  onChangeModel: (m) => {
+                    setSelectedModel(m);
+                    setSelectedEffort('');
+                    persistPrefs(detail.id, {
+                      runner: selectedRunner,
+                      model: m,
+                      effort: '',
+                      updateLastUsed: true,
+                    });
+                  },
+                  onChangeEffort: (ef) => {
+                    setSelectedEffort(ef);
+                    persistPrefs(detail.id, {
+                      runner: selectedRunner,
+                      model: selectedModel,
+                      effort: ef,
+                      updateLastUsed: true,
+                    });
+                  },
+                  onChangePermission: (p) => {
+                    setSelectedPermission(p);
+                    persistPrefs(detail.id, {
+                      permission_mode: p,
+                      updateLastUsed: true,
+                    });
+                  },
+                  onOpenRepoSettings: () => {
+                    setSettingsTab('repos');
+                    setSettingsOpen(true);
+                  },
+                  onLaunch: (mode) => {
+                    void handleLaunchRun(mode);
+                  },
+                };
 
-              <div
-                className={
-                  workspaceTab === 'stream'
-                    ? 'flex-1 flex flex-col min-h-0 overflow-hidden'
-                    : 'hidden'
-                }
-              >
-                <RunStreamPane
-                  run={activeRun}
-                  visible={workspaceTab === 'stream'}
-                  events={runEvents}
-                  eventsMeta={runEventsMeta}
-                  loadingOlderEvents={loadingOlderEvents}
-                  onLoadOlderEvents={handleLoadOlderEvents}
-                  streamingDelta={streamingDelta}
-                  clis={clis}
-                  modelsCatalog={modelsCatalog}
-                  workitem={detail}
-                  hasPendingContextSync={hasPendingContextSync}
-                  crossCheckpoint={activeCrossCheckpoint}
-                  queuedFollowups={runQueue}
-                  onPostPlanToYunxiao={handlePostPlanToYunxiao}
-                  onContinue={handleContinueRun}
-                  onEnqueue={handleEnqueueFollowup}
-                  onSteer={handleSteerRun}
-                  onRunQueuedNow={handleRunQueuedNow}
-                  onRemoveQueued={handleRemoveQueuedItem}
-                  onClearQueue={handleClearQueue}
-                  onResumeCrossReview={handleResumeCrossReview}
-                  onAbort={handleAbortRun}
-                  onGoToDiff={handleGoToDiff}
-                />
-              </div>
+                return (
+                  <>
+                    <div
+                      className={
+                        workspaceTab === 'context'
+                          ? 'flex-1 flex flex-col min-h-0 overflow-hidden'
+                          : 'hidden'
+                      }
+                    >
+                      <TaskDetailPane
+                        detail={detail}
+                        visible={workspaceTab === 'context'}
+                        userNotes={userNotesMap[detail.id] || ''}
+                        userImages={userImagesMap[detail.id] || []}
+                        userAttachments={userAttachmentsMap[detail.id] || []}
+                        hasPendingContextSync={hasPendingContextSync}
+                        onUserNotesChange={handleUserNotesChange}
+                        onAddUserImages={handleAddUserImages}
+                        onRemoveUserImage={handleRemoveUserImage}
+                        onAddUserAttachments={handleAddUserAttachments}
+                        onRemoveUserAttachment={handleRemoveUserAttachment}
+                        onPostComment={handlePostComment}
+                      />
+                      <StepOneLaunchBar
+                        {...launchConfig}
+                        activeRun={activeRun}
+                        hasPendingContextSync={hasPendingContextSync}
+                        onReturnToActiveRun={handleGoToStream}
+                        onOpenNewRunModal={handleOpenNewRunModal}
+                      />
+                    </div>
 
-              <div
-                className={
-                  workspaceTab === 'diff'
-                    ? 'flex-1 flex flex-col min-h-0 overflow-hidden'
-                    : 'hidden'
-                }
-              >
-                <DiffDeliveryPane
-                  run={activeRun}
-                  visible={workspaceTab === 'diff'}
-                  repo={activeRepo}
-                  workitem={detail}
-                  workitemPrefs={workitemPrefs}
-                  events={runEvents}
-                  crossStreamingLabel={
-                    streamingDelta?.crossSessionId
-                      ? streamingDelta.label || '双 AI 实时对话进行中...'
-                      : null
-                  }
-                  crossCheckpoint={activeCrossCheckpoint}
-                  diffRefreshSeq={diffRefreshSeq}
-                  clis={clis}
-                  modelsCatalog={modelsCatalog}
-                  onSaveReviewPrefs={persistPrefs}
-                  onBeforeCrossReview={flushPendingNotesSave}
-                  onResumeCrossReview={handleResumeCrossReview}
-                  onRunUpdated={handleDiffRunUpdated}
-                  onWorkitemUpdated={handleDiffWorkitemUpdated}
-                  onAbort={handleAbortRun}
-                  onGoToStream={handleGoToStream}
-                  onSendReviewToFix={handleSendReviewToFix}
-                  onSendCheckErrorToFix={handleSendCheckErrorToFix}
-                />
-              </div>
+                    <div
+                      className={
+                        workspaceTab === 'stream'
+                          ? 'flex-1 flex flex-col min-h-0 overflow-hidden'
+                          : 'hidden'
+                      }
+                    >
+                      <RunStreamPane
+                        run={activeRun}
+                        visible={workspaceTab === 'stream'}
+                        events={runEvents}
+                        eventsMeta={runEventsMeta}
+                        loadingOlderEvents={loadingOlderEvents}
+                        onLoadOlderEvents={handleLoadOlderEvents}
+                        streamingDelta={streamingDelta}
+                        clis={clis}
+                        modelsCatalog={modelsCatalog}
+                        workitem={detail}
+                        hasPendingContextSync={hasPendingContextSync}
+                        crossCheckpoint={activeCrossCheckpoint}
+                        queuedFollowups={runQueue}
+                        onPostPlanToYunxiao={handlePostPlanToYunxiao}
+                        onContinue={handleContinueRun}
+                        onEnqueue={handleEnqueueFollowup}
+                        onSteer={handleSteerRun}
+                        onRunQueuedNow={handleRunQueuedNow}
+                        onRemoveQueued={handleRemoveQueuedItem}
+                        onClearQueue={handleClearQueue}
+                        onResumeCrossReview={handleResumeCrossReview}
+                        onAbort={handleAbortRun}
+                        onGoToDiff={handleGoToDiff}
+                        onGoToContext={handleGoToContext}
+                        onOpenNewRunModal={handleOpenNewRunModal}
+                      />
+                    </div>
+
+                    <div
+                      className={
+                        workspaceTab === 'diff'
+                          ? 'flex-1 flex flex-col min-h-0 overflow-hidden'
+                          : 'hidden'
+                      }
+                    >
+                      <DiffDeliveryPane
+                        run={activeRun}
+                        visible={workspaceTab === 'diff'}
+                        repo={activeRepo}
+                        workitem={detail}
+                        workitemPrefs={workitemPrefs}
+                        events={runEvents}
+                        crossStreamingLabel={
+                          streamingDelta?.crossSessionId
+                            ? streamingDelta.label || '双 AI 实时对话进行中...'
+                            : null
+                        }
+                        crossCheckpoint={activeCrossCheckpoint}
+                        diffRefreshSeq={diffRefreshSeq}
+                        clis={clis}
+                        modelsCatalog={modelsCatalog}
+                        onSaveReviewPrefs={persistPrefs}
+                        onBeforeCrossReview={flushPendingNotesSave}
+                        onResumeCrossReview={handleResumeCrossReview}
+                        onRunUpdated={handleDiffRunUpdated}
+                        onWorkitemUpdated={handleDiffWorkitemUpdated}
+                        onAbort={handleAbortRun}
+                        onGoToStream={handleGoToStream}
+                        onSendReviewToFix={handleSendReviewToFix}
+                        onSendCheckErrorToFix={handleSendCheckErrorToFix}
+                      />
+                    </div>
+
+                    <NewRunModal
+                      {...launchConfig}
+                      open={newRunModalOpen}
+                      taskLabel={`${detail.serialNumber} · ${detail.subject}`}
+                      onClose={handleCloseNewRunModal}
+                    />
+                  </>
+                );
+              })()}
             </>
           )}
         </main>

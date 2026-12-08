@@ -83,6 +83,8 @@ interface RunStreamPaneProps {
   onResumeCrossReview?: () => Promise<void>;
   onAbort: () => Promise<void>;
   onGoToDiff: () => void;
+  onGoToContext?: () => void;
+  onOpenNewRunModal?: () => void;
   visible?: boolean;
 }
 
@@ -1101,6 +1103,8 @@ export const RunStreamPane = memo(function RunStreamPane({
   onResumeCrossReview,
   onAbort,
   onGoToDiff,
+  onGoToContext,
+  onOpenNewRunModal,
   visible = true,
 }: RunStreamPaneProps) {
   const streamingText = streamingDelta?.text || '';
@@ -1284,15 +1288,35 @@ export const RunStreamPane = memo(function RunStreamPane({
 
   if (!run) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center p-10 text-center bg-[#FAFAFA] space-y-3">
+      <div className="flex-1 flex flex-col items-center justify-center p-10 text-center bg-[#FAFAFA] space-y-3.5">
         <div className="w-11 h-11 rounded-xl bg-white border border-[#E4E4E7] flex items-center justify-center shadow-xs">
           <Bot className="w-5 h-5 text-[#52525B]" />
         </div>
         <div className="text-[15px] font-semibold tracking-[-0.015em] text-[#111113]">
-          尚未启动 AI 执行
+          尚未启动 AI 会话
         </div>
         <div className="text-xs text-[#71717A] max-w-md leading-relaxed">
-          在顶部配置栏选好本地仓库与 AI 引擎（默认启用各模型最高思考档位），建议先点「只读出方案」读懂需求与代码，确认后再一键进入「开始编码」。
+          可在「01 需求与补充」底部选好本地仓库与 AI 引擎后启动，或直接点下方新建会话；建议先「只读出方案」，确认后再切「编码执行」。
+        </div>
+        <div className="flex items-center gap-2 pt-1">
+          {onGoToContext && (
+            <button
+              type="button"
+              onClick={onGoToContext}
+              className="btn-secondary h-8 px-3 text-xs"
+            >
+              前往 01 需求与补充
+            </button>
+          )}
+          {onOpenNewRunModal && (
+            <button
+              type="button"
+              onClick={onOpenNewRunModal}
+              className="btn-primary h-8 px-3.5 text-xs"
+            >
+              新建 AI 会话
+            </button>
+          )}
         </div>
       </div>
     );
