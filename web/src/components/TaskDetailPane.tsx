@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { UploadedAttachment, UploadedImage, WorkitemDetail } from '../types';
+import { ImageLightbox } from './ImageLightbox';
 import { MarkdownView } from './MarkdownView';
 
 interface TaskDetailPaneProps {
@@ -343,18 +344,17 @@ export const TaskDetailPane = memo(function TaskDetailPane({
     });
   }, [visible]);
 
-  // Close lightbox / document preview modal on Escape
+  // Close document preview modal on Escape (ImageLightbox handles its own Escape)
   useEffect(() => {
-    if (!previewImg && !previewDoc) return;
+    if (!previewDoc) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setPreviewImg(null);
         setPreviewDoc(null);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [previewImg, previewDoc]);
+  }, [previewDoc]);
 
   const flushNotes = (val: string, immediate = false) => {
     const wid = detail.id;
@@ -768,31 +768,8 @@ export const TaskDetailPane = memo(function TaskDetailPane({
             document.body
           )}
 
-        {/* Image lightbox (portaled to body so scroll position never clips the image or close button) */}
-        {previewImg &&
-          typeof document !== 'undefined' &&
-          createPortal(
-            <div
-              data-codeup-overlay="true"
-              className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-6"
-              onClick={() => setPreviewImg(null)}
-            >
-              <button
-                type="button"
-                onClick={() => setPreviewImg(null)}
-                className="absolute top-4 right-4 p-2 rounded-lg bg-white text-[#111113] hover:bg-[#F4F4F5] shadow-lg cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-              <img
-                src={previewImg}
-                alt="preview"
-                className="max-w-full max-h-full rounded-xl shadow-2xl border border-[#E4E4E7] bg-white"
-                onClick={(e) => e.stopPropagation()}
-              />
-            </div>,
-            document.body
-          )}
+        {/* Image lightbox with wheel zoom & drag pan */}
+        <ImageLightbox src={previewImg} onClose={() => setPreviewImg(null)} />
       </div>
     </div>
   );

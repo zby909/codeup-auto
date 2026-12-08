@@ -1,5 +1,4 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   ArrowDown,
@@ -27,6 +26,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from '../api';
+import { ImageLightbox } from './ImageLightbox';
 import type {
   CliInfo,
   CrossReviewCheckpoint,
@@ -1226,15 +1226,6 @@ export const RunStreamPane = memo(function RunStreamPane({
     });
   }, [visible]);
 
-  useEffect(() => {
-    if (!previewImg) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPreviewImg(null);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [previewImg]);
-
   const usage = useMemo(() => parseUsage(run?.last_usage), [run?.last_usage]);
 
   const liveActorLabel = useMemo(() => {
@@ -1683,31 +1674,7 @@ export const RunStreamPane = memo(function RunStreamPane({
       />
 
       {/* Portaled Image Lightbox for Tab 02 conversation, queue & composer images */}
-      {previewImg &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <div
-            data-codeup-overlay="true"
-            className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-6"
-            onClick={() => setPreviewImg(null)}
-          >
-            <button
-              type="button"
-              onClick={() => setPreviewImg(null)}
-              className="absolute top-4 right-4 p-2 rounded-lg bg-white text-[#111113] hover:bg-[#F4F4F5] shadow-lg cursor-pointer"
-              aria-label="关闭大图预览"
-            >
-              <X className="w-5 h-5" />
-            </button>
-            <img
-              src={previewImg}
-              alt="preview"
-              className="max-w-full max-h-full rounded-xl shadow-2xl border border-[#E4E4E7] bg-white"
-              onClick={(e) => e.stopPropagation()}
-            />
-          </div>,
-          document.body
-        )}
+      <ImageLightbox src={previewImg} onClose={() => setPreviewImg(null)} />
     </div>
   );
 });

@@ -16,6 +16,7 @@ import {
   Users,
 } from 'lucide-react';
 import { api } from './api';
+import { confirmDialog } from './components/ConfirmDialogHost';
 import { clearRunDeliveryDraft, DiffDeliveryPane } from './components/DiffDeliveryPane';
 import { HelpGuideModal, type HelpGuideSection } from './components/HelpGuideModal';
 import { LocalTaskModal } from './components/LocalTaskModal';
@@ -300,6 +301,18 @@ export default function App() {
   const [runEventsMeta, setRunEventsMeta] = useState<RunEventsMeta | null>(null);
   const [loadingOlderEvents, setLoadingOlderEvents] = useState(false);
   const [runQueue, setRunQueue] = useState<QueuedFollowupItem[]>([]);
+  const runQueueRef = useRef<QueuedFollowupItem[]>([]);
+  runQueueRef.current = runQueue;
+  const optimisticHiddenQueueIdsRef = useRef<Map<string, Set<string>>>(new Map());
+
+  const applyServerQueue = useCallback((runId: string, incoming: QueuedFollowupItem[]) => {
+    const hidden = optimisticHiddenQueueIdsRef.current.get(runId);
+    if (!hidden || hidden.size === 0) {
+      setRunQueue(incoming);
+      return;
+    }
+    setRunQueue(incoming.filter((it) => !hidden.has(it.id)));
+  }, []);
   const [streamingDelta, setStreamingDelta] = useState<StreamDeltaState | null>(null);
   const [diffRefreshSeq, setDiffRefreshSeq] = useState(0);
   const [allRuns, setAllRuns] = useState<RunRecord[]>([]);
@@ -898,7 +911,7 @@ export default function App() {
         }
         setActiveRun(res.run);
         setServerCrossCheckpoint({ runId: res.run.id, cp: res.crossCheckpoint ?? null });
-        setRunQueue(Array.isArray(res.queue) ? res.queue : []);
+        applyServerQueue(reqRunId, Array.isArray(res.queue) ? res.queue : []);
         syncRunSnapshotToLists(res.run);
         if (res.run.status !== 'running') {
           setStreamingDelta(null);
@@ -1221,7 +1234,7 @@ export default function App() {
           queue?: QueuedFollowupItem[];
         };
         if (Array.isArray(data.queue)) {
-          setRunQueue(data.queue);
+          applyServerQueue(data.runId || activeRunId, data.queue);
         }
       } catch {
         // ignore
@@ -1525,7 +1538,7 @@ export default function App() {
       syncRunSnapshotToLists(res.run);
       if (activeRunIdRef.current === reqRunId) {
         setActiveRun(res.run);
-        if (Array.isArray(res.queue)) setRunQueue(res.queue);
+        if (Array.isArray(res.queue)) applyServerQueue(reqRunId, res.queue);
       }
     },
     [flushPendingNotesSave, syncRunSnapshotToLists]
@@ -1547,11 +1560,11 @@ export default function App() {
       const res = await api.enqueueRunFollowup(reqRunId, payload);
       if (res.run) syncRunSnapshotToLists(res.run);
       if (activeRunIdRef.current === reqRunId) {
-        setRunQueue(res.queue);
+        applyServerQueue(reqRunId, res.queue);
         if (res.run) setActiveRun(res.run);
       }
     },
-    [flushPendingNotesSave, syncRunSnapshotToLists]
+    [applyServerQueue, flushPendingNotesSave, syncRunSnapshotToLists]
   );
 
   const handleSteerRun = useCallback(
@@ -1571,51 +1584,108 @@ export default function App() {
       syncRunSnapshotToLists(res.run);
       if (activeRunIdRef.current === reqRunId) {
         setActiveRun(res.run);
-        setRunQueue(res.queue);
+        applyServerQueue(reqRunId, res.queue);
       }
     },
-    [flushPendingNotesSave, syncRunSnapshotToLists]
+    [applyServerQueue, flushPendingNotesSave, syncRunSnapshotToLists]
   );
 
   const handleRunQueuedNow = useCallback(
     async (itemId: string) => {
       const reqRunId = activeRunIdRef.current;
       if (!reqRunId) return;
-      await flushPendingNotesSave();
-      const res = await api.runQueuedFollowupNow(reqRunId, itemId);
-      syncRunSnapshotToLists(res.run);
-      if (activeRunIdRef.current === reqRunId) {
-        setActiveRun(res.run);
-        setRunQueue(res.queue);
+      const prevQueue = runQueueRef.current;
+      let hidden = optimisticHiddenQueueIdsRef.current.get(reqRunId);
+      if (!hidden) {
+        hidden = new Set<string>();
+        optimisticHiddenQueueIdsRef.current.set(reqRunId, hidden);
+      }
+      hidden.add(itemId);
+      // Immediately remove the queued item from UI so it never lingers while previous CLI exits
+      setRunQueue((prev) => prev.filter((it) => it.id !== itemId));
+
+      try {
+        await flushPendingNotesSave();
+        const res = await api.runQueuedFollowupNow(reqRunId, itemId);
+        hidden.delete(itemId);
+        if (hidden.size === 0) optimisticHiddenQueueIdsRef.current.delete(reqRunId);
+        syncRunSnapshotToLists(res.run);
+        if (activeRunIdRef.current === reqRunId) {
+          setActiveRun(res.run);
+          applyServerQueue(reqRunId, res.queue);
+        }
+      } catch (err) {
+        hidden.delete(itemId);
+        if (hidden.size === 0) optimisticHiddenQueueIdsRef.current.delete(reqRunId);
+        if (activeRunIdRef.current === reqRunId) {
+          applyServerQueue(reqRunId, prevQueue);
+        }
+        throw err;
       }
     },
-    [flushPendingNotesSave, syncRunSnapshotToLists]
+    [applyServerQueue, flushPendingNotesSave, syncRunSnapshotToLists]
   );
 
-  const handleRemoveQueuedItem = useCallback(async (itemId: string) => {
-    const reqRunId = activeRunIdRef.current;
-    if (!reqRunId) return null;
-    const res = await api.removeQueuedFollowup(reqRunId, itemId);
-    if (activeRunIdRef.current === reqRunId) {
-      setRunQueue(res.queue);
-    }
-    return res.removed;
-  }, []);
+  const handleRemoveQueuedItem = useCallback(
+    async (itemId: string) => {
+      const reqRunId = activeRunIdRef.current;
+      if (!reqRunId) return null;
+      const prevQueue = runQueueRef.current;
+      let hidden = optimisticHiddenQueueIdsRef.current.get(reqRunId);
+      if (!hidden) {
+        hidden = new Set<string>();
+        optimisticHiddenQueueIdsRef.current.set(reqRunId, hidden);
+      }
+      hidden.add(itemId);
+      setRunQueue((prev) => prev.filter((it) => it.id !== itemId));
+      try {
+        const res = await api.removeQueuedFollowup(reqRunId, itemId);
+        hidden.delete(itemId);
+        if (hidden.size === 0) optimisticHiddenQueueIdsRef.current.delete(reqRunId);
+        if (activeRunIdRef.current === reqRunId) {
+          applyServerQueue(reqRunId, res.queue);
+        }
+        return res.removed;
+      } catch (err) {
+        hidden.delete(itemId);
+        if (hidden.size === 0) optimisticHiddenQueueIdsRef.current.delete(reqRunId);
+        if (activeRunIdRef.current === reqRunId) {
+          applyServerQueue(reqRunId, prevQueue);
+        }
+        throw err;
+      }
+    },
+    [applyServerQueue]
+  );
 
   const handleClearQueue = useCallback(async () => {
     const reqRunId = activeRunIdRef.current;
     if (!reqRunId) return;
+    const prevQueue = runQueueRef.current;
+    const idsToHide = prevQueue.map((it) => it.id);
+    let hidden = optimisticHiddenQueueIdsRef.current.get(reqRunId);
+    if (!hidden) {
+      hidden = new Set<string>();
+      optimisticHiddenQueueIdsRef.current.set(reqRunId, hidden);
+    }
+    for (const id of idsToHide) hidden.add(id);
+    setRunQueue([]);
     try {
       const res = await api.clearRunQueue(reqRunId);
+      for (const id of idsToHide) hidden.delete(id);
+      if (hidden.size === 0) optimisticHiddenQueueIdsRef.current.delete(reqRunId);
       if (activeRunIdRef.current === reqRunId) {
-        setRunQueue(res.queue);
+        applyServerQueue(reqRunId, res.queue);
       }
     } catch (e) {
+      for (const id of idsToHide) hidden.delete(id);
+      if (hidden.size === 0) optimisticHiddenQueueIdsRef.current.delete(reqRunId);
       if (activeRunIdRef.current === reqRunId) {
+        applyServerQueue(reqRunId, prevQueue);
         setBannerError(e instanceof Error ? e.message : String(e));
       }
     }
-  }, []);
+  }, [applyServerQueue]);
 
   const handleAbortRun = useCallback(async () => {
     const reqRunId = activeRunIdRef.current;
@@ -1763,11 +1833,13 @@ export default function App() {
 
   const handleDeleteLocalTask = async (task: WorkitemDetail) => {
     if (!task.isLocal) return;
-    if (
-      !window.confirm(
-        `确认删除本地任务「${task.subject}」吗？\n（若该任务已有运行记录，请先在运行记录中按需清理；主代码仓库不受影响）`
-      )
-    ) {
+    const ok = await confirmDialog({
+      title: '删除本地任务',
+      message: `确认删除本地任务「${task.subject}」吗？\n\n若该任务已有运行记录，请先在运行记录中按需清理；主代码仓库不受影响。`,
+      confirmLabel: '确认删除',
+      tone: 'danger',
+    });
+    if (!ok) {
       return;
     }
     try {
@@ -1870,9 +1942,15 @@ export default function App() {
     const targetRun = taskRuns.find((r) => r.id === runId) || allRuns.find((r) => r.id === runId);
     const confirmMsg =
       targetRun?.workspace_mode === 'direct'
-        ? '删除该次运行记录吗？（主目录直连模式：仅删除运行记录，绝不会删除你的本地代码目录与文件）'
-        : '删除该次运行记录并清理其临时 Worktree 目录吗？（不会影响你的主代码仓库）';
-    if (!window.confirm(confirmMsg)) return;
+        ? '确认删除该次运行记录吗？\n\n主目录直连模式：仅删除运行记录，绝不会删除你的本地代码目录与文件。'
+        : '确认删除该次运行记录并清理其临时 Worktree 目录吗？\n\n不会影响你的主代码仓库。';
+    const ok = await confirmDialog({
+      title: '删除运行记录',
+      message: confirmMsg,
+      confirmLabel: '确认删除',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await api.deleteRun(runId);
       clearRunComposerDraft(runId);

@@ -15,6 +15,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api } from '../api';
+import { confirmDialog } from './ConfirmDialogHost';
 import type { StorageCleanupResult, StorageOverview, StorageWorktreeItem } from '../types';
 
 function formatRunStatusLabel(status?: string): string {
@@ -121,8 +122,14 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
     if (canVacuumDb) {
       summaryParts.push('SQLite 数据库压缩 (VACUUM)');
     }
-    const confirmText = `确认清理以下本地缓存数据吗？\n\n- ${summaryParts.join('\n- ')}\n\n预计释放：${formatBytes(selectedBytes)}\n（运行中与待验收任务对应的数据会自动保留，且绝不会影响你的主代码仓库）`;
-    if (!window.confirm(confirmText)) return;
+    const confirmText = `确认清理以下本地缓存数据吗？\n\n- ${summaryParts.join('\n- ')}\n\n预计释放：${formatBytes(selectedBytes)}\n运行中与待验收任务对应的数据会自动保留，且绝不会影响你的主代码仓库。`;
+    const ok = await confirmDialog({
+      title: '确认一键安全瘦身',
+      message: confirmText,
+      confirmLabel: '开始清理',
+      tone: 'default',
+    });
+    if (!ok) return;
 
     setCleaning(true);
     setError('');
@@ -172,7 +179,13 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
         ? ['• 注意：该目录内尚未提交的本地修改将被永久删除']
         : []),
     ];
-    if (!window.confirm(lines.join('\n'))) return;
+    const ok = await confirmDialog({
+      title: '手动清理 Worktree 目录',
+      message: lines.join('\n'),
+      confirmLabel: '确认清理',
+      tone: 'danger',
+    });
+    if (!ok) return;
 
     setDeletingName(item.name);
     setError('');

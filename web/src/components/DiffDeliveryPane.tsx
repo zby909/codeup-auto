@@ -30,6 +30,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { api } from '../api';
+import { confirmDialog } from './ConfirmDialogHost';
 import { MarkdownView } from './MarkdownView';
 import {
   clearRunDeliveryDraft,
@@ -603,13 +604,16 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       const requestRunId = run.id;
       const isRename = status === 'R' && Boolean(oldPath);
       const isUntracked = !isRename && (status === '?' || status === '??' || status === 'A');
-      const ok = window.confirm(
-        isRename
-          ? `确认撤销文件重命名（${oldPath} → ${filePath}）吗？（将移除新路径并还原原文件 ${oldPath}）`
-          : `确认撤销文件 ${filePath} 的改动吗？${
-              isUntracked ? '（如果是未提交的新增文件，该文件将被删除）' : '（将还原为当前分支 HEAD 版本）'
-            }`
-      );
+      const ok = await confirmDialog({
+        title: isRename ? '撤销文件重命名' : '撤销文件改动',
+        message: isRename
+          ? `确认撤销文件重命名（${oldPath} → ${filePath}）吗？\n\n将移除新路径并还原原文件 ${oldPath}。`
+          : `确认撤销文件 ${filePath} 的改动吗？\n\n${
+              isUntracked ? '如果是未提交的新增文件，该文件将被删除。' : '将还原为当前分支 HEAD 版本。'
+            }`,
+        confirmLabel: '确认撤销',
+        tone: 'danger',
+      });
       if (!ok) return;
       setRevertingPath(filePath);
       setFeedback(null);
@@ -797,7 +801,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           pushBaseOnMerge ? `，并执行 git push origin ${target}` : ''
         } 吗？\n（若当前主仓库不在 ${target}，合并完成后将自动切回原分支）`;
 
-    const ok = window.confirm(confirmMsg);
+    const ok = await confirmDialog({
+      title: isRelease ? '发布分支合并二次确认' : '确认本地合并分支',
+      message: confirmMsg,
+      confirmLabel: '确认合并',
+      tone: isRelease ? 'warning' : 'default',
+    });
     if (!ok) return;
 
     const requestRunId = run.id;
@@ -939,9 +948,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   };
 
   const handleCleanup = async () => {
-    const ok = window.confirm(
-      `确认清理隔离目录 ${run.worktree_path} 吗？（保留本地分支 ${run.branch_name}，未提交的改动会丢失）`
-    );
+    const ok = await confirmDialog({
+      title: '清理隔离 Worktree 目录',
+      message: `确认清理隔离目录 ${run.worktree_path} 吗？\n\n将保留本地分支 ${run.branch_name}，但目录内未提交的改动会丢失。`,
+      confirmLabel: '确认清理',
+      tone: 'danger',
+    });
     if (!ok) return;
     const requestRunId = run.id;
     setSubmitting('cleanup');

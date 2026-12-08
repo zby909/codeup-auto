@@ -23,6 +23,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api } from '../api';
+import { confirmDialog } from './ConfirmDialogHost';
 import { YUNXIAO_PAT_URL, type HelpGuideSection } from './HelpGuideModal';
 import { StorageCleanupTab } from './StorageCleanupTab';
 import type {
@@ -271,7 +272,13 @@ export function SettingsModal({
   };
 
   const handleDeleteRepo = async (id: string) => {
-    if (!window.confirm('确认移除这个仓库配置吗？（不会删除本地磁盘文件）')) return;
+    const ok = await confirmDialog({
+      title: '移除本地仓库配置',
+      message: '确认移除这个仓库配置吗？\n\n仅从工作台配置列表中移除，不会删除本地磁盘文件。',
+      confirmLabel: '确认移除',
+      tone: 'danger',
+    });
+    if (!ok) return;
     setMsg(null);
     try {
       await api.deleteRepo(id);
@@ -355,7 +362,13 @@ export function SettingsModal({
   };
 
   const handleDeleteProfile = async (p: SafeYunxiaoProfile) => {
-    if (!window.confirm(`确认删除云效主体「${p.name}」吗？（不会影响已保存的历史 AI 运行记录）`)) {
+    const ok = await confirmDialog({
+      title: '删除云效主体',
+      message: `确认删除云效主体「${p.name}」吗？\n\n不会影响已保存的历史 AI 运行记录。`,
+      confirmLabel: '确认删除',
+      tone: 'danger',
+    });
+    if (!ok) {
       return;
     }
     setMsg(null);

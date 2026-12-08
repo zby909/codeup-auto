@@ -22,6 +22,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { RunEventRecord } from '../../types';
+import { confirmDialog } from '../ConfirmDialogHost';
 import { MarkdownView } from '../MarkdownView';
 import {
   isIgnorableNoiseEvent,
@@ -123,9 +124,12 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
 
   const handlePostToYunxiao = async () => {
     if (!onPostYunxiao) return;
-    const ok = window.confirm(
-      `确认将这份 AI 输出（约 ${ev.content.length} 字）直接发表为 ${serialNumber || '当前工作项'} 的云效评论吗？`
-    );
+    const ok = await confirmDialog({
+      title: '发表至云效评论',
+      message: `确认将这份 AI 输出（约 ${ev.content.length} 字）直接发表为 ${serialNumber || '当前工作项'} 的云效评论吗？`,
+      confirmLabel: '确认发表',
+      tone: 'default',
+    });
     if (!ok) return;
     setPosting(true);
     setPostErr('');

@@ -14,6 +14,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api } from '../api';
+import { confirmDialog } from './ConfirmDialogHost';
 import type { RepoRecord, RunRecord, RunStatus } from '../types';
 
 interface RunsDrawerProps {
@@ -149,11 +150,13 @@ export function RunsDrawer({
       setToast({ type: 'ok', text: '没有可批量清理的已完成/失败 Worktree 目录' });
       return;
     }
-    if (
-      !window.confirm(
-        `确认清理 ${counts.cleanableWorktrees} 个已完成/失败任务的 Worktree 目录吗？（运行中与待验收任务的目录不会被清理）`
-      )
-    ) {
+    const ok = await confirmDialog({
+      title: '批量清理 Worktree 目录',
+      message: `确认清理 ${counts.cleanableWorktrees} 个已完成/失败任务的 Worktree 目录吗？\n\n运行中与待验收任务的目录会自动保留，不会被清理。`,
+      confirmLabel: '确认清理',
+      tone: 'warning',
+    });
+    if (!ok) {
       return;
     }
     setBatchCleaning(true);
@@ -195,7 +198,13 @@ export function RunsDrawer({
   };
 
   const handleCleanupOne = async (run: RunRecord) => {
-    if (!window.confirm(`确认清理 ${run.workitem_serial} 的 Worktree 目录吗？`)) return;
+    const ok = await confirmDialog({
+      title: '清理 Worktree 目录',
+      message: `确认清理 ${run.workitem_serial} 的 Worktree 隔离目录吗？`,
+      confirmLabel: '确认清理',
+      tone: 'danger',
+    });
+    if (!ok) return;
     setBusyId(run.id);
     setToast(null);
     try {
