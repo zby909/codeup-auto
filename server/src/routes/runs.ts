@@ -19,6 +19,7 @@ import {
   getWorktreeRegistryEntry,
   isManagedWorktreePath,
   isSafeBranchName,
+  isolateWorktreeNodeModules,
   mergeBranchesLocal,
   openWorktreeExternally,
   revertWorktreeFile,
@@ -454,6 +455,60 @@ runsRouter.get('/:id/diff', async (req, res, next) => {
     const scope = rawScope === 'uncommitted' ? 'uncommitted' : 'full';
     const diff = await getWorktreeDiff(run.worktree_path, run.base_branch, { scope });
     res.json({ diff });
+  } catch (err) {
+    next(err);
+  }
+});
+
+runsRouter.post('/:id/isolate-deps', async (req, res, next) => {
+  try {
+    const run = getRunById(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: '未找到执行记录' });
+      return;
+    }
+    if (isRunActive(run.id) || run.status === 'running' || run.status === 'queued') {
+      res.status(409).json({ error: '任务仍在运行中，请先等待本轮结束或中止后再独立安装依赖' });
+      return;
+    }
+    if (run.workspace_mode === 'direct') {
+      res.status(400).json({ error: '主目录直连模式无需执行 Worktree 依赖独立化' });
+      return;
+    }
+    if (!run.worktree_path || !fs.existsSync(run.worktree_path)) {
+      res.status(400).json({ error: '该任务的隔离 Worktree 目录不存在或已被清理' });
+      return;
+    }
+    const repo = getRepoById(run.repo_id);
+    if (!isManagedWorktreePath(run.worktree_path, repo?.local_path)) {
+      res.status(403).json({ error: '硬护栏拦截：仅允许对工作台托管的隔离 Worktree 执行此操作' });
+      return;
+    }
+    const releaseLock = acquireWorkspaceWriteLock(run.worktree_path, 'Worktree 依赖独立化');
+    let result;
+    try {
+      result = await isolateWorktreeNodeModules(run.worktree_path, repo?.local_path);
+    } finally {
+      releaseLock();
+    }
+    const unlinkedNote =
+      result.unlinkedPaths.length > 0
+        ? `已安全解除 ${result.unlinkedPaths.length} 处目录联接（${result.unlinkedPaths.join('、')}，未触碰主仓库）`
+        : '未发现残留的目录联接';
+    const installNote = result.install?.ok
+      ? result.install.note
+      : result.install?.warning || '未执行依赖安装';
+    const summary = `${unlinkedNote}；${installNote}`;
+    recordAndEmit(run.id, {
+      kind: result.install && !result.install.ok ? 'error' : 'system',
+      title: 'Worktree 依赖独立化',
+      content: summary,
+    });
+    if (result.install && !result.install.ok) {
+      res.status(500).json({ error: summary, ...result });
+      return;
+    }
+    res.json({ ok: true, message: summary, ...result });
   } catch (err) {
     next(err);
   }

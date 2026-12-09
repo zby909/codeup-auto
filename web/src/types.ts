@@ -163,6 +163,8 @@ export interface RepoBranchListResult {
   fetchWarning?: string;
 }
 
+export type WorktreeDepsMode = 'auto' | 'install' | 'link' | 'none';
+
 export interface RepoRecord {
   id: string;
   name: string;
@@ -172,6 +174,7 @@ export interface RepoRecord {
   check_command: string;
   codeup_repo_id: string;
   extra_rules: string;
+  worktree_deps_mode?: WorktreeDepsMode;
   created_at: number;
   inspection?: RepoInspection;
 }
@@ -502,6 +505,7 @@ export interface WorktreeDiffResult {
   patch: string;
   statusText: string;
   truncated?: boolean;
+  hasLinkedNodeModules?: boolean;
 }
 
 export type DeliveryDraftTarget = 'commit' | 'comment' | 'all';

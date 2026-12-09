@@ -36,6 +36,7 @@ import type {
   SafeSettings,
   SafeYunxiaoProfile,
   ThemeMode,
+  WorktreeDepsMode,
 } from '../types';
 
 interface SettingsModalProps {
@@ -86,6 +87,7 @@ export function SettingsModal({
   const [checkCommand, setCheckCommand] = useState('');
   const [codeupRepoId, setCodeupRepoId] = useState('');
   const [extraRules, setExtraRules] = useState('');
+  const [worktreeDepsMode, setWorktreeDepsMode] = useState<WorktreeDepsMode>('auto');
   const [inspection, setInspection] = useState<RepoInspection | null>(null);
   const [inspecting, setInspecting] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
@@ -184,6 +186,7 @@ export function SettingsModal({
     setCheckCommand('');
     setCodeupRepoId('');
     setExtraRules('');
+    setWorktreeDepsMode('auto');
     setInspection(null);
   };
 
@@ -196,6 +199,7 @@ export function SettingsModal({
     setCheckCommand(r.check_command);
     setCodeupRepoId(r.codeup_repo_id);
     setExtraRules(r.extra_rules);
+    setWorktreeDepsMode(r.worktree_deps_mode || 'auto');
     setInspection(null);
   };
 
@@ -259,6 +263,7 @@ export function SettingsModal({
         check_command: checkCommand,
         codeup_repo_id: codeupRepoId,
         extra_rules: extraRules,
+        worktree_deps_mode: worktreeDepsMode,
       });
       resetRepoForm();
       await onSaved();
@@ -640,9 +645,22 @@ export function SettingsModal({
                         <div className="text-[11px] font-mono text-[#71717A] truncate" title={r.local_path}>
                           {r.local_path}
                         </div>
-                        <div className="text-[11px] text-[#71717A]">
-                          基准分支：<span className="text-[#052563] font-mono font-medium">{r.base_branch}</span> · 前缀：
-                          <span className="font-mono">{r.branch_prefix}</span>
+                        <div className="text-[11px] text-[#71717A] flex items-center gap-1.5 flex-wrap">
+                          <span>
+                            基准分支：<span className="text-[#052563] font-mono font-medium">{r.base_branch}</span> · 前缀：
+                            <span className="font-mono">{r.branch_prefix}</span>
+                          </span>
+                          <span className="text-[#D4D4D8]">·</span>
+                          <span>
+                            依赖：
+                            {r.worktree_deps_mode === 'install'
+                              ? '独立安装'
+                              : r.worktree_deps_mode === 'link'
+                                ? '联接主仓库'
+                                : r.worktree_deps_mode === 'none'
+                                  ? '手动处理'
+                                  : '智能隔离'}
+                          </span>
                         </div>
                       </div>
                     ))}
@@ -750,6 +768,33 @@ export function SettingsModal({
                       className={`${INPUT_CLS} font-mono`}
                     />
                   </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                    Worktree 依赖处理方式（node_modules）
+                  </label>
+                  <select
+                    value={worktreeDepsMode}
+                    onChange={(e) => setWorktreeDepsMode(e.target.value as WorktreeDepsMode)}
+                    className={`${INPUT_CLS} cursor-pointer`}
+                  >
+                    <option value="auto">
+                      智能隔离（推荐 · Vite / 微前端 / pnpm Monorepo 自动独立安装，其余秒级联接）
+                    </option>
+                    <option value="install">
+                      强制独立安装（不联接主仓库，建 Worktree 后自动离线优先安装依赖）
+                    </option>
+                    <option value="link">
+                      秒级联接主仓库 node_modules（0 秒就绪，不适合同时跑 Vite / 微前端 dev server）
+                    </option>
+                    <option value="none">
+                      不处理（不建联接也不自动安装，保持纯净目录）
+                    </option>
+                  </select>
+                  <p className="mt-1 text-[10.5px] text-[#71717A] leading-relaxed">
+                    Vite / Module Federation 若共用目录联接会触发 Vite 路径安全拦截（404）或 .vite 缓存冲突；选「智能隔离」或「强制独立安装」将走本地硬链接缓存快速独立安装，互不干扰。
+                  </p>
                 </div>
 
                 <div>

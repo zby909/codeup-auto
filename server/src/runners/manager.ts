@@ -397,7 +397,17 @@ export async function startNewTaskRun(input: {
           repo,
           workitem.serialNumber,
           runId,
-          initialRun.base_branch
+          initialRun.base_branch,
+          {
+            signal: pending.signal,
+            onStatus: (msg) => {
+              recordAndEmit(runId, {
+                kind: 'system',
+                title: '安装隔离 Worktree 依赖',
+                content: msg,
+              });
+            },
+          }
         );
         targetDir = wt.worktreePath;
         boundBranch = wt.branchName;

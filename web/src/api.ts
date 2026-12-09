@@ -359,6 +359,11 @@ export const api = {
     request<{ diff: WorktreeDiffResult }>(
       `/api/runs/${encodeURIComponent(runId)}/diff`
     ),
+  isolateRunDeps: (runId: string) =>
+    request<{ ok: boolean; message: string; unlinkedPaths: string[] }>(
+      `/api/runs/${encodeURIComponent(runId)}/isolate-deps`,
+      { method: 'POST' }
+    ),
   runCheck: (runId: string, command?: string) =>
     request<{ exitCode: number; output: string; durationMs: number }>(
       `/api/runs/${encodeURIComponent(runId)}/check`,

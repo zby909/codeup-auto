@@ -1,7 +1,14 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { isProtectedBranch, normalizeBranchName } from '../config.js';
-import { countRunsByRepoId, deleteRepo, getRepoById, listRepos, upsertRepo } from '../db/index.js';
+import {
+  countRunsByRepoId,
+  deleteRepo,
+  getRepoById,
+  listRepos,
+  upsertRepo,
+  type WorktreeDepsMode,
+} from '../db/index.js';
 import {
   inspectGitRepo,
   isSafeBranchName,
@@ -68,6 +75,7 @@ reposRouter.post('/', async (req, res, next) => {
     const checkCommand = String(body.check_command || '').trim();
     const codeupRepoId = String(body.codeup_repo_id || '').trim();
     const extraRules = String(body.extra_rules || '').trim();
+    const rawDepsMode = typeof body.worktree_deps_mode === 'string' ? body.worktree_deps_mode.trim() : '';
 
     if (!name || !localPath) {
       res.status(400).json({ error: '仓库名称和本地路径不能为空' });
@@ -116,6 +124,13 @@ reposRouter.post('/', async (req, res, next) => {
       });
       return;
     }
+    const worktreeDepsMode: WorktreeDepsMode =
+      rawDepsMode === 'auto' ||
+      rawDepsMode === 'install' ||
+      rawDepsMode === 'link' ||
+      rawDepsMode === 'none'
+        ? rawDepsMode
+        : existing?.worktree_deps_mode || 'auto';
     const repo = upsertRepo({
       id: existing?.id || crypto.randomUUID().replace(/-/g, '').slice(0, 12),
       name,
@@ -125,6 +140,7 @@ reposRouter.post('/', async (req, res, next) => {
       check_command: checkCommand,
       codeup_repo_id: codeupRepoId,
       extra_rules: extraRules,
+      worktree_deps_mode: worktreeDepsMode,
       created_at: existing?.created_at || Date.now(),
     });
 

@@ -19,14 +19,18 @@ const {
   cleanupWorktree,
   commitAndPushWorktree,
   createTaskWorktree,
+  detectWorktreeProjectDeps,
+  findLinkedNodeModulesInWorktree,
   getGitHeadOid,
   getWorktreeDiff,
   hasDirtyWorktree,
   isGitAncestor,
   isLinkedWorktreeDir,
   isSafeBranchName,
+  isolateWorktreeNodeModules,
   mergeBranchesLocal,
   prepareDirectWorkspace,
+  resolveEffectiveWorktreeDepsMode,
   revertWorktreeFile,
 } = await import('../dist/git/service.js');
 
@@ -747,6 +751,150 @@ test('getWorktreeDiff uncommitted scope isolates net working-tree changes and su
     git(isoRepo, ['reset', '--hard', 'develop']);
     assert.equal(await isGitAncestor(isoRepo, baseHeadOid, 'HEAD'), false);
   } finally {
+    fs.rmSync(isoRepo, { recursive: true, force: true });
+  }
+});
+
+test('detectWorktreeProjectDeps & resolveEffectiveWorktreeDepsMode auto-isolates Vite/MF monorepos while honoring explicit modes', () => {
+  const mfMonorepo = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-mf-detect-'));
+  const plainNpmRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-npm-detect-'));
+  const nonNodeRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-nonnode-detect-'));
+  try {
+    // 1. pnpm + monorepo + Module Federation + Vite (like dashboard-client)
+    fs.writeFileSync(path.join(mfMonorepo, 'package.json'), JSON.stringify({ name: 'root', private: true }), 'utf8');
+    fs.writeFileSync(path.join(mfMonorepo, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n', 'utf8');
+    fs.writeFileSync(path.join(mfMonorepo, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\n', 'utf8');
+    fs.mkdirSync(path.join(mfMonorepo, 'apps', 'vera'), { recursive: true });
+    fs.writeFileSync(
+      path.join(mfMonorepo, 'apps', 'vera', 'package.json'),
+      JSON.stringify({ devDependencies: { vite: '^6.0.0', '@module-federation/vite': '^1.11.0' } }),
+      'utf8'
+    );
+
+    const detMf = detectWorktreeProjectDeps(mfMonorepo);
+    assert.equal(detMf.hasPackageJson, true);
+    assert.equal(detMf.packageManager, 'pnpm');
+    assert.equal(detMf.hasLockfile, true);
+    assert.equal(detMf.hasModuleFederation, true);
+    assert.equal(detMf.hasViteOrBundler, true);
+    assert.equal(detMf.isWorkspace, true);
+
+    assert.equal(
+      resolveEffectiveWorktreeDepsMode('auto', mfMonorepo, { hasBinary: () => true }).effectiveMode,
+      'install'
+    );
+    assert.equal(
+      resolveEffectiveWorktreeDepsMode('link', mfMonorepo, { hasBinary: () => true }).effectiveMode,
+      'link'
+    );
+    assert.equal(
+      resolveEffectiveWorktreeDepsMode('none', mfMonorepo, { hasBinary: () => true }).effectiveMode,
+      'none'
+    );
+
+    // 2. Plain npm backend repo (no Vite / MF) stays fast 'link' under 'auto'
+    fs.writeFileSync(
+      path.join(plainNpmRepo, 'package.json'),
+      JSON.stringify({ name: 'api', dependencies: { express: '^5.0.0' } }),
+      'utf8'
+    );
+    fs.writeFileSync(path.join(plainNpmRepo, 'package-lock.json'), '{}', 'utf8');
+    assert.equal(
+      resolveEffectiveWorktreeDepsMode('auto', plainNpmRepo, { hasBinary: () => true }).effectiveMode,
+      'link'
+    );
+    assert.equal(
+      resolveEffectiveWorktreeDepsMode('install', plainNpmRepo, { hasBinary: () => true }).effectiveMode,
+      'install'
+    );
+
+    // 3. Non-Node repo skips install cleanly
+    assert.equal(
+      resolveEffectiveWorktreeDepsMode('install', nonNodeRepo, { hasBinary: () => true }).effectiveMode,
+      'none'
+    );
+  } finally {
+    fs.rmSync(mfMonorepo, { recursive: true, force: true });
+    fs.rmSync(plainNpmRepo, { recursive: true, force: true });
+    fs.rmSync(nonNodeRepo, { recursive: true, force: true });
+  }
+});
+
+test('createTaskWorktree respects worktree_deps_mode and isolateWorktreeNodeModules safely unlinks junctions only', async () => {
+  const isoRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-depsmode-'));
+  const createdWorktrees = [];
+  try {
+    git(isoRepo, ['init', '-b', 'develop']);
+    git(isoRepo, ['config', 'user.email', 'test@example.com']);
+    git(isoRepo, ['config', 'user.name', 'Test User']);
+    fs.writeFileSync(path.join(isoRepo, '.gitignore'), 'node_modules/\n', 'utf8');
+    fs.mkdirSync(path.join(isoRepo, 'apps', 'vera'), { recursive: true });
+    fs.writeFileSync(path.join(isoRepo, 'apps', 'vera', 'index.ts'), 'export const a = 1;\n', 'utf8');
+    git(isoRepo, ['add', '.']);
+    git(isoRepo, ['commit', '-m', 'init']);
+
+    // Populate main repo ignored node_modules (root + nested workspace app)
+    const rootMarker = path.join(isoRepo, 'node_modules', 'pkg', 'index.js');
+    const appMarker = path.join(isoRepo, 'apps', 'vera', 'node_modules', 'mf', 'index.js');
+    fs.mkdirSync(path.dirname(rootMarker), { recursive: true });
+    fs.mkdirSync(path.dirname(appMarker), { recursive: true });
+    fs.writeFileSync(rootMarker, 'module.exports = "root";\n', 'utf8');
+    fs.writeFileSync(appMarker, 'module.exports = "vera";\n', 'utf8');
+
+    const baseRepo = {
+      id: 'repo-deps-test',
+      name: 'deps-test',
+      local_path: isoRepo,
+      base_branch: 'develop',
+      branch_prefix: 'ai/',
+      check_command: '',
+      codeup_repo_id: '',
+      extra_rules: '',
+      created_at: Date.now(),
+    };
+
+    // 1. mode='none' must NOT create node_modules junctions
+    const wtNone = await createTaskWorktree(
+      { ...baseRepo, worktree_deps_mode: 'none' },
+      'DEPS-1',
+      'run-deps-none-1'
+    );
+    createdWorktrees.push(wtNone.worktreePath);
+    assert.equal(fs.existsSync(path.join(wtNone.worktreePath, 'node_modules')), false);
+    assert.equal(fs.existsSync(path.join(wtNone.worktreePath, 'apps', 'vera', 'node_modules')), false);
+
+    // 2. mode='link' creates junctions, detected by getWorktreeDiff.hasLinkedNodeModules,
+    //    and isolateWorktreeNodeModules safely unlinks ONLY junctions without touching main repo!
+    const wtLink = await createTaskWorktree(
+      { ...baseRepo, worktree_deps_mode: 'link' },
+      'DEPS-2',
+      'run-deps-link-2'
+    );
+    createdWorktrees.push(wtLink.worktreePath);
+    const linkedBefore = findLinkedNodeModulesInWorktree(wtLink.worktreePath);
+    assert.deepEqual(linkedBefore, ['node_modules', 'apps/vera/node_modules']);
+    const diffBefore = await getWorktreeDiff(wtLink.worktreePath, 'develop');
+    assert.equal(diffBefore.hasLinkedNodeModules, true);
+
+    const isoRes = await isolateWorktreeNodeModules(wtLink.worktreePath, isoRepo, { skipInstall: true });
+    assert.deepEqual(isoRes.unlinkedPaths, ['node_modules', 'apps/vera/node_modules']);
+    assert.deepEqual(findLinkedNodeModulesInWorktree(wtLink.worktreePath), []);
+    const diffAfter = await getWorktreeDiff(wtLink.worktreePath, 'develop');
+    assert.equal(diffAfter.hasLinkedNodeModules, false);
+
+    // Main repo node_modules MUST remain completely untouched!
+    assert.equal(fs.readFileSync(rootMarker, 'utf8'), 'module.exports = "root";\n');
+    assert.equal(fs.readFileSync(appMarker, 'utf8'), 'module.exports = "vera";\n');
+
+    // 3. Hard guardrail: isolateWorktreeNodeModules must refuse main repo path
+    await assert.rejects(
+      () => isolateWorktreeNodeModules(isoRepo, isoRepo, { skipInstall: true }),
+      /硬护栏拦截/
+    );
+  } finally {
+    for (const wtPath of createdWorktrees) {
+      await cleanupWorktree(isoRepo, wtPath, false).catch(() => {});
+    }
     fs.rmSync(isoRepo, { recursive: true, force: true });
   }
 });

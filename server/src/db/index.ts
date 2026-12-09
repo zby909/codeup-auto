@@ -47,6 +47,7 @@ db.exec(`
     check_command TEXT NOT NULL DEFAULT '',
     codeup_repo_id TEXT NOT NULL DEFAULT '',
     extra_rules TEXT NOT NULL DEFAULT '',
+    worktree_deps_mode TEXT NOT NULL DEFAULT 'auto',
     created_at INTEGER NOT NULL
   );
 
@@ -140,6 +141,13 @@ db.exec(`
   CREATE TEMP VIEW pending_run_followups AS
     SELECT * FROM run_followup_queue WHERE id NOT IN (SELECT id FROM dispatching_followups);
 `);
+
+const repoCols = new Set(
+  (db.prepare('PRAGMA table_info(repos)').all() as Array<{ name: string }>).map((c) => c.name)
+);
+if (!repoCols.has('worktree_deps_mode')) {
+  db.exec(`ALTER TABLE repos ADD COLUMN worktree_deps_mode TEXT NOT NULL DEFAULT 'auto';`);
+}
 
 // Safe schema migration for telemetry, permission & workspace_mode columns on existing DBs
 const runCols = new Set(
@@ -271,6 +279,8 @@ export function saveSettings(partial: Partial<AppSettings>): AppSettings {
   return getSettings();
 }
 
+export type WorktreeDepsMode = 'auto' | 'install' | 'link' | 'none';
+
 export interface RepoRecord {
   id: string;
   name: string;
@@ -280,6 +290,7 @@ export interface RepoRecord {
   check_command: string;
   codeup_repo_id: string;
   extra_rules: string;
+  worktree_deps_mode?: WorktreeDepsMode;
   created_at: number;
 }
 
@@ -296,9 +307,16 @@ export function getRepoById(id: string): RepoRecord | undefined {
 }
 
 export function upsertRepo(repo: RepoRecord): RepoRecord {
+  const depsMode: WorktreeDepsMode =
+    repo.worktree_deps_mode === 'install' ||
+    repo.worktree_deps_mode === 'link' ||
+    repo.worktree_deps_mode === 'none'
+      ? repo.worktree_deps_mode
+      : 'auto';
+  const nextRepo: RepoRecord = { ...repo, worktree_deps_mode: depsMode };
   db.prepare(`
-    INSERT INTO repos (id, name, local_path, base_branch, branch_prefix, check_command, codeup_repo_id, extra_rules, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO repos (id, name, local_path, base_branch, branch_prefix, check_command, codeup_repo_id, extra_rules, worktree_deps_mode, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name,
       local_path = excluded.local_path,
@@ -306,19 +324,21 @@ export function upsertRepo(repo: RepoRecord): RepoRecord {
       branch_prefix = excluded.branch_prefix,
       check_command = excluded.check_command,
       codeup_repo_id = excluded.codeup_repo_id,
-      extra_rules = excluded.extra_rules
+      extra_rules = excluded.extra_rules,
+      worktree_deps_mode = excluded.worktree_deps_mode
   `).run(
-    repo.id,
-    repo.name,
-    repo.local_path,
-    repo.base_branch,
-    repo.branch_prefix,
-    repo.check_command,
-    repo.codeup_repo_id,
-    repo.extra_rules,
-    repo.created_at
+    nextRepo.id,
+    nextRepo.name,
+    nextRepo.local_path,
+    nextRepo.base_branch,
+    nextRepo.branch_prefix,
+    nextRepo.check_command,
+    nextRepo.codeup_repo_id,
+    nextRepo.extra_rules,
+    depsMode,
+    nextRepo.created_at
   );
-  return repo;
+  return nextRepo;
 }
 
 export function deleteRepo(id: string): void {

@@ -116,6 +116,7 @@ export function acquireRunControlLock(runId: string, actionLabel: string): () =>
 
 export interface PendingRunGuard {
   handle: RunningHandle;
+  signal: AbortSignal;
   isAborted: () => boolean;
   finish: (result?: { exitCode: number; summary: string; error?: string }) => void;
 }
@@ -123,6 +124,7 @@ export interface PendingRunGuard {
 export function createPendingHandle(runId: string): PendingRunGuard {
   let aborted = false;
   let settled = false;
+  const controller = new AbortController();
   let resolveDone!: (r: { exitCode: number; summary: string; error?: string }) => void;
   const done = new Promise<{ exitCode: number; summary: string; error?: string }>((r) => {
     resolveDone = r;
@@ -130,6 +132,9 @@ export function createPendingHandle(runId: string): PendingRunGuard {
   const handle: RunningHandle = {
     abort: () => {
       aborted = true;
+      if (!controller.signal.aborted) {
+        controller.abort();
+      }
       if (!settled) {
         settled = true;
         resolveDone({ exitCode: 130, summary: '', error: '已手动中止执行' });
@@ -140,6 +145,7 @@ export function createPendingHandle(runId: string): PendingRunGuard {
   activeHandles.set(runId, handle);
   return {
     handle,
+    signal: controller.signal,
     isAborted: () => aborted,
     finish: (result) => {
       if (!settled) {

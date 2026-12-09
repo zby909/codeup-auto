@@ -997,6 +997,35 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     }
   };
 
+  const handleIsolateDeps = async () => {
+    const ok = await confirmDialog({
+      title: '将当前 Worktree 转为独立依赖',
+      message: `将安全解除当前 Worktree 内的 node_modules 目录联接（绝不影响原主仓库），并在该 Worktree 内执行离线优先依赖安装。\n\n若该 Worktree 正在运行 Vite / dev server，请先停止服务后再点确认。`,
+      confirmLabel: '解除联接并独立安装',
+      tone: 'default',
+    });
+    if (!ok) return;
+    const requestRunId = run.id;
+    setSubmitting('isolate-deps');
+    setFeedback(null);
+    try {
+      const res = await api.isolateRunDeps(requestRunId);
+      if (activeRunIdRef.current === requestRunId) {
+        setFeedback({ type: 'ok', text: res.message || '已完成 Worktree 依赖独立化' });
+        await loadDiff(requestRunId);
+      }
+      await onRunUpdated();
+    } catch (e) {
+      if (activeRunIdRef.current === requestRunId) {
+        setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      }
+    } finally {
+      if (activeRunIdRef.current === requestRunId) {
+        setSubmitting(null);
+      }
+    }
+  };
+
   const handleCleanup = async () => {
     const ok = await confirmDialog({
       title: '清理隔离 Worktree 目录',
@@ -1272,6 +1301,22 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
               <CheckCircle2 className="w-3 h-3" />
               <span>已完成</span>
             </span>
+          )}
+          {run.worktree_path && run.workspace_mode !== 'direct' && diff?.hasLinkedNodeModules && (
+            <button
+              type="button"
+              disabled={Boolean(submitting) || run.status === 'running'}
+              onClick={() => void handleIsolateDeps()}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-amber-200 bg-amber-50 hover:bg-amber-100 text-[11px] font-medium text-amber-800 disabled:opacity-40 cursor-pointer transition"
+              title="当前 Worktree 的 node_modules 联接自主仓库；若运行 Vite / 微前端报 404 或缓存冲突，点此一键解除联接并独立安装（不影响主仓库）"
+            >
+              {submitting === 'isolate-deps' ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <Wrench className="w-3 h-3" />
+              )}
+              <span>{submitting === 'isolate-deps' ? '独立安装中...' : '独立依赖'}</span>
+            </button>
           )}
           {run.worktree_path && run.workspace_mode !== 'direct' && (
             <button
