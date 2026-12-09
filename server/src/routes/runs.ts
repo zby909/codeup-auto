@@ -732,7 +732,11 @@ runsRouter.post('/:id/merge-local', async (req, res, next) => {
       targetBranch,
       pushTarget,
       allowReleaseTarget,
-      sourceWorktreePath: sourceBranch === run.branch_name ? run.worktree_path : undefined,
+      sourceWorktreePath:
+        run.workspace_mode !== 'direct' && sourceBranch === run.branch_name
+          ? run.worktree_path
+          : undefined,
+      skipAutoRebase: Boolean(run.mr_url),
     });
     if (!run.cross_state) {
       const legacyCp = getResumableCrossCheckpoint(run);

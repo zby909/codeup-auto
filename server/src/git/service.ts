@@ -2277,6 +2277,7 @@ export interface MergeBranchesLocalOptions {
   pushTarget: boolean;
   allowReleaseTarget?: boolean;
   sourceWorktreePath?: string;
+  skipAutoRebase?: boolean;
 }
 
 export interface MergeBranchesLocalResult {
@@ -2342,11 +2343,25 @@ export async function mergeBranchesLocal(
     );
   }
   const releaseWriteLock = acquireWorkspaceWriteLock(repoLocalPath, '本地分支合并');
+  let releaseSourceWtLock: (() => void) | null = null;
+  if (
+    options.sourceWorktreePath &&
+    fs.existsSync(options.sourceWorktreePath) &&
+    normalizePhysicalRepoKey(options.sourceWorktreePath) !== repoLockKey
+  ) {
+    try {
+      releaseSourceWtLock = acquireWorkspaceWriteLock(options.sourceWorktreePath, '本地分支合并');
+    } catch (err) {
+      releaseWriteLock();
+      throw err;
+    }
+  }
   activeRepoMerges.add(repoLockKey);
   try {
     return await mergeBranchesLocalImpl(options, repoLockKey);
   } finally {
     activeRepoMerges.delete(repoLockKey);
+    releaseSourceWtLock?.();
     releaseWriteLock();
   }
 }
@@ -2579,14 +2594,88 @@ async function mergeBranchesLocalImpl(
   }
 
   if (!skippedMergePushOnly) {
-    // Use standard Git default `--ff`: fast-forward cleanly when target has not diverged,
-    // and only create a 3-way merge commit (with `-m`) when branches have truly diverged.
+    let effectiveSourceSha = currentSourceSha;
+    const isSharedBranchName = /^(?:develop|dev|test|uat|staging)$/i.test(sourceBranch);
+    const canAutoRebase =
+      !options.skipAutoRebase &&
+      hasLocalSource.exitCode === 0 &&
+      !isSharedBranchName &&
+      !isProtectedBranch(sourceBranch) &&
+      !isReleaseBranch(sourceBranch) &&
+      Boolean(
+        options.sourceWorktreePath &&
+          fs.existsSync(options.sourceWorktreePath) &&
+          normalizePathForCompare(options.sourceWorktreePath) !== normalizePathForCompare(repoLocalPath) &&
+          inspectWorktreeDotGit(options.sourceWorktreePath) === 'linked'
+      );
+
+    if (canAutoRebase && options.sourceWorktreePath) {
+      const targetAlreadyInSource = await runGit(
+        repoLocalPath,
+        ['merge-base', '--is-ancestor', currentTargetSha, effectiveSourceSha],
+        8_000
+      );
+      if (targetAlreadyInSource.exitCode !== 0) {
+        // Target branch has new commits since the worktree forked: rebase the exclusive worktree branch
+        // onto the latest target commit so the subsequent merge stays cleanly Fast-Forward.
+        const [mergeCountRes, wtBranchRes, wtShaRes] = await Promise.all([
+          runGit(
+            repoLocalPath,
+            ['rev-list', '--merges', '--count', `${currentTargetSha}..${effectiveSourceSha}`],
+            8_000
+          ),
+          runGit(options.sourceWorktreePath, ['rev-parse', '--abbrev-ref', 'HEAD'], 8_000),
+          runGit(options.sourceWorktreePath, ['rev-parse', 'HEAD'], 8_000),
+        ]);
+        const sourceMergeCount =
+          mergeCountRes.exitCode === 0 ? Number(mergeCountRes.stdout.trim()) || 0 : -1;
+        if (
+          sourceMergeCount === 0 &&
+          wtBranchRes.exitCode === 0 &&
+          wtBranchRes.stdout.trim() === sourceBranch &&
+          wtShaRes.exitCode === 0 &&
+          wtShaRes.stdout.trim() === effectiveSourceSha
+        ) {
+          const rebaseRes = await runGit(
+            options.sourceWorktreePath,
+            ['rebase', currentTargetSha],
+            120_000
+          );
+          if (rebaseRes.exitCode !== 0) {
+            await runGit(options.sourceWorktreePath, ['rebase', '--abort'], 30_000);
+            const restored = await restorePrevBranchIfNeeded();
+            throw new Error(
+              `合并前自动将隔离分支 ${sourceBranch} 变基（rebase）到最新 ${targetBranch} 时存在代码冲突，已自动回滚 rebase --abort 保留原有提交${restored ? `（主仓库已切回 ${restored}）` : ''}。请先在 VS Code 或终端解决冲突后再合并：\n${formatGitFailureOutput(rebaseRes)}`
+            );
+          }
+          const rebasedShaRes = await runGit(
+            repoLocalPath,
+            ['rev-parse', '--verify', `${sourceBranch}^{commit}`],
+            8_000
+          );
+          const rebasedSha = rebasedShaRes.exitCode === 0 ? rebasedShaRes.stdout.trim() : '';
+          if (!rebasedSha || rebasedSha === currentTargetSha) {
+            const restored = await restorePrevBranchIfNeeded();
+            throw new Error(
+              `自动 rebase 到最新 ${targetBranch} 后，源分支 "${sourceBranch}" 的改动已全部包含在目标分支中（0 个差异提交），无需重复合并${restored ? `（主仓库已切回 ${restored}）` : ''}。`
+            );
+          }
+          effectiveSourceSha = rebasedSha;
+          logs.push(
+            `已自动将隔离分支 ${sourceBranch} rebase 到最新 ${targetBranch}（线性 Fast-Forward，无多余 merge commit）`
+          );
+        }
+      }
+    }
+
+    // Use standard Git default `--ff`: fast-forward cleanly when target has not diverged (or after rebase),
+    // and only create a 3-way merge commit (with `-m`) when branches cannot fast-forward.
     const mergeRes = await runGit(
       repoLocalPath,
       [
         'merge',
         '--ff',
-        currentSourceSha,
+        effectiveSourceSha,
         '-m',
         `Merge branch '${sourceBranch}' into ${targetBranch}`,
       ],
@@ -2611,10 +2700,10 @@ async function mergeBranchesLocalImpl(
       );
     }
     verifiedPushSha = postMergeTargetSha;
-    if (currentSourceSha) {
+    if (effectiveSourceSha) {
       const receipts = readMergeReceipts();
       receipts[receiptKey] = {
-        sourceSha: currentSourceSha,
+        sourceSha: effectiveSourceSha,
         targetHeadSha: postMergeTargetSha,
         mergedAt: Date.now(),
       };

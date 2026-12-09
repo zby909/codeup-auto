@@ -1138,3 +1138,106 @@ test('commitAndPushWorktree blocks unresolved merge conflicts and isolateWorktre
     fs.rmSync(subRepo, { recursive: true, force: true });
   }
 });
+
+test('mergeBranchesLocal auto-rebases exclusive worktree branches for FF merge and aborts cleanly on conflict', async () => {
+  const bareOrigin = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-ff-origin-'));
+  const mainRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-ff-main-'));
+  const peerRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-ff-peer-'));
+  let wtPath1 = '';
+  let wtPath2 = '';
+  try {
+    git(bareOrigin, ['init', '--bare']);
+    git(mainRepo, ['init']);
+    git(mainRepo, ['config', 'user.email', 'dev@example.com']);
+    git(mainRepo, ['config', 'user.name', 'Dev']);
+    git(mainRepo, ['checkout', '-b', 'develop']);
+    fs.writeFileSync(path.join(mainRepo, 'shared.txt'), 'line1\n', 'utf8');
+    git(mainRepo, ['add', '.']);
+    git(mainRepo, ['commit', '-m', 'chore: init']);
+    git(mainRepo, ['remote', 'add', 'origin', bareOrigin]);
+    git(mainRepo, ['push', '-u', 'origin', 'develop']);
+
+    git(peerRepo, ['clone', bareOrigin, '.']);
+    git(peerRepo, ['config', 'user.email', 'peer@example.com']);
+    git(peerRepo, ['config', 'user.name', 'Peer']);
+    git(peerRepo, ['checkout', 'develop']);
+
+    const repoConfig = {
+      id: 'repo-ff-test',
+      name: 'ff-test',
+      local_path: mainRepo,
+      base_branch: 'develop',
+      branch_prefix: 'ai/',
+      check_command: '',
+      codeup_repo_id: '',
+      extra_rules: '',
+      worktree_deps_mode: 'none',
+      created_at: Date.now(),
+    };
+
+    // 1. Clean divergence: teammate pushes teammate.txt to origin/develop while worktree commits feature.txt
+    const wt1 = await createTaskWorktree(repoConfig, 'FF-1', 'run-ff-1');
+    wtPath1 = wt1.worktreePath;
+    fs.writeFileSync(path.join(wtPath1, 'feature.txt'), 'my feature\n', 'utf8');
+    await commitAndPushWorktree(wtPath1, wt1.branchName, 'feat(ff): add feature', false);
+
+    fs.writeFileSync(path.join(peerRepo, 'teammate.txt'), 'from peer\n', 'utf8');
+    git(peerRepo, ['add', '.']);
+    git(peerRepo, ['commit', '-m', 'feat(peer): add teammate file']);
+    git(peerRepo, ['push', 'origin', 'develop']);
+
+    const mergeRes = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt1.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+      sourceWorktreePath: wtPath1,
+    });
+    assert.equal(mergeRes.pushed, true);
+    assert.match(mergeRes.output, /rebase 到最新 develop/);
+    // Zero merge commits on develop — pure linear Fast-Forward history!
+    const mergeCommits = Number(git(mainRepo, ['rev-list', '--merges', '--count', 'develop']));
+    assert.equal(mergeCommits, 0);
+    assert.equal(git(mainRepo, ['rev-parse', 'develop']), git(mainRepo, ['rev-parse', 'origin/develop']));
+    assert.equal(git(mainRepo, ['rev-parse', wt1.branchName]), git(mainRepo, ['rev-parse', 'develop']));
+
+    // 2. Conflicting divergence: both modify shared.txt -> rebase --abort preserves worktree commit cleanly
+    const wt2 = await createTaskWorktree(repoConfig, 'FF-2', 'run-ff-2');
+    wtPath2 = wt2.worktreePath;
+    fs.writeFileSync(path.join(wtPath2, 'shared.txt'), 'mine\n', 'utf8');
+    await commitAndPushWorktree(wtPath2, wt2.branchName, 'fix(ff): edit shared locally', false);
+    const origWt2Sha = git(wtPath2, ['rev-parse', 'HEAD']);
+
+    git(peerRepo, ['pull', '--ff-only', 'origin', 'develop']);
+    fs.writeFileSync(path.join(peerRepo, 'shared.txt'), 'theirs\n', 'utf8');
+    git(peerRepo, ['add', '.']);
+    git(peerRepo, ['commit', '-m', 'fix(peer): edit shared remotely']);
+    git(peerRepo, ['push', 'origin', 'develop']);
+
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wt2.branchName,
+          targetBranch: 'develop',
+          pushTarget: true,
+          sourceWorktreePath: wtPath2,
+        }),
+      /变基（rebase）到最新 develop 时存在代码冲突.*已自动回滚 rebase --abort/
+    );
+    // Worktree HEAD & working tree must be cleanly restored to original commit
+    assert.equal(git(wtPath2, ['rev-parse', 'HEAD']), origWt2Sha);
+    assert.equal(git(wtPath2, ['status', '--porcelain']), '');
+    assert.equal(git(mainRepo, ['status', '--porcelain']), '');
+  } finally {
+    if (wtPath1) {
+      await cleanupWorktree(mainRepo, wtPath1, undefined, false, { force: true }).catch(() => {});
+    }
+    if (wtPath2) {
+      await cleanupWorktree(mainRepo, wtPath2, undefined, false, { force: true }).catch(() => {});
+    }
+    fs.rmSync(bareOrigin, { recursive: true, force: true });
+    fs.rmSync(mainRepo, { recursive: true, force: true });
+    fs.rmSync(peerRepo, { recursive: true, force: true });
+  }
+});
