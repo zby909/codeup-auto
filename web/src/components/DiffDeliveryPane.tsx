@@ -29,6 +29,7 @@ import {
   Trash2,
   Upload,
   Wrench,
+  X,
 } from 'lucide-react';
 import { api } from '../api';
 import { confirmDialog } from './ConfirmDialogHost';
@@ -174,10 +175,24 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const [mergeTargetBranch, setMergeTargetBranch] = useState('');
   const [targetQuery, setTargetQuery] = useState('');
   const [targetDropdownOpen, setTargetDropdownOpen] = useState(false);
+  const [commitResult, setCommitResult] = useState<{
+    type: 'ok' | 'err';
+    title: string;
+    detail?: string;
+  } | null>(null);
   const [mergeResult, setMergeResult] = useState<{
     type: 'ok' | 'err';
     text: string;
     canPromoteFromBase?: boolean;
+  } | null>(null);
+  const [mrResult, setMrResult] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+    webUrl?: string;
+  } | null>(null);
+  const [yunxiaoResult, setYunxiaoResult] = useState<{
+    type: 'ok' | 'err';
+    text: string;
   } | null>(null);
   const targetPickerRef = useRef<HTMLDivElement | null>(null);
   const [nextStatusId, setNextStatusId] = useState('');
@@ -306,7 +321,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     setStartingReview(false);
     setRevertingPath(null);
     setFeedback(null);
+    setCommitResult(null);
     setMergeResult(null);
+    setMrResult(null);
+    setYunxiaoResult(null);
     setShowReviewPreview(false);
     setCommentSynced(false);
     setNextStatusId('');
@@ -747,20 +765,36 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const handleCommitPush = async (push: boolean) => {
     const requestRunId = run.id;
     setSubmitting(push ? 'push' : 'commit');
-    setFeedback(null);
+    setCommitResult(null);
     try {
       const res = await api.commitPush(requestRunId, commitMsg, push);
       if (activeRunIdRef.current === requestRunId) {
-        setFeedback({
+        const cleanedLines = (res.output || '')
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(
+            (l) =>
+              l &&
+              !/^To\s+\S+/i.test(l) &&
+              !/^[0-9a-f]{7,}\.\.[0-9a-f]{7,}\s+/i.test(l) &&
+              !/^branch\s+['"].+['"]\s+set up to track/i.test(l)
+          )
+          .slice(0, 4);
+        setCommitResult({
           type: 'ok',
-          text: `${push ? '提交并推送分支成功' : '本地提交成功'} (${res.commitHash})：${res.output.slice(0, 180)}`,
+          title: `${push ? '提交并推送分支成功' : '本地提交成功'} (${res.commitHash})`,
+          detail: cleanedLines.join('\n') || undefined,
         });
         await loadDiff(requestRunId);
       }
       await onRunUpdated();
     } catch (e) {
       if (activeRunIdRef.current === requestRunId) {
-        setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+        setCommitResult({
+          type: 'err',
+          title: push ? '提交或推送失败' : '本地提交失败',
+          detail: e instanceof Error ? e.message : String(e),
+        });
         void loadDiff(requestRunId);
       }
     } finally {
@@ -813,7 +847,6 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     const requestBaseBranch = run.base_branch;
     const targetRepoId = repo?.id || run.repo_id;
     setSubmitting('merge');
-    setFeedback(null);
     setMergeResult(null);
     try {
       const res = await api.mergeLocal(requestRunId, {
@@ -828,7 +861,6 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         const summaryText = `已将 ${res.sourceBranch} 合并到 ${res.targetBranch}${
           res.pushed ? ` 并推送 origin/${res.targetBranch}` : ''
         }${res.restoredBranch ? `（主仓库已切回 ${res.restoredBranch}）` : ''}`;
-        setFeedback({ type: 'ok', text: `${summaryText}\n${res.output}` });
         setMergeResult({
           type: 'ok',
           text: summaryText,
@@ -843,7 +875,6 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     } catch (e) {
       if (activeRunIdRef.current === requestRunId) {
         const msg = e instanceof Error ? e.message : String(e);
-        setFeedback({ type: 'err', text: msg });
         setMergeResult({ type: 'err', text: msg });
       }
     } finally {
@@ -871,7 +902,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     const requestRunId = run.id;
     const targetWorkitemId = workitem.id;
     setSubmitting('yunxiao');
-    setFeedback(null);
+    setYunxiaoResult(null);
     try {
       const doneNotes: string[] = [];
       if (commentBody.trim() && !workitem.isLocal) {
@@ -887,9 +918,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       }
       if (activeRunIdRef.current === requestRunId) {
         if (doneNotes.length === 0) {
-          setFeedback({ type: 'err', text: '请填写评论内容或选择目标状态' });
+          setYunxiaoResult({ type: 'err', text: '请填写评论内容或选择目标状态' });
         } else {
-          setFeedback({ type: 'ok', text: doneNotes.join('，') });
+          setYunxiaoResult({ type: 'ok', text: doneNotes.join('，') });
         }
       }
       if (doneNotes.length > 0) {
@@ -897,7 +928,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       }
     } catch (e) {
       if (activeRunIdRef.current === requestRunId) {
-        setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+        setYunxiaoResult({ type: 'err', text: e instanceof Error ? e.message : String(e) });
       }
     } finally {
       if (activeRunIdRef.current === requestRunId) {
@@ -908,12 +939,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
   const handleCreateMr = async () => {
     if (!mrTitle.trim()) {
-      setFeedback({ type: 'err', text: '请先填写 MR 标题' });
+      setMrResult({ type: 'err', text: '请先填写 MR 标题' });
       return;
     }
     const requestRunId = run.id;
     setSubmitting('mr');
-    setFeedback(null);
+    setMrResult(null);
     try {
       const mrSource = effectiveSourceBranch || run.branch_name;
       const mrTarget =
@@ -927,17 +958,16 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         targetBranch: mrTarget,
       });
       if (activeRunIdRef.current === requestRunId) {
-        setFeedback({
+        setMrResult({
           type: 'ok',
-          text: mr.webUrl
-            ? `Codeup MR (${mrSource} → ${mrTarget}) 已创建：${mr.webUrl}`
-            : `Codeup MR (${mrSource} → ${mrTarget}) 已创建`,
+          text: `Codeup MR (${mrSource} → ${mrTarget}) 已创建`,
+          webUrl: mr.webUrl || undefined,
         });
       }
       await onRunUpdated();
     } catch (e) {
       if (activeRunIdRef.current === requestRunId) {
-        setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+        setMrResult({ type: 'err', text: e instanceof Error ? e.message : String(e) });
       }
     } finally {
       if (activeRunIdRef.current === requestRunId) {
@@ -1257,6 +1287,35 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         </div>
       </div>
 
+      {/* Pinned Non-Scrolling Notification Strip (always visible regardless of scroll position) */}
+      {feedback && (
+        <div
+          className={`shrink-0 border-b px-6 py-2 text-xs font-medium flex items-start justify-between gap-3 ${
+            feedback.type === 'ok'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+              : 'border-rose-200 bg-rose-50 text-rose-700'
+          }`}
+        >
+          <div className="flex items-start gap-2 min-w-0 flex-1 max-h-28 overflow-y-auto whitespace-pre-wrap leading-relaxed">
+            {feedback.type === 'ok' ? (
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-600" />
+            ) : (
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-600" />
+            )}
+            <span className="min-w-0 break-words">{feedback.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            className="p-0.5 rounded hover:bg-black/5 shrink-0 cursor-pointer transition"
+            title="关闭提示"
+            aria-label="关闭提示"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Full-Width Rail Delivery Scroll Body */}
       <div
         ref={scrollContainerRef}
@@ -1269,17 +1328,6 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         className="flex-1 overflow-y-auto px-6 py-4"
       >
         <div className="w-full space-y-3.5 animate-panel-enter">
-          {feedback && (
-            <div
-              className={`animate-msg-enter rounded-xl border px-4 py-2.5 text-xs font-medium whitespace-pre-wrap max-h-64 overflow-y-auto ${
-                feedback.type === 'ok'
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                  : 'border-rose-200 bg-rose-50 text-rose-700'
-              }`}
-            >
-              {feedback.text}
-            </div>
-          )}
 
           {/* Sub-step 1: Check Command Runner */}
           <section className="rounded-xl border border-[#E4E4E7] bg-white p-4 sm:px-5 space-y-3">
@@ -1887,6 +1935,41 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 </button>
               </div>
 
+              {commitResult && (
+                <div
+                  className={`animate-msg-enter rounded-lg border px-3 py-2 text-[11px] flex items-start justify-between gap-2 ${
+                    commitResult.type === 'ok'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : 'border-rose-200 bg-rose-50 text-rose-700'
+                  }`}
+                >
+                  <div className="flex items-start gap-2 min-w-0 flex-1">
+                    {commitResult.type === 'ok' ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-600" />
+                    ) : (
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-600" />
+                    )}
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="font-semibold">{commitResult.title}</div>
+                      {commitResult.detail && (
+                        <div className="whitespace-pre-wrap break-words font-mono text-[10.5px] opacity-90 max-h-36 overflow-y-auto">
+                          {commitResult.detail}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCommitResult(null)}
+                    className="p-0.5 rounded hover:bg-black/5 shrink-0 cursor-pointer transition"
+                    title="关闭提示"
+                    aria-label="关闭提示"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+
               {run.workspace_mode === 'direct' && (
                 <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3.5 py-2 leading-relaxed">
                   当前为「主目录当前分支」直连模式，Commit / Push 会直接作用在{' '}
@@ -2195,23 +2278,41 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
                 {mergeResult && (
                   <div
-                    className={`rounded-lg border px-3 py-2 text-[11px] flex items-center justify-between gap-2 flex-wrap ${
+                    className={`animate-msg-enter rounded-lg border px-3 py-2 text-[11px] flex items-center justify-between gap-2 flex-wrap ${
                       mergeResult.type === 'ok'
                         ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
                         : 'border-rose-200 bg-rose-50 text-rose-700'
                     }`}
                   >
-                    <span>{mergeResult.text}</span>
-                    {mergeResult.type === 'ok' && mergeResult.canPromoteFromBase && (
+                    <span className="inline-flex items-center gap-1.5 min-w-0">
+                      {mergeResult.type === 'ok' ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+                      ) : (
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-600" />
+                      )}
+                      <span className="break-words">{mergeResult.text}</span>
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {mergeResult.type === 'ok' && mergeResult.canPromoteFromBase && (
+                        <button
+                          type="button"
+                          onClick={handlePromoteFromBase}
+                          className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-100/60 font-medium cursor-pointer transition shrink-0"
+                        >
+                          <span>继续从 {run.base_branch} 合并到发版/测试分支</span>
+                          <ArrowRight className="w-3 h-3" />
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={handlePromoteFromBase}
-                        className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-100/60 font-medium cursor-pointer transition shrink-0"
+                        onClick={() => setMergeResult(null)}
+                        className="p-0.5 rounded hover:bg-black/5 cursor-pointer transition"
+                        title="关闭提示"
+                        aria-label="关闭提示"
                       >
-                        <span>继续从 {run.base_branch} 合并到发版/测试分支</span>
-                        <ArrowRight className="w-3 h-3" />
+                        <X className="w-3 h-3" />
                       </button>
-                    )}
+                    </div>
                   </div>
                 )}
               </div>
@@ -2253,6 +2354,43 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       创建 MR
                     </button>
                   </div>
+                  {mrResult && (
+                    <div
+                      className={`animate-msg-enter rounded-lg border px-3 py-2 text-[11px] flex items-center justify-between gap-2 flex-wrap ${
+                        mrResult.type === 'ok'
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                          : 'border-rose-200 bg-rose-50 text-rose-700'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-1.5 min-w-0 flex-wrap">
+                        {mrResult.type === 'ok' ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+                        ) : (
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-600" />
+                        )}
+                        <span>{mrResult.text}</span>
+                        {mrResult.webUrl && (
+                          <a
+                            href={mrResult.webUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-[#2563EB] hover:underline font-medium"
+                          >
+                            打开 MR <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setMrResult(null)}
+                        className="p-0.5 rounded hover:bg-black/5 shrink-0 cursor-pointer transition"
+                        title="关闭提示"
+                        aria-label="关闭提示"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </section>
@@ -2361,6 +2499,33 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   <span>{submitting === 'yunxiao' ? '同步中...' : '回写到云效'}</span>
                 </button>
               </div>
+              {yunxiaoResult && (
+                <div
+                  className={`animate-msg-enter rounded-lg border px-3 py-2 text-[11px] flex items-center justify-between gap-2 ${
+                    yunxiaoResult.type === 'ok'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : 'border-rose-200 bg-rose-50 text-rose-700'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1.5 min-w-0">
+                    {yunxiaoResult.type === 'ok' ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+                    ) : (
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-600" />
+                    )}
+                    <span className="break-words">{yunxiaoResult.text}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setYunxiaoResult(null)}
+                    className="p-0.5 rounded hover:bg-black/5 shrink-0 cursor-pointer transition"
+                    title="关闭提示"
+                    aria-label="关闭提示"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
             </section>
           </div>
         </div>
