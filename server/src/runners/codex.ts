@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { RUN_ASSETS_DIR } from '../config.js';
-import { resolveCliSpawnSpec } from './detect.js';
+import { resolveCliSpawnSpec, shouldHideChildWindow } from './detect.js';
 import { readCodexConfigDefaults } from './models.js';
 import type { RunnerExecutionParams, RunningHandle } from './types.js';
 
@@ -125,7 +125,7 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
   const child = spawn(spawnCmd, spawnArgs, {
     cwd: params.worktreePath,
     shell: false,
-    windowsHide: true,
+    windowsHide: shouldHideChildWindow(),
     env: { ...process.env, ...params.extraEnv },
     stdio: ['pipe', 'pipe', 'pipe'],
   });

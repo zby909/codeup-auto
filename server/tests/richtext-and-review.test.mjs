@@ -17,6 +17,7 @@ import { buildCodexExecArgs } from '../dist/runners/codex.js';
 import { extractPiMessageEndError } from '../dist/runners/pi.js';
 import { extractAttachmentFile } from '../dist/uploads/extract.js';
 import { buildInitialPrompt } from '../dist/runners/prompt.js';
+import { shouldHideChildWindow } from '../dist/runners/detect.js';
 
 test('parseYunxiaoRichText strips XSS bypass variants without corrupting safe URLs', () => {
   const dirty = [
@@ -630,4 +631,13 @@ test('buildInitialPrompt notes non-image Yunxiao attachments like mp4 videos wit
   assert.ok(prompt.includes('云效原单非图片附件'));
   assert.ok(prompt.includes('2026-12-08 18-12-53.mp4 (6.2 MB)'));
   assert.ok(!prompt.includes('shot.png'), 'image attachments are downloaded for vision and should not clutter non-image list');
+});
+
+test('shouldHideChildWindow inherits parent console on Windows terminals to prevent grandchild flash', () => {
+  assert.equal(shouldHideChildWindow({ platform: 'darwin', env: {}, stdoutIsTTY: false, stderrIsTTY: false }), false);
+  assert.equal(shouldHideChildWindow({ platform: 'win32', env: {}, stdoutIsTTY: true, stderrIsTTY: false }), false);
+  assert.equal(shouldHideChildWindow({ platform: 'win32', env: { CODEUP_HAS_CONSOLE: '1' }, stdoutIsTTY: false, stderrIsTTY: false }), false);
+  assert.equal(shouldHideChildWindow({ platform: 'win32', env: {}, stdoutIsTTY: false, stderrIsTTY: false }), true);
+  assert.equal(shouldHideChildWindow({ platform: 'win32', env: { CODEUP_FORCE_WINDOWS_HIDE: '1' }, stdoutIsTTY: true, stderrIsTTY: true }), true);
+  assert.equal(shouldHideChildWindow({ platform: 'win32', env: { CODEUP_FORCE_WINDOWS_HIDE: '0' }, stdoutIsTTY: false, stderrIsTTY: false }), false);
 });

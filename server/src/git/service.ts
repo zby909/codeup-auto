@@ -13,6 +13,7 @@ import {
   WORKTREES_DIR,
 } from '../config.js';
 import { listRepos, type RepoRecord } from '../db/index.js';
+import { shouldHideChildWindow } from '../runners/detect.js';
 import {
   acquireWorkspaceWriteLock,
   activeRepoMerges,
@@ -39,7 +40,8 @@ export async function runGit(
       cwd,
       timeout: timeoutMs,
       maxBuffer: 10 * 1024 * 1024,
-      windowsHide: true,
+      windowsHide: shouldHideChildWindow(),
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
     });
     return { stdout: stdout.toString(), stderr: stderr.toString(), exitCode: 0, timedOut: false };
   } catch (err: unknown) {
@@ -1404,7 +1406,7 @@ export async function runCheckCommand(
       cwd: worktreePath,
       shell: true,
       detached: isPosix,
-      windowsHide: true,
+      windowsHide: shouldHideChildWindow(),
       env: process.env,
     });
     let output = '';

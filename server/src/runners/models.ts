@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { findCliExecutableSync, resolveCliSpawnSpec } from './detect.js';
+import { findCliExecutableSync, resolveCliSpawnSpec, shouldHideChildWindow } from './detect.js';
 import { resolveSystemProxyEnv } from './proxy.js';
 import type { RunnerType } from './types.js';
 
@@ -90,7 +90,7 @@ async function fetchAgyModelsGrouped(): Promise<ModelOption[]> {
   try {
     const { stdout } = await execFileAsync(spec.command, [...spec.prefixArgs, 'models'], {
       timeout: 20_000,
-      windowsHide: true,
+      windowsHide: shouldHideChildWindow(),
       shell: spec.shell,
       env: { ...process.env, ...resolveSystemProxyEnv() },
     });
@@ -172,7 +172,7 @@ async function fetchPiModels(): Promise<ModelOption[]> {
   try {
     const { stdout } = await execFileAsync(spec.command, [...spec.prefixArgs, '--list-models'], {
       timeout: 10_000,
-      windowsHide: true,
+      windowsHide: shouldHideChildWindow(),
       shell: spec.shell,
       env: { ...process.env, ...resolveSystemProxyEnv() },
     });

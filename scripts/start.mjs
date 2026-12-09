@@ -271,6 +271,7 @@ async function main() {
     if (openBrowser && process.env.OPEN_BROWSER !== '0') {
       serverArgs.push('--open');
     }
+    const hasConsole = Boolean(process.stdout.isTTY || process.stderr.isTTY);
     const child = spawn(process.execPath, serverArgs, {
       cwd: ROOT_DIR,
       stdio: 'inherit',
@@ -278,6 +279,7 @@ async function main() {
         ...process.env,
         PORT: String(PORT),
         CODEUP_MANAGED_BY_STARTER: '1',
+        CODEUP_HAS_CONSOLE: hasConsole ? '1' : '0',
       },
     });
     activeChild = child;

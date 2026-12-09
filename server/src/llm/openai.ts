@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { validateOptionalCliArg } from '../runners/context-sync.js';
-import { resolveCliSpawnSpec } from '../runners/detect.js';
+import { resolveCliSpawnSpec, shouldHideChildWindow } from '../runners/detect.js';
 import { getRunnerModelsCatalog } from '../runners/models.js';
 import { resolveSystemProxyEnv } from '../runners/proxy.js';
 
@@ -159,7 +159,7 @@ async function runPiDraftLlm(prompt: string): Promise<Partial<DraftDeliveryOutpu
     const child = spawn(spec.command, [...spec.prefixArgs, ...args], {
       cwd: os.tmpdir(),
       shell: false,
-      windowsHide: true,
+      windowsHide: shouldHideChildWindow(),
       env: { ...process.env, ...resolveSystemProxyEnv() },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -248,7 +248,7 @@ async function runCodexDraftLlm(prompt: string): Promise<Partial<DraftDeliveryOu
       {
         cwd: os.tmpdir(),
         shell: false,
-        windowsHide: true,
+        windowsHide: shouldHideChildWindow(),
         env: { ...process.env, ...resolveSystemProxyEnv() },
         stdio: ['pipe', 'pipe', 'pipe'],
       }

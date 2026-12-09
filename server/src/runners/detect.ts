@@ -144,6 +144,38 @@ export function findCliExecutableSync(bin: string): string {
   return '';
 }
 
+/**
+ * On Windows, `windowsHide: true` passes `CREATE_NO_WINDOW` to `CreateProcessW`,
+ * which detaches the child process from the parent's existing console (`启动工作台.cmd`).
+ * When an AI CLI (`agy`/`codex`/`pi`) or `git` (hooks) then spawns grandchild console
+ * binaries (`node` MCP servers, `git`, `powershell`, `cmd`, `rg`) without `CREATE_NO_WINDOW`,
+ * Windows allocates a brand-new visible black `conhost.exe` window that flashes on screen.
+ *
+ * When the workbench server itself already has an attached console (launched from
+ * `启动工作台.cmd` or any terminal) and child `stdio` is piped, setting `windowsHide: false`
+ * lets the child and its entire grandchild subtree silently inherit the existing background
+ * console with zero popup windows and zero terminal output pollution.
+ *
+ * When running truly headless (no attached console, e.g. GUI parent / service), we keep
+ * `windowsHide: true` so direct child processes never allocate a console window.
+ */
+export function shouldHideChildWindow(opts?: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  stdoutIsTTY?: boolean;
+  stderrIsTTY?: boolean;
+}): boolean {
+  const platform = opts?.platform ?? process.platform;
+  if (platform !== 'win32') return false;
+  const env = opts?.env ?? process.env;
+  if (env.CODEUP_FORCE_WINDOWS_HIDE === '1') return true;
+  if (env.CODEUP_FORCE_WINDOWS_HIDE === '0') return false;
+  const stdoutIsTTY = opts?.stdoutIsTTY ?? Boolean(process.stdout.isTTY);
+  const stderrIsTTY = opts?.stderrIsTTY ?? Boolean(process.stderr.isTTY);
+  const hasConsole = stdoutIsTTY || stderrIsTTY || env.CODEUP_HAS_CONSOLE === '1';
+  return !hasConsole;
+}
+
 export interface CliSpawnSpec {
   command: string;
   prefixArgs: string[];
@@ -285,7 +317,7 @@ async function probeBinary(
     }
     const { stdout, stderr } = await execFileAsync(spec.command, [...spec.prefixArgs, '--version'], {
       timeout: 15_000,
-      windowsHide: true,
+      windowsHide: shouldHideChildWindow(),
       shell: spec.shell,
     });
     const firstLine =

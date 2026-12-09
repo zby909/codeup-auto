@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { ROOT_DIR } from '../config.js';
-import { resolveCliSpawnSpec } from '../runners/detect.js';
+import { resolveCliSpawnSpec, shouldHideChildWindow } from '../runners/detect.js';
 import { getActiveRunIds, getPendingRunStartCount } from '../runners/runtime-state.js';
 import { resolveSystemProxyEnv } from '../runners/proxy.js';
 
@@ -670,7 +670,7 @@ function runCommandStreaming(
     const child = spawn(command, args, {
       cwd: options.cwd,
       shell: Boolean(options.shell),
-      windowsHide: true,
+      windowsHide: shouldHideChildWindow(),
       env: options.env || process.env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
