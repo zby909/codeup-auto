@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { PI_SESSIONS_DIR, RUN_ASSETS_DIR } from '../config.js';
-import { resolveCliSpawnSpec, shouldHideChildWindow } from './detect.js';
+import { killChildProcessTree, resolveCliSpawnSpec, shouldHideChildWindow } from './detect.js';
 import type { RunnerExecutionParams, RunningHandle } from './types.js';
 
 export function extractPiMessageEndError(msg: Record<string, unknown>): {
@@ -99,6 +99,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   const child = spawn(spawnCmd, spawnArgs, {
     cwd: params.worktreePath,
     shell: false,
+    detached: !isWin,
     windowsHide: shouldHideChildWindow(),
     env: { ...process.env, ...params.extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -368,21 +369,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   return {
     abort: () => {
       aborted = true;
-      try {
-        if (isWin && child.pid) {
-          const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-            stdio: 'ignore',
-            windowsHide: true,
-          });
-          killer.on('error', () => {
-            // ignore
-          });
-        } else {
-          child.kill('SIGTERM');
-        }
-      } catch {
-        // ignore
-      }
+      killChildProcessTree(child);
     },
     done,
   };

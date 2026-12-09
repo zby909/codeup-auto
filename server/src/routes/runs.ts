@@ -58,6 +58,7 @@ import {
 } from '../runners/manager.js';
 import type { PermissionMode, RunMode, RunnerType, WorkspaceMode } from '../runners/types.js';
 import { tryBatchCleanupWorktree } from '../storage/service.js';
+import { isUpdateInProgress } from '../updater/service.js';
 import { createCodeupChangeRequest } from '../yunxiao/client.js';
 
 export const runsRouter = Router();
@@ -462,6 +463,10 @@ runsRouter.get('/:id/diff', async (req, res, next) => {
 
 runsRouter.post('/:id/isolate-deps', async (req, res, next) => {
   try {
+    if (isUpdateInProgress()) {
+      res.status(409).json({ error: '平台正在执行在线更新，请等待更新重启完成后再操作' });
+      return;
+    }
     const run = getRunById(req.params.id);
     if (!run) {
       res.status(404).json({ error: '未找到执行记录' });
@@ -577,6 +582,10 @@ runsRouter.post('/:id/draft-delivery', async (req, res, next) => {
 
 runsRouter.post('/:id/commit-push', async (req, res, next) => {
   try {
+    if (isUpdateInProgress()) {
+      res.status(409).json({ error: '平台正在执行在线更新，请等待更新重启完成后再操作' });
+      return;
+    }
     const run = getRunById(req.params.id);
     if (!run) {
       res.status(404).json({ error: '未找到执行记录' });
@@ -646,6 +655,10 @@ runsRouter.post('/:id/commit-push', async (req, res, next) => {
 
 runsRouter.post('/:id/merge-local', async (req, res, next) => {
   try {
+    if (isUpdateInProgress()) {
+      res.status(409).json({ error: '平台正在执行在线更新，请等待更新重启完成后再操作' });
+      return;
+    }
     const run = getRunById(req.params.id);
     if (!run) {
       res.status(404).json({ error: '未找到执行记录' });
@@ -707,6 +720,11 @@ runsRouter.post('/:id/merge-local', async (req, res, next) => {
         : run.base_branch;
     const pushTarget = req.body?.pushTarget === true || req.body?.pushBase === true;
     const allowReleaseTarget = req.body?.allowReleaseTarget === true;
+
+    if (isUpdateInProgress()) {
+      res.status(409).json({ error: '平台正在执行在线更新，请等待更新重启完成后再操作' });
+      return;
+    }
 
     const result = await mergeBranchesLocal({
       repoLocalPath: repo.local_path,

@@ -122,6 +122,10 @@ test('parseReviewVerdict handles explicit tags, markdown formatting, and Chinese
     'NEEDS_FIX',
     'tag far outside leading verdict section should not auto-PASS'
   );
+  assert.equal(parseReviewVerdict('上轮复核通过，本轮测试失败，拒绝提交。'), 'NEEDS_FIX');
+  assert.equal(parseReviewVerdict('总体结论：复核通过，单测无测试失败，可直接提交'), 'PASS');
+  assert.equal(parseReviewVerdict('结论标记：PASS\n56 项测试通过，测试失败数为 0。'), 'PASS');
+  assert.equal(parseReviewVerdict('上轮复核通过，本轮测试失败率为 0.5%，1 项用例失败。'), 'NEEDS_FIX');
   assert.equal(parseReviewVerdict(''), 'NEEDS_FIX');
 });
 

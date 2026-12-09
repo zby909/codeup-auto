@@ -16,6 +16,7 @@ const queueStore = await import('../dist/runners/queue-store.js');
 const { abortAndWaitRun, runQueuedFollowupNow, subscribeRunStream } = await import('../dist/runners/manager.js');
 const uploads = await import('../dist/routes/uploads.js');
 const crossReview = await import('../dist/runners/cross-review.js');
+const runtimeState = await import('../dist/runners/runtime-state.js');
 
 after(() => {
   try {
@@ -734,4 +735,22 @@ test('computeYunxiaoWorkitemDelta accurately diffs snapshots and supports legacy
 
   db.deleteRunRecord('yxsync1');
   db.deleteRunRecord('yxlegacy1');
+});
+
+test('getActiveWriteOperationCount tracks workspace write locks and repo merges accurately', () => {
+  const before = runtimeState.getActiveWriteOperationCount();
+  const repoPath = path.join(tmpDir, 'write-lock-repo');
+  fs.mkdirSync(repoPath, { recursive: true });
+  const key = runtimeState.normalizePhysicalRepoKey(repoPath);
+  const release = runtimeState.acquireWorkspaceWriteLock(repoPath, '测试提交推送', 'run-lock-1');
+  try {
+    assert.equal(runtimeState.getActiveWriteOperationCount(), before + 1);
+    runtimeState.activeRepoMerges.add(key);
+    assert.equal(runtimeState.getActiveWriteOperationCount(), before + 1);
+  } finally {
+    runtimeState.activeRepoMerges.delete(key);
+    release();
+    release(); // idempotent release
+  }
+  assert.equal(runtimeState.getActiveWriteOperationCount(), before);
 });

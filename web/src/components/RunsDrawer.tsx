@@ -229,9 +229,9 @@ export function RunsDrawer({
 
   const handleCleanupOne = async (run: RunRecord) => {
     const ok = await confirmDialog({
-      title: '清理 Worktree 目录',
-      message: `确认清理 ${run.workitem_serial} 的 Worktree 隔离目录吗？`,
-      confirmLabel: '确认清理',
+      title: '清理 Worktree 隔离目录',
+      message: `确认清理 ${run.workitem_serial} 的 Worktree 目录吗？\n\n目录：${run.worktree_path}\n\n⚠️ 目录内未提交的代码改动将会永久丢失（保留本地分支，不影响主仓库目录）。`,
+      confirmLabel: '放弃未提交改动并清理',
       tone: 'danger',
     });
     if (!ok) return;

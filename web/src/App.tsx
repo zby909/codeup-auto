@@ -398,8 +398,36 @@ export default function App() {
       setAllRuns(runsRes.runs);
       setGlobalRunningIds(runsRes.activeRunIds);
       const map: Record<string, RunStatus> = {};
-      for (const r of runsRes.runs) map[r.id] = r.status;
+      const latestByWorkitem = new Map<string, RunRecord>();
+      for (const r of runsRes.runs) {
+        map[r.id] = r.status;
+        const existing = latestByWorkitem.get(r.workitem_id);
+        if (
+          !existing ||
+          r.updated_at > existing.updated_at ||
+          (r.updated_at === existing.updated_at && r.created_at > existing.created_at)
+        ) {
+          latestByWorkitem.set(r.workitem_id, r);
+        }
+      }
       runStatusMapRef.current = map;
+      setWorkitems((prev) =>
+        prev.map((item) => {
+          const latest = latestByWorkitem.get(item.id);
+          if (!latest) return item;
+          if (item.latestRun && item.latestRun.updated_at > latest.updated_at) return item;
+          return { ...item, latestRun: latest };
+        })
+      );
+      if (selectedWorkitemIdRef.current) {
+        const byId = new Map(runsRes.runs.map((r) => [r.id, r]));
+        setTaskRuns((prev) =>
+          prev.map((r) => {
+            const fresh = byId.get(r.id);
+            return fresh && fresh.updated_at >= r.updated_at ? fresh : r;
+          })
+        );
+      }
     } catch {
       // ignore
     }
@@ -713,12 +741,13 @@ export default function App() {
   }, []);
 
   const loadWorkitemDetail = useCallback(async (workitemId: string) => {
+    if (!workitemId || selectedWorkitemIdRef.current !== workitemId) return;
     const seq = ++detailReqSeqRef.current;
     setLoadingDetail(true);
     setBannerError('');
     try {
       const res = await api.getWorkitemDetail(workitemId);
-      if (seq !== detailReqSeqRef.current) return;
+      if (seq !== detailReqSeqRef.current || selectedWorkitemIdRef.current !== workitemId) return;
       setDetail(res.workitem);
       setWorkitemPrefs(res.prefs || null);
       setTaskRuns(res.runs);
@@ -816,7 +845,7 @@ export default function App() {
         setWorkspaceTab('context');
       }
     } catch (e) {
-      if (seq !== detailReqSeqRef.current) return;
+      if (seq !== detailReqSeqRef.current || selectedWorkitemIdRef.current !== workitemId) return;
       setBannerError(e instanceof Error ? e.message : String(e));
     } finally {
       if (seq === detailReqSeqRef.current) {
@@ -865,9 +894,19 @@ export default function App() {
     );
     setTaskRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
     setWorkitems((prev) =>
-      prev.map((item) =>
-        item.id === updated.workitem_id ? { ...item, latestRun: updated } : item
-      )
+      prev.map((item) => {
+        if (item.id !== updated.workitem_id) return item;
+        if (
+          item.latestRun &&
+          item.latestRun.id !== updated.id &&
+          (updated.updated_at < item.latestRun.updated_at ||
+            (updated.updated_at === item.latestRun.updated_at &&
+              updated.created_at <= item.latestRun.created_at))
+        ) {
+          return item;
+        }
+        return { ...item, latestRun: updated };
+      })
     );
     setGlobalRunningIds((prev) => {
       const set = new Set(prev);
@@ -1493,12 +1532,17 @@ export default function App() {
 
   const handleStatusChange = async (newStatusId: string) => {
     if (!detail || !newStatusId) return;
+    const targetWid = detail.id;
     try {
-      await api.updateWorkitemStatus(detail.id, newStatusId);
-      await loadWorkitemDetail(detail.id);
+      await api.updateWorkitemStatus(targetWid, newStatusId);
+      if (selectedWorkitemIdRef.current === targetWid) {
+        await loadWorkitemDetail(targetWid);
+      }
       await handleRefreshWorkitems(false);
     } catch (e) {
-      setBannerError(e instanceof Error ? e.message : String(e));
+      if (selectedWorkitemIdRef.current === targetWid) {
+        setBannerError(e instanceof Error ? e.message : String(e));
+      }
     }
   };
 
@@ -1910,11 +1954,12 @@ export default function App() {
   }, [resyncActiveRun, refreshAllRuns, handleRefreshWorkitems]);
 
   const handleDiffWorkitemUpdated = useCallback(async () => {
-    if (selectedWorkitemId) {
-      await loadWorkitemDetail(selectedWorkitemId);
+    const curWid = selectedWorkitemIdRef.current;
+    if (curWid) {
+      await loadWorkitemDetail(curWid);
     }
     await handleRefreshWorkitems(false);
-  }, [selectedWorkitemId, loadWorkitemDetail, handleRefreshWorkitems]);
+  }, [loadWorkitemDetail, handleRefreshWorkitems]);
 
   const handleSendReviewToFix = useCallback(
     async (reviewMarkdown: string, customPrompt?: string) => {
@@ -1993,8 +2038,9 @@ export default function App() {
       clearRunComposerDraft(runId);
       clearRunDeliveryDraft(runId);
       await refreshAllRuns();
-      if (selectedWorkitemId) {
-        await loadWorkitemDetail(selectedWorkitemId);
+      const curWid = selectedWorkitemIdRef.current;
+      if (curWid) {
+        await loadWorkitemDetail(curWid);
       }
       await handleRefreshWorkitems(false);
     };

@@ -681,14 +681,15 @@ export async function listWorkitems(
   const rawList = Array.isArray(first.data) ? [...first.data] : [];
   const totalHeader = Number(first.headers.get('x-total') || rawList.length);
 
-  if (totalHeader > 200) {
+  const MAX_PAGES = 5;
+  for (let page = 2; page <= MAX_PAGES && rawList.length < totalHeader; page++) {
     try {
-      const second = await fetchPage(2);
-      if (Array.isArray(second.data)) {
-        rawList.push(...second.data);
-      }
+      const next = await fetchPage(page);
+      if (!Array.isArray(next.data) || next.data.length === 0) break;
+      rawList.push(...next.data);
+      if (next.data.length < 200) break;
     } catch {
-      // keep page 1 items
+      break;
     }
   }
 

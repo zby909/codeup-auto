@@ -6,7 +6,11 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { ROOT_DIR } from '../config.js';
 import { resolveCliSpawnSpec, shouldHideChildWindow } from '../runners/detect.js';
-import { getActiveRunIds, getPendingRunStartCount } from '../runners/runtime-state.js';
+import {
+  getActiveRunIds,
+  getActiveWriteOperationCount,
+  getPendingRunStartCount,
+} from '../runners/runtime-state.js';
 import { resolveSystemProxyEnv } from '../runners/proxy.js';
 
 const execFileAsync = promisify(execFile);
@@ -1030,10 +1034,13 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
 
   const activeRuns = getActiveRunIds();
   const pendingStarts = getPendingRunStartCount();
-  if (activeRuns.length > 0 || pendingStarts > 0) {
+  const activeWriteOps = getActiveWriteOperationCount();
+  if (activeRuns.length > 0 || pendingStarts > 0 || activeWriteOps > 0) {
     throw Object.assign(
       new Error(
-        `当前有 ${activeRuns.length + pendingStarts} 个正在运行或启动中的 AI 任务，请等待完成或中止后再更新。`
+        activeRuns.length + pendingStarts > 0
+          ? `当前有 ${activeRuns.length + pendingStarts} 个正在运行或启动中的 AI 任务，请等待完成或中止后再更新。`
+          : `当前有 ${activeWriteOps} 项正在执行的仓库提交、合并或依赖安装操作，请等待完成后再更新。`
       ),
       { status: 409 }
     );

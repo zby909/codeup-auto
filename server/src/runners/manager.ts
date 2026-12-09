@@ -1537,9 +1537,10 @@ export async function abortAndWaitRun(
 ): Promise<{ aborted: boolean; exited: boolean }> {
   const handle = activeHandles.get(runId);
   if (!handle) return { aborted: false, exited: !activeHandles.has(runId) };
+  const deadline = Date.now() + Math.max(0, timeoutMs);
   handle.abort();
   await Promise.race([handle.done.catch(() => {}), sleepMs(timeoutMs)]);
-  for (let i = 0; i < 10 && activeHandles.has(runId); i++) {
+  while (activeHandles.has(runId) && Date.now() < deadline) {
     await sleepMs(50);
   }
   // Strictly require no active handle remains (never treat replacement by a newer handle as exited)

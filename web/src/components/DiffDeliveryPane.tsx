@@ -174,7 +174,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const [mergeSourceBranch, setMergeSourceBranch] = useState('');
   const [mergeTargetBranch, setMergeTargetBranch] = useState('');
   const [targetQuery, setTargetQuery] = useState('');
+  const [targetSearching, setTargetSearching] = useState(false);
   const [targetDropdownOpen, setTargetDropdownOpen] = useState(false);
+  const [lastPostedComment, setLastPostedComment] = useState('');
   const [commitResult, setCommitResult] = useState<{
     type: 'ok' | 'err';
     title: string;
@@ -258,6 +260,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     const handleOutside = (ev: MouseEvent) => {
       if (targetPickerRef.current && !targetPickerRef.current.contains(ev.target as Node)) {
         setTargetDropdownOpen(false);
+        setTargetSearching(false);
       }
     };
     document.addEventListener('mousedown', handleOutside);
@@ -327,10 +330,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     setYunxiaoResult(null);
     setShowReviewPreview(false);
     setCommentSynced(false);
+    setLastPostedComment('');
     setNextStatusId('');
     setPushBaseOnMerge(false);
     setTargetDropdownOpen(false);
     setTargetQuery('');
+    setTargetSearching(false);
     savedScrollTopRef.current = 0;
     if (scrollContainerRef.current) {
       scrollContainerRef.current.scrollTop = 0;
@@ -565,14 +570,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   }, [repoBranches, effectiveSourceBranch]);
 
   const filteredTargetBranches = useMemo(() => {
-    const q = targetQuery.trim().toLowerCase();
-    // When input holds the currently selected branch verbatim, show all choices so user can pick another easily
-    const effectiveQ = q && q !== mergeTargetBranch.trim().toLowerCase() ? q : '';
-    const list = effectiveQ
-      ? selectableTargetBranches.filter((b) => b.name.toLowerCase().includes(effectiveQ))
+    const q = targetSearching ? targetQuery.trim().toLowerCase() : '';
+    const list = q
+      ? selectableTargetBranches.filter((b) => b.name.toLowerCase().includes(q))
       : selectableTargetBranches;
     return list.slice(0, 60);
-  }, [selectableTargetBranches, targetQuery, mergeTargetBranch]);
+  }, [selectableTargetBranches, targetQuery, targetSearching]);
 
   const quickTargetBranches = useMemo(() => {
     const picked: string[] = [];
@@ -901,14 +904,19 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const handleSyncYunxiao = async () => {
     const requestRunId = run.id;
     const targetWorkitemId = workitem.id;
+    const trimmedComment = commentBody.trim();
+    const shouldPostComment = Boolean(
+      trimmedComment && !workitem.isLocal && trimmedComment !== lastPostedComment
+    );
     setSubmitting('yunxiao');
     setYunxiaoResult(null);
     try {
       const doneNotes: string[] = [];
-      if (commentBody.trim() && !workitem.isLocal) {
-        await api.postWorkitemComment(targetWorkitemId, commentBody.trim());
+      if (shouldPostComment) {
+        await api.postWorkitemComment(targetWorkitemId, trimmedComment);
         if (activeRunIdRef.current === requestRunId) {
           setCommentSynced(true);
+          setLastPostedComment(trimmedComment);
         }
         doneNotes.push('已发表云效评论');
       }
@@ -918,7 +926,13 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       }
       if (activeRunIdRef.current === requestRunId) {
         if (doneNotes.length === 0) {
-          setYunxiaoResult({ type: 'err', text: '请填写评论内容或选择目标状态' });
+          setYunxiaoResult({
+            type: 'err',
+            text:
+              trimmedComment && trimmedComment === lastPostedComment
+                ? '当前评论内容已发表过，如需流转状态请先选择目标状态，或修改评论后再发表'
+                : '请填写评论内容或选择目标状态',
+          });
         } else {
           setYunxiaoResult({ type: 'ok', text: doneNotes.join('，') });
         }
@@ -2105,18 +2119,21 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                         placeholder="选择或输入目标分支，如 develop / uat / release/..."
                         onFocus={(e) => {
                           setTargetQuery(mergeTargetBranch);
+                          setTargetSearching(false);
                           setTargetDropdownOpen(true);
                           e.currentTarget.select();
                         }}
                         onChange={(e) => {
                           setTargetQuery(e.target.value);
                           setMergeTargetBranch(e.target.value);
+                          setTargetSearching(true);
                           setMergeResult(null);
                           if (!targetDropdownOpen) setTargetDropdownOpen(true);
                         }}
                         onKeyDown={(e) => {
                           if (e.key === 'Escape') {
                             setTargetDropdownOpen(false);
+                            setTargetSearching(false);
                           } else if (
                             e.key === 'Enter' &&
                             targetDropdownOpen &&
@@ -2124,9 +2141,14 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                             filteredTargetBranches.length > 0
                           ) {
                             e.preventDefault();
-                            const first = filteredTargetBranches[0].name;
-                            setMergeTargetBranch(first);
-                            setTargetQuery(first);
+                            const typedLower = targetQuery.trim().toLowerCase();
+                            const exact = filteredTargetBranches.find(
+                              (b) => b.name.toLowerCase() === typedLower
+                            );
+                            const chosen = (exact || filteredTargetBranches[0]).name;
+                            setMergeTargetBranch(chosen);
+                            setTargetQuery(chosen);
+                            setTargetSearching(false);
                             setTargetDropdownOpen(false);
                           }
                         }}
@@ -2137,7 +2159,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                         tabIndex={-1}
                         onClick={() => {
                           setTargetDropdownOpen((open) => {
-                            if (!open) setTargetQuery('');
+                            if (!open) {
+                              setTargetQuery(mergeTargetBranch);
+                              setTargetSearching(false);
+                            }
                             return !open;
                           });
                         }}
@@ -2170,6 +2195,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                                   e.preventDefault();
                                   setMergeTargetBranch(b.name);
                                   setTargetQuery(b.name);
+                                  setTargetSearching(false);
                                   setTargetDropdownOpen(false);
                                   setMergeResult(null);
                                 }}
@@ -2508,8 +2534,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 <textarea
                   value={commentBody}
                   onChange={(e) => {
-                    setCommentBody(e.target.value);
-                    if (commentSynced) setCommentSynced(false);
+                    const nextVal = e.target.value;
+                    setCommentBody(nextVal);
+                    setCommentSynced(Boolean(lastPostedComment) && nextVal.trim() === lastPostedComment);
                   }}
                   rows={4}
                   className="w-full bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-3 py-2 text-xs text-[#111113] focus:outline-none focus:border-[#18181B] focus:bg-white resize-y transition"

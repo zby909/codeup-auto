@@ -31,30 +31,42 @@ function needsExperimentalSqliteFlag() {
   return (maj === 22 && min >= 5 && min < 13) || (maj === 23 && min < 4);
 }
 
-function commandExists(cmd) {
+function findCommandPath(cmd) {
   const probe = spawnSync(isWin ? 'where.exe' : 'which', [cmd], {
-    stdio: 'ignore',
+    encoding: 'utf8',
     windowsHide: true,
   });
-  return probe.status === 0;
+  if (probe.status !== 0) return '';
+  const lines = (probe.stdout || '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return '';
+  if (isWin) {
+    return lines.find((l) => /\.(exe|cmd|bat)$/i.test(l)) || lines[0];
+  }
+  return lines[0];
 }
 
 function resolvePnpmCommand() {
-  if (commandExists('pnpm')) return { bin: isWin ? 'pnpm.cmd' : 'pnpm', prefixArgs: [] };
-  if (commandExists('corepack')) {
-    return { bin: isWin ? 'corepack.cmd' : 'corepack', prefixArgs: ['pnpm'] };
-  }
-  return { bin: isWin ? 'npx.cmd' : 'npx', prefixArgs: ['--yes', 'pnpm'] };
+  const pnpmPath = findCommandPath('pnpm');
+  if (pnpmPath) return { bin: pnpmPath, prefixArgs: [] };
+  const corepackPath = findCommandPath('corepack');
+  if (corepackPath) return { bin: corepackPath, prefixArgs: ['pnpm'] };
+  const npxPath = findCommandPath('npx');
+  return { bin: npxPath || (isWin ? 'npx.cmd' : 'npx'), prefixArgs: ['--yes', 'pnpm'] };
 }
 
 function runPnpm(args, stepLabel) {
   const { bin, prefixArgs } = resolvePnpmCommand();
   const fullArgs = [...prefixArgs, ...args];
+  const needsShell = isWin && /\.(cmd|bat)$/i.test(bin);
+  const spawnBin = needsShell && bin.includes(' ') ? `"${bin}"` : bin;
   console.log(`${stepLabel}（执行: ${bin} ${fullArgs.join(' ')}）...`);
-  const res = spawnSync(bin, fullArgs, {
+  const res = spawnSync(spawnBin, fullArgs, {
     cwd: ROOT_DIR,
     stdio: 'inherit',
-    shell: isWin,
+    shell: needsShell,
   });
   if (res.error) {
     console.error(`[错误] 执行 ${bin} 失败：${res.error.message}`);
@@ -170,8 +182,10 @@ async function freeListeningPort(port) {
     process.exit(1);
   }
   if (Number(health.activeRunCount || 0) > 0 || health.updating === true) {
+    const writeOpsNote =
+      Number(health.activeWriteOps || 0) > 0 ? `，含 ${health.activeWriteOps} 项 Git/依赖写操作` : '';
     console.error(
-      `[提示] 端口 ${port} 上的工作台实例当前正忙（活动任务=${health.activeRunCount || 0}${health.updating ? '，正在执行自更新' : ''}），为防中断已取消覆盖重启。`
+      `[提示] 端口 ${port} 上的工作台实例当前正忙（活动任务=${health.activeRunCount || 0}${writeOpsNote}${health.updating ? '，正在执行自更新' : ''}），为防中断已取消覆盖重启。`
     );
     console.error(`       请直接访问 http://127.0.0.1:${port} 或待任务结束后再重启。`);
     process.exit(1);
@@ -208,7 +222,7 @@ async function main() {
   printHeader();
   checkNodeVersion();
 
-  if (!commandExists('git')) {
+  if (!findCommandPath('git')) {
     console.error('[错误] 未检测到 Git！请先安装 Git 并确保 git 命令在 PATH 中。');
     process.exit(1);
   }

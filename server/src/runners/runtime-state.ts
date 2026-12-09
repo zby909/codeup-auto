@@ -251,3 +251,9 @@ export function getActiveRunIds(): string[] {
 export function getPendingRunStartCount(): number {
   return pendingRunStarts.size;
 }
+
+export function getActiveWriteOperationCount(): number {
+  const keys = new Set<string>(activeWorkspaceWriteLocks.keys());
+  for (const k of activeRepoMerges) keys.add(k);
+  return keys.size;
+}

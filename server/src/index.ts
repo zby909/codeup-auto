@@ -18,7 +18,7 @@ import { updaterRouter } from './routes/updater.js';
 import { uploadsRouter } from './routes/uploads.js';
 import { yunxiaoRouter } from './routes/yunxiao.js';
 import { abortAllActiveRuns, getActiveRunIds } from './runners/manager.js';
-import { getPendingRunStartCount } from './runners/runtime-state.js';
+import { getActiveWriteOperationCount, getPendingRunStartCount } from './runners/runtime-state.js';
 import { isUpdateInProgress, RESTART_EXIT_CODE, setUpdaterRestartHandler } from './updater/service.js';
 
 ensureDataDirs();
@@ -81,13 +81,15 @@ app.use(
 app.use(express.json({ limit: '30mb' }));
 
 app.get('/api/health', (_req, res) => {
+  const activeWriteOps = getActiveWriteOperationCount();
   res.json({
     ok: true,
     app: 'codeup-auto',
     pid: process.pid,
     rootDir: ROOT_DIR,
     dbPath: getDbPath(),
-    activeRunCount: getActiveRunIds().length + getPendingRunStartCount(),
+    activeRunCount: getActiveRunIds().length + getPendingRunStartCount() + activeWriteOps,
+    activeWriteOps,
     updating: isUpdateInProgress(),
     time: new Date().toISOString(),
   });

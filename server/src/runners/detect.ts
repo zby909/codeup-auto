@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -174,6 +174,51 @@ export function shouldHideChildWindow(opts?: {
   const stderrIsTTY = opts?.stderrIsTTY ?? Boolean(process.stderr.isTTY);
   const hasConsole = stdoutIsTTY || stderrIsTTY || env.CODEUP_HAS_CONSOLE === '1';
   return !hasConsole;
+}
+
+/**
+ * Terminates a spawned CLI runner and any descendant subprocesses it started.
+ * On Windows, calls `taskkill /PID <pid> /T /F`.
+ * On POSIX (when spawned with `detached: true`), signals the entire process group `-pid`
+ * with `SIGTERM` and escalates to `SIGKILL` after 3s if still alive.
+ */
+export function killChildProcessTree(child: ChildProcess): void {
+  const pid = child.pid;
+  try {
+    if (process.platform === 'win32' && pid) {
+      const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.on('error', () => {
+        // ignore
+      });
+      return;
+    }
+    if (process.platform !== 'win32' && pid) {
+      try {
+        process.kill(-pid, 'SIGTERM');
+      } catch {
+        child.kill('SIGTERM');
+      }
+      const timer = setTimeout(() => {
+        try {
+          process.kill(-pid, 'SIGKILL');
+        } catch {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore (ESRCH when process group already exited)
+          }
+        }
+      }, 3_000);
+      timer.unref();
+      return;
+    }
+    child.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
 }
 
 export interface CliSpawnSpec {

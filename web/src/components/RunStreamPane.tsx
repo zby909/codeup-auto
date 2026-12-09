@@ -157,7 +157,8 @@ const RunComposer = memo(function RunComposer({
   if (activeDraftRunIdRef.current === run.id) {
     latestDraftRef.current = { text: followup, images: followupImages };
   }
-  const [uploadingImg, setUploadingImg] = useState(false);
+  const [uploadingImgCount, setUploadingImgCount] = useState(0);
+  const uploadingImg = uploadingImgCount > 0;
   const [nextMode, setNextMode] = useState<RunMode>(run.mode || 'execute');
   const [nextRunner, setNextRunner] = useState<RunnerType>(run.runner || 'agy');
   const [nextModel, setNextModel] = useState<string>(run.model || '');
@@ -337,7 +338,7 @@ const RunComposer = memo(function RunComposer({
     const imgFiles = files.filter((f) => f.type.startsWith('image/'));
     if (imgFiles.length === 0) return;
     const targetRunId = run.id;
-    setUploadingImg(true);
+    setUploadingImgCount((c) => c + 1);
     setErr('');
     const added: UploadedImage[] = [];
     try {
@@ -364,7 +365,7 @@ const RunComposer = memo(function RunComposer({
           saveComposerDraft(targetRunId, { text: prev.text, images: [...prev.images, ...added] });
         }
       }
-      setUploadingImg(false);
+      setUploadingImgCount((c) => Math.max(0, c - 1));
     }
   };
 
@@ -957,6 +958,7 @@ const RunComposer = memo(function RunComposer({
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
+                if (uploadingImg) return;
                 if (isCrossReviewRunning && onInterjectCrossReview) {
                   void handleInterjectCross(Boolean(e.ctrlKey || e.metaKey));
                 } else if (isRunning) {
@@ -1129,6 +1131,7 @@ const RunComposer = memo(function RunComposer({
                   type="button"
                   disabled={
                     Boolean(sending) ||
+                    uploadingImg ||
                     (!followup.trim() && followupImages.length === 0) ||
                     !run.worktree_path
                   }
@@ -1147,6 +1150,7 @@ const RunComposer = memo(function RunComposer({
                   type="button"
                   disabled={
                     Boolean(sending) ||
+                    uploadingImg ||
                     (!followup.trim() && followupImages.length === 0) ||
                     !run.worktree_path
                   }
@@ -1168,6 +1172,7 @@ const RunComposer = memo(function RunComposer({
                   type="button"
                   disabled={
                     Boolean(sending) ||
+                    uploadingImg ||
                     (!followup.trim() && followupImages.length === 0) ||
                     !run.worktree_path
                   }
@@ -1186,6 +1191,7 @@ const RunComposer = memo(function RunComposer({
                   type="button"
                   disabled={
                     Boolean(sending) ||
+                    uploadingImg ||
                     (!followup.trim() && followupImages.length === 0) ||
                     !run.worktree_path
                   }
@@ -1206,6 +1212,7 @@ const RunComposer = memo(function RunComposer({
                 type="button"
                 disabled={
                   Boolean(sending) ||
+                  uploadingImg ||
                   (!followup.trim() && followupImages.length === 0) ||
                   !run.worktree_path
                 }
