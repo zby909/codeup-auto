@@ -1063,43 +1063,88 @@ export async function downloadWorkitemFile(
   };
 }
 
-export async function saveWorkitemImagesForRun(
-  detail: YunxiaoWorkitemDetail,
-  runId: string
-): Promise<string[]> {
-  if (detail.isLocal || detail.id.startsWith('mock-')) return [];
+export function collectWorkitemImageRefs(
+  detail: YunxiaoWorkitemDetail
+): Array<{ fileId: string; name: string }> {
   const imageAttachmentRefs = (detail.attachments || [])
     .filter((att) => {
       const ext = (att.suffix || path.extname(att.name || '')).replace(/^\./, '').toLowerCase();
       return Boolean(att.id) && IMAGE_ATTACHMENT_SUFFIXES.has(ext);
     })
     .map((att) => ({ fileId: att.id, name: att.name }));
-  const allRefs = [...detail.images, ...detail.comments.flatMap((c) => c.images), ...imageAttachmentRefs];
+  const allRefs = [
+    ...(detail.images || []),
+    ...(detail.comments || []).flatMap((c) => c.images || []),
+    ...imageAttachmentRefs,
+  ];
   const unique = new Map<string, string>();
   for (const r of allRefs) {
-    if (!unique.has(r.fileId)) unique.set(r.fileId, r.name);
+    if (r?.fileId && !unique.has(r.fileId)) {
+      unique.set(r.fileId, r.name || `${r.fileId}.png`);
+    }
   }
-  if (unique.size === 0) return [];
+  return Array.from(unique.entries()).map(([fileId, name]) => ({ fileId, name }));
+}
 
+export async function saveWorkitemImageRefsForRun(
+  workitemId: string,
+  refs: Array<{ fileId: string; name: string }>,
+  runId: string,
+  options?: { prefix?: string; maxCount?: number }
+): Promise<{ paths: string[]; downloadedFileIds: string[]; skippedOverflowIds: string[] }> {
+  if (!workitemId || workitemId.startsWith('local-') || workitemId.startsWith('mock-')) {
+    return { paths: [], downloadedFileIds: [], skippedOverflowIds: [] };
+  }
+  if (!refs || refs.length === 0) {
+    return { paths: [], downloadedFileIds: [], skippedOverflowIds: [] };
+  }
+
+  const maxCount = options?.maxCount ?? 8;
+  const prefix = options?.prefix ? `${options.prefix}-` : '';
   const dir = path.join(RUN_ASSETS_DIR, runId, 'images');
   fs.mkdirSync(dir, { recursive: true });
 
   const savedPaths: string[] = [];
+  const downloadedFileIds: string[] = [];
+  const skippedOverflowIds: string[] = [];
   let idx = 0;
-  for (const [fileId, name] of unique.entries()) {
-    if (idx >= 6) break; // cap to 6 screenshots per run
+  for (const { fileId, name } of refs) {
+    if (idx >= maxCount) {
+      skippedOverflowIds.push(fileId);
+      continue;
+    }
     idx++;
     try {
-      const downloaded = await downloadWorkitemFile(detail.id, fileId);
-      const safeName = `${idx}-${(downloaded.fileName || name).replace(/[^a-zA-Z0-9._-]+/g, '_')}`;
+      const downloaded = await downloadWorkitemFile(workitemId, fileId);
+      const safeName = `${prefix}${idx}-${(downloaded.fileName || name).replace(/[^a-zA-Z0-9._-]+/g, '_')}`;
       const outPath = path.join(dir, safeName);
       fs.writeFileSync(outPath, downloaded.buffer);
       savedPaths.push(outPath);
+      downloadedFileIds.push(fileId);
     } catch {
       // non-fatal if one image fails
     }
   }
-  return savedPaths;
+  return { paths: savedPaths, downloadedFileIds, skippedOverflowIds };
+}
+
+export async function saveWorkitemImagesWithTracking(
+  detail: YunxiaoWorkitemDetail,
+  runId: string,
+  options?: { prefix?: string; maxCount?: number }
+): Promise<{ paths: string[]; downloadedFileIds: string[]; skippedOverflowIds: string[] }> {
+  if (detail.isLocal || detail.id.startsWith('mock-')) {
+    return { paths: [], downloadedFileIds: [], skippedOverflowIds: [] };
+  }
+  return saveWorkitemImageRefsForRun(detail.id, collectWorkitemImageRefs(detail), runId, options);
+}
+
+export async function saveWorkitemImagesForRun(
+  detail: YunxiaoWorkitemDetail,
+  runId: string
+): Promise<string[]> {
+  const res = await saveWorkitemImagesWithTracking(detail, runId);
+  return res.paths;
 }
 
 export async function updateWorkitemStatus(workitemId: string, statusId: string): Promise<void> {

@@ -292,6 +292,7 @@ export interface RunRecord {
   synced_user_notes?: string | null;
   synced_user_images?: string | null;
   synced_user_attachments?: string | null;
+  synced_yunxiao_state?: string | null;
   cross_state?: string;
   summary: string;
   error_message: string;

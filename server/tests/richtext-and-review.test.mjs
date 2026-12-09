@@ -16,7 +16,7 @@ import { AGY_READONLY_MUTATING_CMD_REGEX, buildAgyPlanSettings } from '../dist/r
 import { buildCodexExecArgs } from '../dist/runners/codex.js';
 import { extractPiMessageEndError } from '../dist/runners/pi.js';
 import { extractAttachmentFile } from '../dist/uploads/extract.js';
-import { buildInitialPrompt } from '../dist/runners/prompt.js';
+import { buildFollowupPrompt, buildInitialPrompt } from '../dist/runners/prompt.js';
 import { shouldHideChildWindow } from '../dist/runners/detect.js';
 
 test('parseYunxiaoRichText strips XSS bypass variants without corrupting safe URLs', () => {
@@ -640,4 +640,47 @@ test('shouldHideChildWindow inherits parent console on Windows terminals to prev
   assert.equal(shouldHideChildWindow({ platform: 'win32', env: {}, stdoutIsTTY: false, stderrIsTTY: false }), true);
   assert.equal(shouldHideChildWindow({ platform: 'win32', env: { CODEUP_FORCE_WINDOWS_HIDE: '1' }, stdoutIsTTY: true, stderrIsTTY: true }), true);
   assert.equal(shouldHideChildWindow({ platform: 'win32', env: { CODEUP_FORCE_WINDOWS_HIDE: '0' }, stdoutIsTTY: false, stderrIsTTY: false }), false);
+});
+
+test('buildFollowupPrompt injects live Yunxiao delta and handoff comments/attachments', () => {
+  const deltaPrompt = buildFollowupPrompt('云效需求有变动，你可以重新看看是不是', 'execute', [], {
+    yunxiaoDelta: {
+      subjectChanged: true,
+      latestSubject: '新增导出筛选字段',
+      descriptionChanged: true,
+      latestDescriptionMarkdown: '最新需求：导出表格需要额外包含 modelVersion 字段。',
+      newComments: [
+        { authorName: '高苗苗', createdAt: 1700000000000, content: '请顺便把列宽调宽一点' },
+      ],
+      newNonImageAttachments: [{ name: 'spec-v2.mp4', size: 3145728 }],
+      newImagesCount: 2,
+    },
+  });
+  assert.ok(deltaPrompt.includes('云效原单最新变动'));
+  assert.ok(deltaPrompt.includes('原单标题已更新**：新增导出筛选字段'));
+  assert.ok(deltaPrompt.includes('导出表格需要额外包含 modelVersion 字段'));
+  assert.ok(deltaPrompt.includes('高苗苗'));
+  assert.ok(deltaPrompt.includes('请顺便把列宽调宽一点'));
+  assert.ok(deltaPrompt.includes('spec-v2.mp4 (3.0 MB)'));
+  assert.ok(deltaPrompt.includes('新增的 2 张原单/评论截图'));
+
+  const handoffPrompt = buildFollowupPrompt('切到 Codex 继续改', 'execute', [], {
+    handoff: {
+      workitemSerial: 'FGWH-1364',
+      workitemSubject: '状态取消失败',
+      workitemType: '缺陷',
+      workitemDescription: '详情描述正文',
+      workitemComments: [{ authorName: '测试', content: '复现步骤见评论' }],
+      workitemNonImageAttachments: [{ name: 'repro.mp4', size: 1048576 }],
+      repoExtraRules: '',
+      latestUserNotes: '',
+      previousRunner: 'AGY',
+      previousSummary: '已排查完接口',
+      changedFilesSummary: '',
+      imageCount: 1,
+    },
+  });
+  assert.ok(handoffPrompt.includes('云效最新评论'));
+  assert.ok(handoffPrompt.includes('复现步骤见评论'));
+  assert.ok(handoffPrompt.includes('repro.mp4 (1.0 MB)'));
 });

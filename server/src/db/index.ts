@@ -155,6 +155,7 @@ for (const [col, def] of [
   ['synced_user_notes', 'TEXT'],
   ['synced_user_images', 'TEXT'],
   ['synced_user_attachments', 'TEXT'],
+  ['synced_yunxiao_state', 'TEXT'],
   ['cross_state', "TEXT NOT NULL DEFAULT ''"],
   ['repo_common_dir', "TEXT NOT NULL DEFAULT ''"],
 ] as const) {
@@ -476,6 +477,7 @@ export interface RunRecord {
   synced_user_notes?: string | null;
   synced_user_images?: string | null;
   synced_user_attachments?: string | null;
+  synced_yunxiao_state?: string | null;
   cross_state?: string;
   repo_common_dir?: string;
   summary: string;
@@ -491,9 +493,9 @@ export function createRunRecord(run: RunRecord): RunRecord {
       id, workitem_id, workitem_serial, workitem_subject, workitem_type,
       repo_id, runner, model, effort, actual_model, actual_effort, last_usage, permission_mode,
       workspace_mode, mode, status, branch_name, base_branch, worktree_path, session_id,
-      user_notes, synced_user_notes, synced_user_images, synced_user_attachments, cross_state,
+      user_notes, synced_user_notes, synced_user_images, synced_user_attachments, synced_yunxiao_state, cross_state,
       repo_common_dir, summary, error_message, mr_url, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     run.id,
     run.workitem_id,
@@ -519,6 +521,7 @@ export function createRunRecord(run: RunRecord): RunRecord {
     run.synced_user_notes ?? null,
     run.synced_user_images ?? null,
     run.synced_user_attachments ?? null,
+    run.synced_yunxiao_state ?? null,
     run.cross_state ?? '',
     run.repo_common_dir ?? '',
     run.summary,
@@ -540,13 +543,14 @@ export function updateRunRecord(id: string, patch: Partial<RunRecord>): RunRecor
   };
   db.prepare(`
     UPDATE runs SET
-      mode = ?, status = ?, branch_name = ?, base_branch = ?, worktree_path = ?,
+      workitem_subject = ?, mode = ?, status = ?, branch_name = ?, base_branch = ?, worktree_path = ?,
       session_id = ?, user_notes = ?, synced_user_notes = ?, synced_user_images = ?, synced_user_attachments = ?,
-      cross_state = ?, repo_common_dir = ?, summary = ?, error_message = ?, mr_url = ?,
+      synced_yunxiao_state = ?, cross_state = ?, repo_common_dir = ?, summary = ?, error_message = ?, mr_url = ?,
       runner = ?, model = ?, effort = ?, actual_model = ?, actual_effort = ?, last_usage = ?,
       permission_mode = ?, updated_at = ?
     WHERE id = ?
   `).run(
+    next.workitem_subject,
     next.mode,
     next.status,
     next.branch_name,
@@ -557,6 +561,7 @@ export function updateRunRecord(id: string, patch: Partial<RunRecord>): RunRecor
     next.synced_user_notes ?? null,
     next.synced_user_images ?? null,
     next.synced_user_attachments ?? null,
+    next.synced_yunxiao_state ?? null,
     next.cross_state ?? '',
     next.repo_common_dir ?? '',
     next.summary,

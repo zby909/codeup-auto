@@ -3,6 +3,12 @@ import path from 'node:path';
 import { PI_SESSIONS_DIR, RUN_ASSETS_DIR } from '../config.js';
 import { getSettings, type RunRecord, type WorkitemPrefsRecord } from '../db/index.js';
 import { resolveAttachmentMeta, resolveSafeUploadPath } from '../routes/uploads.js';
+import { collectWorkitemImageRefs } from '../yunxiao/client.js';
+import type {
+  YunxiaoAttachment,
+  YunxiaoComment,
+  YunxiaoWorkitemDetail,
+} from '../yunxiao/types.js';
 import { startAgyRun } from './agy.js';
 import { startCodexRun } from './codex.js';
 import { getPreferredPiDefaultModel } from './models.js';
@@ -260,6 +266,211 @@ export function computeWorkitemContextDelta(
     newImageFilenames,
     allAttachmentFilenames,
     newAttachmentFilenames,
+  };
+}
+
+const IMAGE_EXTS_SET = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp']);
+
+/**
+ * Deterministic 64-bit content fingerprint shared bit-for-bit with the frontend
+ * (works identically in Node and non-HTTPS browsers with zero external deps).
+ */
+export function contentFingerprint(text: string): string {
+  const input = text || '';
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + ((i & 0xff) << 16);
+    h2 = Math.imul(h2, 0x85ebca6b);
+    h2 ^= h2 >>> 13;
+  }
+  h1 ^= input.length;
+  h1 = Math.imul(h1, 0x01000193);
+  h2 ^= input.length;
+  h2 = Math.imul(h2, 0xc2b2ae35);
+  h2 ^= h2 >>> 16;
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function hashYunxiaoComment(c: YunxiaoComment): string {
+  const imgs = (c.images || []).map((i) => i.fileId).sort().join(',');
+  return contentFingerprint(`${(c.content || '').trim()}\0${imgs}`);
+}
+
+function listNonImageYunxiaoAttachments(detail: YunxiaoWorkitemDetail): YunxiaoAttachment[] {
+  return (detail.attachments || []).filter((att) => {
+    const ext = (att.suffix || path.extname(att.name || '')).replace(/^\./, '').toLowerCase();
+    return Boolean(att.id) && !IMAGE_EXTS_SET.has(ext);
+  });
+}
+
+export interface SyncedYunxiaoState {
+  subject: string;
+  descriptionHash: string;
+  descriptionLen: number;
+  commentHashes: Record<string, string>;
+  imageFileIds: string[];
+  attachmentIds: string[];
+  updatedAt?: number;
+}
+
+export function buildYunxiaoStateSnapshot(
+  detail: YunxiaoWorkitemDetail,
+  syncedImageFileIds: string[]
+): SyncedYunxiaoState {
+  const commentHashes: Record<string, string> = {};
+  for (const c of detail.comments || []) {
+    if (c.id) {
+      commentHashes[c.id] = hashYunxiaoComment(c);
+    }
+  }
+  const nonImageAttIds = listNonImageYunxiaoAttachments(detail).map((a) => a.id);
+  return {
+    subject: (detail.subject || '').trim(),
+    descriptionHash: contentFingerprint((detail.descriptionMarkdown || '').trim()),
+    descriptionLen: (detail.descriptionMarkdown || '').trim().length,
+    commentHashes,
+    imageFileIds: Array.from(new Set(syncedImageFileIds.filter(Boolean))),
+    attachmentIds: Array.from(new Set(nonImageAttIds)),
+    updatedAt: detail.updatedAt || undefined,
+  };
+}
+
+export function parseSyncedYunxiaoState(
+  raw: string | null | undefined
+): SyncedYunxiaoState | null {
+  if (!raw || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<SyncedYunxiaoState>;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.descriptionHash !== 'string') {
+      return null;
+    }
+    return {
+      subject: typeof parsed.subject === 'string' ? parsed.subject : '',
+      descriptionHash: parsed.descriptionHash,
+      descriptionLen: typeof parsed.descriptionLen === 'number' ? parsed.descriptionLen : 0,
+      commentHashes:
+        parsed.commentHashes && typeof parsed.commentHashes === 'object'
+          ? (parsed.commentHashes as Record<string, string>)
+          : {},
+      imageFileIds: Array.isArray(parsed.imageFileIds)
+        ? parsed.imageFileIds.filter((x): x is string => typeof x === 'string')
+        : [],
+      attachmentIds: Array.isArray(parsed.attachmentIds)
+        ? parsed.attachmentIds.filter((x): x is string => typeof x === 'string')
+        : [],
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface YunxiaoWorkitemDelta {
+  hasChanges: boolean;
+  isLegacyBaseline: boolean;
+  subjectChanged: boolean;
+  latestSubject: string;
+  descriptionChanged: boolean;
+  latestDescriptionMarkdown: string;
+  newOrUpdatedComments: YunxiaoComment[];
+  newImageRefs: Array<{ fileId: string; name: string }>;
+  newNonImageAttachments: YunxiaoAttachment[];
+  syncedImageFileIdsBefore: string[];
+}
+
+export function computeYunxiaoWorkitemDelta(
+  run: RunRecord,
+  latestDetail: YunxiaoWorkitemDetail
+): YunxiaoWorkitemDelta {
+  const latestSubject = (latestDetail.subject || '').trim();
+  const latestDesc = (latestDetail.descriptionMarkdown || '').trim();
+  const allImageRefs = collectWorkitemImageRefs(latestDetail);
+  const allNonImageAtts = listNonImageYunxiaoAttachments(latestDetail);
+  const prev = parseSyncedYunxiaoState(run.synced_yunxiao_state);
+
+  if (prev) {
+    const subjectChanged = Boolean(latestSubject && latestSubject !== prev.subject.trim());
+    const descriptionChanged = contentFingerprint(latestDesc) !== prev.descriptionHash;
+    const newOrUpdatedComments = (latestDetail.comments || []).filter((c) => {
+      if (!c.id) return false;
+      const prevHash = prev.commentHashes[c.id];
+      return !prevHash || prevHash !== hashYunxiaoComment(c);
+    });
+    const prevImgSet = new Set(prev.imageFileIds);
+    const newImageRefs = allImageRefs.filter((r) => !prevImgSet.has(r.fileId));
+    const prevAttSet = new Set(prev.attachmentIds);
+    const newNonImageAttachments = allNonImageAtts.filter((a) => !prevAttSet.has(a.id));
+    const hasChanges =
+      subjectChanged ||
+      descriptionChanged ||
+      newOrUpdatedComments.length > 0 ||
+      newImageRefs.length > 0 ||
+      newNonImageAttachments.length > 0;
+    return {
+      hasChanges,
+      isLegacyBaseline: false,
+      subjectChanged,
+      latestSubject,
+      descriptionChanged,
+      latestDescriptionMarkdown: latestDesc,
+      newOrUpdatedComments,
+      newImageRefs,
+      newNonImageAttachments,
+      syncedImageFileIdsBefore: prev.imageFileIds,
+    };
+  }
+
+  // Legacy run created before synced_yunxiao_state existed:
+  // Detect edits made AFTER run.created_at via gmtModified / comment.createdAt / attachment.createdAt.
+  const baselineTs = run.created_at || 0;
+  const subjectChanged = Boolean(
+    latestSubject && run.workitem_subject?.trim() && latestSubject !== run.workitem_subject.trim()
+  );
+  const modifiedAfterStart = Boolean(
+    baselineTs > 0 && latestDetail.updatedAt && latestDetail.updatedAt > baselineTs + 1000
+  );
+  const newOrUpdatedComments = (latestDetail.comments || []).filter(
+    (c) => Boolean(c.createdAt && baselineTs > 0 && c.createdAt > baselineTs + 1000)
+  );
+  const newNonImageAttachments = allNonImageAtts.filter(
+    (a) => Boolean(a.createdAt && baselineTs > 0 && a.createdAt > baselineTs + 1000)
+  );
+  const descriptionChanged = modifiedAfterStart && Boolean(latestDesc);
+
+  let newImageRefs: Array<{ fileId: string; name: string }> = [];
+  if (modifiedAfterStart) {
+    // Re-sync latest images (capped at 6 by downloader) so replaced or added screenshots are guaranteed visible
+    newImageRefs = allImageRefs;
+  } else if (newOrUpdatedComments.length > 0) {
+    const commentImgIds = new Set(
+      newOrUpdatedComments.flatMap((c) => (c.images || []).map((i) => i.fileId))
+    );
+    newImageRefs = allImageRefs.filter((r) => commentImgIds.has(r.fileId));
+  }
+
+  const hasChanges =
+    subjectChanged ||
+    descriptionChanged ||
+    newOrUpdatedComments.length > 0 ||
+    newImageRefs.length > 0 ||
+    newNonImageAttachments.length > 0;
+
+  return {
+    hasChanges,
+    isLegacyBaseline: true,
+    subjectChanged,
+    latestSubject,
+    descriptionChanged,
+    latestDescriptionMarkdown: latestDesc,
+    newOrUpdatedComments,
+    newImageRefs,
+    newNonImageAttachments,
+    // For legacy runs without detected changes, mark current images as already synced in baseline
+    syncedImageFileIdsBefore: hasChanges ? [] : allImageRefs.map((r) => r.fileId),
   };
 }
 

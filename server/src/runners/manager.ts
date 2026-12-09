@@ -19,11 +19,18 @@ import {
   prepareDirectWorkspace,
 } from '../git/service.js';
 import { isUpdateInProgress } from '../updater/service.js';
-import { getWorkitemDetail, saveWorkitemImagesForRun } from '../yunxiao/client.js';
+import {
+  getWorkitemDetail,
+  saveWorkitemImageRefsForRun,
+  saveWorkitemImagesWithTracking,
+} from '../yunxiao/client.js';
+import type { YunxiaoWorkitemDetail } from '../yunxiao/types.js';
 import {
   buildExtraEnv,
+  buildYunxiaoStateSnapshot,
   cleanupRunDiskAssets,
   computeWorkitemContextDelta,
+  computeYunxiaoWorkitemDelta,
   copyUserAttachmentsForRun,
   copyUserAttachmentsWithTracking,
   copyUserImagesForRun,
@@ -167,6 +174,26 @@ async function drainNextQueuedFollowup(runId: string): Promise<void> {
     });
   } finally {
     drainingQueueRuns.delete(runId);
+  }
+}
+
+async function fetchLatestYunxiaoWorkitemQuiet(
+  workitemId: string,
+  timeoutMs = 6_000
+): Promise<YunxiaoWorkitemDetail | null> {
+  if (!workitemId || workitemId.startsWith('local-') || workitemId.startsWith('mock-')) {
+    return null;
+  }
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      getWorkitemDetail(workitemId).catch(() => null),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -397,7 +424,8 @@ export async function startNewTaskRun(input: {
         });
       }
 
-      const yunxiaoImagePaths = await saveWorkitemImagesForRun(workitem, runId);
+      const yunxiaoImgRes = await saveWorkitemImagesWithTracking(workitem, runId);
+      const yunxiaoImagePaths = yunxiaoImgRes.paths;
       if (pending.isAborted()) {
         pending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
         if (!steeredAbortHandles.has(pending.handle)) {
@@ -488,10 +516,20 @@ export async function startNewTaskRun(input: {
         attachmentPaths: attachments.map((a) => a.localPath),
         expectedPending: pending,
         onLaunched: () => {
+          const yunxiaoStateJson =
+            !workitem.isLocal && !workitem.id.startsWith('mock-')
+              ? JSON.stringify(
+                  buildYunxiaoStateSnapshot(workitem, [
+                    ...yunxiaoImgRes.downloadedFileIds,
+                    ...yunxiaoImgRes.skippedOverflowIds,
+                  ])
+                )
+              : null;
           updateAndBroadcastRun(runId, {
             synced_user_notes: input.userNotes || '',
             synced_user_images: JSON.stringify(userImgCopy.copiedFilenames),
             synced_user_attachments: JSON.stringify(userAttCopy.copiedFilenames),
+            ...(yunxiaoStateJson ? { synced_yunxiao_state: yunxiaoStateJson } : {}),
           });
         },
       });
@@ -730,7 +768,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       turn = (async () => {
         try {
           const [workitem, diff] = await Promise.all([
-            getWorkitemDetail(capturedExisting.workitem_id).catch(() => null),
+            fetchLatestYunxiaoWorkitemQuiet(capturedExisting.workitem_id),
             getWorktreeDiff(capturedExisting.worktree_path, capturedExisting.base_branch).catch(() => null),
           ]);
           if (capturedPending.isAborted()) {
@@ -742,6 +780,20 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             return;
           }
           const repo = getRepoById(capturedExisting.repo_id) || null;
+          const handoffYunxiaoImgRes = workitem
+            ? await saveWorkitemImagesWithTracking(workitem, capturedExisting.id, {
+                prefix: `yx-handoff-t${turnIndex}`,
+                maxCount: 8,
+              })
+            : { paths: [], downloadedFileIds: [], skippedOverflowIds: [] };
+          if (capturedPending.isAborted()) {
+            capturedPending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
+            if (!steeredAbortHandles.has(capturedPending.handle)) {
+              recordAndEmit(capturedExisting.id, { kind: 'done', title: '已中止', content: '跨引擎交接期间已中止' });
+              updateAndBroadcastRun(capturedExisting.id, { status: 'aborted', error_message: '已手动中止执行' });
+            }
+            return;
+          }
           const ctxImgCopy = copyUserImagesWithTracking(
             delta.allImageFilenames,
             capturedExisting.id,
@@ -754,7 +806,11 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
           );
           const ctxImagePaths = ctxImgCopy.paths;
           const ctxAttachments = ctxAttCopy.attachments;
-          const allImagePaths = [...ctxImagePaths, ...composerImagePaths];
+          const allImagePaths = [
+            ...handoffYunxiaoImgRes.paths,
+            ...ctxImagePaths,
+            ...composerImagePaths,
+          ];
           const allAttachments = [...ctxAttachments, ...composerAttachments];
           // Any fresh session (`needsHandoff`: engine switch OR retry with no existing session_id)
           // only records files actually delivered to THIS new session (never merging stale sets).
@@ -767,9 +823,15 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
                   .map((f) => `- [${f.status}] \`${f.path}\` (+${f.additions}/-${f.deletions})`)
                   .join('\n')
               : '';
+          const handoffNonImageAtts = (workitem?.attachments || []).filter((att) => {
+            const ext = (att.suffix || att.name.split('.').pop() || '').replace(/^\./, '').toLowerCase();
+            return !['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'].includes(ext);
+          });
 
           const handoffParts = [
-            workitem?.descriptionMarkdown ? '原单需求描述' : '',
+            workitem?.descriptionMarkdown ? '最新原单需求描述' : '',
+            workitem && workitem.comments.length > 0 ? `${workitem.comments.length} 条云效评论` : '',
+            handoffYunxiaoImgRes.paths.length > 0 ? `${handoffYunxiaoImgRes.paths.length} 张原单截图` : '',
             delta.latestNotes.trim() ? `最新人工补充要求 (${delta.latestNotes.trim().length} 字)` : '',
             ctxAttachments.length > 0 ? `${ctxAttachments.length} 份需求附件` : '',
             ctxImagePaths.length > 0 ? `${ctxImagePaths.length} 张补充截图` : '',
@@ -793,9 +855,18 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             steeredFromAbort: input.steeredFromAbort,
             handoff: {
               workitemSerial: capturedExisting.workitem_serial,
-              workitemSubject: capturedExisting.workitem_subject,
+              workitemSubject: workitem?.subject?.trim() || capturedExisting.workitem_subject,
               workitemType: capturedExisting.workitem_type,
               workitemDescription: workitem?.descriptionMarkdown || '',
+              workitemComments: workitem?.comments?.map((c) => ({
+                authorName: c.authorName,
+                createdAt: c.createdAt,
+                content: c.content,
+              })),
+              workitemNonImageAttachments: handoffNonImageAtts.map((a) => ({
+                name: a.name,
+                size: a.size,
+              })),
               repoExtraRules: repo?.extra_rules || '',
               latestUserNotes: delta.latestNotes,
               previousRunner: prevRunnerLabel,
@@ -823,7 +894,20 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             expectedPending: capturedPending,
             onLaunched: () => {
               input.finishQueueDispatch?.('delivered');
+              const yunxiaoPatch: Partial<RunRecord> = {};
+              if (workitem && !workitem.isLocal && !workitem.id.startsWith('mock-')) {
+                yunxiaoPatch.synced_yunxiao_state = JSON.stringify(
+                  buildYunxiaoStateSnapshot(workitem, [
+                    ...handoffYunxiaoImgRes.downloadedFileIds,
+                    ...handoffYunxiaoImgRes.skippedOverflowIds,
+                  ])
+                );
+                if (workitem.subject?.trim() && workitem.subject.trim() !== capturedExisting.workitem_subject) {
+                  yunxiaoPatch.workitem_subject = workitem.subject.trim();
+                }
+              }
               updateAndBroadcastRun(capturedExisting.id, {
+                ...yunxiaoPatch,
                 synced_user_notes: delta.latestNotes,
                 synced_user_images: JSON.stringify(nextSyncedImages),
                 synced_user_attachments: JSON.stringify(nextSyncedAttachments),
@@ -843,88 +927,197 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
     } else {
       const capturedExisting = existing;
       const capturedPending = pending;
-      const deltaImgCopy = copyUserImagesWithTracking(
-        delta.newImageFilenames,
-        capturedExisting.id,
-        `ctx-img-t${turnIndex}`
-      );
-      const deltaAttCopy = copyUserAttachmentsWithTracking(
-        delta.newAttachmentFilenames,
-        capturedExisting.id,
-        `ctx-doc-t${turnIndex}`
-      );
-      const deltaImagePaths = deltaImgCopy.paths;
-      const deltaAttachments = deltaAttCopy.attachments;
-      const nextSyncedImages = Array.from(
-        new Set([...prevSyncedImages, ...deltaImgCopy.copiedFilenames])
-      );
-      const nextSyncedAttachments = Array.from(
-        new Set([...prevSyncedAttachments, ...deltaAttCopy.copiedFilenames])
-      );
+      turn = (async () => {
+        try {
+          const latestWorkitem = await fetchLatestYunxiaoWorkitemQuiet(capturedExisting.workitem_id);
+          if (capturedPending.isAborted()) {
+            capturedPending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
+            if (!steeredAbortHandles.has(capturedPending.handle)) {
+              recordAndEmit(capturedExisting.id, { kind: 'done', title: '已中止', content: '用户中止' });
+              updateAndBroadcastRun(capturedExisting.id, { status: 'aborted', error_message: '已手动中止执行' });
+            }
+            return;
+          }
 
-      const hasContextDelta =
-        delta.notesChanged || deltaImagePaths.length > 0 || deltaAttachments.length > 0;
-      if (hasContextDelta) {
-        const syncParts: string[] = [];
-        if (delta.notesChanged) {
-          syncParts.push(
-            delta.latestNotes.trim()
-              ? `人工补充要求已更新（${delta.latestNotes.trim().length} 字）`
-              : '人工补充要求已清空'
+          const yxDelta = latestWorkitem
+            ? computeYunxiaoWorkitemDelta(capturedExisting, latestWorkitem)
+            : null;
+          let yxDownloadedImgPaths: string[] = [];
+          let yxHandledFileIds: string[] = [];
+          if (latestWorkitem && yxDelta && yxDelta.newImageRefs.length > 0) {
+            const dlRes = await saveWorkitemImageRefsForRun(
+              latestWorkitem.id,
+              yxDelta.newImageRefs,
+              capturedExisting.id,
+              { prefix: `yx-t${turnIndex}`, maxCount: 8 }
+            );
+            yxDownloadedImgPaths = dlRes.paths;
+            yxHandledFileIds = [...dlRes.downloadedFileIds, ...dlRes.skippedOverflowIds];
+            if (capturedPending.isAborted()) {
+              capturedPending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
+              if (!steeredAbortHandles.has(capturedPending.handle)) {
+                recordAndEmit(capturedExisting.id, { kind: 'done', title: '已中止', content: '用户中止' });
+                updateAndBroadcastRun(capturedExisting.id, { status: 'aborted', error_message: '已手动中止执行' });
+              }
+              return;
+            }
+          }
+
+          const hasYunxiaoPromptDelta = Boolean(
+            yxDelta &&
+              (yxDelta.subjectChanged ||
+                yxDelta.descriptionChanged ||
+                yxDelta.newOrUpdatedComments.length > 0 ||
+                yxDelta.newNonImageAttachments.length > 0 ||
+                yxDownloadedImgPaths.length > 0)
           );
-        }
-        if (deltaImagePaths.length > 0) syncParts.push(`新增 ${deltaImagePaths.length} 张补充截图`);
-        if (deltaAttachments.length > 0) {
-          syncParts.push(
-            `新增 ${deltaAttachments.length} 份附件（${deltaAttachments.map((a) => a.name).join('、')}）`
+          if (hasYunxiaoPromptDelta && yxDelta) {
+            const yxParts: string[] = [];
+            if (yxDelta.subjectChanged) yxParts.push('原单标题已更新');
+            if (yxDelta.descriptionChanged) {
+              yxParts.push(
+                yxDelta.latestDescriptionMarkdown
+                  ? `原单描述已更新（${yxDelta.latestDescriptionMarkdown.length} 字）`
+                  : '原单描述已清空'
+              );
+            }
+            if (yxDelta.newOrUpdatedComments.length > 0) {
+              yxParts.push(`新增/更新 ${yxDelta.newOrUpdatedComments.length} 条云效评论`);
+            }
+            if (yxDownloadedImgPaths.length > 0) {
+              yxParts.push(`新增 ${yxDownloadedImgPaths.length} 张原单截图`);
+            }
+            if (yxDelta.newNonImageAttachments.length > 0) {
+              yxParts.push(
+                `新增 ${yxDelta.newNonImageAttachments.length} 个原单附件（${yxDelta.newNonImageAttachments.map((a) => a.name).join('、')}）`
+              );
+            }
+            recordAndEmit(capturedExisting.id, {
+              kind: 'system',
+              title: '已自动同步云效原单最新变更给 AI',
+              content: yxParts.join(' · '),
+            });
+          }
+
+          const deltaImgCopy = copyUserImagesWithTracking(
+            delta.newImageFilenames,
+            capturedExisting.id,
+            `ctx-img-t${turnIndex}`
           );
-        }
-        recordAndEmit(capturedExisting.id, {
-          kind: 'system',
-          title: '已自动同步「需求与补充」最新变更给 AI',
-          content: syncParts.join(' · '),
-        });
-      }
+          const deltaAttCopy = copyUserAttachmentsWithTracking(
+            delta.newAttachmentFilenames,
+            capturedExisting.id,
+            `ctx-doc-t${turnIndex}`
+          );
+          const deltaImagePaths = deltaImgCopy.paths;
+          const deltaAttachments = deltaAttCopy.attachments;
+          const nextSyncedImages = Array.from(
+            new Set([...prevSyncedImages, ...deltaImgCopy.copiedFilenames])
+          );
+          const nextSyncedAttachments = Array.from(
+            new Set([...prevSyncedAttachments, ...deltaAttCopy.copiedFilenames])
+          );
 
-      const allImagePaths = [...deltaImagePaths, ...composerImagePaths];
-      const allAttachments = [...deltaAttachments, ...composerAttachments];
-      const prompt = buildFollowupPrompt(input.message, nextMode, allAttachments, {
-        workspaceMode: capturedExisting.workspace_mode,
-        updatedUserNotes: delta.notesChanged ? delta.latestNotes : undefined,
-        newUserImagesCount: deltaImagePaths.length,
-        steeredFromAbort: input.steeredFromAbort,
-      });
+          const hasContextDelta =
+            delta.notesChanged || deltaImagePaths.length > 0 || deltaAttachments.length > 0;
+          if (hasContextDelta) {
+            const syncParts: string[] = [];
+            if (delta.notesChanged) {
+              syncParts.push(
+                delta.latestNotes.trim()
+                  ? `人工补充要求已更新（${delta.latestNotes.trim().length} 字）`
+                  : '人工补充要求已清空'
+              );
+            }
+            if (deltaImagePaths.length > 0) syncParts.push(`新增 ${deltaImagePaths.length} 张补充截图`);
+            if (deltaAttachments.length > 0) {
+              syncParts.push(
+                `新增 ${deltaAttachments.length} 份附件（${deltaAttachments.map((a) => a.name).join('、')}）`
+              );
+            }
+            recordAndEmit(capturedExisting.id, {
+              kind: 'system',
+              title: '已自动同步「需求与补充」最新变更给 AI',
+              content: syncParts.join(' · '),
+            });
+          }
 
-      turn = executeTurn({
-        runId: capturedExisting.id,
-        turnIndex,
-        runner: nextRunner,
-        model,
-        effort: nextEffort,
-        permissionMode: nextPerm,
-        provider,
-        mode: nextMode,
-        worktreePath: capturedExisting.worktree_path,
-        expectedBranch: capturedExisting.branch_name,
-        prompt,
-        imagePaths: allImagePaths,
-        attachmentPaths: allAttachments.map((a) => a.localPath),
-        resumeSessionId: capturedExisting.session_id || undefined,
-        expectedPending: capturedPending,
-        onLaunched: () => {
-          input.finishQueueDispatch?.('delivered');
-          updateAndBroadcastRun(capturedExisting.id, {
-            synced_user_notes: delta.latestNotes,
-            synced_user_images: JSON.stringify(nextSyncedImages),
-            synced_user_attachments: JSON.stringify(nextSyncedAttachments),
+          const allImagePaths = [...yxDownloadedImgPaths, ...deltaImagePaths, ...composerImagePaths];
+          const allAttachments = [...deltaAttachments, ...composerAttachments];
+          const prompt = buildFollowupPrompt(input.message, nextMode, allAttachments, {
+            workspaceMode: capturedExisting.workspace_mode,
+            updatedUserNotes: delta.notesChanged ? delta.latestNotes : undefined,
+            newUserImagesCount: deltaImagePaths.length,
+            steeredFromAbort: input.steeredFromAbort,
+            yunxiaoDelta:
+              hasYunxiaoPromptDelta && yxDelta
+                ? {
+                    subjectChanged: yxDelta.subjectChanged,
+                    latestSubject: yxDelta.latestSubject,
+                    descriptionChanged: yxDelta.descriptionChanged,
+                    latestDescriptionMarkdown: yxDelta.latestDescriptionMarkdown,
+                    newComments: yxDelta.newOrUpdatedComments.map((c) => ({
+                      authorName: c.authorName,
+                      createdAt: c.createdAt,
+                      content: c.content,
+                    })),
+                    newNonImageAttachments: yxDelta.newNonImageAttachments.map((a) => ({
+                      name: a.name,
+                      size: a.size,
+                    })),
+                    newImagesCount: yxDownloadedImgPaths.length,
+                  }
+                : null,
           });
-        },
-      }).catch((err: unknown) => {
-        capturedPending.finish({ exitCode: 1, summary: '' });
-        const msg = err instanceof Error ? err.message : String(err);
-        recordAndEmit(capturedExisting.id, { kind: 'error', title: '续跑启动失败', content: msg });
-        updateAndBroadcastRun(capturedExisting.id, { status: 'failed', error_message: msg });
-      });
+
+          await executeTurn({
+            runId: capturedExisting.id,
+            turnIndex,
+            runner: nextRunner,
+            model,
+            effort: nextEffort,
+            permissionMode: nextPerm,
+            provider,
+            mode: nextMode,
+            worktreePath: capturedExisting.worktree_path,
+            expectedBranch: capturedExisting.branch_name,
+            prompt,
+            imagePaths: allImagePaths,
+            attachmentPaths: allAttachments.map((a) => a.localPath),
+            resumeSessionId: capturedExisting.session_id || undefined,
+            expectedPending: capturedPending,
+            onLaunched: () => {
+              input.finishQueueDispatch?.('delivered');
+              const yunxiaoPatch: Partial<RunRecord> = {};
+              if (latestWorkitem && yxDelta && !latestWorkitem.isLocal && !latestWorkitem.id.startsWith('mock-')) {
+                const mergedSyncedImgIds = Array.from(
+                  new Set([...yxDelta.syncedImageFileIdsBefore, ...yxHandledFileIds])
+                );
+                yunxiaoPatch.synced_yunxiao_state = JSON.stringify(
+                  buildYunxiaoStateSnapshot(latestWorkitem, mergedSyncedImgIds)
+                );
+                if (yxDelta.subjectChanged && yxDelta.latestSubject) {
+                  yunxiaoPatch.workitem_subject = yxDelta.latestSubject;
+                }
+              }
+              updateAndBroadcastRun(capturedExisting.id, {
+                ...yunxiaoPatch,
+                synced_user_notes: delta.latestNotes,
+                synced_user_images: JSON.stringify(nextSyncedImages),
+                synced_user_attachments: JSON.stringify(nextSyncedAttachments),
+              });
+            },
+          });
+        } catch (err: unknown) {
+          capturedPending.finish({ exitCode: 1, summary: '' });
+          if (capturedPending.isAborted() && steeredAbortHandles.has(capturedPending.handle)) {
+            return;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          recordAndEmit(capturedExisting.id, { kind: 'error', title: '续跑启动失败', content: msg });
+          updateAndBroadcastRun(capturedExisting.id, { status: 'failed', error_message: msg });
+        }
+      })();
     }
 
     // A turn can abort or fail asynchronously before its launch callback runs.

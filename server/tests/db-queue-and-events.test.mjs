@@ -613,3 +613,125 @@ test('interjectCrossReviewSession rejects idle runs with 409 and checkpoint pres
   assert.equal(resumed.userInterjections[0].deliveredToCoder, false);
   db.deleteRunRecord('crossij1');
 });
+
+test('computeYunxiaoWorkitemDelta accurately diffs snapshots and supports legacy runs without false positives', () => {
+  const baseDetail = {
+    id: 'wi-yxsync-1',
+    serialNumber: 'FGWH-2001',
+    subject: '初始标题 2026',
+    category: 'Req',
+    workitemTypeName: '需求',
+    statusId: '1',
+    statusName: '待处理',
+    assignedToName: '张宝艺',
+    creatorName: '产品',
+    verifierIds: [],
+    verifierNames: [],
+    participantIds: [],
+    participantNames: [],
+    priority: '中',
+    seriousLevel: '',
+    createdAt: 10000,
+    updatedAt: 10000,
+    isMine: true,
+    descriptionMarkdown: '需求正文版本 v1（2026）',
+    images: [{ fileId: 'img-1', name: 'a.png', proxyUrl: '/img-1' }],
+    comments: [
+      {
+        id: 'c-1',
+        content: '第一条评论',
+        authorName: '测试',
+        createdAt: 10000,
+        images: [],
+      },
+    ],
+    attachments: [
+      { id: 'att-img-1', name: 'ui.png', suffix: 'png', size: 1024, createdAt: 10000 },
+      { id: 'att-vid-1', name: 'demo.mp4', suffix: 'mp4', size: 2048, createdAt: 10000 },
+    ],
+    workflowStatuses: [],
+  };
+
+  makeRun('yxsync1');
+  const snap = contextSync.buildYunxiaoStateSnapshot(baseDetail, ['img-1', 'att-img-1']);
+  db.updateRunRecord('yxsync1', {
+    workitem_id: baseDetail.id,
+    workitem_subject: baseDetail.subject,
+    synced_yunxiao_state: JSON.stringify(snap),
+  });
+  const savedRun = db.getRunById('yxsync1');
+  assert.ok(savedRun.synced_yunxiao_state);
+
+  // 1. Status-only / updatedAt-only bump must NOT trigger false-positive delta
+  const statusOnly = { ...baseDetail, statusName: '待确认', updatedAt: 999999 };
+  const d0 = contextSync.computeYunxiaoWorkitemDelta(savedRun, statusOnly);
+  assert.equal(d0.hasChanges, false);
+
+  // 2. Same-length 1-char description edit + title edit + new/edited comment + new image + new non-image attachment
+  const editedDetail = {
+    ...baseDetail,
+    subject: '更新后标题 2027',
+    descriptionMarkdown: '需求正文版本 v2（2027）',
+    updatedAt: 50000,
+    images: [
+      ...baseDetail.images,
+      { fileId: 'img-2', name: 'b.png', proxyUrl: '/img-2' },
+    ],
+    comments: [
+      { ...baseDetail.comments[0], content: '第一条评论（已补充）' },
+      {
+        id: 'c-2',
+        content: '新增一条产品补充说明',
+        authorName: '产品',
+        createdAt: 49000,
+        images: [{ fileId: 'img-3', name: 'c.png', proxyUrl: '/img-3' }],
+      },
+    ],
+    attachments: [
+      ...baseDetail.attachments,
+      { id: 'att-vid-2', name: 'repro-2.mp4', suffix: 'mp4', size: 4096, createdAt: 50000 },
+    ],
+  };
+  const d1 = contextSync.computeYunxiaoWorkitemDelta(savedRun, editedDetail);
+  assert.equal(d1.hasChanges, true);
+  assert.equal(d1.subjectChanged, true);
+  assert.equal(d1.descriptionChanged, true);
+  assert.equal(d1.newOrUpdatedComments.length, 2);
+  assert.deepEqual(
+    d1.newImageRefs.map((r) => r.fileId),
+    ['img-2', 'img-3']
+  );
+  assert.deepEqual(
+    d1.newNonImageAttachments.map((a) => a.id),
+    ['att-vid-2']
+  );
+
+  // 3. Legacy run (synced_yunxiao_state === null)
+  makeRun('yxlegacy1');
+  const legacyRun = {
+    ...db.getRunById('yxlegacy1'),
+    workitem_id: baseDetail.id,
+    workitem_subject: baseDetail.subject,
+    created_at: 20000,
+    synced_yunxiao_state: null,
+  };
+  const dLegacyUnchanged = contextSync.computeYunxiaoWorkitemDelta(legacyRun, baseDetail);
+  assert.equal(dLegacyUnchanged.hasChanges, false);
+  assert.deepEqual(dLegacyUnchanged.syncedImageFileIdsBefore, ['img-1', 'att-img-1']);
+
+  const dLegacyChanged = contextSync.computeYunxiaoWorkitemDelta(legacyRun, editedDetail);
+  assert.equal(dLegacyChanged.hasChanges, true);
+  assert.equal(dLegacyChanged.isLegacyBaseline, true);
+  assert.equal(dLegacyChanged.subjectChanged, true);
+  assert.equal(dLegacyChanged.descriptionChanged, true);
+  assert.equal(dLegacyChanged.newOrUpdatedComments.length, 1);
+  assert.equal(dLegacyChanged.newOrUpdatedComments[0].id, 'c-2');
+  assert.equal(dLegacyChanged.newImageRefs.length, 4);
+  assert.deepEqual(
+    dLegacyChanged.newNonImageAttachments.map((a) => a.id),
+    ['att-vid-2']
+  );
+
+  db.deleteRunRecord('yxsync1');
+  db.deleteRunRecord('yxlegacy1');
+});

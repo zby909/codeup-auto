@@ -74,6 +74,8 @@ interface RunStreamPaneProps {
   modelsCatalog: RunnerModelsCatalog | null;
   workitem?: WorkitemDetail | null;
   hasPendingContextSync?: boolean;
+  hasPendingYunxiaoSync?: boolean;
+  pendingYunxiaoSyncSummary?: string;
   crossCheckpoint?: CrossReviewCheckpoint | null;
   queuedFollowups?: QueuedFollowupItem[];
   onPostPlanToYunxiao?: (markdown: string) => Promise<void>;
@@ -107,6 +109,8 @@ const RunComposer = memo(function RunComposer({
   wasCrossInterrupted,
   crossCheckpoint,
   hasPendingContextSync,
+  hasPendingYunxiaoSync,
+  pendingYunxiaoSyncSummary,
   queuedFollowups,
   onContinue,
   onEnqueue,
@@ -126,6 +130,8 @@ const RunComposer = memo(function RunComposer({
   wasCrossInterrupted: boolean;
   crossCheckpoint: CrossReviewCheckpoint | null;
   hasPendingContextSync: boolean;
+  hasPendingYunxiaoSync: boolean;
+  pendingYunxiaoSyncSummary: string;
   queuedFollowups: QueuedFollowupItem[];
   onContinue: RunStreamPaneProps['onContinue'];
   onEnqueue?: RunStreamPaneProps['onEnqueue'];
@@ -678,8 +684,19 @@ const RunComposer = memo(function RunComposer({
           </div>
         )}
 
-        {((!isCrossReviewRunning && willSwitchRunner) || hasPendingContextSync) && (
+        {((!isCrossReviewRunning && willSwitchRunner) ||
+          hasPendingContextSync ||
+          hasPendingYunxiaoSync) && (
           <div className="flex items-center gap-2 flex-wrap">
+            {hasPendingYunxiaoSync && (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#EFF6FF] border border-[#BFDBFE] text-[11px] text-[#1D4ED8]">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#2563EB]" />
+                <span>
+                  检测到云效原单有新更新
+                  {pendingYunxiaoSyncSummary ? `（${pendingYunxiaoSyncSummary}）` : ''}，下轮追问将自动同步给 AI
+                </span>
+              </div>
+            )}
             {hasPendingContextSync && (
               <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-800">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
@@ -1220,6 +1237,8 @@ export const RunStreamPane = memo(function RunStreamPane({
   modelsCatalog,
   workitem,
   hasPendingContextSync = false,
+  hasPendingYunxiaoSync = false,
+  pendingYunxiaoSyncSummary = '',
   crossCheckpoint = null,
   queuedFollowups = [],
   onPostPlanToYunxiao,
@@ -1823,6 +1842,8 @@ export const RunStreamPane = memo(function RunStreamPane({
         wasCrossInterrupted={wasCrossInterrupted}
         crossCheckpoint={crossCheckpoint}
         hasPendingContextSync={hasPendingContextSync}
+        hasPendingYunxiaoSync={hasPendingYunxiaoSync}
+        pendingYunxiaoSyncSummary={pendingYunxiaoSyncSummary}
         queuedFollowups={queuedFollowups}
         onContinue={onContinue}
         onEnqueue={onEnqueue}

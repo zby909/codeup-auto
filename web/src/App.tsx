@@ -23,6 +23,7 @@ import { TaskDetailPane } from './components/TaskDetailPane';
 import { TaskSidebar } from './components/TaskSidebar';
 import { TopBar } from './components/TopBar';
 import { UpdateModal } from './components/UpdateModal';
+import { inspectPendingYunxiaoSync } from './utils/yunxiaoSync';
 import type {
   CliInfo,
   CrossReviewCheckpoint,
@@ -2089,6 +2090,48 @@ export default function App() {
     return false;
   }, [detail, activeRun, userNotesMap, userImagesMap, userAttachmentsMap]);
 
+  const yunxiaoSyncInfo = useMemo(
+    () => inspectPendingYunxiaoSync(detail, activeRun),
+    [detail, activeRun]
+  );
+
+  // If the backend live-fetched a newer Yunxiao workitem during a follow-up while Tab 01 still holds an older snapshot,
+  // quietly refresh `detail` in the background without touching user's form inputs or unsaved notes.
+  const staleYunxiaoRefreshKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (!yunxiaoSyncInfo.detailIsStale || !detail || !activeRun?.synced_yunxiao_state) return;
+    const key = `${detail.id}:${activeRun.synced_yunxiao_state}`;
+    if (staleYunxiaoRefreshKeyRef.current === key) return;
+    staleYunxiaoRefreshKeyRef.current = key;
+    let cancelled = false;
+    const targetId = detail.id;
+    void api
+      .getWorkitemDetail(targetId)
+      .then((res) => {
+        if (cancelled) return;
+        setDetail((prev) => (prev && prev.id === targetId ? res.workitem : prev));
+        setWorkitems((prev) =>
+          prev.map((item) =>
+            item.id === targetId
+              ? {
+                  ...item,
+                  subject: res.workitem.subject,
+                  statusId: res.workitem.statusId,
+                  statusName: res.workitem.statusName,
+                  updatedAt: res.workitem.updatedAt,
+                }
+              : item
+          )
+        );
+      })
+      .catch(() => {
+        // non-fatal; user can still manually refresh
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [yunxiaoSyncInfo.detailIsStale, detail, activeRun?.synced_yunxiao_state]);
+
   const activeCrossCheckpoint = useMemo<CrossReviewCheckpoint | null>(() => {
     if (
       !activeRun ||
@@ -2772,6 +2815,8 @@ export default function App() {
                         {...launchConfig}
                         activeRun={activeRun}
                         hasPendingContextSync={hasPendingContextSync}
+                        hasPendingYunxiaoSync={yunxiaoSyncInfo.hasPending}
+                        pendingYunxiaoSyncSummary={yunxiaoSyncInfo.summary}
                         onReturnToActiveRun={handleGoToStream}
                         onOpenNewRunModal={handleOpenNewRunModal}
                       />
@@ -2797,6 +2842,8 @@ export default function App() {
                         modelsCatalog={modelsCatalog}
                         workitem={detail}
                         hasPendingContextSync={hasPendingContextSync}
+                        hasPendingYunxiaoSync={yunxiaoSyncInfo.hasPending}
+                        pendingYunxiaoSyncSummary={yunxiaoSyncInfo.summary}
                         crossCheckpoint={activeCrossCheckpoint}
                         queuedFollowups={runQueue}
                         onPostPlanToYunxiao={handlePostPlanToYunxiao}

@@ -54,6 +54,8 @@ export interface LaunchConfigProps {
 interface StepOneLaunchBarProps extends LaunchConfigProps {
   activeRun: RunRecord | null;
   hasPendingContextSync: boolean;
+  hasPendingYunxiaoSync?: boolean;
+  pendingYunxiaoSyncSummary?: string;
   onReturnToActiveRun: () => void;
   onOpenNewRunModal: () => void;
 }
@@ -71,6 +73,8 @@ export function StepOneLaunchBar(props: StepOneLaunchBarProps) {
   const {
     activeRun,
     hasPendingContextSync,
+    hasPendingYunxiaoSync = false,
+    pendingYunxiaoSyncSummary = '',
     onReturnToActiveRun,
     onOpenNewRunModal,
     repos,
@@ -107,11 +111,24 @@ export function StepOneLaunchBar(props: StepOneLaunchBarProps) {
     return (
       <div className="shrink-0 border-t border-[#E4E4E7] bg-white px-5 py-2.5 flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-2 min-w-0 text-xs">
-          {hasPendingContextSync ? (
-            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-amber-200 bg-amber-50 text-amber-800 text-[11px] font-medium">
-              <Sparkles className="w-3 h-3 shrink-0" />
-              <span>已更新补充说明或附件，回到会话继续追问时将自动同步给 AI</span>
-            </span>
+          {hasPendingContextSync || hasPendingYunxiaoSync ? (
+            <div className="flex items-center gap-2 flex-wrap">
+              {hasPendingYunxiaoSync && (
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-[#BFDBFE] bg-[#EFF6FF] text-[#1D4ED8] text-[11px] font-medium">
+                  <Sparkles className="w-3 h-3 shrink-0" />
+                  <span>
+                    检测到云效原单有新更新
+                    {pendingYunxiaoSyncSummary ? `（${pendingYunxiaoSyncSummary}）` : ''}，回到会话追问时将自动同步给 AI
+                  </span>
+                </span>
+              )}
+              {hasPendingContextSync && (
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-amber-200 bg-amber-50 text-amber-800 text-[11px] font-medium">
+                  <Sparkles className="w-3 h-3 shrink-0" />
+                  <span>已更新补充说明或附件，回到会话继续追问时将自动同步给 AI</span>
+                </span>
+              )}
+            </div>
           ) : (
             <span className="inline-flex items-center gap-1.5 text-[#52525B] min-w-0 flex-wrap">
               <span>已有进行中的会话：</span>

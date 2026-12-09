@@ -144,16 +144,29 @@ ${modeInstructions}
 `;
 }
 
+export interface YunxiaoDeltaPromptExtras {
+  subjectChanged?: boolean;
+  latestSubject?: string;
+  descriptionChanged?: boolean;
+  latestDescriptionMarkdown?: string;
+  newComments?: Array<{ authorName: string; createdAt?: number; content: string }>;
+  newNonImageAttachments?: Array<{ name: string; size?: number }>;
+  newImagesCount?: number;
+}
+
 export interface FollowupContextExtras {
   workspaceMode?: WorkspaceMode;
   updatedUserNotes?: string | null;
   newUserImagesCount?: number;
   steeredFromAbort?: boolean;
+  yunxiaoDelta?: YunxiaoDeltaPromptExtras | null;
   handoff?: {
     workitemSerial: string;
     workitemSubject: string;
     workitemType: string;
     workitemDescription?: string;
+    workitemComments?: Array<{ authorName: string; createdAt?: number; content: string }>;
+    workitemNonImageAttachments?: Array<{ name: string; size?: number }>;
     repoExtraRules?: string;
     latestUserNotes?: string;
     previousRunner: string;
@@ -175,8 +188,17 @@ export function buildFollowupPrompt(
     updatedUserNotes,
     newUserImagesCount = 0,
     steeredFromAbort = false,
+    yunxiaoDelta,
     handoff,
   } = extras;
+
+  const formatAttachmentLine = (att: { name: string; size?: number }) => {
+    const sizeText =
+      typeof att.size === 'number' && att.size > 0
+        ? ` (${att.size >= 1024 * 1024 ? `${(att.size / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(att.size / 1024))} KB`})`
+        : '';
+    return `- ${att.name}${sizeText}`;
+  };
 
   if (steeredFromAbort) {
     sections.push(
@@ -192,6 +214,18 @@ export function buildFollowupPrompt(
     if (handoff.workitemDescription?.trim()) {
       handoffLines.push(
         `\n## 原始需求 / 缺陷描述\n${handoff.workitemDescription.trim().slice(0, 6000)}`
+      );
+    }
+    if (handoff.workitemComments && handoff.workitemComments.length > 0) {
+      const commentLines = handoff.workitemComments.slice(-10).map((c) => {
+        const ts = c.createdAt ? new Date(c.createdAt).toLocaleString('zh-CN') : '';
+        return `- **${c.authorName || '未知'}**${ts ? ` (${ts})` : ''}: ${(c.content || '').trim()}`;
+      });
+      handoffLines.push(`\n## 云效最新评论\n${commentLines.join('\n')}`);
+    }
+    if (handoff.workitemNonImageAttachments && handoff.workitemNonImageAttachments.length > 0) {
+      handoffLines.push(
+        `\n## 云效原单非图片附件\n${handoff.workitemNonImageAttachments.map(formatAttachmentLine).join('\n')}`
       );
     }
     if (handoff.repoExtraRules?.trim()) {
@@ -215,6 +249,42 @@ export function buildFollowupPrompt(
     }
     sections.push(handoffLines.join('\n'));
   } else {
+    if (yunxiaoDelta) {
+      const yxParts: string[] = [];
+      if (yunxiaoDelta.subjectChanged && yunxiaoDelta.latestSubject?.trim()) {
+        yxParts.push(`- **原单标题已更新**：${yunxiaoDelta.latestSubject.trim()}`);
+      }
+      if (yunxiaoDelta.descriptionChanged) {
+        const descText = (yunxiaoDelta.latestDescriptionMarkdown || '').trim();
+        yxParts.push(
+          descText
+            ? `### 最新「需求 / 缺陷描述」\n${descText.slice(0, 8000)}${descText.length > 8000 ? '\n...(其余内容已截断)' : ''}`
+            : '### 最新「需求 / 缺陷描述」\n（原单描述正文已被清空）'
+        );
+      }
+      if (yunxiaoDelta.newComments && yunxiaoDelta.newComments.length > 0) {
+        const lines = yunxiaoDelta.newComments.slice(-10).map((c) => {
+          const ts = c.createdAt ? new Date(c.createdAt).toLocaleString('zh-CN') : '';
+          return `- **${c.authorName || '未知'}**${ts ? ` (${ts})` : ''}: ${(c.content || '').trim()}`;
+        });
+        yxParts.push(`### 新增 / 更新的云效评论\n${lines.join('\n')}`);
+      }
+      if (yunxiaoDelta.newNonImageAttachments && yunxiaoDelta.newNonImageAttachments.length > 0) {
+        yxParts.push(
+          `### 新增云效原单非图片附件\n${yunxiaoDelta.newNonImageAttachments.map(formatAttachmentLine).join('\n')}`
+        );
+      }
+      if (yunxiaoDelta.newImagesCount && yunxiaoDelta.newImagesCount > 0) {
+        yxParts.push(
+          `（工作台已自动从云效拉取并下载新增的 ${yunxiaoDelta.newImagesCount} 张原单/评论截图，已随本轮追问一并附带，请结合查看。）`
+        );
+      }
+      if (yxParts.length > 0) {
+        sections.push(
+          `## 云效原单最新变动（工作台已自动从云效拉取同步，请务必以最新需求为准）\n\n${yxParts.join('\n\n')}`
+        );
+      }
+    }
     if (updatedUserNotes !== undefined && updatedUserNotes !== null) {
       if (updatedUserNotes.trim()) {
         sections.push(
