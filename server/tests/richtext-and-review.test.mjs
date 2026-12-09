@@ -684,3 +684,61 @@ test('buildFollowupPrompt injects live Yunxiao delta and handoff comments/attach
   assert.ok(handoffPrompt.includes('复现步骤见评论'));
   assert.ok(handoffPrompt.includes('repro.mp4 (1.0 MB)'));
 });
+
+test('cross-review keeps Round 1 unconstrained while lightly guarding Round 2+ scope creep', () => {
+  const mockRun = {
+    id: 'run-def-1',
+    workitem_id: 'wi-def-1',
+    workitem_serial: 'FGWH-1362',
+    workitem_subject: '弹窗交互优化',
+    workitem_type: '缺陷',
+    repo_id: 'repo-1',
+    runner: 'agy',
+    model: 'gemini',
+    effort: 'high',
+    actual_model: 'gemini',
+    actual_effort: 'high',
+    last_usage: '{}',
+    permission_mode: 'workspace',
+    workspace_mode: 'direct',
+    mode: 'execute',
+    status: 'waiting_review',
+    branch_name: 'develop',
+    base_branch: 'develop',
+    worktree_path: '/tmp/wt',
+    session_id: 'sid-1',
+    user_notes: '',
+    summary: '',
+    error_message: '',
+    mr_url: '',
+    created_at: Date.now(),
+    updated_at: Date.now(),
+  };
+  const mockDiff = {
+    exists: true,
+    branchName: 'develop',
+    baseBranch: 'develop',
+    files: [{ path: 'src/a.ts', status: 'M', additions: 5, deletions: 1 }],
+    patch: 'diff --git a/src/a.ts b/src/a.ts\n+const ok = true;',
+  };
+
+  const r1 = buildCrossReviewPrompt({ run: mockRun, diff: mockDiff, round: 1, autoFix: true, untilPass: true });
+  assert.ok(!r1.includes('克制过度防御'), 'Round 1 default prompt should stay lean and not handicap bug detection');
+
+  const coderFix = buildCoderFixFromReviewPrompt({
+    reviewMarkdown: '建议透传 rawError 给另外 2 个组件',
+    reviewerLabel: 'CODEX (gpt-5)',
+    round: 1,
+  });
+  assert.ok(coderFix.includes('误判、不适用或过度防御'));
+
+  const r2 = buildCrossReverifyPrompt({
+    run: mockRun,
+    diff: mockDiff,
+    round: 2,
+    coderReply: '已修复主问题，边缘时序采用最简局部方案',
+    isFinalCheck: false,
+    untilPass: true,
+  });
+  assert.ok(r2.includes('避免顺着上轮修补无谓扩大改动面'));
+});

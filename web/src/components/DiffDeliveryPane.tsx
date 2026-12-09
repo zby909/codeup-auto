@@ -1577,7 +1577,16 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                         type="button"
                         disabled={startingReview || run.status === 'running'}
                         onClick={() => {
-                          if (added) return;
+                          if (added) {
+                            const next = reviewCustomPrompt
+                              .split(/\r?\n/)
+                              .filter((line) => line.trim() !== `- ${preset.text}` && line.trim() !== preset.text)
+                              .join('\n')
+                              .trim();
+                            setReviewCustomPrompt(next);
+                            persistReviewPrompt(next, true);
+                            return;
+                          }
                           const trimmed = reviewCustomPrompt.trim();
                           const next = trimmed ? `${trimmed}\n- ${preset.text}` : `- ${preset.text}`;
                           setReviewCustomPrompt(next);
@@ -1588,7 +1597,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                             ? 'animate-pop-spring bg-[#EFF6FF] border-[#BFDBFE] text-[#2563EB] font-medium'
                             : 'bg-white hover:bg-[#F4F4F5] border-[#E4E4E7] text-[#52525B] hover:text-[#111113]'
                         }`}
-                        title={preset.text}
+                        title={added ? `再次点击移除：${preset.text}` : preset.text}
                       >
                         {added ? `✓ ${preset.label}` : `+ ${preset.label}`}
                       </button>
