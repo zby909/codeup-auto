@@ -64,6 +64,10 @@ const QUICK_PROMPT_PRESETS: Array<{ label: string; text: string }> = [
     label: '自查空态/异常/权限',
     text: '请重点自查空状态、Loading、接口报错兜底与权限边界条件，并在方案中注明关键自测点。',
   },
+  {
+    label: '浏览器测试复用调试端口',
+    text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
+  },
 ];
 
 function readFileAsDataUrl(file: File): Promise<string> {
