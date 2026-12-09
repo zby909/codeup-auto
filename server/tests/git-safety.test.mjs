@@ -993,3 +993,64 @@ test('commitAndPushWorktree gracefully handles linked-worktree .git/COMMIT_EDITM
     fs.rmSync(isoRepo, { recursive: true, force: true });
   }
 });
+
+test('commitAndPushWorktree auto-rebases behind remote branch without merge commit and aborts cleanly on conflict', async () => {
+  const bareOrigin = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-push-origin-'));
+  const devA = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-push-deva-'));
+  const devB = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-push-devb-'));
+  try {
+    git(bareOrigin, ['init', '--bare', '-b', 'develop']);
+
+    // Initial seed on develop
+    git(devA, ['init', '-b', 'develop']);
+    git(devA, ['config', 'user.email', 'a@example.com']);
+    git(devA, ['config', 'user.name', 'Dev A']);
+    git(devA, ['remote', 'add', 'origin', bareOrigin]);
+    fs.writeFileSync(path.join(devA, 'shared.txt'), 'line1\n', 'utf8');
+    fs.writeFileSync(path.join(devA, 'mine.txt'), 'mine-v1\n', 'utf8');
+    git(devA, ['add', '.']);
+    git(devA, ['commit', '-m', 'chore: initial']);
+    git(devA, ['push', '-u', 'origin', 'develop']);
+
+    // Colleague (devB) clones develop and pushes a non-conflicting commit
+    git(devB, ['clone', '-b', 'develop', bareOrigin, '.']);
+    git(devB, ['config', 'user.email', 'b@example.com']);
+    git(devB, ['config', 'user.name', 'Dev B']);
+    fs.writeFileSync(path.join(devB, 'colleague.txt'), 'from colleague\n', 'utf8');
+    git(devB, ['add', '.']);
+    git(devB, ['commit', '-m', 'feat: colleague work']);
+    git(devB, ['push', 'origin', 'develop']);
+
+    // 1. Dev A edits mine.txt while behind origin/develop -> commitAndPushWorktree auto-rebases & pushes linearly
+    fs.writeFileSync(path.join(devA, 'mine.txt'), 'mine-v2\n', 'utf8');
+    const pushRes = await commitAndPushWorktree(devA, 'develop', 'fix: my local change', true);
+    assert.equal(pushRes.committed, true);
+    assert.equal(pushRes.pushed, true);
+    assert.ok(pushRes.output.includes('rebase'));
+    assert.equal(git(devA, ['rev-list', '--merges', '--count', 'HEAD']), '0', 'must stay linear with zero merge commits');
+    assert.equal(fs.readFileSync(path.join(devA, 'colleague.txt'), 'utf8'), 'from colleague\n');
+    assert.equal(git(devA, ['rev-parse', 'HEAD']), git(bareOrigin, ['rev-parse', 'refs/heads/develop']));
+
+    // 2. Now colleague edits shared.txt and pushes; Dev A edits the same line -> must abort rebase cleanly and keep local commit!
+    git(devB, ['pull', '--ff-only', 'origin', 'develop']);
+    fs.writeFileSync(path.join(devB, 'shared.txt'), 'colleague-conflict-line\n', 'utf8');
+    git(devB, ['add', '.']);
+    git(devB, ['commit', '-m', 'fix: colleague shared']);
+    git(devB, ['push', 'origin', 'develop']);
+
+    fs.writeFileSync(path.join(devA, 'shared.txt'), 'my-conflict-line\n', 'utf8');
+    await assert.rejects(
+      () => commitAndPushWorktree(devA, 'develop', 'fix: my conflicting change', true),
+      /代码冲突.*已自动取消 rebase/
+    );
+    // Working tree must NOT be left in mid-rebase state and local commit must still exist intact!
+    assert.equal(git(devA, ['status', '--porcelain']), '');
+    assert.equal(git(devA, ['rev-parse', '--abbrev-ref', 'HEAD']), 'develop');
+    assert.equal(git(devA, ['log', '-1', '--pretty=%s']), 'fix: my conflicting change');
+    assert.equal(fs.readFileSync(path.join(devA, 'shared.txt'), 'utf8'), 'my-conflict-line\n');
+  } finally {
+    fs.rmSync(bareOrigin, { recursive: true, force: true });
+    fs.rmSync(devA, { recursive: true, force: true });
+    fs.rmSync(devB, { recursive: true, force: true });
+  }
+});

@@ -2150,11 +2150,76 @@ export async function commitAndPushWorktree(
     logs.push('工作区无新未提交改动，跳过 git commit');
   }
 
-  const revRes = await runGit(worktreePath, ['rev-parse', '--short', 'HEAD']);
-  const commitHash = revRes.stdout.trim();
+  let revRes = await runGit(worktreePath, ['rev-parse', '--short', 'HEAD']);
+  let commitHash = revRes.stdout.trim();
 
   let pushed = false;
   if (shouldPush) {
+    // Sync remote branch before pushing so direct-mode shared branches (e.g. develop behind origin/develop)
+    // automatically rebase cleanly onto latest remote commits without creating noisy merge commits.
+    const remoteRef = `refs/remotes/origin/${actualBranch}`;
+    const fetchBeforePush = await runGit(worktreePath, ['fetch', 'origin', actualBranch], 60_000);
+    if (fetchBeforePush.exitCode === 0) {
+      const hasRemoteRef = await runGit(worktreePath, ['rev-parse', '--verify', remoteRef], 8_000);
+      if (hasRemoteRef.exitCode === 0) {
+        const remoteAlreadyInHead = await runGit(
+          worktreePath,
+          ['merge-base', '--is-ancestor', remoteRef, 'HEAD'],
+          8_000
+        );
+        if (remoteAlreadyInHead.exitCode !== 0) {
+          const cleanCheck = await runGit(
+            worktreePath,
+            ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'],
+            10_000
+          );
+          if (cleanCheck.exitCode === 0 && !cleanCheck.stdout.trim()) {
+            const headBehindOnly = await runGit(
+              worktreePath,
+              ['merge-base', '--is-ancestor', 'HEAD', remoteRef],
+              8_000
+            );
+            if (headBehindOnly.exitCode === 0) {
+              const ffRes = await runGit(worktreePath, ['merge', '--ff-only', remoteRef], 60_000);
+              if (ffRes.exitCode === 0) {
+                logs.push(`已快进同步远程 origin/${actualBranch} 最新提交`);
+              }
+            } else {
+              const mergeCountRes = await runGit(
+                worktreePath,
+                ['rev-list', '--merges', '--count', `${remoteRef}..HEAD`],
+                8_000
+              );
+              const localMergeCount =
+                mergeCountRes.exitCode === 0 ? Number(mergeCountRes.stdout.trim()) || 0 : 0;
+
+              if (localMergeCount === 0) {
+                const rebaseRes = await runGit(worktreePath, ['rebase', remoteRef], 60_000);
+                if (rebaseRes.exitCode !== 0) {
+                  await runGit(worktreePath, ['rebase', '--abort'], 30_000);
+                  throw new Error(
+                    `推送前同步远程 origin/${actualBranch} 时发生代码冲突（已自动取消 rebase 保护现场，你的本地提交已保留且未丢失）。请先在 VS Code 或终端手动执行 git pull --rebase origin ${actualBranch} 解决冲突后再推送。\n${formatGitFailureOutput(rebaseRes)}`
+                  );
+                }
+                logs.push(`已自动同步远程 origin/${actualBranch} 最新提交（rebase，无多余 merge commit）`);
+              } else {
+                const mergeRes = await runGit(worktreePath, ['merge', '--no-edit', remoteRef], 60_000);
+                if (mergeRes.exitCode !== 0) {
+                  await runGit(worktreePath, ['merge', '--abort'], 30_000);
+                  throw new Error(
+                    `推送前合并远程 origin/${actualBranch} 时发生代码冲突（已自动取消 merge 保护现场，你的本地提交已保留且未丢失）。请先手动解决冲突后再推送。\n${formatGitFailureOutput(mergeRes)}`
+                  );
+                }
+                logs.push(`已自动合并同步远程 origin/${actualBranch} 最新提交`);
+              }
+            }
+            revRes = await runGit(worktreePath, ['rev-parse', '--short', 'HEAD']);
+            commitHash = revRes.stdout.trim();
+          }
+        }
+      }
+    }
+
     const pushRes = await runGit(worktreePath, ['push', '-u', 'origin', actualBranch], 120_000);
     if (pushRes.exitCode !== 0) {
       throw new Error(`git push 失败：${formatGitFailureOutput(pushRes) || pushRes.stderr}`);
