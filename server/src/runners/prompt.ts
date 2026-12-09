@@ -171,6 +171,7 @@ export interface FollowupContextExtras {
     latestUserNotes?: string;
     previousRunner: string;
     previousSummary?: string;
+    previousSummaryFilePath?: string;
     changedFilesSummary?: string;
     imageCount?: number;
   };
@@ -212,8 +213,9 @@ export function buildFollowupPrompt(
       `- **任务**：[${handoff.workitemSerial}] (${handoff.workitemType || '任务'}) ${handoff.workitemSubject}`,
     ];
     if (handoff.workitemDescription?.trim()) {
+      const desc = handoff.workitemDescription.trim();
       handoffLines.push(
-        `\n## 原始需求 / 缺陷描述\n${handoff.workitemDescription.trim().slice(0, 6000)}`
+        `\n## 原始需求 / 缺陷描述\n${desc.slice(0, 6000)}${desc.length > 6000 ? '\n...(其余内容已截断)' : ''}`
       );
     }
     if (handoff.workitemComments && handoff.workitemComments.length > 0) {
@@ -237,8 +239,18 @@ export function buildFollowupPrompt(
       );
     }
     if (handoff.previousSummary?.trim()) {
+      const prevFull = handoff.previousSummary.trim();
+      const HANDOFF_SUMMARY_LIMIT = 12_000;
+      const truncatedNote =
+        prevFull.length > HANDOFF_SUMMARY_LIMIT
+          ? `\n\n...（以上内容超出 ${HANDOFF_SUMMARY_LIMIT.toLocaleString()} 字已截断，原文共 ${prevFull.length.toLocaleString()} 字${
+              handoff.previousSummaryFilePath
+                ? `，完整内容已保存至 \`${handoff.previousSummaryFilePath}\`，请按需读取后半段完整方案`
+                : ''
+            }）`
+          : '';
       handoffLines.push(
-        `\n## 上一引擎最新进展总结\n${handoff.previousSummary.trim().slice(0, 4000)}`
+        `\n## 上一引擎最新进展总结\n> 以下为上一引擎的阶段分析，仅供参考；请结合代码现状与实际运行现象独立判断，不必被前任假设局限。\n\n${prevFull.slice(0, HANDOFF_SUMMARY_LIMIT)}${truncatedNote}`
       );
     }
     if (handoff.changedFilesSummary?.trim()) {

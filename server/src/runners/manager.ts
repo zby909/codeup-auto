@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
+import { RUN_ASSETS_DIR } from '../config.js';
 import {
   createRunRecord,
   getRepoById,
@@ -863,6 +865,20 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
                 : '已注入任务标题与当前分支状态。',
           });
 
+          const fullPrevSummary = (capturedExisting.summary || '').trim();
+          let previousSummaryFilePath: string | undefined;
+          if (fullPrevSummary.length > 12_000) {
+            try {
+              const handoffDir = path.join(RUN_ASSETS_DIR, capturedExisting.id);
+              fs.mkdirSync(handoffDir, { recursive: true });
+              const outFile = path.join(handoffDir, `handoff-prev-reply-t${turnIndex}.md`);
+              fs.writeFileSync(outFile, fullPrevSummary, 'utf8');
+              previousSummaryFilePath = outFile;
+            } catch {
+              // non-fatal: inline truncation notice still applies
+            }
+          }
+
           const prompt = buildFollowupPrompt(input.message, nextMode, allAttachments, {
             workspaceMode: capturedExisting.workspace_mode,
             steeredFromAbort: input.steeredFromAbort,
@@ -883,7 +899,8 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
               repoExtraRules: repo?.extra_rules || '',
               latestUserNotes: delta.latestNotes,
               previousRunner: prevRunnerLabel,
-              previousSummary: capturedExisting.summary || '',
+              previousSummary: fullPrevSummary,
+              previousSummaryFilePath,
               changedFilesSummary,
               imageCount: allImagePaths.length,
             },

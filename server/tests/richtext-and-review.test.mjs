@@ -683,6 +683,24 @@ test('buildFollowupPrompt injects live Yunxiao delta and handoff comments/attach
   assert.ok(handoffPrompt.includes('云效最新评论'));
   assert.ok(handoffPrompt.includes('复现步骤见评论'));
   assert.ok(handoffPrompt.includes('repro.mp4 (1.0 MB)'));
+  assert.ok(handoffPrompt.includes('不必被前任假设局限'));
+
+  // Long previousSummary (>12,000 chars) must include explicit truncation notice + saved file path
+  const longSummary = `${'A'.repeat(5000)}MID_PLAN_SECTION${'B'.repeat(9000)}TAIL_MARKER`;
+  const longHandoff = buildFollowupPrompt('继续实现', 'execute', [], {
+    handoff: {
+      workitemSerial: 'FGWH-1360',
+      workitemSubject: '定位滚动',
+      workitemType: '缺陷',
+      previousRunner: 'AGY',
+      previousSummary: longSummary,
+      previousSummaryFilePath: '/tmp/run-assets/r1/handoff-prev-reply-t2.md',
+    },
+  });
+  assert.ok(longHandoff.includes('MID_PLAN_SECTION'), 'inline limit raised to 12,000 chars should preserve mid-plan sections');
+  assert.ok(!longHandoff.includes('TAIL_MARKER'), 'content past 12,000 chars should still be bounded inline');
+  assert.ok(longHandoff.includes('已截断'), 'truncation must be explicitly marked');
+  assert.ok(longHandoff.includes('handoff-prev-reply-t2.md'), 'truncation notice must point to saved full file');
 });
 
 test('cross-review keeps Round 1 unconstrained while lightly guarding Round 2+ scope creep', () => {
