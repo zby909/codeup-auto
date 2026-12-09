@@ -2,9 +2,14 @@ import { memo, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
+  Camera,
+  Check,
+  Download,
   Eraser,
+  ExternalLink,
   Eye,
   FileCode2,
+  Film,
   Image as ImageIcon,
   ImagePlus,
   Loader2,
@@ -16,7 +21,12 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import type { UploadedAttachment, UploadedImage, WorkitemDetail } from '../types';
+import type {
+  UploadedAttachment,
+  UploadedImage,
+  WorkitemDetail,
+  YunxiaoAttachmentItem,
+} from '../types';
 import { ImageLightbox } from './ImageLightbox';
 import { MarkdownView } from './MarkdownView';
 
@@ -70,6 +80,363 @@ function formatChars(n: number): string {
   return `${n} 字`;
 }
 
+function formatBytes(bytes?: number): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${bytes} B`;
+}
+
+const VIDEO_EXTS = new Set(['mp4', 'm4v', 'webm', 'mov', 'ogv']);
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp']);
+const AUDIO_EXTS = new Set(['mp3', 'wav', 'ogg', 'm4a']);
+
+function getAttachmentExt(att: YunxiaoAttachmentItem): string {
+  if (att.suffix?.trim()) return att.suffix.trim().replace(/^\./, '').toLowerCase();
+  const idx = att.name.lastIndexOf('.');
+  return idx >= 0 ? att.name.slice(idx + 1).trim().toLowerCase() : '';
+}
+
+function getAttachmentProxyUrl(workitemId: string, att: YunxiaoAttachmentItem): string {
+  return (
+    att.proxyUrl ||
+    `/api/yunxiao/workitems/${encodeURIComponent(workitemId)}/files/${encodeURIComponent(att.id)}`
+  );
+}
+
+const VideoAttachmentCard = memo(function VideoAttachmentCard({
+  workitemId,
+  att,
+  visible = true,
+  onCaptureFrame,
+}: {
+  workitemId: string;
+  att: YunxiaoAttachmentItem;
+  visible?: boolean;
+  onCaptureFrame: (img: UploadedImage) => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [playErr, setPlayErr] = useState(false);
+  const [capturing, setCapturing] = useState(false);
+  const [captureMsg, setCaptureMsg] = useState('');
+  const [captureErr, setCaptureErr] = useState('');
+  const src = getAttachmentProxyUrl(workitemId, att);
+  const downloadHref = `${src}?download=1`;
+  const ext = getAttachmentExt(att) || 'video';
+  const sizeLabel = formatBytes(att.size);
+
+  useEffect(() => {
+    if (!visible && videoRef.current && !videoRef.current.paused) {
+      videoRef.current.pause();
+    }
+  }, [visible]);
+
+  const handleCaptureCurrentFrame = async () => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      setCaptureErr('请先点击播放或等待视频画面加载后再截帧');
+      return;
+    }
+    setCapturing(true);
+    setCaptureErr('');
+    setCaptureMsg('');
+    try {
+      const maxWidth = 1920;
+      const scale = video.videoWidth > maxWidth ? maxWidth / video.videoWidth : 1;
+      const w = Math.max(1, Math.round(video.videoWidth * scale));
+      const h = Math.max(1, Math.round(video.videoHeight * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('无法初始化画布上下文');
+      ctx.drawImage(video, 0, 0, w, h);
+      let dataUrl = canvas.toDataURL('image/png');
+      if (dataUrl.length > 3_200_000) {
+        dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+      }
+      const sec = Math.max(0, Math.floor(video.currentTime || 0));
+      const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+      const ss = String(sec % 60).padStart(2, '0');
+      const baseName = att.name.replace(/\.[^.]+$/, '').slice(0, 40) || 'video';
+      const frameName = `${baseName}-${mm}m${ss}s.${dataUrl.startsWith('data:image/jpeg') ? 'jpg' : 'png'}`;
+      const res = await api.uploadImage(dataUrl, frameName);
+      onCaptureFrame(res.image);
+      setCaptureMsg(`已截取 ${mm}:${ss} 画面并添加到上方补充截图`);
+      setTimeout(() => setCaptureMsg(''), 3500);
+    } catch (e) {
+      setCaptureErr(e instanceof Error ? e.message : '截取视频帧失败');
+    } finally {
+      setCapturing(false);
+    }
+  };
+
+  return (
+    <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] overflow-hidden">
+      <div className="px-3.5 py-2 border-b border-[#E4E4E7] bg-white flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-2 min-w-0">
+          <Film className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
+          <span className="px-1.5 py-0.5 rounded bg-[#EFF6FF] text-[#2563EB] font-mono text-[10px] font-semibold uppercase shrink-0">
+            {ext}
+          </span>
+          <span className="text-xs font-medium text-[#111113] truncate" title={att.name}>
+            {att.name}
+          </span>
+          {sizeLabel && (
+            <span className="text-[11px] font-mono text-[#71717A] shrink-0">{sizeLabel}</span>
+          )}
+          {att.creatorName && (
+            <span className="text-[11px] text-[#71717A] hidden sm:inline shrink-0">
+              · {att.creatorName}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            disabled={capturing || playErr}
+            onClick={() => void handleCaptureCurrentFrame()}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11px] font-medium text-[#111113] disabled:opacity-45 cursor-pointer transition"
+            title="将视频当前暂停画面截成图片，自动添加到上方「人工补充要求」截图给 AI 查看"
+          >
+            {capturing ? (
+              <Loader2 className="w-3 h-3 animate-spin text-[#2563EB]" />
+            ) : captureMsg ? (
+              <Check className="w-3 h-3 text-emerald-600" />
+            ) : (
+              <Camera className="w-3 h-3 text-[#52525B]" />
+            )}
+            <span>{captureMsg ? '已截帧给 AI' : '截取当前帧给 AI'}</span>
+          </button>
+          <a
+            href={downloadHref}
+            download={att.name}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11px] font-medium text-[#52525B] hover:text-[#111113] transition"
+            title="下载视频到本地"
+          >
+            <Download className="w-3 h-3" />
+            <span>下载</span>
+          </a>
+        </div>
+      </div>
+
+      <div className="p-3 space-y-2">
+        {playErr ? (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 flex items-center justify-between gap-2 flex-wrap text-xs text-amber-900">
+            <span>当前浏览器无法直接解码该视频格式（如 HEVC / 非标准编码），请下载后使用本地播放器观看。</span>
+            <a
+              href={downloadHref}
+              download={att.name}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-amber-300 text-amber-900 font-medium hover:bg-amber-100 transition"
+            >
+              <Download className="w-3 h-3" />
+              <span>下载本地观看</span>
+            </a>
+          </div>
+        ) : (
+          <video
+            ref={videoRef}
+            src={src}
+            controls
+            preload="metadata"
+            playsInline
+            onError={() => setPlayErr(true)}
+            className="w-full max-h-[420px] rounded-lg bg-black border border-[#E4E4E7]"
+          />
+        )}
+        {captureMsg && (
+          <div className="text-[11px] text-emerald-700 font-medium">{captureMsg}</div>
+        )}
+        {captureErr && (
+          <div className="text-[11px] text-rose-600">{captureErr}</div>
+        )}
+      </div>
+    </div>
+  );
+});
+
+const YunxiaoAttachmentsSection = memo(function YunxiaoAttachmentsSection({
+  workitemId,
+  attachments,
+  visible = true,
+  onPreviewImg,
+  onCaptureVideoFrame,
+}: {
+  workitemId: string;
+  attachments: YunxiaoAttachmentItem[];
+  visible?: boolean;
+  onPreviewImg: (url: string) => void;
+  onCaptureVideoFrame: (img: UploadedImage) => void;
+}) {
+  if (!attachments || attachments.length === 0) return null;
+
+  const videos = attachments.filter((a) => VIDEO_EXTS.has(getAttachmentExt(a)));
+  const images = attachments.filter((a) => IMAGE_EXTS.has(getAttachmentExt(a)));
+  const audios = attachments.filter((a) => AUDIO_EXTS.has(getAttachmentExt(a)));
+  const others = attachments.filter((a) => {
+    const ext = getAttachmentExt(a);
+    return !VIDEO_EXTS.has(ext) && !IMAGE_EXTS.has(ext) && !AUDIO_EXTS.has(ext);
+  });
+
+  return (
+    <section className="rounded-xl border border-[#E4E4E7] bg-white p-5 space-y-3.5">
+      <div className="flex items-center justify-between gap-2 flex-wrap border-b border-[#F0F0F2] pb-2.5">
+        <div className="flex items-center gap-2">
+          <Paperclip className="w-3.5 h-3.5 text-[#52525B]" />
+          <h3 className="text-[13.5px] font-semibold text-[#111113] tracking-[-0.01em]">
+            云效原单附件
+          </h3>
+          <span className="px-2 py-0.5 rounded bg-[#F4F4F5] text-[11px] font-mono text-[#71717A] tabular-nums">
+            {attachments.length} 个
+          </span>
+        </div>
+        {videos.length > 0 && (
+          <span className="text-[11px] text-[#71717A]">
+            支持在线播放与拖动进度；暂停在问题画面点「截取当前帧给 AI」即可发给 AI 分析
+          </span>
+        )}
+      </div>
+
+      {videos.length > 0 && (
+        <div className="space-y-3">
+          {videos.map((att) => (
+            <VideoAttachmentCard
+              key={att.id}
+              workitemId={workitemId}
+              att={att}
+              visible={visible}
+              onCaptureFrame={onCaptureVideoFrame}
+            />
+          ))}
+        </div>
+      )}
+
+      {images.length > 0 && (
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+          {images.map((att) => {
+            const src = getAttachmentProxyUrl(workitemId, att);
+            const sizeLabel = formatBytes(att.size);
+            return (
+              <div
+                key={att.id}
+                className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-2 space-y-1.5"
+              >
+                <img
+                  src={src}
+                  alt={att.name}
+                  onClick={() => onPreviewImg(src)}
+                  className="w-full h-32 object-contain rounded-md bg-white cursor-zoom-in"
+                />
+                <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                  <span className="text-[#3F3F46] truncate" title={att.name}>
+                    {att.name}
+                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {sizeLabel && <span className="text-[#71717A] font-mono text-[10px]">{sizeLabel}</span>}
+                    <a
+                      href={`${src}?download=1`}
+                      download={att.name}
+                      className="p-0.5 rounded text-[#71717A] hover:text-[#111113] transition"
+                      title="下载图片"
+                    >
+                      <Download className="w-3 h-3" />
+                    </a>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {audios.length > 0 && (
+        <div className="space-y-2">
+          {audios.map((att) => {
+            const src = getAttachmentProxyUrl(workitemId, att);
+            return (
+              <div
+                key={att.id}
+                className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 py-2.5 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-[#111113] truncate">{att.name}</span>
+                  <a
+                    href={`${src}?download=1`}
+                    download={att.name}
+                    className="inline-flex items-center gap-1 text-[11px] text-[#52525B] hover:text-[#111113]"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>下载</span>
+                  </a>
+                </div>
+                <audio src={src} controls preload="metadata" className="w-full h-9" />
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {others.length > 0 && (
+        <div className="space-y-1.5">
+          {others.map((att) => {
+            const src = getAttachmentProxyUrl(workitemId, att);
+            const ext = getAttachmentExt(att);
+            const sizeLabel = formatBytes(att.size);
+            const isPdf = ext === 'pdf';
+            return (
+              <div
+                key={att.id}
+                className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-3 py-2 flex items-center justify-between gap-2"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <FileCode2 className="w-3.5 h-3.5 text-[#52525B] shrink-0" />
+                  {ext && (
+                    <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#52525B] font-mono text-[10px] uppercase shrink-0">
+                      {ext}
+                    </span>
+                  )}
+                  <span className="text-xs font-medium text-[#111113] truncate" title={att.name}>
+                    {att.name}
+                  </span>
+                  {sizeLabel && (
+                    <span className="text-[11px] font-mono text-[#71717A] shrink-0">{sizeLabel}</span>
+                  )}
+                  {att.creatorName && (
+                    <span className="text-[11px] text-[#71717A] hidden sm:inline shrink-0">
+                      · {att.creatorName}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {isPdf && (
+                    <a
+                      href={src}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11px] text-[#3F3F46] transition"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span>预览</span>
+                    </a>
+                  )}
+                  <a
+                    href={`${src}?download=1`}
+                    download={att.name}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11px] text-[#3F3F46] transition"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>下载</span>
+                  </a>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+});
+
 const DescriptionSection = memo(function DescriptionSection({
   detail,
   onPreviewImg,
@@ -114,6 +481,12 @@ const DescriptionSection = memo(function DescriptionSection({
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#F4F4F5] text-[#52525B] text-[11px] font-medium">
               <ImageIcon className="w-3 h-3 text-[#71717A]" />
               含 {detail.images.length} 张截图（AI 可直读）
+            </span>
+          )}
+          {detail.attachments && detail.attachments.length > 0 && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#EFF6FF] text-[#2563EB] text-[11px] font-medium">
+              <Paperclip className="w-3 h-3" />
+              含 {detail.attachments.length} 个原单附件
             </span>
           )}
         </div>
@@ -718,6 +1091,15 @@ export const TaskDetailPane = memo(function TaskDetailPane({
 
         {/* Workitem Description */}
         <DescriptionSection detail={detail} onPreviewImg={setPreviewImg} />
+
+        {/* Yunxiao Workitem Attachments (videos, images, audio, files) */}
+        <YunxiaoAttachmentsSection
+          workitemId={detail.id}
+          attachments={detail.attachments}
+          visible={visible}
+          onPreviewImg={setPreviewImg}
+          onCaptureVideoFrame={(img) => onAddUserImages(detail.id, [img])}
+        />
 
         {/* Comments */}
         <CommentsSection

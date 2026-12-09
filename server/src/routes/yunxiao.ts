@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import { Router } from 'express';
 import {
   createLocalTask,
@@ -13,12 +15,12 @@ import {
 } from '../db/index.js';
 import { resolveSafeUploadPath } from './uploads.js';
 import {
-  downloadWorkitemFile,
   getIdentity,
   getWorkitemDetail,
   listProjects,
   listSprints,
   listWorkitems,
+  openWorkitemFileStream,
   postWorkitemComment,
   resolveYunxiaoAuth,
   updateWorkitemStatus,
@@ -188,25 +190,67 @@ yunxiaoRouter.put('/workitems/:workitemId/prefs', (req, res) => {
   res.json({ ok: true, updated_at: saved.updated_at });
 });
 
-const SAFE_INLINE_IMAGE_TYPES = new Set([
+const SAFE_INLINE_MEDIA_TYPES = new Set([
   'image/png',
   'image/jpeg',
   'image/jpg',
   'image/gif',
   'image/webp',
   'image/bmp',
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'video/ogg',
+  'audio/mpeg',
+  'audio/wav',
+  'audio/ogg',
+  'audio/mp4',
+  'application/pdf',
 ]);
 
 yunxiaoRouter.get('/workitems/:workitemId/files/:fileId', async (req, res, next) => {
+  const controller = new AbortController();
+  const abortUpstream = () => {
+    if (!res.writableEnded) {
+      controller.abort();
+    }
+  };
+  res.on('close', abortUpstream);
   try {
-    const file = await downloadWorkitemFile(req.params.workitemId, req.params.fileId);
-    const normalizedType = (file.contentType || '').split(';')[0].trim().toLowerCase();
+    const forceDownload = req.query.download === '1' || req.query.download === 'true';
+    const rangeHeader =
+      !forceDownload && typeof req.headers.range === 'string' ? req.headers.range : undefined;
+    const { response, contentType, fileName } = await openWorkitemFileStream(
+      req.params.workitemId,
+      req.params.fileId,
+      { range: rangeHeader, signal: controller.signal }
+    );
+
+    const normalizedType = (contentType || '').split(';')[0].trim().toLowerCase();
+    const canInline = !forceDownload && SAFE_INLINE_MEDIA_TYPES.has(normalizedType);
+
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'private, max-age=600');
-    if (SAFE_INLINE_IMAGE_TYPES.has(normalizedType)) {
+    res.setHeader('Cache-Control', 'private, max-age=300');
+
+    const acceptRanges = response.headers.get('accept-ranges');
+    if (acceptRanges) {
+      res.setHeader('Accept-Ranges', acceptRanges);
+    } else if (canInline) {
+      res.setHeader('Accept-Ranges', 'bytes');
+    }
+    const contentRange = response.headers.get('content-range');
+    if (contentRange) {
+      res.setHeader('Content-Range', contentRange);
+    }
+    const contentLength = response.headers.get('content-length');
+    if (contentLength) {
+      res.setHeader('Content-Length', contentLength);
+    }
+
+    if (canInline) {
       res.setHeader('Content-Type', normalizedType);
     } else {
-      const rawName = (file.fileName || 'download').replace(/[\r\n]/g, ' ').trim() || 'download';
+      const rawName = (fileName || 'download').replace(/[\r\n]/g, ' ').trim() || 'download';
       const asciiFallback = rawName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'download';
       const encodedName = encodeURIComponent(rawName).replace(
         /['()*]/g,
@@ -218,8 +262,31 @@ yunxiaoRouter.get('/workitems/:workitemId/files/:fileId', async (req, res, next)
         `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedName}`
       );
     }
-    res.send(file.buffer);
+
+    res.status(response.status === 206 || response.status === 416 ? response.status : 200);
+
+    if (!response.body || response.status === 416) {
+      res.end();
+      return;
+    }
+
+    const nodeStream = Readable.fromWeb(response.body as unknown as NodeWebReadableStream<Uint8Array>);
+    nodeStream.on('error', () => {
+      if (!res.writableEnded) {
+        res.destroy();
+      }
+    });
+    res.on('close', () => {
+      if (!nodeStream.destroyed) {
+        nodeStream.destroy();
+      }
+    });
+    nodeStream.pipe(res);
   } catch (err) {
+    if (controller.signal.aborted || res.headersSent) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
     next(err);
   }
 });

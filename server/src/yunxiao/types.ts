@@ -55,6 +55,9 @@ export interface YunxiaoAttachment {
   size?: number;
   suffix?: string;
   url?: string;
+  proxyUrl?: string;
+  creatorName?: string;
+  createdAt?: number;
 }
 
 export interface YunxiaoWorkitemSummary {

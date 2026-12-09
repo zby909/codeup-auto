@@ -35,6 +35,10 @@ interface CachedIdentity {
 let identityCache: CachedIdentity | null = null;
 let cacheEpoch = 0;
 const workflowCache = new Map<string, { fetchedAt: number; statuses: YunxiaoWorkflowStatus[] }>();
+const fileMetaCache = new Map<
+  string,
+  { fetchedAt: number; name: string; suffix: string; size?: number; url: string }
+>();
 
 function simpleHash(str: string): string {
   let h = 0;
@@ -273,6 +277,7 @@ export function clearYunxiaoCache(): void {
   cacheEpoch++;
   identityCache = null;
   workflowCache.clear();
+  fileMetaCache.clear();
 }
 
 export function parseYunxiaoUrl(url: string): {
@@ -819,13 +824,29 @@ export async function getWorkitemDetail(workitemId: string): Promise<YunxiaoWork
 
   const attachments: YunxiaoAttachment[] = (
     Array.isArray(attachmentsRes.data) ? attachmentsRes.data : []
-  ).map((a) => ({
-    id: String(a.id || a.fileIdentifier || ''),
-    name: String(a.name || a.fileName || '附件'),
-    size: typeof a.size === 'number' ? a.size : undefined,
-    suffix: typeof a.suffix === 'string' ? a.suffix : undefined,
-    url: typeof a.url === 'string' ? a.url : undefined,
-  }));
+  )
+    .map((a) => {
+      const fileId = String(a.fileId || a.id || a.fileIdentifier || '').trim();
+      const rawName = String(a.fileName || a.name || '附件').trim() || '附件';
+      const rawSuffix =
+        typeof a.suffix === 'string' && a.suffix.trim()
+          ? a.suffix.trim().replace(/^\./, '').toLowerCase()
+          : path.extname(rawName).replace(/^\./, '').toLowerCase();
+      const creatorObj = a.creator as { name?: string } | null | undefined;
+      return {
+        id: fileId,
+        name: rawName,
+        size: typeof a.size === 'number' ? a.size : undefined,
+        suffix: rawSuffix || undefined,
+        url: typeof a.url === 'string' ? a.url : undefined,
+        proxyUrl: fileId
+          ? `/api/yunxiao/workitems/${encodeURIComponent(workitemId)}/files/${encodeURIComponent(fileId)}`
+          : undefined,
+        creatorName: typeof creatorObj?.name === 'string' ? creatorObj.name.trim() || undefined : undefined,
+        createdAt: Number(a.gmtCreate || a.createTime || 0) || undefined,
+      };
+    })
+    .filter((a) => Boolean(a.id));
 
   const workflowStatuses = await getWorkflowStatuses(
     id.orgId,
@@ -844,30 +865,156 @@ export async function getWorkitemDetail(workitemId: string): Promise<YunxiaoWork
   };
 }
 
-export async function downloadWorkitemFile(
+const SUFFIX_MIME_MAP: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  bmp: 'image/bmp',
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  ogv: 'video/ogg',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  m4a: 'audio/mp4',
+  pdf: 'application/pdf',
+};
+
+const IMAGE_ATTACHMENT_SUFFIXES = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp']);
+
+export function resolveSafeMediaContentType(upstreamHeader: string | null, suffix: string): string {
+  const cleanHeader = (upstreamHeader || '').split(';')[0].trim().toLowerCase();
+  const cleanSuffix = (suffix || '').trim().replace(/^\./, '').toLowerCase();
+  if (cleanHeader && cleanHeader !== 'application/octet-stream' && cleanHeader !== 'binary/octet-stream') {
+    return cleanHeader;
+  }
+  return SUFFIX_MIME_MAP[cleanSuffix] || cleanHeader || 'application/octet-stream';
+}
+
+export async function getWorkitemFileMeta(
   workitemId: string,
-  fileId: string
-): Promise<{ buffer: Buffer; contentType: string; fileName: string }> {
+  fileId: string,
+  forceRefresh = false
+): Promise<{ name: string; suffix: string; size?: number; url: string }> {
   const id = await getIdentity();
   if (id.mode === 'mock') {
     throw new Error('演示模式不支持下载云效文件');
   }
 
+  const auth = resolveYunxiaoAuth();
+  const epochAtStart = cacheEpoch;
+  const cacheKey = `${auth.domain}:${id.orgId}:${workitemId}:${fileId}`;
+  const cached = !forceRefresh ? fileMetaCache.get(cacheKey) : undefined;
+  if (cached && Date.now() - cached.fetchedAt < 60_000) {
+    return {
+      name: cached.name,
+      suffix: cached.suffix,
+      size: cached.size,
+      url: cached.url,
+    };
+  }
+
   const { data } = await yunxiaoFetch<{
     name?: string;
+    fileName?: string;
     suffix?: string;
+    size?: number;
     url?: string;
   }>(
     'GET',
-    `/oapi/v1/projex/organizations/${encodeURIComponent(id.orgId)}/workitems/${encodeURIComponent(workitemId)}/files/${encodeURIComponent(fileId)}`
+    `/oapi/v1/projex/organizations/${encodeURIComponent(id.orgId)}/workitems/${encodeURIComponent(workitemId)}/files/${encodeURIComponent(fileId)}`,
+    undefined,
+    { token: auth.token, domain: auth.domain }
   );
 
   if (!data?.url) {
     throw new Error('未获取到文件下载链接');
   }
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(data.url);
+  } catch {
+    throw new Error('云效返回的文件链接无效');
+  }
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    throw new Error('云效返回了不支持的文件链接协议');
+  }
+
+  const rawName = (data.name || data.fileName || '').trim();
+  const suffix = (
+    (data.suffix || path.extname(rawName) || '').trim().replace(/^\./, '').toLowerCase()
+  );
+  const meta = {
+    name: rawName || (suffix ? `${fileId}.${suffix}` : fileId),
+    suffix,
+    size: typeof data.size === 'number' ? data.size : undefined,
+    url: data.url,
+  };
+  if (cacheEpoch === epochAtStart) {
+    if (fileMetaCache.size > 200) {
+      fileMetaCache.clear();
+    }
+    fileMetaCache.set(cacheKey, { fetchedAt: Date.now(), ...meta });
+  }
+  return meta;
+}
+
+export async function openWorkitemFileStream(
+  workitemId: string,
+  fileId: string,
+  options?: { range?: string; signal?: AbortSignal }
+): Promise<{
+  response: Response;
+  contentType: string;
+  fileName: string;
+  suffix: string;
+}> {
+  const cleanRange =
+    options?.range && /^bytes=\d*-\d*$/i.test(options.range.trim())
+      ? options.range.trim()
+      : undefined;
+
+  const fetchFromMeta = async (forceRefresh: boolean) => {
+    const meta = await getWorkitemFileMeta(workitemId, fileId, forceRefresh);
+    const headers: Record<string, string> = {};
+    if (cleanRange) headers.Range = cleanRange;
+    const response = await fetch(meta.url, {
+      headers,
+      signal: options?.signal,
+    });
+    return { meta, response };
+  };
+
+  let { meta, response } = await fetchFromMeta(false);
+  if (response.status === 403 || response.status === 401) {
+    await response.body?.cancel().catch(() => {});
+    ({ meta, response } = await fetchFromMeta(true));
+  }
+  if (!response.ok && response.status !== 206 && response.status !== 416) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`获取云效附件失败 (${response.status})`);
+  }
+
+  return {
+    response,
+    contentType: resolveSafeMediaContentType(response.headers.get('content-type'), meta.suffix),
+    fileName: meta.name,
+    suffix: meta.suffix,
+  };
+}
+
+export async function downloadWorkitemFile(
+  workitemId: string,
+  fileId: string
+): Promise<{ buffer: Buffer; contentType: string; fileName: string }> {
+  const meta = await getWorkitemFileMeta(workitemId, fileId, false);
 
   const MAX_REMOTE_FILE_BYTES = 25 * 1024 * 1024;
-  const binRes = await fetch(data.url, { signal: AbortSignal.timeout(30_000) });
+  const binRes = await fetch(meta.url, { signal: AbortSignal.timeout(30_000) });
   if (!binRes.ok) {
     throw new Error(`下载云效附件失败 (${binRes.status})`);
   }
@@ -906,21 +1053,13 @@ export async function downloadWorkitemFile(
     }
     buffer = Buffer.from(arr);
   }
-  const suffix = (data.suffix || 'png').toLowerCase();
-  const contentType =
-    binRes.headers.get('content-type') ||
-    (suffix === 'jpg' || suffix === 'jpeg'
-      ? 'image/jpeg'
-      : suffix === 'gif'
-        ? 'image/gif'
-        : suffix === 'webp'
-          ? 'image/webp'
-          : 'image/png');
+  const suffix = (meta.suffix || 'png').toLowerCase();
+  const contentType = resolveSafeMediaContentType(binRes.headers.get('content-type'), suffix);
 
   return {
     buffer,
     contentType,
-    fileName: data.name || `${fileId}.${suffix}`,
+    fileName: meta.name || `${fileId}.${suffix}`,
   };
 }
 
@@ -929,7 +1068,13 @@ export async function saveWorkitemImagesForRun(
   runId: string
 ): Promise<string[]> {
   if (detail.isLocal || detail.id.startsWith('mock-')) return [];
-  const allRefs = [...detail.images, ...detail.comments.flatMap((c) => c.images)];
+  const imageAttachmentRefs = (detail.attachments || [])
+    .filter((att) => {
+      const ext = (att.suffix || path.extname(att.name || '')).replace(/^\./, '').toLowerCase();
+      return Boolean(att.id) && IMAGE_ATTACHMENT_SUFFIXES.has(ext);
+    })
+    .map((att) => ({ fileId: att.id, name: att.name }));
+  const allRefs = [...detail.images, ...detail.comments.flatMap((c) => c.images), ...imageAttachmentRefs];
   const unique = new Map<string, string>();
   for (const r of allRefs) {
     if (!unique.has(r.fileId)) unique.set(r.fileId, r.name);

@@ -461,12 +461,23 @@ export interface WorkitemPrefs {
   updated_at?: number;
 }
 
+export interface YunxiaoAttachmentItem {
+  id: string;
+  name: string;
+  size?: number;
+  suffix?: string;
+  url?: string;
+  proxyUrl?: string;
+  creatorName?: string;
+  createdAt?: number;
+}
+
 export interface WorkitemDetail extends WorkitemSummary {
   descriptionMarkdown: string;
   descriptionHtml?: string;
   images: YunxiaoImageRef[];
   comments: YunxiaoComment[];
-  attachments: Array<{ id: string; name: string; size?: number; url?: string }>;
+  attachments: YunxiaoAttachmentItem[];
   workflowStatuses: YunxiaoWorkflowStatus[];
 }
 

@@ -108,6 +108,22 @@ ${repo.check_command ? `- 修改完成后可运行校验命令确认：\`${repo.
     : '';
 
   const attachmentsBlock = buildAttachmentsBlock(attachments);
+  const nonImageYunxiaoAttachments = (workitem.attachments || []).filter((att) => {
+    const ext = (att.suffix || att.name.split('.').pop() || '').replace(/^\./, '').toLowerCase();
+    return !['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'].includes(ext);
+  });
+  const yunxiaoAttachmentsNote =
+    nonImageYunxiaoAttachments.length > 0
+      ? `\n## 云效原单非图片附件（如视频/压缩包等，AI 无法直接播放，请结合开发者补充说明与截图判断）\n${nonImageYunxiaoAttachments
+          .map((att) => {
+            const sizeText =
+              typeof att.size === 'number' && att.size > 0
+                ? ` (${att.size >= 1024 * 1024 ? `${(att.size / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(att.size / 1024))} KB`})`
+                : '';
+            return `- ${att.name}${sizeText}`;
+          })
+          .join('\n')}\n`
+      : '';
 
   return `# 云效研发任务 [${workitem.serialNumber}]
 
@@ -123,7 +139,7 @@ ${workitem.descriptionMarkdown || '（正文为空，请重点关注标题、评
 
 ## 评论区补充信息
 ${commentsBlock}
-${imageNote}${repoRulesBlock}${userNotesBlock}${attachmentsBlock}
+${yunxiaoAttachmentsNote}${imageNote}${repoRulesBlock}${userNotesBlock}${attachmentsBlock}
 ${modeInstructions}
 `;
 }

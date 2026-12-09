@@ -16,6 +16,7 @@ import { AGY_READONLY_MUTATING_CMD_REGEX, buildAgyPlanSettings } from '../dist/r
 import { buildCodexExecArgs } from '../dist/runners/codex.js';
 import { extractPiMessageEndError } from '../dist/runners/pi.js';
 import { extractAttachmentFile } from '../dist/uploads/extract.js';
+import { buildInitialPrompt } from '../dist/runners/prompt.js';
 
 test('parseYunxiaoRichText strips XSS bypass variants without corrupting safe URLs', () => {
   const dirty = [
@@ -578,4 +579,55 @@ test('cross-review prompts inject fresh and historical user interjections with h
   assert.ok(!revFollowup.includes('Coder 本轮回复说明'));
   assert.ok(revFollowup.includes(fresh.message));
   assert.ok(revFollowup.includes(older.message));
+});
+
+test('buildInitialPrompt notes non-image Yunxiao attachments like mp4 videos without listing inline images', () => {
+  const prompt = buildInitialPrompt({
+    workitem: {
+      id: 'wi-vid-1',
+      serialNumber: 'FGWH-1364',
+      subject: '状态取消失败',
+      category: 'Bug',
+      workitemTypeName: '缺陷',
+      statusId: '28',
+      statusName: '待确认',
+      assignedToName: '张宝艺',
+      creatorName: '高苗苗',
+      verifierIds: [],
+      verifierNames: [],
+      verifierName: '高苗苗',
+      participantIds: [],
+      participantNames: [],
+      priority: '中',
+      seriousLevel: '3-一般',
+      createdAt: 0,
+      updatedAt: 0,
+      isMine: true,
+      descriptionMarkdown: '见附件视频',
+      images: [],
+      comments: [],
+      attachments: [
+        { id: 'f1', name: '2026-12-08 18-12-53.mp4', suffix: 'mp4', size: 6493788 },
+        { id: 'f2', name: 'shot.png', suffix: 'png', size: 12000 },
+      ],
+      workflowStatuses: [],
+    },
+    repo: {
+      id: 'r1',
+      name: 'dashboard-admin',
+      local_path: '/tmp/repo',
+      base_branch: 'develop',
+      branch_prefix: 'ai/',
+      check_command: '',
+      codeup_repo_id: '',
+      extra_rules: '',
+      created_at: 0,
+    },
+    mode: 'plan',
+    userNotes: '',
+    imagePaths: [],
+  });
+  assert.ok(prompt.includes('云效原单非图片附件'));
+  assert.ok(prompt.includes('2026-12-08 18-12-53.mp4 (6.2 MB)'));
+  assert.ok(!prompt.includes('shot.png'), 'image attachments are downloaded for vision and should not clutter non-image list');
 });
