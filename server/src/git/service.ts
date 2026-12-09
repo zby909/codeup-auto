@@ -1993,6 +1993,25 @@ export async function runCheckCommand(
   });
 }
 
+const CONVENTIONAL_COMMIT_RE =
+  /^(?<type>[a-z]+)(?:\((?<scope>[^)\r\n]+)\))?(?<breaking>!)?: (?<description>.+)/i;
+
+export function isWorktreeCommitEditMsgHookError(output: string): boolean {
+  if (!output) return false;
+  return output
+    .split(/\r?\n/)
+    .some(
+      (line) =>
+        /\.git[\\/]COMMIT_EDITMSG\b/i.test(line) &&
+        /(?:ENOENT|ENOTDIR|not a directory|no such file or directory)/i.test(line)
+    );
+}
+
+export function isValidConventionalCommitMessage(message: string): boolean {
+  const firstLine = (message || '').trim().split(/\r?\n/, 1)[0]?.trim() || '';
+  return CONVENTIONAL_COMMIT_RE.test(firstLine);
+}
+
 export async function commitAndPushWorktree(
   worktreePath: string,
   branchName: string,
@@ -2055,46 +2074,78 @@ export async function commitAndPushWorktree(
     }
 
     // Allow up to 5 minutes for repos with heavy husky pre-commit hooks (typecheck + lint-staged)
+    const cleanMessage = commitMessage.trim();
     const commitRes = await runGit(
       worktreePath,
-      ['commit', '-m', commitMessage.trim()],
+      ['commit', '-m', cleanMessage],
       300_000
     );
     if (commitRes.exitCode !== 0) {
-      const detail = formatGitFailureOutput(commitRes);
-      let recoveryNote = '';
-      try {
-        const [afterStatusRes, afterStashRes] = await Promise.all([
-          runGit(worktreePath, ['status', '--porcelain']),
-          runGit(worktreePath, ['stash', 'list', '-n', '1', '--format=%H %gs']),
-        ]);
-        const afterStatus = afterStatusRes.stdout.trim();
-        const afterStashTop = afterStashRes.exitCode === 0 ? afterStashRes.stdout.trim() : '';
-        if (
-          !afterStatus &&
-          afterStashTop &&
-          afterStashTop !== beforeStashTop &&
-          /lint-staged/i.test(afterStashTop)
-        ) {
-          const popRes = await runGit(worktreePath, ['stash', 'pop'], 60_000);
-          if (popRes.exitCode === 0) {
-            recoveryNote =
-              '\n\n[工作台安全保护] 检测到 pre-commit (lint-staged) 失败/中断后将改动留在了 git stash，已自动无损还原回工作区，代码未丢失。';
-          } else {
-            recoveryNote =
-              `\n\n[工作台安全保护] 检测到改动被 lint-staged 备份在 git stash（${afterStashTop}），自动 pop 未成功，请勿删除 stash，可在终端手动执行 git stash pop 恢复。`;
-          }
+      const rawCommitOutput = `${commitRes.stdout}\n${commitRes.stderr}`;
+      const isLinkedWt = inspectWorktreeDotGit(worktreePath) === 'linked';
+      if (isLinkedWt && isWorktreeCommitEditMsgHookError(rawCommitOutput)) {
+        // Git only invokes commit-msg AFTER pre-commit (typecheck / lint-staged) already succeeded.
+        // Some templates (e.g. Soybean/Vben @sa/scripts) hardcode `<toplevel>/.git/COMMIT_EDITMSG`,
+        // which always throws ENOENT/ENOTDIR in linked worktrees where `.git` is a pointer file.
+        if (!isValidConventionalCommitMessage(cleanMessage)) {
+          throw new Error(
+            'git commit 失败：该仓库 commit-msg 钩子因硬编码 .git/COMMIT_EDITMSG 不兼容 Git Worktree，且当前 Commit Message 不符合 Conventional Commits 格式（如 fix(模块): 说明），请调整提交信息后重试。'
+          );
         }
-      } catch {
-        // ignore recovery probe failures
+        const retryRes = await runGit(
+          worktreePath,
+          ['commit', '--no-verify', '-m', cleanMessage],
+          60_000
+        );
+        if (retryRes.exitCode === 0) {
+          committed = true;
+          logs.push(retryRes.stdout.trim());
+          logs.push(
+            '[Worktree 兼容] pre-commit 校验已通过；检测到仓库 commit-msg 钩子硬编码 .git/COMMIT_EDITMSG（不兼容 Worktree），已在校验提交信息格式后自动完成提交。'
+          );
+        } else {
+          throw new Error(
+            `git commit Worktree 兼容重试失败：${formatGitFailureOutput(retryRes) || '未知错误'}`
+          );
+        }
+      } else {
+        const detail = formatGitFailureOutput(commitRes);
+        let recoveryNote = '';
+        try {
+          const [afterStatusRes, afterStashRes] = await Promise.all([
+            runGit(worktreePath, ['status', '--porcelain']),
+            runGit(worktreePath, ['stash', 'list', '-n', '1', '--format=%H %gs']),
+          ]);
+          const afterStatus = afterStatusRes.stdout.trim();
+          const afterStashTop =
+            afterStashRes.exitCode === 0 ? afterStashRes.stdout.trim() : '';
+          if (
+            !afterStatus &&
+            afterStashTop &&
+            afterStashTop !== beforeStashTop &&
+            /lint-staged/i.test(afterStashTop)
+          ) {
+            const popRes = await runGit(worktreePath, ['stash', 'pop'], 60_000);
+            if (popRes.exitCode === 0) {
+              recoveryNote =
+                '\n\n[工作台安全保护] 检测到 pre-commit (lint-staged) 失败/中断后将改动留在了 git stash，已自动无损还原回工作区，代码未丢失。';
+            } else {
+              recoveryNote =
+                `\n\n[工作台安全保护] 检测到改动被 lint-staged 备份在 git stash（${afterStashTop}），自动 pop 未成功，请勿删除 stash，可在终端手动执行 git stash pop 恢复。`;
+            }
+          }
+        } catch {
+          // ignore recovery probe failures
+        }
+        const prefix = commitRes.timedOut
+          ? 'git commit 超时（超过 5 分钟，可能被 pre-commit 钩子阻塞）'
+          : 'git commit 失败';
+        throw new Error(`${prefix}：${detail || '未知错误'}${recoveryNote}`);
       }
-      const prefix = commitRes.timedOut
-        ? 'git commit 超时（超过 5 分钟，可能被 pre-commit 钩子阻塞）'
-        : 'git commit 失败';
-      throw new Error(`${prefix}：${detail || '未知错误'}${recoveryNote}`);
+    } else {
+      committed = true;
+      logs.push(commitRes.stdout.trim());
     }
-    committed = true;
-    logs.push(commitRes.stdout.trim());
   } else {
     logs.push('工作区无新未提交改动，跳过 git commit');
   }

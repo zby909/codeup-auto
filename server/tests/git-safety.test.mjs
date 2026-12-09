@@ -27,6 +27,8 @@ const {
   isGitAncestor,
   isLinkedWorktreeDir,
   isSafeBranchName,
+  isValidConventionalCommitMessage,
+  isWorktreeCommitEditMsgHookError,
   isolateWorktreeNodeModules,
   mergeBranchesLocal,
   prepareDirectWorkspace,
@@ -894,6 +896,98 @@ test('createTaskWorktree respects worktree_deps_mode and isolateWorktreeNodeModu
     );
   } finally {
     for (const wtPath of createdWorktrees) {
+      await cleanupWorktree(isoRepo, wtPath, undefined, false, { force: true }).catch(() => {});
+    }
+    fs.rmSync(isoRepo, { recursive: true, force: true });
+  }
+});
+
+test('commitAndPushWorktree gracefully handles linked-worktree .git/COMMIT_EDITMSG hook bug without bypassing pre-commit', async () => {
+  assert.equal(
+    isWorktreeCommitEditMsgHookError(
+      "Error: ENOENT: no such file or directory, open 'D:\\wt\\.git\\COMMIT_EDITMSG'"
+    ),
+    true
+  );
+  assert.equal(
+    isWorktreeCommitEditMsgHookError('cat: .git/COMMIT_EDITMSG: Not a directory'),
+    true
+  );
+  assert.equal(isWorktreeCommitEditMsgHookError('eslint error in src/a.ts'), false);
+  assert.equal(isValidConventionalCommitMessage('fix(FGWH-1360): jump to field'), true);
+  assert.equal(isValidConventionalCommitMessage('bad commit message'), false);
+
+  const isoRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-hook-wt-'));
+  let wtPath = '';
+  try {
+    git(isoRepo, ['init', '-b', 'develop']);
+    git(isoRepo, ['config', 'user.email', 'test@example.com']);
+    git(isoRepo, ['config', 'user.name', 'Test User']);
+    fs.writeFileSync(path.join(isoRepo, 'index.ts'), 'export const v = 1;\n', 'utf8');
+    git(isoRepo, ['add', '.']);
+    git(isoRepo, ['commit', '-m', 'chore: init']);
+
+    // Install a Soybean-style broken commit-msg hook that reads `<toplevel>/.git/COMMIT_EDITMSG`
+    const hooksDir = path.join(isoRepo, '.git', 'hooks');
+    fs.mkdirSync(hooksDir, { recursive: true });
+    const commitMsgHook = path.join(hooksDir, 'commit-msg');
+    fs.writeFileSync(
+      commitMsgHook,
+      `#!/bin/sh\necho "Error: ENOENT: no such file or directory, open '$(pwd)/.git/COMMIT_EDITMSG'" >&2\nexit 1\n`,
+      { encoding: 'utf8', mode: 0o755 }
+    );
+
+    const wt = await createTaskWorktree(
+      {
+        id: 'repo-hook-wt',
+        name: 'hook-wt',
+        local_path: isoRepo,
+        base_branch: 'develop',
+        branch_prefix: 'ai/',
+        check_command: '',
+        codeup_repo_id: '',
+        extra_rules: '',
+        worktree_deps_mode: 'none',
+        created_at: Date.now(),
+      },
+      'HOOK-1',
+      'run-hook-wt-1'
+    );
+    wtPath = wt.worktreePath;
+
+    fs.writeFileSync(path.join(wtPath, 'index.ts'), 'export const v = 2;\n', 'utf8');
+
+    // 1. Invalid commit message must STILL be rejected
+    await assert.rejects(
+      () => commitAndPushWorktree(wtPath, wt.branchName, 'invalid message without prefix', false),
+      /Conventional Commits/
+    );
+
+    // 2. Valid Conventional Commit message succeeds cleanly with compatibility note
+    const okRes = await commitAndPushWorktree(
+      wtPath,
+      wt.branchName,
+      'fix(FGWH-1360): auto jump to query field',
+      false
+    );
+    assert.equal(okRes.committed, true);
+    assert.ok(okRes.output.includes('[Worktree 兼容]'));
+    assert.equal(git(wtPath, ['log', '-1', '--pretty=%s']), 'fix(FGWH-1360): auto jump to query field');
+
+    // 3. If pre-commit itself fails, it must NEVER bypass hooks
+    const preCommitHook = path.join(hooksDir, 'pre-commit');
+    fs.writeFileSync(
+      preCommitHook,
+      '#!/bin/sh\necho "eslint failed: unused var" >&2\nexit 1\n',
+      { encoding: 'utf8', mode: 0o755 }
+    );
+    fs.writeFileSync(path.join(wtPath, 'index.ts'), 'export const v = 3;\n', 'utf8');
+    await assert.rejects(
+      () => commitAndPushWorktree(wtPath, wt.branchName, 'fix(FGWH-1360): should fail pre-commit', false),
+      /eslint failed/
+    );
+  } finally {
+    if (wtPath) {
       await cleanupWorktree(isoRepo, wtPath, undefined, false, { force: true }).catch(() => {});
     }
     fs.rmSync(isoRepo, { recursive: true, force: true });
