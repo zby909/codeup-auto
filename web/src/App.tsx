@@ -1981,7 +1981,7 @@ export default function App() {
     const confirmMsg =
       targetRun?.workspace_mode === 'direct'
         ? '确认删除该次运行记录吗？\n\n主目录直连模式：仅删除运行记录，绝不会删除你的本地代码目录与文件。'
-        : '确认删除该次运行记录并清理其临时 Worktree 目录吗？\n\n不会影响你的主代码仓库。';
+        : '确认删除该次运行记录并清理其临时 Worktree 目录吗？\n\n若该 Worktree 仍有未提交改动，系统会再次提醒确认；绝不会影响你的主代码仓库。';
     const ok = await confirmDialog({
       title: '删除运行记录',
       message: confirmMsg,
@@ -1989,8 +1989,7 @@ export default function App() {
       tone: 'danger',
     });
     if (!ok) return;
-    try {
-      await api.deleteRun(runId);
+    const afterDeleted = async () => {
       clearRunComposerDraft(runId);
       clearRunDeliveryDraft(runId);
       await refreshAllRuns();
@@ -1998,7 +1997,29 @@ export default function App() {
         await loadWorkitemDetail(selectedWorkitemId);
       }
       await handleRefreshWorkitems(false);
+    };
+    try {
+      await api.deleteRun(runId, false);
+      await afterDeleted();
     } catch (e) {
+      const apiErr = e as Error & { code?: string };
+      if (apiErr?.code === 'WORKTREE_DIRTY') {
+        const forceOk = await confirmDialog({
+          title: 'Worktree 存在未提交改动',
+          message:
+            '检测到该隔离 Worktree 内仍有尚未提交的代码改动！\n\n强制删除将永久丢弃这些未提交改动（不会影响主仓库）。确认放弃未提交改动并强制删除吗？',
+          confirmLabel: '放弃改动并强制删除',
+          tone: 'danger',
+        });
+        if (!forceOk) return;
+        try {
+          await api.deleteRun(runId, true);
+          await afterDeleted();
+        } catch (forceErr) {
+          setBannerError(forceErr instanceof Error ? forceErr.message : String(forceErr));
+        }
+        return;
+      }
       setBannerError(e instanceof Error ? e.message : String(e));
     }
   };

@@ -1054,3 +1054,87 @@ test('commitAndPushWorktree auto-rebases behind remote branch without merge comm
     fs.rmSync(devB, { recursive: true, force: true });
   }
 });
+
+test('commitAndPushWorktree blocks unresolved merge conflicts and isolateWorktreeNodeModules preserves links when root package.json is absent', async () => {
+  // 1. Unresolved merge conflict must be rejected BEFORE `git add -A` can mark it resolved
+  const confRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-unmerged-'));
+  try {
+    git(confRepo, ['init', '-b', 'develop']);
+    git(confRepo, ['config', 'user.email', 'test@example.com']);
+    git(confRepo, ['config', 'user.name', 'Test User']);
+    fs.writeFileSync(path.join(confRepo, 'app.ts'), 'export const x = 1;\n', 'utf8');
+    git(confRepo, ['add', '.']);
+    git(confRepo, ['commit', '-m', 'chore: base']);
+
+    git(confRepo, ['checkout', '-b', 'feat-other']);
+    fs.writeFileSync(path.join(confRepo, 'app.ts'), 'export const x = 2;\n', 'utf8');
+    git(confRepo, ['add', '.']);
+    git(confRepo, ['commit', '-m', 'feat: other']);
+
+    git(confRepo, ['checkout', 'develop']);
+    fs.writeFileSync(path.join(confRepo, 'app.ts'), 'export const x = 3;\n', 'utf8');
+    git(confRepo, ['add', '.']);
+    git(confRepo, ['commit', '-m', 'feat: develop']);
+
+    // Create a genuine unmerged conflict in develop
+    assert.throws(() => git(confRepo, ['merge', 'feat-other']));
+    assert.ok(git(confRepo, ['ls-files', '-u']).includes('app.ts'));
+
+    await assert.rejects(
+      () => commitAndPushWorktree(confRepo, 'develop', 'fix: try committing conflict', false),
+      /尚未解决的 Git 合并冲突.*app\.ts/
+    );
+    // Index MUST still show app.ts as unmerged (never auto-staged by `git add -A`)
+    assert.ok(git(confRepo, ['ls-files', '-u']).includes('app.ts'));
+  } finally {
+    fs.rmSync(confRepo, { recursive: true, force: true });
+  }
+
+  // 2. isolateWorktreeNodeModules (skipInstall=false) must NOT unlink web/node_modules when root has no package.json
+  const subRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-subweb-'));
+  let wtPath = '';
+  try {
+    git(subRepo, ['init', '-b', 'develop']);
+    git(subRepo, ['config', 'user.email', 'test@example.com']);
+    git(subRepo, ['config', 'user.name', 'Test User']);
+    fs.writeFileSync(path.join(subRepo, '.gitignore'), 'node_modules\n', 'utf8');
+    fs.mkdirSync(path.join(subRepo, 'web'), { recursive: true });
+    fs.writeFileSync(path.join(subRepo, 'web', 'package.json'), '{"name":"subweb"}\n', 'utf8');
+    git(subRepo, ['add', '.']);
+    git(subRepo, ['commit', '-m', 'chore: init subweb']);
+
+    fs.mkdirSync(path.join(subRepo, 'web', 'node_modules', 'dep'), { recursive: true });
+    fs.writeFileSync(path.join(subRepo, 'web', 'node_modules', 'dep', 'index.js'), 'module.exports = 1;\n', 'utf8');
+
+    const wt = await createTaskWorktree(
+      {
+        id: 'repo-subweb',
+        name: 'subweb',
+        local_path: subRepo,
+        base_branch: 'develop',
+        branch_prefix: 'ai/',
+        check_command: '',
+        codeup_repo_id: '',
+        extra_rules: '',
+        worktree_deps_mode: 'link',
+        created_at: Date.now(),
+      },
+      'SUB-1',
+      'run-subweb-1'
+    );
+    wtPath = wt.worktreePath;
+    assert.deepEqual(findLinkedNodeModulesInWorktree(wtPath), ['web/node_modules']);
+
+    await assert.rejects(
+      () => isolateWorktreeNodeModules(wtPath, subRepo),
+      /根目录未检测到 package\.json.*web\/node_modules/
+    );
+    // Existing working web/node_modules junction must still be preserved!
+    assert.deepEqual(findLinkedNodeModulesInWorktree(wtPath), ['web/node_modules']);
+  } finally {
+    if (wtPath) {
+      await cleanupWorktree(subRepo, wtPath, undefined, false, { force: true }).catch(() => {});
+    }
+    fs.rmSync(subRepo, { recursive: true, force: true });
+  }
+});

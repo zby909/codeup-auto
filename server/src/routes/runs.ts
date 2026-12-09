@@ -1059,6 +1059,7 @@ runsRouter.delete('/:id', async (req, res, next) => {
   try {
     const run = getRunById(req.params.id);
     if (run) {
+      const forceDelete = req.query.force === '1';
       const releaseControl = acquireRunControlLock(run.id, '删除运行记录');
       try {
         const stopRes = await abortAndWaitRun(run.id, 6_000);
@@ -1068,7 +1069,6 @@ runsRouter.delete('/:id', async (req, res, next) => {
           });
           return;
         }
-        clearRunQueue(run.id);
         const repo = getRepoById(run.repo_id);
         if (
           run.workspace_mode !== 'direct' &&
@@ -1076,6 +1076,7 @@ runsRouter.delete('/:id', async (req, res, next) => {
           isManagedWorktreePath(run.worktree_path, repo?.local_path)
         ) {
           let releaseWtLock: (() => void) | null = null;
+          let cleanRes: Awaited<ReturnType<typeof cleanupWorktree>> | null = null;
           try {
             releaseWtLock = acquireWorkspaceWriteLock(run.worktree_path, '删除运行记录清理');
             const existingReg = getWorktreeRegistryEntry(run.worktree_path);
@@ -1084,8 +1085,8 @@ runsRouter.delete('/:id', async (req, res, next) => {
               !existingReg &&
               Boolean(run.id) &&
               (wtBaseName.endsWith(`-${run.id}`) || wtBaseName.endsWith(`-${run.id.slice(0, 6)}`));
-            await cleanupWorktree(repo?.local_path || '', run.worktree_path, run.branch_name, false, {
-              force: true,
+            cleanRes = await cleanupWorktree(repo?.local_path || '', run.worktree_path, run.branch_name, false, {
+              force: forceDelete,
               expectedRunId: run.id,
               requireRegistry: !isLegacyPreRegistryMatch,
             });
@@ -1094,7 +1095,16 @@ runsRouter.delete('/:id', async (req, res, next) => {
           } finally {
             releaseWtLock?.();
           }
+          if (!forceDelete && cleanRes && !cleanRes.removed && cleanRes.reason === 'dirty') {
+            res.status(409).json({
+              error:
+                '该隔离 Worktree 内仍有未提交的代码改动，为防止误删代码已暂停删除；请先提交改动，或确认强制删除以放弃未提交改动。',
+              code: 'WORKTREE_DIRTY',
+            });
+            return;
+          }
         }
+        clearRunQueue(run.id);
         cleanupRunDiskAssets(run.id);
         deleteRunRecord(run.id);
       } finally {

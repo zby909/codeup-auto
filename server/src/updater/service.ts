@@ -991,6 +991,12 @@ async function applyArchiveUpdate(check: UpdateCheckResult): Promise<void> {
 
 async function applyGitUpdate(check: UpdateCheckResult): Promise<void> {
   setPhase('downloading', `正在从远端拉取 Git 更新（origin/${check.branch}）...`);
+  const currentBranch = runGitSyncQuiet(['symbolic-ref', '--short', 'HEAD']);
+  if (!currentBranch || currentBranch !== check.branch) {
+    throw new Error(
+      `当前工作台仓库位于分支 "${currentBranch || '游离 HEAD'}"，与更新目标分支 "${check.branch}" 不一致；请先切换回 "${check.branch}" 后再执行在线更新。`
+    );
+  }
   const dirty = runGitSyncQuiet(['status', '--porcelain', '--untracked-files=no']);
   if (dirty) {
     const preview = dirty

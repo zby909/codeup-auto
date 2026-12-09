@@ -52,9 +52,12 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     data = { error: text };
   }
   if (!res.ok) {
-    const errMsg =
-      (data as { error?: string } | null)?.error || `请求失败 (${res.status})`;
-    throw new Error(errMsg);
+    const errBody = data as { error?: string; code?: string } | null;
+    const errMsg = errBody?.error || `请求失败 (${res.status})`;
+    const err = new Error(errMsg) as Error & { status?: number; code?: string };
+    err.status = res.status;
+    if (errBody?.code) err.code = errBody.code;
+    throw err;
   }
   return data as T;
 }
@@ -485,10 +488,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  deleteRun: (runId: string) =>
-    request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}`, {
-      method: 'DELETE',
-    }),
+  deleteRun: (runId: string, force = false) =>
+    request<{ ok: boolean }>(
+      `/api/runs/${encodeURIComponent(runId)}${force ? '?force=1' : ''}`,
+      { method: 'DELETE' }
+    ),
 
   // Storage stats & safe one-click cleanup
   getStorageOverview: () => request<StorageOverview>('/api/settings/storage'),

@@ -778,7 +778,10 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       turn = (async () => {
         try {
           const [workitem, diff] = await Promise.all([
-            fetchLatestYunxiaoWorkitemQuiet(capturedExisting.workitem_id),
+            capturedExisting.workitem_id.startsWith('local-') ||
+            capturedExisting.workitem_id.startsWith('mock-')
+              ? getWorkitemDetail(capturedExisting.workitem_id).catch(() => null)
+              : fetchLatestYunxiaoWorkitemQuiet(capturedExisting.workitem_id),
             getWorktreeDiff(capturedExisting.worktree_path, capturedExisting.base_branch).catch(() => null),
           ]);
           if (capturedPending.isAborted()) {

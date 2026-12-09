@@ -1377,6 +1377,21 @@ export async function isolateWorktreeNodeModules(
   }
 
   const linked = findLinkedNodeModulesInWorktree(worktreePath);
+  if (!options?.skipInstall) {
+    const det = detectWorktreeProjectDeps(worktreePath);
+    if (!det.hasPackageJson || !det.packageManager) {
+      const hint = linked.length > 0 ? `（检测到子目录联接：${linked.join('、')}）` : '';
+      throw new Error(
+        `根目录未检测到 package.json${hint}，为避免拆掉现有可用依赖已中止操作，请在对应前端子目录手动解除联接并安装依赖。`
+      );
+    }
+    if (!resolveCliSpawnSpec(det.packageManager)) {
+      throw new Error(
+        `本机未检测到 ${det.packageManager} 命令，为避免拆掉现有可用依赖已中止操作，请先确认 ${det.packageManager} 可用后再试。`
+      );
+    }
+  }
+
   const unlinkedPaths: string[] = [];
   for (const rel of linked) {
     const full = path.join(worktreePath, rel);
@@ -2059,6 +2074,25 @@ export async function commitAndPushWorktree(
     );
   }
   if (statusRes.stdout.trim()) {
+    const unmergedRes = await runGit(worktreePath, ['ls-files', '-u', '-z'], 10_000);
+    if (unmergedRes.exitCode === 0 && unmergedRes.stdout) {
+      const conflictFiles = Array.from(
+        new Set(
+          unmergedRes.stdout
+            .split('\0')
+            .map((entry) => entry.split('\t')[1]?.trim() || '')
+            .filter(Boolean)
+        )
+      );
+      if (conflictFiles.length > 0) {
+        const preview = conflictFiles.slice(0, 6).join('、');
+        const suffix = conflictFiles.length > 6 ? ` 等共 ${conflictFiles.length} 个文件` : '';
+        throw new Error(
+          `硬护栏拦截：检测到存在尚未解决的 Git 合并冲突（${preview}${suffix}），已中止自动暂存与提交。请先手动解决冲突后再提交。`
+        );
+      }
+    }
+
     const beforeStashRes = await runGit(worktreePath, [
       'stash',
       'list',
