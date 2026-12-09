@@ -827,7 +827,8 @@ test('createTaskWorktree respects worktree_deps_mode and isolateWorktreeNodeModu
     git(isoRepo, ['init', '-b', 'develop']);
     git(isoRepo, ['config', 'user.email', 'test@example.com']);
     git(isoRepo, ['config', 'user.name', 'Test User']);
-    fs.writeFileSync(path.join(isoRepo, '.gitignore'), 'node_modules/\n', 'utf8');
+    // Omit trailing slash so Git ignores both Windows NTFS junctions AND POSIX symlinks
+    fs.writeFileSync(path.join(isoRepo, '.gitignore'), 'node_modules\n', 'utf8');
     fs.mkdirSync(path.join(isoRepo, 'apps', 'vera'), { recursive: true });
     fs.writeFileSync(path.join(isoRepo, 'apps', 'vera', 'index.ts'), 'export const a = 1;\n', 'utf8');
     git(isoRepo, ['add', '.']);
@@ -893,7 +894,7 @@ test('createTaskWorktree respects worktree_deps_mode and isolateWorktreeNodeModu
     );
   } finally {
     for (const wtPath of createdWorktrees) {
-      await cleanupWorktree(isoRepo, wtPath, false).catch(() => {});
+      await cleanupWorktree(isoRepo, wtPath, undefined, false, { force: true }).catch(() => {});
     }
     fs.rmSync(isoRepo, { recursive: true, force: true });
   }
