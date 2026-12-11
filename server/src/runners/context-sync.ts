@@ -12,7 +12,6 @@ import type {
 import { startAgyRun } from './agy.js';
 import { startClaudeRun } from './claude.js';
 import { startCodexRun } from './codex.js';
-import { getPreferredPiDefaultModel } from './models.js';
 import { startPiRun } from './pi.js';
 import type { PromptAttachment } from './prompt.js';
 import { resolveSystemProxyEnv } from './proxy.js';
@@ -60,10 +59,7 @@ export function resolveModelAndProvider(
   }
   if (runner === 'pi') {
     const model =
-      validateOptionalCliArg(
-        'Pi 模型',
-        requestedModel?.trim() || settings.pi_model.trim() || getPreferredPiDefaultModel()
-      ) || '';
+      validateOptionalCliArg('Pi 模型', requestedModel?.trim() || settings.pi_model.trim()) || '';
     const provider = validateOptionalCliArg('Pi Provider', settings.pi_provider.trim()) || '';
     return { model, provider };
   }

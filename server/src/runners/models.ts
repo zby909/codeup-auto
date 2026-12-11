@@ -185,6 +185,106 @@ async function fetchAgyModelsGrouped(): Promise<ModelOption[]> {
   }
 }
 
+export function resolvePiConfigDefaultModel(
+  piModels: ModelOption[],
+  homeDir = os.homedir()
+): string {
+  const piAgentDir = path.join(homeDir, '.pi', 'agent');
+  let defaultProvider = '';
+  let defaultModel = '';
+
+  const settingsPath = path.join(piAgentDir, 'settings.json');
+  if (fs.existsSync(settingsPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as {
+        defaultProvider?: unknown;
+        defaultModel?: unknown;
+        provider?: unknown;
+        model?: unknown;
+      };
+      defaultProvider =
+        typeof parsed.defaultProvider === 'string'
+          ? parsed.defaultProvider.trim()
+          : typeof parsed.provider === 'string'
+            ? parsed.provider.trim()
+            : '';
+      defaultModel =
+        typeof parsed.defaultModel === 'string'
+          ? parsed.defaultModel.trim()
+          : typeof parsed.model === 'string'
+            ? parsed.model.trim()
+            : '';
+    } catch {
+      // ignore invalid settings.json
+    }
+  }
+
+  const findInCatalog = (provider: string, model: string): ModelOption | undefined => {
+    const cleanModel = model.trim();
+    const cleanProv = provider.trim();
+    if (!cleanModel) return undefined;
+    if (cleanModel.includes('/')) {
+      return piModels.find((m) => m.id.toLowerCase() === cleanModel.toLowerCase());
+    }
+    if (cleanProv) {
+      const full = `${cleanProv}/${cleanModel}`.toLowerCase();
+      const exact = piModels.find((m) => m.id.toLowerCase() === full);
+      if (exact) return exact;
+    }
+    return piModels.find((m) => {
+      const idx = m.id.indexOf('/');
+      const modelPart = idx >= 0 ? m.id.slice(idx + 1) : m.id;
+      return modelPart.toLowerCase() === cleanModel.toLowerCase();
+    });
+  };
+
+  // 1. Exact match from ~/.pi/agent/settings.json (defaultProvider + defaultModel)
+  const fromSettings = findInCatalog(defaultProvider, defaultModel);
+  if (fromSettings) return fromSettings.id;
+
+  // 2. Match Pi CLI's native fallback when settings.json defaultModel is absent/stale:
+  //    pick the first declared model under defaultProvider (or first provider) in ~/.pi/agent/models.json
+  const modelsJsonPath = path.join(piAgentDir, 'models.json');
+  if (fs.existsSync(modelsJsonPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(modelsJsonPath, 'utf8')) as {
+        providers?: Record<string, { models?: Array<{ id?: unknown }> }>;
+      };
+      const providers =
+        parsed && typeof parsed === 'object' && parsed.providers && typeof parsed.providers === 'object'
+          ? parsed.providers
+          : (parsed as Record<string, { models?: Array<{ id?: unknown }> }>);
+      const orderedProviders: string[] = [];
+      if (defaultProvider && providers[defaultProvider]) {
+        orderedProviders.push(defaultProvider);
+      }
+      for (const provKey of Object.keys(providers)) {
+        if (!orderedProviders.includes(provKey)) orderedProviders.push(provKey);
+      }
+      for (const provKey of orderedProviders) {
+        const provModels = providers[provKey]?.models;
+        if (!Array.isArray(provModels)) continue;
+        for (const entry of provModels) {
+          const mid = typeof entry?.id === 'string' ? entry.id.trim() : '';
+          if (!mid) continue;
+          const hit = findInCatalog(provKey, mid);
+          if (hit) return hit.id;
+        }
+      }
+    } catch {
+      // ignore invalid models.json
+    }
+  }
+
+  // 3. Fallback when catalog is empty or no config file match
+  if (defaultModel) {
+    return defaultModel.includes('/') || !defaultProvider
+      ? defaultModel
+      : `${defaultProvider}/${defaultModel}`;
+  }
+  return piModels[0]?.id || '';
+}
+
 function scorePiModelRank(m: ModelOption): number {
   const lower = `${m.id} ${m.label}`.toLowerCase();
   if (/(opus|o3|o4|gpt-6|gpt-5|claude-5|claude-4|pro\b)/i.test(lower)) return 80;
@@ -440,8 +540,15 @@ export async function getRunnerModelsCatalog(force = false): Promise<RunnerModel
     ]);
     const agyModels =
       fetchedAgyModels.length > 0 ? fetchedAgyModels : cachedCatalog?.data.models.agy || [];
-    const piModels =
+    const rawPiModels =
       fetchedPiModels.length > 0 ? fetchedPiModels : cachedCatalog?.data.models.pi || [];
+    const piDefaultId = resolvePiConfigDefaultModel(rawPiModels);
+    const piModels = piDefaultId
+      ? [
+          ...rawPiModels.filter((m) => m.id.toLowerCase() === piDefaultId.toLowerCase()),
+          ...rawPiModels.filter((m) => m.id.toLowerCase() !== piDefaultId.toLowerCase()),
+        ]
+      : rawPiModels;
     const codexCfg = readCodexConfigDefaults();
     const claudeCfg = readClaudeConfigDefaults();
     const agyDefaultRaw = readAgyConfigDefaultModel();
@@ -464,7 +571,7 @@ export async function getRunnerModelsCatalog(force = false): Promise<RunnerModel
         agy: agyDefaultId,
         codex: codexCfg.model || codexModels[0]?.id || '',
         claude: claudeCfg.model || 'sonnet',
-        pi: piModels[0]?.id || '',
+        pi: piDefaultId || piModels[0]?.id || '',
       },
       efforts: {
         agy: agyAllEfforts,

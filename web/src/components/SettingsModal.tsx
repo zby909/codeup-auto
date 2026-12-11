@@ -104,7 +104,9 @@ function RunnerModelField({
   const defaultOpt = defaultModelId
     ? options.find((m) => m.id.toLowerCase() === defaultModelId.toLowerCase())
     : undefined;
-  const defaultDisplay = defaultOpt ? defaultOpt.label : defaultModelId;
+  const defaultDisplay = (defaultOpt ? defaultOpt.label : defaultModelId)
+    .replace(/\s*\(本机默认\)\s*$/, '')
+    .trim();
   const defaultOptionLabel = defaultDisplay
     ? `跟随本机默认（${defaultDisplay}）`
     : available

@@ -15,6 +15,7 @@ import {
 import { AGY_READONLY_MUTATING_CMD_REGEX, buildAgyPlanSettings } from '../dist/runners/agy.js';
 import { buildClaudeExecArgs, extractClaudeResultError } from '../dist/runners/claude.js';
 import { buildCodexExecArgs } from '../dist/runners/codex.js';
+import { resolvePiConfigDefaultModel } from '../dist/runners/models.js';
 import { extractPiMessageEndError } from '../dist/runners/pi.js';
 import { extractAttachmentFile } from '../dist/uploads/extract.js';
 import { buildFollowupPrompt, buildInitialPrompt } from '../dist/runners/prompt.js';
@@ -462,6 +463,39 @@ test('extractPiMessageEndError surfaces Pi stopReason error/aborted and length t
   const okRes = extractPiMessageEndError({ role: 'assistant', stopReason: 'stop' });
   assert.equal(okRes.isError, false);
   assert.equal(okRes.isLengthTruncated, false);
+
+  // resolvePiConfigDefaultModel reads settings.json first and falls back to models.json declaration order
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-pi-default-'));
+  try {
+    const piDir = path.join(fakeHome, '.pi', 'agent');
+    fs.mkdirSync(piDir, { recursive: true });
+    const catalog = [
+      { id: 'my-prov/Alpha', label: 'Alpha (my-prov)' },
+      { id: 'my-prov/Beta', label: 'Beta (my-prov)' },
+    ];
+    // Case 1: exact match from settings.json
+    fs.writeFileSync(
+      path.join(piDir, 'settings.json'),
+      JSON.stringify({ defaultProvider: 'my-prov', defaultModel: 'Beta' }),
+      'utf8'
+    );
+    assert.equal(resolvePiConfigDefaultModel(catalog, fakeHome), 'my-prov/Beta');
+
+    // Case 2: stale defaultModel in settings.json -> falls back to models.json declaration order
+    fs.writeFileSync(
+      path.join(piDir, 'settings.json'),
+      JSON.stringify({ defaultProvider: 'my-prov', defaultModel: 'removed-model' }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(piDir, 'models.json'),
+      JSON.stringify({ providers: { 'my-prov': { models: [{ id: 'Beta' }, { id: 'Alpha' }] } } }),
+      'utf8'
+    );
+    assert.equal(resolvePiConfigDefaultModel(catalog, fakeHome), 'my-prov/Beta');
+  } finally {
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
 });
 
 test('extractAttachmentFile bounds massive HTML tables to prevent memory blowups', () => {
