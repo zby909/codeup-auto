@@ -108,6 +108,11 @@ export interface SafeYunxiaoProfile {
   updated_at: number;
 }
 
+export interface QuickPromptPreset {
+  label: string;
+  text: string;
+}
+
 export interface SafeSettings {
   active_yunxiao_profile_id?: string;
   yunxiao_domain: string;
@@ -134,6 +139,7 @@ export interface SafeSettings {
   has_openai_key: boolean;
   openai_api_key_masked: string;
   openai_model: string;
+  quick_prompt_presets?: QuickPromptPreset[];
 }
 
 export interface RepoInspection {
@@ -176,6 +182,8 @@ export interface RepoRecord {
   codeup_repo_id: string;
   extra_rules: string;
   worktree_deps_mode?: WorktreeDepsMode;
+  protected_branches?: string;
+  release_branches?: string;
   created_at: number;
   inspection?: RepoInspection;
 }
@@ -510,7 +518,7 @@ export interface WorktreeDiffResult {
 }
 
 export type DeliveryDraftTarget = 'commit' | 'comment' | 'all';
-export type DeliveryDraftSource = 'openai' | 'pi' | 'codex' | 'template';
+export type DeliveryDraftSource = 'openai' | 'pi' | 'codex' | 'claude' | 'template';
 
 export interface DeliveryDraft {
   commitMessage: string;

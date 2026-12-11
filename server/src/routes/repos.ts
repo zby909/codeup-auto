@@ -76,6 +76,14 @@ reposRouter.post('/', async (req, res, next) => {
     const codeupRepoId = String(body.codeup_repo_id || '').trim();
     const extraRules = String(body.extra_rules || '').trim();
     const rawDepsMode = typeof body.worktree_deps_mode === 'string' ? body.worktree_deps_mode.trim() : '';
+    const protectedBranches =
+      typeof body.protected_branches === 'string' ? body.protected_branches.trim() : '';
+    const releaseBranches =
+      typeof body.release_branches === 'string' ? body.release_branches.trim() : '';
+    const branchRules = {
+      protected_branches: protectedBranches,
+      release_branches: releaseBranches,
+    };
 
     if (!name || !localPath) {
       res.status(400).json({ error: '仓库名称和本地路径不能为空' });
@@ -90,8 +98,10 @@ reposRouter.post('/', async (req, res, next) => {
       res.status(400).json({ error: `分支前缀名称无效：${branchPrefix}` });
       return;
     }
-    if (isProtectedBranch(baseBranch)) {
-      res.status(400).json({ error: `基准分支不能设为受保护发布分支 (${baseBranch})，请设为 develop` });
+    if (isProtectedBranch(baseBranch, branchRules)) {
+      res.status(400).json({
+        error: `基准分支 (${baseBranch}) 命中了当前仓库的受保护/发布分支规则，请改用其他开发分支或先调整下方分支保护规则`,
+      });
       return;
     }
 
@@ -141,6 +151,8 @@ reposRouter.post('/', async (req, res, next) => {
       codeup_repo_id: codeupRepoId,
       extra_rules: extraRules,
       worktree_deps_mode: worktreeDepsMode,
+      protected_branches: protectedBranches,
+      release_branches: releaseBranches,
       created_at: existing?.created_at || Date.now(),
     });
 
@@ -161,6 +173,7 @@ reposRouter.get('/:id/branches', async (req, res, next) => {
     const result = await listRepoBranches(repo.local_path, {
       baseBranch: repo.base_branch,
       refreshRemote,
+      branchRules: repo,
     });
     res.json(result);
   } catch (err) {

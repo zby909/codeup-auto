@@ -148,6 +148,12 @@ const repoCols = new Set(
 if (!repoCols.has('worktree_deps_mode')) {
   db.exec(`ALTER TABLE repos ADD COLUMN worktree_deps_mode TEXT NOT NULL DEFAULT 'auto';`);
 }
+if (!repoCols.has('protected_branches')) {
+  db.exec(`ALTER TABLE repos ADD COLUMN protected_branches TEXT NOT NULL DEFAULT '';`);
+}
+if (!repoCols.has('release_branches')) {
+  db.exec(`ALTER TABLE repos ADD COLUMN release_branches TEXT NOT NULL DEFAULT '';`);
+}
 
 // Safe schema migration for telemetry, permission & workspace_mode columns on existing DBs
 const runCols = new Set(
@@ -216,6 +222,7 @@ export interface AppSettings {
   openai_base_url: string;
   openai_api_key: string;
   openai_model: string;
+  quick_prompt_presets: string;
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -242,6 +249,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   openai_base_url: '',
   openai_api_key: '',
   openai_model: 'gpt-4o',
+  quick_prompt_presets: '',
 };
 
 export function getSettings(): AppSettings {
@@ -257,13 +265,13 @@ export function getSettings(): AppSettings {
     ...DEFAULT_SETTINGS,
     ...map,
   } as AppSettings;
-  if (!['agy', 'codex', 'pi'].includes(merged.default_runner)) {
+  if (!['agy', 'codex', 'claude', 'pi'].includes(merged.default_runner)) {
     merged.default_runner = 'agy';
   }
   if (!['workspace', 'full', 'readonly'].includes(merged.default_permission_mode)) {
     merged.default_permission_mode = 'workspace';
   }
-  if (merged.last_used_runner && !['agy', 'codex', 'pi'].includes(merged.last_used_runner)) {
+  if (merged.last_used_runner && !['agy', 'codex', 'claude', 'pi'].includes(merged.last_used_runner)) {
     merged.last_used_runner = 'agy';
   }
   return merged;
@@ -293,6 +301,8 @@ export interface RepoRecord {
   codeup_repo_id: string;
   extra_rules: string;
   worktree_deps_mode?: WorktreeDepsMode;
+  protected_branches?: string;
+  release_branches?: string;
   created_at: number;
 }
 
@@ -315,10 +325,17 @@ export function upsertRepo(repo: RepoRecord): RepoRecord {
     repo.worktree_deps_mode === 'none'
       ? repo.worktree_deps_mode
       : 'auto';
-  const nextRepo: RepoRecord = { ...repo, worktree_deps_mode: depsMode };
+  const protectedBranches = (repo.protected_branches || '').trim();
+  const releaseBranches = (repo.release_branches || '').trim();
+  const nextRepo: RepoRecord = {
+    ...repo,
+    worktree_deps_mode: depsMode,
+    protected_branches: protectedBranches,
+    release_branches: releaseBranches,
+  };
   db.prepare(`
-    INSERT INTO repos (id, name, local_path, base_branch, branch_prefix, check_command, codeup_repo_id, extra_rules, worktree_deps_mode, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO repos (id, name, local_path, base_branch, branch_prefix, check_command, codeup_repo_id, extra_rules, worktree_deps_mode, protected_branches, release_branches, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name,
       local_path = excluded.local_path,
@@ -327,7 +344,9 @@ export function upsertRepo(repo: RepoRecord): RepoRecord {
       check_command = excluded.check_command,
       codeup_repo_id = excluded.codeup_repo_id,
       extra_rules = excluded.extra_rules,
-      worktree_deps_mode = excluded.worktree_deps_mode
+      worktree_deps_mode = excluded.worktree_deps_mode,
+      protected_branches = excluded.protected_branches,
+      release_branches = excluded.release_branches
   `).run(
     nextRepo.id,
     nextRepo.name,
@@ -338,6 +357,8 @@ export function upsertRepo(repo: RepoRecord): RepoRecord {
     nextRepo.codeup_repo_id,
     nextRepo.extra_rules,
     depsMode,
+    protectedBranches,
+    releaseBranches,
     nextRepo.created_at
   );
   return nextRepo;

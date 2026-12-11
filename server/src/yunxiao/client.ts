@@ -303,7 +303,7 @@ async function yunxiaoFetch<T>(
 ): Promise<{ data: T; headers: Headers }> {
   const { token, domain } = authOverride || resolveYunxiaoAuth();
   if (!token) {
-    throw new Error('未配置云效个人访问令牌（可在 .local/云效token.txt 放置或在设置中填写）');
+    throw new Error('未配置云效个人访问令牌，请在「设置 → 云效连接」中填写，或配置环境变量 YUNXIAO_TOKEN');
   }
 
   const res = await fetchSameOriginAuthed(domain, apiPath, {

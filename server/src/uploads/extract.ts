@@ -283,7 +283,7 @@ export function extractAttachmentFile(
     const markdown = extractTextFromHtml(raw);
     const warning =
       markdown.length < 80
-        ? '提取到的正文极少（可能只保存了蓝湖 SPA 外壳页面）。建议在 Chrome 中右键原型画布选「另存为」或保存为「网页，单个文件 (.mhtml)」'
+        ? '提取到的正文极少（可能只保存了空白 SPA 网页外壳，例如在线原型平台外框）。建议在 Chrome 中右键正文区域选「另存为」或保存为「网页，单个文件 (.mhtml)」'
         : undefined;
     return {
       kind: 'html',

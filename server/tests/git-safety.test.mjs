@@ -9,9 +9,12 @@ const testDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-git-data
 process.env.CODEUP_DB_PATH = path.join(testDataRoot, 'git-test.db');
 
 const {
+  DEFAULT_QUICK_PROMPT_PRESETS,
   isHardProtectedBranch,
   isProtectedBranch,
   isReleaseBranch,
+  parseQuickPromptPresets,
+  sanitizeQuickPromptPresets,
   WORKTREES_DIR,
 } = await import('../dist/config.js');
 const {
@@ -73,6 +76,36 @@ test('branch protection and branch name validation rules', () => {
   assert.equal(isProtectedBranch('release/1.0'), true);
   assert.equal(isProtectedBranch('develop'), false);
   assert.equal(isProtectedBranch('ai/FGWH-123'), false);
+
+  // Per-repo customizable branch protection rules
+  const trunkRules = { protected_branches: 'prod/*, trunk', release_branches: 'pre/*, rel/*' };
+  assert.equal(isHardProtectedBranch('main', trunkRules), false);
+  assert.equal(isHardProtectedBranch('trunk', trunkRules), true);
+  assert.equal(isHardProtectedBranch('prod/v2', trunkRules), true);
+  assert.equal(isReleaseBranch('release/1.0', trunkRules), false);
+  assert.equal(isReleaseBranch('pre/2026', trunkRules), true);
+  assert.equal(isProtectedBranch('rel/1.2', trunkRules), true);
+
+  // Explicit opt-out via "none"
+  const disabledRules = { protected_branches: 'none', release_branches: 'off' };
+  assert.equal(isHardProtectedBranch('main', disabledRules), false);
+  assert.equal(isReleaseBranch('release/1.0', disabledRules), false);
+  assert.equal(isProtectedBranch('main', disabledRules), false);
+
+  // Quick prompt presets parsing & validation
+  const defaults = parseQuickPromptPresets('');
+  assert.equal(defaults.length, DEFAULT_QUICK_PROMPT_PRESETS.length);
+  const custom = sanitizeQuickPromptPresets([
+    { label: ' 核对单测 ', text: ' 改动接口后补齐对应单测 ' },
+    { label: '仅后端', text: '仅修改服务端逻辑' },
+  ]);
+  assert.deepEqual(custom, [
+    { label: '核对单测', text: '改动接口后补齐对应单测' },
+    { label: '仅后端', text: '仅修改服务端逻辑' },
+  ]);
+  assert.deepEqual(parseQuickPromptPresets(JSON.stringify(custom)), custom);
+  assert.deepEqual(parseQuickPromptPresets('[]'), []);
+  assert.throws(() => sanitizeQuickPromptPresets([{ label: '', text: 'abc' }]));
 
   assert.equal(isSafeBranchName('ai/FGWH-123-abc'), true);
   assert.equal(isSafeBranchName('release/2.1.0'), true);

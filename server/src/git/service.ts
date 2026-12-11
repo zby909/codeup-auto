@@ -11,6 +11,7 @@ import {
   normalizeBranchName,
   normalizePathForCompare,
   WORKTREES_DIR,
+  type BranchProtectionRules,
 } from '../config.js';
 import { listRepos, type RepoRecord, type WorktreeDepsMode } from '../db/index.js';
 import { resolveCliSpawnSpec, shouldHideChildWindow } from '../runners/detect.js';
@@ -158,7 +159,7 @@ export function isSafeBranchName(branch: string): boolean {
 
 export async function listRepoBranches(
   localPath: string,
-  options?: { baseBranch?: string; refreshRemote?: boolean }
+  options?: { baseBranch?: string; refreshRemote?: boolean; branchRules?: BranchProtectionRules }
 ): Promise<RepoBranchListResult> {
   if (!localPath || !fs.existsSync(localPath)) {
     throw new Error('本地仓库路径不存在');
@@ -212,8 +213,8 @@ export async function listRepoBranches(
         hasRemote: source === 'remote',
         isCurrent: name === currentBranch,
         isBase: name === baseBranch,
-        isHardProtected: isHardProtectedBranch(name),
-        isReleaseBranch: isReleaseBranch(name),
+        isHardProtected: isHardProtectedBranch(name, options?.branchRules),
+        isReleaseBranch: isReleaseBranch(name, options?.branchRules),
         committerDate: ts,
       });
     }
@@ -495,7 +496,7 @@ export function isLinkedWorktreeDir(dirPath: string): boolean {
 export async function assertWorktreeBranchMatch(
   worktreePath: string,
   expectedBranch: string,
-  opts: { requireWritable: boolean; actionLabel: string }
+  opts: { requireWritable: boolean; actionLabel: string; branchRules?: BranchProtectionRules }
 ): Promise<{ currentBranch: string; branchMismatchWarning?: string }> {
   const insp = await inspectGitRepo(worktreePath);
   if (!insp.valid) {
@@ -508,7 +509,7 @@ export async function assertWorktreeBranchMatch(
     if (!currentBranch || currentBranch === 'HEAD') {
       throw new Error(`硬护栏拦截：工作目录当前处于游离 HEAD 状态，禁止${opts.actionLabel}！`);
     }
-    if (isProtectedBranch(currentBranch)) {
+    if (isProtectedBranch(currentBranch, opts.branchRules)) {
       throw new Error(
         `硬护栏拦截：工作目录当前位于受保护分支 "${currentBranch}"，禁止${opts.actionLabel}！请先切回开发分支。`
       );
@@ -1438,8 +1439,8 @@ export async function createTaskWorktree(
   if (!isSafeBranchName(baseBranch)) {
     throw new Error(`基准分支名称无效："${baseBranch}"`);
   }
-  if (isProtectedBranch(baseBranch)) {
-    throw new Error(`基准分支 "${baseBranch}" 属于受保护发布分支，禁止作为 AI 自动拉取基准。请使用 develop 或开发分支。`);
+  if (isProtectedBranch(baseBranch, repo)) {
+    throw new Error(`基准分支 "${baseBranch}" 命中当前仓库受保护/发布分支规则，禁止作为 AI 自动拉取基准。请在仓库设置调整分支规则或更换基准分支。`);
   }
 
   const inspection = await inspectGitRepo(repo.local_path);
@@ -1466,7 +1467,7 @@ export async function createTaskWorktree(
     baseRef = baseBranch;
   } else {
     const curHead = normalizeBranchName(inspection.currentBranch || '');
-    if (curHead && isProtectedBranch(curHead)) {
+    if (curHead && isProtectedBranch(curHead, repo)) {
       throw new Error(
         `未找到基准分支 "${baseBranch}"（本地与 origin 均不存在），且当前主仓库位于受保护分支 "${curHead}"，已拦截回退至 HEAD。请先在仓库中检出或指定有效的开发基准分支。`
       );
@@ -1495,7 +1496,7 @@ export async function createTaskWorktree(
       branchName = `${prefix}${safeSerial}-${safeFullId}-${crypto.randomBytes(3).toString('hex')}`;
     }
   }
-  if (!isSafeBranchName(branchName) || isProtectedBranch(branchName)) {
+  if (!isSafeBranchName(branchName) || isProtectedBranch(branchName, repo)) {
     throw new Error(`生成的目标分支 "${branchName}" 无效或命中保护规则`);
   }
 
@@ -1607,9 +1608,9 @@ export async function prepareDirectWorkspace(
         '硬护栏拦截：主目录当前处于游离 HEAD 状态，禁止直接编码执行！请先切换到具体开发分支，或改用「隔离 Worktree」模式。'
       );
     }
-    if (isProtectedBranch(rawBranch)) {
+    if (isProtectedBranch(rawBranch, repo)) {
       throw new Error(
-        `硬护栏拦截：主目录当前位于受保护分支 "${rawBranch}"，禁止直接编码执行！请先切换到 develop 或你的个人开发分支，或改用「隔离 Worktree」模式。`
+        `硬护栏拦截：主目录当前位于受保护分支 "${rawBranch}"，禁止直接编码执行！请先切换到开发分支，或改用「隔离 Worktree」模式。`
       );
     }
   }
@@ -2031,10 +2032,11 @@ export async function commitAndPushWorktree(
   worktreePath: string,
   branchName: string,
   commitMessage: string,
-  shouldPush: boolean
+  shouldPush: boolean,
+  branchRules?: BranchProtectionRules
 ): Promise<{ committed: boolean; pushed: boolean; commitHash: string; output: string }> {
   const requestedBranch = normalizeBranchName(branchName);
-  if (requestedBranch && isProtectedBranch(requestedBranch)) {
+  if (requestedBranch && isProtectedBranch(requestedBranch, branchRules)) {
     throw new Error(`禁止向受保护分支 "${requestedBranch}" 提交或推送`);
   }
   if (!worktreePath || !fs.existsSync(worktreePath)) {
@@ -2050,7 +2052,7 @@ export async function commitAndPushWorktree(
   if (!isSafeBranchName(actualBranch)) {
     throw new Error(`当前检出分支名称无效："${actualBranch}"`);
   }
-  if (isProtectedBranch(actualBranch)) {
+  if (isProtectedBranch(actualBranch, branchRules)) {
     throw new Error(`硬护栏拦截：工作目录当前实际位于受保护分支 "${actualBranch}"，禁止自动提交或推送`);
   }
   if (requestedBranch && actualBranch !== requestedBranch) {
@@ -2278,6 +2280,7 @@ export interface MergeBranchesLocalOptions {
   allowReleaseTarget?: boolean;
   sourceWorktreePath?: string;
   skipAutoRebase?: boolean;
+  branchRules?: BranchProtectionRules;
 }
 
 export interface MergeBranchesLocalResult {
@@ -2384,17 +2387,17 @@ async function mergeBranchesLocalImpl(
   if (sourceBranch === targetBranch) {
     throw new Error(`源分支与目标分支相同（均为 ${sourceBranch}），请选择其他目标分支`);
   }
-  if (isHardProtectedBranch(targetBranch)) {
+  if (isHardProtectedBranch(targetBranch, options.branchRules)) {
     throw new Error(
-      `硬护栏拦截：禁止自动合并到受保护主干/生产分支 "${targetBranch}"（main / master / prod/*）`
+      `硬护栏拦截：禁止自动合并到受保护主干/生产分支 "${targetBranch}"（可在仓库设置调整分支保护规则）`
     );
   }
-  if (isReleaseBranch(targetBranch) && !options.allowReleaseTarget) {
+  if (isReleaseBranch(targetBranch, options.branchRules) && !options.allowReleaseTarget) {
     throw new Error(
-      `目标分支 "${targetBranch}" 属于 release/* 发布分支，可能触发自动发版流水线，请在确认弹窗中二次确认后继续`
+      `目标分支 "${targetBranch}" 属于发布分支，可能触发自动发版流水线，请在确认弹窗中二次确认后继续`
     );
   }
-  if (isHardProtectedBranch(sourceBranch)) {
+  if (isHardProtectedBranch(sourceBranch, options.branchRules)) {
     throw new Error(`源分支 "${sourceBranch}" 属于受保护主干/生产分支，不支持作为本次合并来源`);
   }
 
@@ -2600,8 +2603,8 @@ async function mergeBranchesLocalImpl(
       !options.skipAutoRebase &&
       hasLocalSource.exitCode === 0 &&
       !isSharedBranchName &&
-      !isProtectedBranch(sourceBranch) &&
-      !isReleaseBranch(sourceBranch) &&
+      !isProtectedBranch(sourceBranch, options.branchRules) &&
+      !isReleaseBranch(sourceBranch, options.branchRules) &&
       Boolean(
         options.sourceWorktreePath &&
           fs.existsSync(options.sourceWorktreePath) &&
@@ -3271,6 +3274,7 @@ export async function cleanupWorktree(
     registeredRepoPaths?: string[];
     expectedRunId?: string;
     requireRegistry?: boolean;
+    branchRules?: BranchProtectionRules;
   }
 ): Promise<{ removed: boolean; reason?: string }> {
   // CRITICAL SAFETY GUARDS: never delete any user repo, standalone repo, symlink, or unverified dir.
@@ -3367,7 +3371,12 @@ export async function cleanupWorktree(
     deleteWorktreeRegistryEntry(worktreePath);
     if (hasRepo) {
       await runGit(repoLocalPath, ['worktree', 'prune']);
-      if (deleteBranch && branchName && isSafeBranchName(branchName) && !isProtectedBranch(branchName)) {
+      if (
+        deleteBranch &&
+        branchName &&
+        isSafeBranchName(branchName) &&
+        !isProtectedBranch(branchName, options?.branchRules)
+      ) {
         await runGit(repoLocalPath, ['branch', '-D', branchName]);
       }
     }

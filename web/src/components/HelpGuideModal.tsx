@@ -411,11 +411,11 @@ export function HelpGuideModal({
                 <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-[11.5px] text-amber-900 space-y-1">
                   <div className="font-semibold">多公司主体与安全说明</div>
                   <p className="text-amber-800/90">
-                    支持在「设置 → 云效连接」配置多个不同组织/公司主体的 Token 并在顶栏一键切换；如果项目根目录存在{' '}
+                    支持在「设置 → 云效连接」配置多个不同组织/公司主体的 Token 并在顶栏一键切换，也支持通过环境变量{' '}
                     <code className="px-1 py-0.5 rounded bg-white border border-amber-200 font-mono text-amber-900">
-                      .local/云效token.txt
+                      YUNXIAO_TOKEN
                     </code>
-                    ，也会自动识别为默认主体。所有令牌仅保存在本机，绝不会随 <code className="font-mono">pnpm pack:share</code> 打包泄露。
+                    {' '}注入默认令牌。所有令牌仅保存在本机，绝不会随 <code className="font-mono">pnpm pack:share</code> 打包泄露。
                   </p>
                 </div>
 
@@ -453,8 +453,8 @@ export function HelpGuideModal({
                     </div>
                     <ul className="list-disc pl-5 space-y-1 text-[11.5px] text-[#52525B]">
                       <li>
-                        在「人工补充要求」区写下约束、直接 <strong>Ctrl+V 粘贴截图</strong>，或拖入蓝湖导出的{' '}
-                        <code className="font-mono text-[#052563]">.html / .mhtml / .md</code> 原型文档（自动清洗提取文本）。
+                        在「人工补充要求」区写下约束、直接 <strong>Ctrl+V 粘贴截图</strong>，或拖入{' '}
+                        <code className="font-mono text-[#052563]">.html / .mhtml / .md</code> 需求/原型文档（兼容蓝湖、飞书、网页另存为，自动清洗提取文本）。
                       </li>
                       <li>
                         中途新增的补充要求会在下一次追问或双 AI 互审时自动增量同步给 AI，无需重开会话。
@@ -549,7 +549,7 @@ export function HelpGuideModal({
                     <span>交付草稿自动生成说明</span>
                   </div>
                   <p className="text-[11.5px] text-[#52525B]">
-                    在「审阅与交付」点击自动生成 Commit 信息或云效评论草稿时，工作台会优先调用你本机已配置好的 Pi CLI / Codex CLI 提炼改动；若未安装或离线则自动回退到内置模板。
+                    在「审阅与交付」点击自动生成 Commit 信息或云效评论草稿时，工作台会优先调用你本机已配置好的 Pi CLI / Codex CLI / Claude Code CLI 提炼改动；若未安装或离线则自动回退到内置模板。
                   </p>
                 </div>
 

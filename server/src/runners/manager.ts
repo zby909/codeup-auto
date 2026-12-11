@@ -611,6 +611,7 @@ async function validateContinuePreconditions(
     {
       requireWritable,
       actionLabel: nextMode === 'execute' ? '编码执行' : '写入操作',
+      branchRules: getRepoById(existing.repo_id),
     }
   );
   return { branchMismatchWarning: branchCheck.branchMismatchWarning };
@@ -1240,9 +1241,11 @@ async function executeTurn(opts: {
   }
   if (requireWritable && opts.expectedBranch) {
     try {
+      const runRecForGuard = getRunById(opts.runId);
       await assertWorktreeBranchMatch(opts.worktreePath, opts.expectedBranch, {
         requireWritable: true,
         actionLabel: '启动编码 CLI',
+        branchRules: runRecForGuard ? getRepoById(runRecForGuard.repo_id) : undefined,
       });
     } catch (err: unknown) {
       releaseWriteLock?.();

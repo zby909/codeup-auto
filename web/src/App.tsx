@@ -396,6 +396,8 @@ export default function App() {
   const selectRunHandlerRef = useRef<(run: RunRecord, tab: 'stream' | 'diff') => void>(() => {});
   settingsRef.current = settings;
   reposRef.current = repos;
+  const clisRef = useRef<CliInfo[]>(clis);
+  clisRef.current = clis;
   notificationsEnabledRef.current = notificationsEnabled;
 
   const refreshAllRuns = useCallback(async () => {
@@ -813,14 +815,21 @@ export default function App() {
           : 'worktree';
       setSelectedWorkspaceMode(resolvedWsMode);
 
-      const resolvedRunner = ((prefs?.runner ||
+      const hasExplicitPrefsOrRun = Boolean(prefs?.runner || latestRun?.runner);
+      const rawResolvedRunner = ((prefs?.runner ||
         latestRun?.runner ||
         curSettings?.last_used_runner ||
         curSettings?.default_runner ||
         'agy') as RunnerType);
+      const curClis = clisRef.current;
+      const firstAvailCli = curClis.find((c) => c.available)?.id;
+      const resolvedRunner: RunnerType =
+        hasExplicitPrefsOrRun ||
+        curClis.length === 0 ||
+        curClis.some((c) => c.id === rawResolvedRunner && c.available)
+          ? rawResolvedRunner
+          : firstAvailCli || rawResolvedRunner;
       setSelectedRunner(resolvedRunner);
-
-      const hasExplicitPrefsOrRun = Boolean(prefs?.runner || latestRun?.runner);
       setSelectedModel(
         prefs?.model !== undefined && prefs.runner
           ? prefs.model
@@ -1566,6 +1575,10 @@ export default function App() {
 
   const handleCloseRunsDrawer = useCallback(() => setRunsDrawerOpen(false), []);
   const handleCloseSettings = useCallback(() => setSettingsOpen(false), []);
+  const handleManageQuickPrompts = useCallback(() => {
+    setSettingsTab('ai');
+    setSettingsOpen(true);
+  }, []);
   const handleCloseUpdateModal = useCallback(() => setUpdateModalOpen(false), []);
   const handleCloseHelp = useCallback(() => setHelpOpen(false), []);
   const handleCloseLocalTask = useCallback(() => setLocalTaskOpen(false), []);
@@ -2997,6 +3010,8 @@ export default function App() {
                         userImages={userImagesMap[detail.id] || []}
                         userAttachments={userAttachmentsMap[detail.id] || []}
                         hasPendingContextSync={hasPendingContextSync}
+                        quickPromptPresets={settings?.quick_prompt_presets}
+                        onManageQuickPrompts={handleManageQuickPrompts}
                         onUserNotesChange={handleUserNotesChange}
                         onAddUserImages={handleAddUserImages}
                         onRemoveUserImage={handleRemoveUserImage}

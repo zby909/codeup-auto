@@ -40,7 +40,7 @@
 
 日常使用 Coding Agent 处理真实迭代需求时，常见痛点并不是「模型不会写代码」，而是**上下文割裂、并行开发互相覆盖、缺少自动互相把关、以及最后 Git 交付和工单回写琐碎易错**：
 
-- 每次开任务都要手动复制云效需求、评论、截图与蓝湖文档，需求中途改了 AI 也不知道；
+- 每次开任务都要手动复制云效需求、评论、截图与原型/需求文档，需求中途改了 AI 也不知道；
 - 在同一个主目录里同时修多个 Bug 容易分支打架，而手工建 Worktree 在 Windows/Vite/Monorepo 下经常遇到依赖联接报错或 `commit-msg` 钩子崩溃；
 - 单模型容易盲区或过度防御编程，手工把 Diff 搬去另一个模型 Review 再搬回来修复非常耗时；
 - 交付时还要反复确认有没有误切 `main`/`release/*`、有没有产生多余 `merge commit`、以及手动回写云效评论和状态。
@@ -52,7 +52,7 @@
 ## 产品实景预览
 
 ### `01` 需求与补充 — 上下文中枢与实时增量同步
-直连云效多主体/多项目/多迭代，聚合负责人、验证人与参与者；支持 `Ctrl+V` 贴图、视频附件暂停截帧、蓝湖 `.html / .mhtml` 清洗为 Markdown，以及快捷指令一键注入。任务中途修改云效原单或补充要求，会在下轮追问时自动做增量同步。
+直连云效多主体/多项目/多迭代，聚合负责人、验证人与参与者；支持 `Ctrl+V` 贴图、视频附件暂停截帧、`.html / .mhtml / .md` 需求与原型文档自动清洗为 Markdown（兼容蓝湖、飞书、网页另存为），以及可自定义增删排序的快捷指令一键注入。任务中途修改云效原单或补充要求，会在下轮追问时自动做增量同步。
 
 <img src="./docs/assets/preview-01-context.png" alt="01 需求与补充：任务筛选、人工补充要求快捷指令与云效上下文" width="100%" />
 
@@ -72,7 +72,7 @@
 
 ```mermaid
 flowchart LR
-    A["☁️ 云效 Projex / 本地任务\n多主体 · 迭代 · 富文本 · 截图/视频"] --> B["01 需求与补充\n人工高优补充 · 快捷指令\n蓝湖清洗 · 增量 Diff 同步"]
+    A["☁️ 云效 Projex / 本地任务\n多主体 · 迭代 · 富文本 · 截图/视频"] --> B["01 需求与补充\n人工高优补充 · 可配置快捷指令\n文档清洗 · 增量 Diff 同步"]
     B --> C["02 AI 规划与编码\nAGY / Codex / Claude Code / Pi\nGit Worktree 并行隔离"]
     C --> D["🔄 双 AI 实时交叉验证\nReviewer ⇄ Coder 自动闭环\n中途人工插话 · 断点续跑"]
     D -->|"NEEDS_FIX 自动修复"| C
@@ -115,7 +115,7 @@ flowchart LR
     <td width="50%" valign="top">
       <h3>🛡️ 可控 Git 交付 & 工程护栏</h3>
       <ul>
-        <li>硬护栏锁死 <code>main / master / prod/*</code>，<code>release/*</code> 合并需二次确认，合并前自动拦截未解决冲突。</li>
+        <li>支持<strong>仓库级自定义分支护栏</strong>（默认锁死 <code>main / master / prod/*</code>，<code>release/*</code> 合并需二次确认，支持通配符自定义或按仓关闭），合并前自动拦截未解决冲突。</li>
         <li>推送前自动线性 sync；Worktree 独占分支合并目标分支前<strong>默认无冲突自动 Rebase → Fast-Forward</strong>，保持清爽线性提交历史。</li>
         <li>兼容 linked worktree 下的 <code>commit-msg</code> 钩子问题，且永不跳过 <code>pre-commit</code> 质量校验。</li>
       </ul>
@@ -126,7 +126,7 @@ flowchart LR
       <h3>📋 云效全流程协同</h3>
       <ul>
         <li>支持多公司主体 Token 切换、按负责人/验证人/参与者检索、状态多选与<strong>切回窗口自动静默刷新</strong>。</li>
-        <li>自动代理下载原单图片与附件，支持视频附件<strong>暂停截帧</strong>一键喂给 AI，拖入蓝湖 HTML/MHTML 自动清洗表格。</li>
+        <li>自动代理下载原单图片与附件，支持视频附件<strong>暂停截帧</strong>一键喂给 AI，拖入 HTML/MHTML 原型或需求文档自动清洗表格。</li>
         <li>独立 AI 生成 Commit 与云效评论草稿，内置<strong>防重复发表评论</strong>保护与一键状态流转。</li>
       </ul>
     </td>

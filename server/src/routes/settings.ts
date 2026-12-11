@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import { maskSecret, readLocalYunxiaoToken } from '../config.js';
+import {
+  maskSecret,
+  parseQuickPromptPresets,
+  readLocalYunxiaoToken,
+  sanitizeQuickPromptPresets,
+} from '../config.js';
 import {
   deleteYunxiaoProfile,
   getSettings,
@@ -85,6 +90,11 @@ settingsRouter.get('/', async (_req, res, next) => {
     const settings = getSettings();
     const auth = resolveYunxiaoAuth();
     const clis = await detectAvailableClis();
+    const availableCliIds = clis.filter((c) => c.available).map((c) => c.id);
+    const effectiveDefaultRunner =
+      availableCliIds.includes(settings.default_runner) || availableCliIds.length === 0
+        ? settings.default_runner
+        : availableCliIds[0];
 
     res.json({
       settings: {
@@ -97,7 +107,7 @@ settingsRouter.get('/', async (_req, res, next) => {
         has_yunxiao_token: Boolean(auth.token),
         yunxiao_token_source: auth.source,
         yunxiao_token_masked: maskSecret(auth.token),
-        default_runner: settings.default_runner,
+        default_runner: effectiveDefaultRunner,
         default_permission_mode: settings.default_permission_mode,
         last_used_repo_id: settings.last_used_repo_id,
         last_used_runner: settings.last_used_runner,
@@ -113,6 +123,7 @@ settingsRouter.get('/', async (_req, res, next) => {
         has_openai_key: Boolean(settings.openai_api_key.trim()),
         openai_api_key_masked: maskSecret(settings.openai_api_key.trim()),
         openai_model: settings.openai_model,
+        quick_prompt_presets: parseQuickPromptPresets(settings.quick_prompt_presets),
       },
       yunxiaoProfiles: profiles.map((p) => toSafeProfile(p, auth.profileId)),
       clis,
@@ -429,6 +440,19 @@ settingsRouter.put('/', async (req, res, next) => {
       patch.openai_api_key = body.openai_api_key.trim();
     } else if (body.clear_openai_key === true) {
       patch.openai_api_key = '';
+    }
+    if (body.quick_prompt_presets !== undefined) {
+      if (body.quick_prompt_presets === null || body.quick_prompt_presets === '') {
+        patch.quick_prompt_presets = '';
+      } else {
+        try {
+          const cleaned = sanitizeQuickPromptPresets(body.quick_prompt_presets);
+          patch.quick_prompt_presets = JSON.stringify(cleaned);
+        } catch (err) {
+          res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+          return;
+        }
+      }
     }
 
     saveSettings(patch);

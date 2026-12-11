@@ -116,6 +116,16 @@ export function isDataDirOwnedByDb(dbPath: string): boolean {
 }
 
 export const PORT = Number(process.env.PORT || 4318);
+export interface BranchProtectionRules {
+  /** Comma-separated glob patterns (e.g. "main, master, prod/*"). Empty = default; "none" = disable */
+  protected_branches?: string;
+  /** Comma-separated glob patterns (e.g. "release/*"). Empty = default; "none" = disable */
+  release_branches?: string;
+}
+
+export const DEFAULT_PROTECTED_BRANCH_SPEC = 'main, master, prod/*, production';
+export const DEFAULT_RELEASE_BRANCH_SPEC = 'release/*';
+
 const HARD_PROTECTED_BRANCH_PATTERNS = [
   /^main$/i,
   /^master$/i,
@@ -123,10 +133,21 @@ const HARD_PROTECTED_BRANCH_PATTERNS = [
   /^production$/i,
 ];
 const RELEASE_BRANCH_PATTERNS = [/^release\/.*/i];
-const PROTECTED_BRANCH_PATTERNS = [
-  ...HARD_PROTECTED_BRANCH_PATTERNS,
-  ...RELEASE_BRANCH_PATTERNS,
-];
+
+function compileBranchPatternSpec(spec: string | undefined, defaultPatterns: RegExp[]): RegExp[] {
+  const raw = (spec || '').trim();
+  if (!raw) return defaultPatterns;
+  if (/^(?:none|off|无)$/i.test(raw)) return [];
+  const tokens = raw
+    .split(/[,，;\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) return defaultPatterns;
+  return tokens.map((tok) => {
+    const escaped = tok.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    return new RegExp(`^${escaped}$`, 'i');
+  });
+}
 
 export function ensureDataDirs(): void {
   for (const dir of [DATA_DIR, WORKTREES_DIR, RUN_ASSETS_DIR, UPLOADS_DIR, PI_SESSIONS_DIR]) {
@@ -135,6 +156,9 @@ export function ensureDataDirs(): void {
 }
 
 export function readLocalYunxiaoToken(): { token: string; source: string } | null {
+  if (process.env.YUNXIAO_TOKEN) {
+    return { token: process.env.YUNXIAO_TOKEN.trim(), source: 'env:YUNXIAO_TOKEN' };
+  }
   if (process.env.YUNXIAO_ACCESS_TOKEN) {
     return { token: process.env.YUNXIAO_ACCESS_TOKEN.trim(), source: 'env:YUNXIAO_ACCESS_TOKEN' };
   }
@@ -202,17 +226,109 @@ export function normalizeBranchName(branch: string): string {
     .trim();
 }
 
-export function isHardProtectedBranch(branch: string): boolean {
+export function isHardProtectedBranch(branch: string, rules?: BranchProtectionRules): boolean {
   const normalized = normalizeBranchName(branch);
-  return HARD_PROTECTED_BRANCH_PATTERNS.some((re) => re.test(normalized));
+  if (!normalized) return false;
+  const patterns = compileBranchPatternSpec(rules?.protected_branches, HARD_PROTECTED_BRANCH_PATTERNS);
+  return patterns.some((re) => re.test(normalized));
 }
 
-export function isReleaseBranch(branch: string): boolean {
+export function isReleaseBranch(branch: string, rules?: BranchProtectionRules): boolean {
   const normalized = normalizeBranchName(branch);
-  return RELEASE_BRANCH_PATTERNS.some((re) => re.test(normalized));
+  if (!normalized) return false;
+  const patterns = compileBranchPatternSpec(rules?.release_branches, RELEASE_BRANCH_PATTERNS);
+  return patterns.some((re) => re.test(normalized));
 }
 
-export function isProtectedBranch(branch: string): boolean {
-  const normalized = normalizeBranchName(branch);
-  return PROTECTED_BRANCH_PATTERNS.some((re) => re.test(normalized));
+export function isProtectedBranch(branch: string, rules?: BranchProtectionRules): boolean {
+  return isHardProtectedBranch(branch, rules) || isReleaseBranch(branch, rules);
+}
+
+export interface QuickPromptPreset {
+  label: string;
+  text: string;
+}
+
+export const DEFAULT_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
+  {
+    label: '先盘点线上已有差异',
+    text: '先完整盘点当前代码库中已实现的功能与需求文档的差异，列出已实现/待补充/需改造清单，避免重复开发。',
+  },
+  {
+    label: '仅前端（接口先 Mock）',
+    text: '仅负责前端实现；若后端接口尚未就绪，请先按需求定义清晰 TypeScript 类型与 Mock 占位，并在方案中列出接口契约。',
+  },
+  {
+    label: '最小范围修改',
+    text: '请严格控制修改范围，不做无关文件格式化或重构，保持项目既有代码风格与公共组件复用。',
+  },
+  {
+    label: '自查空态/异常/权限',
+    text: '请重点自查空状态、Loading、接口报错兜底与权限边界条件，并在方案中注明关键自测点。',
+  },
+  {
+    label: '浏览器测试复用调试端口',
+    text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
+  },
+];
+
+export function sanitizeQuickPromptPresets(input: unknown): QuickPromptPreset[] {
+  if (!Array.isArray(input)) {
+    throw new Error('快捷指令配置必须为数组');
+  }
+  if (input.length > 20) {
+    throw new Error('快捷指令最多支持配置 20 条');
+  }
+  const result: QuickPromptPreset[] = [];
+  for (let i = 0; i < input.length; i += 1) {
+    const item = input[i];
+    if (!item || typeof item !== 'object') {
+      throw new Error(`第 ${i + 1} 条快捷指令格式无效`);
+    }
+    const rawLabel = (item as Record<string, unknown>).label;
+    const rawText = (item as Record<string, unknown>).text;
+    const label = typeof rawLabel === 'string' ? rawLabel.trim() : '';
+    const text = typeof rawText === 'string' ? rawText.trim() : '';
+    if (!label || !text) {
+      throw new Error(`第 ${i + 1} 条快捷指令的标题与内容均不能为空`);
+    }
+    if (label.length > 40) {
+      throw new Error(`快捷指令标题「${label.slice(0, 12)}…」不能超过 40 字`);
+    }
+    if (text.length > 1000) {
+      throw new Error(`快捷指令「${label}」的正文不能超过 1000 字`);
+    }
+    result.push({ label, text });
+  }
+  return result;
+}
+
+export function parseQuickPromptPresets(raw: string | undefined): QuickPromptPreset[] {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) {
+    return DEFAULT_QUICK_PROMPT_PRESETS.map((item) => ({ ...item }));
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!Array.isArray(parsed)) {
+      return DEFAULT_QUICK_PROMPT_PRESETS.map((item) => ({ ...item }));
+    }
+    return parsed
+      .filter(
+        (item): item is QuickPromptPreset =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof (item as Record<string, unknown>).label === 'string' &&
+          typeof (item as Record<string, unknown>).text === 'string' &&
+          Boolean((item as Record<string, unknown>).label && (item as Record<string, unknown>).text)
+      )
+      .map((item) => ({
+        label: item.label.trim().slice(0, 40),
+        text: item.text.trim().slice(0, 1000),
+      }))
+      .filter((item) => item.label && item.text)
+      .slice(0, 20);
+  } catch {
+    return DEFAULT_QUICK_PROMPT_PRESETS.map((item) => ({ ...item }));
+  }
 }

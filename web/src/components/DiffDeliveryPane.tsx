@@ -36,6 +36,8 @@ import { confirmDialog } from './ConfirmDialogHost';
 import { MarkdownView } from './MarkdownView';
 import {
   clearRunDeliveryDraft,
+  DEFAULT_PROTECTED_BRANCH_SPEC,
+  DEFAULT_RELEASE_BRANCH_SPEC,
   deliveryDraftsByRun,
   isHardProtectedBranchName,
   isReleaseBranchName,
@@ -376,7 +378,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         setMergeTargetBranch(run.base_branch);
       } else {
         const firstOther = recents.find(
-          (b) => b !== srcBranch && !isHardProtectedBranchName(b)
+          (b) => b !== srcBranch && !isHardProtectedBranchName(b, repo?.protected_branches)
         );
         setMergeTargetBranch(firstOther || '');
       }
@@ -587,7 +589,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       if (
         !clean ||
         clean === effectiveSourceBranch ||
-        isHardProtectedBranchName(clean) ||
+        isHardProtectedBranchName(clean, repo?.protected_branches) ||
         picked.includes(clean)
       ) {
         return;
@@ -602,7 +604,13 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       addIfValid(b.name);
     }
     return picked.slice(0, 4);
-  }, [run?.base_branch, recentMergeTargets, selectableTargetBranches, effectiveSourceBranch]);
+  }, [
+    run?.base_branch,
+    recentMergeTargets,
+    selectableTargetBranches,
+    effectiveSourceBranch,
+    repo?.protected_branches,
+  ]);
 
   const otherLocalSourceBranches = useMemo(() => {
     return repoBranches.filter(
@@ -615,12 +623,20 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   }, [repoBranches, run?.branch_name, run?.base_branch]);
 
   const selectedTargetIsRelease = useMemo(
-    () => Boolean(effectiveTargetBranch && isReleaseBranchName(effectiveTargetBranch)),
-    [effectiveTargetBranch]
+    () =>
+      Boolean(
+        effectiveTargetBranch &&
+          isReleaseBranchName(effectiveTargetBranch, repo?.release_branches)
+      ),
+    [effectiveTargetBranch, repo?.release_branches]
   );
   const selectedTargetIsHardProtected = useMemo(
-    () => Boolean(effectiveTargetBranch && isHardProtectedBranchName(effectiveTargetBranch)),
-    [effectiveTargetBranch]
+    () =>
+      Boolean(
+        effectiveTargetBranch &&
+          isHardProtectedBranchName(effectiveTargetBranch, repo?.protected_branches)
+      ),
+    [effectiveTargetBranch, repo?.protected_branches]
   );
 
   const handleRevertFile = useCallback(
@@ -728,9 +744,11 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           ? '本机 Pi CLI'
           : draft.source === 'codex'
             ? '本机 Codex CLI'
-            : draft.usedLlm
-              ? 'AI 模型'
-              : '内置模板';
+            : draft.source === 'claude'
+              ? '本机 Claude Code CLI'
+              : draft.usedLlm
+                ? 'AI 模型'
+                : '内置模板';
 
       if (target === 'commit') {
         if (draft.commitMessage) setCommitMsg(draft.commitMessage);
@@ -743,7 +761,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           type: 'ok',
           text:
             draft.source === 'template'
-              ? '已用内置模板生成 Commit Message（安装并配置本机 Pi / Codex CLI 可启用智能提炼）'
+              ? '已用内置模板生成 Commit Message（安装并配置本机 Pi / Codex / Claude Code CLI 可启用智能提炼）'
               : `已通过 ${sourceLabel} 根据当前 Diff 生成 Commit Message 与 MR 标题`,
         });
       } else {
@@ -756,7 +774,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           type: 'ok',
           text:
             draft.source === 'template'
-              ? '已用内置模板生成云效评论草稿（安装并配置本机 Pi / Codex CLI 可启用智能总结）'
+              ? '已用内置模板生成云效评论草稿（安装并配置本机 Pi / Codex / Claude Code CLI 可启用智能总结）'
               : `已通过 ${sourceLabel} 生成云效工作项评论草稿`,
         });
       }
@@ -821,15 +839,16 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       setMergeResult({ type: 'err', text: `源分支与目标分支相同（${source}），请选择其他目标分支` });
       return;
     }
-    if (isHardProtectedBranchName(target)) {
+    if (isHardProtectedBranchName(target, repo?.protected_branches)) {
+      const ruleText = repo?.protected_branches?.trim() || DEFAULT_PROTECTED_BRANCH_SPEC;
       setMergeResult({
         type: 'err',
-        text: `硬护栏拦截：禁止一键合并到受保护主干/生产分支 ${target}（main / master / prod/*）`,
+        text: `硬护栏拦截：禁止一键合并到受保护主干/生产分支 ${target}（规则：${ruleText}，可在仓库设置中调整）`,
       });
       return;
     }
 
-    const isRelease = isReleaseBranchName(target);
+    const isRelease = isReleaseBranchName(target, repo?.release_branches);
     const confirmMsg = isRelease
       ? `⚠️ 发布分支二次确认：\n\n即将执行本地合并：${source} → ${target}${
           pushBaseOnMerge
@@ -894,7 +913,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     const base = run.base_branch || 'develop';
     setMergeSourceBranch(base);
     const nextRecent = recentMergeTargets.find(
-      (b) => b !== base && !isHardProtectedBranchName(b)
+      (b) => b !== base && !isHardProtectedBranchName(b, repo?.protected_branches)
     );
     setMergeTargetBranch(nextRecent || '');
     setPushBaseOnMerge(true);
@@ -1231,10 +1250,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           <span className="text-[#D4D4D8] hidden md:inline">·</span>
           <span
             className="hidden md:inline-flex items-center gap-1 text-emerald-700 font-medium"
-            title="AI 禁止直改 main / master / prod/* / release/*；人工合并到 release/* 需二次确认，main/master/prod/* 始终锁定"
+            title={`受保护主干（禁止直改/合并）：${repo?.protected_branches?.trim() || DEFAULT_PROTECTED_BRANCH_SPEC}；发布分支（二次确认）：${repo?.release_branches?.trim() || DEFAULT_RELEASE_BRANCH_SPEC}（可在设置 → 仓库配置中自定义）`}
           >
             <ShieldCheck className="w-3 h-3" />
-            <span>生产分支护栏已锁定</span>
+            <span>分支护栏已启用</span>
           </span>
         </div>
 
@@ -2077,7 +2096,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                         setMergeResult(null);
                         if (nextSrc === mergeTargetBranch) {
                           const alt = recentMergeTargets.find(
-                            (b) => b !== nextSrc && !isHardProtectedBranchName(b)
+                            (b) => b !== nextSrc && !isHardProtectedBranchName(b, repo?.protected_branches)
                           );
                           setMergeTargetBranch(alt || '');
                         }
@@ -2241,7 +2260,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                           })}
                         </div>
                         <div className="px-2.5 py-1.5 border-t border-[#F0F0F2] bg-[#FAFAFA] text-[10px] text-[#71717A]">
-                          已自动保护 main / master / prod/* 主干与生产分支
+                          受保护分支规则：{repo?.protected_branches?.trim() || DEFAULT_PROTECTED_BRANCH_SPEC}（可在仓库设置中调整）
                         </div>
                       </div>
                     )}
@@ -2254,7 +2273,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     <span className="text-[10.5px] text-[#71717A]">快捷目标:</span>
                     {quickTargetBranches.map((branchName) => {
                       const active = effectiveTargetBranch === branchName;
-                      const isRel = isReleaseBranchName(branchName);
+                      const isRel = isReleaseBranchName(branchName, repo?.release_branches);
                       return (
                         <button
                           key={branchName}

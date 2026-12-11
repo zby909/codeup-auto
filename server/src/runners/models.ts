@@ -187,9 +187,8 @@ async function fetchAgyModelsGrouped(): Promise<ModelOption[]> {
 
 function scorePiModelRank(m: ModelOption): number {
   const lower = `${m.id} ${m.label}`.toLowerCase();
-  if (lower.includes('quasar')) return 100;
-  if (/(opus|o3|gpt-5|claude-4|pro\b)/i.test(lower)) return 80;
-  if (/(flux|sonnet)/i.test(lower)) return 50;
+  if (/(opus|o3|o4|gpt-6|gpt-5|claude-5|claude-4|pro\b)/i.test(lower)) return 80;
+  if (/(sonnet|gemini)/i.test(lower)) return 55;
   if (/(mini|flash|haiku|lite|nano)/i.test(lower)) return 20;
   return 40;
 }

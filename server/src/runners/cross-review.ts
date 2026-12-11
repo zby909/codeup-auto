@@ -486,6 +486,7 @@ async function launchCrossReviewLoop(
       await assertWorktreeBranchMatch(existing.worktree_path, existing.branch_name, {
         requireWritable: true,
         actionLabel: '双 AI 自动修复写入',
+        branchRules: getRepoById(existing.repo_id),
       });
     }
 
@@ -1535,6 +1536,7 @@ async function launchCrossReviewLoop(
           await assertWorktreeBranchMatch(existing.worktree_path, existing.branch_name, {
             requireWritable: true,
             actionLabel: `第 ${pass} 轮 Coder 自动修复写入`,
+            branchRules: getRepoById(existing.repo_id),
           });
 
           const latestRunForCoder = getRunById(existing.id) || existing;

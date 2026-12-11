@@ -64,12 +64,46 @@ export function normalizeLocalBranch(branch: string): string {
     .replace(/^origin\//i, '');
 }
 
-export function isReleaseBranchName(branch: string): boolean {
-  return /^release\/.*/i.test(normalizeLocalBranch(branch));
+export const DEFAULT_PROTECTED_BRANCH_SPEC = 'main, master, prod/*, production';
+export const DEFAULT_RELEASE_BRANCH_SPEC = 'release/*';
+
+const DEFAULT_HARD_PROTECTED_PATTERNS = [
+  /^main$/i,
+  /^master$/i,
+  /^prod\/.*/i,
+  /^production$/i,
+];
+const DEFAULT_RELEASE_PATTERNS = [/^release\/.*/i];
+
+function compileBranchPatternSpec(spec: string | undefined, defaults: RegExp[]): RegExp[] {
+  const raw = (spec || '').trim();
+  if (!raw) return defaults;
+  if (/^(?:none|off|无)$/i.test(raw)) return [];
+  const tokens = raw
+    .split(/[,，;\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (tokens.length === 0) return defaults;
+  return tokens.map((tok) => {
+    const escaped = tok.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    return new RegExp(`^${escaped}$`, 'i');
+  });
 }
 
-export function isHardProtectedBranchName(branch: string): boolean {
-  return /^(main|master|production|prod\/.*)$/i.test(normalizeLocalBranch(branch));
+export function isReleaseBranchName(branch: string, releaseSpec?: string): boolean {
+  const clean = normalizeLocalBranch(branch);
+  if (!clean) return false;
+  return compileBranchPatternSpec(releaseSpec, DEFAULT_RELEASE_PATTERNS).some((re) =>
+    re.test(clean)
+  );
+}
+
+export function isHardProtectedBranchName(branch: string, protectedSpec?: string): boolean {
+  const clean = normalizeLocalBranch(branch);
+  if (!clean) return false;
+  return compileBranchPatternSpec(protectedSpec, DEFAULT_HARD_PROTECTED_PATTERNS).some((re) =>
+    re.test(clean)
+  );
 }
 
 export interface DeliveryDraftCacheEntry {

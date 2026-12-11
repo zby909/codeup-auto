@@ -8,7 +8,7 @@ import { getRunnerModelsCatalog } from '../runners/models.js';
 import { resolveSystemProxyEnv } from '../runners/proxy.js';
 
 export type DraftDeliveryTarget = 'commit' | 'comment' | 'all';
-export type DraftDeliverySource = 'openai' | 'pi' | 'codex' | 'template';
+export type DraftDeliverySource = 'openai' | 'pi' | 'codex' | 'claude' | 'template';
 
 function safeRmSync(filePath: string): void {
   try {
@@ -120,9 +120,9 @@ async function runPiDraftLlm(prompt: string): Promise<Partial<DraftDeliveryOutpu
   if (!spec || spec.shell) return null;
   const catalog = await getRunnerModelsCatalog().catch(() => null);
   const piModels = catalog?.models?.pi || [];
-  // Prefer faster Flux/light model for quick delivery draft if available, else default
+  // Prefer faster light model for quick delivery draft if available, else default
   const rawFastModel =
-    piModels.find((m) => /flux|mini|flash|haiku|lite/i.test(m.id))?.id ||
+    piModels.find((m) => /mini|flash|haiku|lite|fast/i.test(m.id))?.id ||
     catalog?.defaults?.pi ||
     '';
   let fastModel = '';
@@ -317,6 +317,94 @@ async function runCodexDraftLlm(prompt: string): Promise<Partial<DraftDeliveryOu
   });
 }
 
+async function runClaudeDraftLlm(prompt: string): Promise<Partial<DraftDeliveryOutput> | null> {
+  const spec = resolveCliSpawnSpec('claude');
+  if (!spec || spec.shell) return null;
+  const isWin = process.platform === 'win32';
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: Partial<DraftDeliveryOutput> | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+    const child = spawn(
+      spec.command,
+      [
+        ...spec.prefixArgs,
+        '-p',
+        '--output-format',
+        'text',
+        '--permission-mode',
+        'plan',
+        '--disallowedTools',
+        'Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch',
+      ],
+      {
+        cwd: os.tmpdir(),
+        shell: false,
+        windowsHide: shouldHideChildWindow(),
+        env: { ...process.env, ...resolveSystemProxyEnv() },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      }
+    );
+    child.stdin.on('error', () => {
+      // ignore EPIPE
+    });
+    child.stdin.write(prompt, 'utf8');
+    child.stdin.end();
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d: Buffer) => {
+      if (out.length < 64_000) out += d.toString('utf8');
+    });
+    child.stderr.on('data', (d: Buffer) => {
+      if (err.length < 32_000) err += d.toString('utf8');
+    });
+
+    const timer = setTimeout(() => {
+      console.warn('[draft-delivery] claude CLI timed out after 45s');
+      try {
+        if (isWin && child.pid) {
+          const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          killer.on('error', () => {
+            // ignore
+          });
+        } else {
+          child.kill('SIGTERM');
+        }
+      } catch {
+        // ignore
+      }
+      finish(null);
+    }, 45_000);
+
+    child.on('close', (code) => {
+      if (code !== 0) {
+        console.warn(`[draft-delivery] claude CLI exited ${code}: ${err.trim().slice(-200)}`);
+        finish(null);
+        return;
+      }
+      const parsed = extractJsonObject(out);
+      if (!parsed) {
+        console.warn(
+          `[draft-delivery] claude CLI output not valid JSON: ${out.trim().slice(0, 200)}`
+        );
+      }
+      finish(parsed);
+    });
+    child.on('error', (spawnErr) => {
+      console.warn('[draft-delivery] claude CLI spawn error:', spawnErr.message);
+      finish(null);
+    });
+  });
+}
+
 export async function generateDeliveryDraft(
   input: DraftDeliveryInput
 ): Promise<DraftDeliveryOutput> {
@@ -324,7 +412,7 @@ export async function generateDeliveryDraft(
   const fallback = buildFallbackDraft(input, target);
   const prompt = buildDraftPrompt(input, target);
 
-  // 1. Prefer local AI CLI (no-tools fast ephemeral generation: Pi CLI -> Codex CLI)
+  // 1. Prefer local AI CLI (no-tools fast ephemeral generation: Pi CLI -> Codex CLI -> Claude Code CLI)
   const piParsed = await runPiDraftLlm(prompt);
   if (hasTargetDraft(piParsed, target)) {
     return {
@@ -345,6 +433,18 @@ export async function generateDeliveryDraft(
       commentBody: codexParsed.commentBody || fallback.commentBody,
       usedLlm: true,
       source: 'codex',
+      target,
+    };
+  }
+
+  const claudeParsed = await runClaudeDraftLlm(prompt);
+  if (hasTargetDraft(claudeParsed, target)) {
+    return {
+      commitMessage: claudeParsed.commitMessage || fallback.commitMessage,
+      mrTitle: claudeParsed.mrTitle || fallback.mrTitle,
+      commentBody: claudeParsed.commentBody || fallback.commentBody,
+      usedLlm: true,
+      source: 'claude',
       target,
     };
   }

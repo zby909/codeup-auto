@@ -619,6 +619,7 @@ runsRouter.post('/:id/commit-push', async (req, res, next) => {
       return;
     }
 
+    const repo = getRepoById(run.repo_id);
     const releaseCommitLock = acquireWorkspaceWriteLock(run.worktree_path, '提交与推送');
     let result;
     try {
@@ -626,7 +627,8 @@ runsRouter.post('/:id/commit-push', async (req, res, next) => {
         run.worktree_path,
         run.branch_name,
         commitMessage,
-        push
+        push,
+        repo
       );
     } finally {
       releaseCommitLock();
@@ -738,6 +740,7 @@ runsRouter.post('/:id/merge-local', async (req, res, next) => {
           ? run.worktree_path
           : undefined,
       skipAutoRebase: Boolean(run.mr_url),
+      branchRules: repo,
     });
     if (!run.cross_state) {
       const legacyCp = getResumableCrossCheckpoint(run);
@@ -916,6 +919,7 @@ runsRouter.post('/:id/revert-file', async (req, res, next) => {
         await assertWorktreeBranchMatch(run.worktree_path, run.branch_name, {
           requireWritable: true,
           actionLabel: '单文件撤销',
+          branchRules: getRepoById(run.repo_id),
         });
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -1060,6 +1064,7 @@ runsRouter.post('/:id/cleanup', async (req, res, next) => {
           force: true,
           expectedRunId: run.id,
           requireRegistry: !isLegacyPreRegistryMatch,
+          branchRules: repo,
         }
       );
       if (!cleanRes.removed) {

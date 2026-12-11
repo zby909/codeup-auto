@@ -15,6 +15,7 @@ import {
   Loader2,
   Paperclip,
   Send,
+  SlidersHorizontal,
   Sparkles,
   UserCheck,
   Users,
@@ -22,6 +23,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type {
+  QuickPromptPreset,
   UploadedAttachment,
   UploadedImage,
   WorkitemDetail,
@@ -37,6 +39,8 @@ interface TaskDetailPaneProps {
   userImages: UploadedImage[];
   userAttachments: UploadedAttachment[];
   hasPendingContextSync?: boolean;
+  quickPromptPresets?: QuickPromptPreset[];
+  onManageQuickPrompts?: () => void;
   onUserNotesChange: (workitemId: string, v: string, immediate?: boolean) => void;
   onAddUserImages: (workitemId: string, imgs: UploadedImage[]) => void;
   onRemoveUserImage: (workitemId: string, filename: string) => void;
@@ -47,7 +51,7 @@ interface TaskDetailPaneProps {
 
 const DOC_ACCEPT = '.html,.htm,.mhtml,.mht,.md,.txt,.json,.yaml,.yml,.csv,.sql,.xml,.log';
 
-const QUICK_PROMPT_PRESETS: Array<{ label: string; text: string }> = [
+export const DEFAULT_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
   {
     label: '先盘点线上已有差异',
     text: '先完整盘点当前代码库中已实现的功能与需求文档的差异，列出已实现/待补充/需改造清单，避免重复开发。',
@@ -645,6 +649,8 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   userImages,
   userAttachments,
   hasPendingContextSync = false,
+  quickPromptPresets,
+  onManageQuickPrompts,
   onUserNotesChange,
   onAddUserImages,
   onRemoveUserImage,
@@ -948,11 +954,11 @@ export const TaskDetailPane = memo(function TaskDetailPane({
                 <Sparkles className="w-3 h-3 text-[#71717A]" />
                 <span>快捷指令:</span>
               </span>
-              {QUICK_PROMPT_PRESETS.map((preset) => {
+              {(quickPromptPresets ?? DEFAULT_QUICK_PROMPT_PRESETS).map((preset, idx) => {
                 const alreadyAdded = notesDraft.includes(preset.text);
                 return (
                   <button
-                    key={preset.label}
+                    key={`${preset.label}-${idx}`}
                     type="button"
                     onClick={() => {
                       if (alreadyAdded) return;
@@ -972,6 +978,17 @@ export const TaskDetailPane = memo(function TaskDetailPane({
                   </button>
                 );
               })}
+              {onManageQuickPrompts && (
+                <button
+                  type="button"
+                  onClick={onManageQuickPrompts}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-dashed border-[#D4D4D8] text-[11px] text-[#71717A] hover:text-[#111113] hover:border-[#A1A1AA] transition cursor-pointer"
+                  title="自定义、编辑或排序快捷指令"
+                >
+                  <SlidersHorizontal className="w-2.5 h-2.5" />
+                  <span>管理</span>
+                </button>
+              )}
             </div>
             {notesDraft.trim() && (
               <button

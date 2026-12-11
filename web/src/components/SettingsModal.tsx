@@ -14,9 +14,12 @@ import {
   KeyRound,
   Monitor,
   Moon,
+  Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
+  Sparkles,
   Sun,
   Trash2,
   X,
@@ -25,11 +28,17 @@ import {
 import { api } from '../api';
 import { CliCapabilitiesPanel } from './CliCapabilitiesPanel';
 import { confirmDialog } from './ConfirmDialogHost';
+import {
+  DEFAULT_PROTECTED_BRANCH_SPEC,
+  DEFAULT_RELEASE_BRANCH_SPEC,
+} from './diff/deliveryHelpers';
 import { YUNXIAO_PAT_URL, type HelpGuideSection } from './HelpGuideModal';
 import { StorageCleanupTab } from './StorageCleanupTab';
+import { DEFAULT_QUICK_PROMPT_PRESETS } from './TaskDetailPane';
 import type {
   CliInfo,
   PermissionMode,
+  QuickPromptPreset,
   RepoInspection,
   RepoRecord,
   RunnerType,
@@ -88,6 +97,8 @@ export function SettingsModal({
   const [codeupRepoId, setCodeupRepoId] = useState('');
   const [extraRules, setExtraRules] = useState('');
   const [worktreeDepsMode, setWorktreeDepsMode] = useState<WorktreeDepsMode>('auto');
+  const [protectedBranches, setProtectedBranches] = useState('');
+  const [releaseBranches, setReleaseBranches] = useState('');
   const [inspection, setInspection] = useState<RepoInspection | null>(null);
   const [inspecting, setInspecting] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
@@ -117,6 +128,16 @@ export function SettingsModal({
   const [selectedCapCli, setSelectedCapCli] = useState<RunnerType>('agy');
   const [capPanelOpen, setCapPanelOpen] = useState(false);
 
+  // Quick Prompt Presets manager
+  const [quickPresets, setQuickPresets] = useState<QuickPromptPreset[]>(
+    () => DEFAULT_QUICK_PROMPT_PRESETS
+  );
+  const [presetFormOpen, setPresetFormOpen] = useState(false);
+  const [editingPresetIdx, setEditingPresetIdx] = useState<number | null>(null);
+  const [presetLabel, setPresetLabel] = useState('');
+  const [presetText, setPresetText] = useState('');
+  const [savingPresets, setSavingPresets] = useState(false);
+
   const [saving, setSaving] = useState(false);
   const [refreshingClis, setRefreshingClis] = useState(false);
   const [tokenGuideOpen, setTokenGuideOpen] = useState(true);
@@ -130,6 +151,10 @@ export function SettingsModal({
       setInspection(null);
       setYunxiaoToken('');
       setCapPanelOpen(false);
+      setPresetFormOpen(false);
+      setEditingPresetIdx(null);
+      setPresetLabel('');
+      setPresetText('');
     }
   }, [initialTab, open]);
 
@@ -157,6 +182,11 @@ export function SettingsModal({
     setClaudeModel(settings.claude_model || '');
     setPiProvider(settings.pi_provider || '');
     setPiModel(settings.pi_model || '');
+    setQuickPresets(
+      settings.quick_prompt_presets
+        ? settings.quick_prompt_presets.map((item) => ({ ...item }))
+        : DEFAULT_QUICK_PROMPT_PRESETS.map((item) => ({ ...item }))
+    );
   }, [settings, open]);
 
   if (!open) return null;
@@ -189,6 +219,8 @@ export function SettingsModal({
     setCodeupRepoId('');
     setExtraRules('');
     setWorktreeDepsMode('auto');
+    setProtectedBranches('');
+    setReleaseBranches('');
     setInspection(null);
   };
 
@@ -202,6 +234,8 @@ export function SettingsModal({
     setCodeupRepoId(r.codeup_repo_id);
     setExtraRules(r.extra_rules);
     setWorktreeDepsMode(r.worktree_deps_mode || 'auto');
+    setProtectedBranches(r.protected_branches || '');
+    setReleaseBranches(r.release_branches || '');
     setInspection(null);
   };
 
@@ -266,6 +300,8 @@ export function SettingsModal({
         codeup_repo_id: codeupRepoId,
         extra_rules: extraRules,
         worktree_deps_mode: worktreeDepsMode,
+        protected_branches: protectedBranches,
+        release_branches: releaseBranches,
       });
       resetRepoForm();
       await onSaved();
@@ -423,6 +459,95 @@ export function SettingsModal({
     } finally {
       setSaving(false);
     }
+  };
+
+  const persistQuickPresets = async (next: QuickPromptPreset[] | null, okText: string) => {
+    setSavingPresets(true);
+    setMsg(null);
+    try {
+      await api.saveSettings({ quick_prompt_presets: next });
+      await onSaved();
+      setMsg({ type: 'ok', text: okText });
+    } catch (e) {
+      setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setSavingPresets(false);
+    }
+  };
+
+  const openAddPresetForm = () => {
+    setEditingPresetIdx(null);
+    setPresetLabel('');
+    setPresetText('');
+    setPresetFormOpen(true);
+  };
+
+  const openEditPresetForm = (idx: number) => {
+    const item = quickPresets[idx];
+    if (!item) return;
+    setEditingPresetIdx(idx);
+    setPresetLabel(item.label);
+    setPresetText(item.text);
+    setPresetFormOpen(true);
+  };
+
+  const handleSavePresetForm = async () => {
+    const label = presetLabel.trim();
+    const text = presetText.trim();
+    if (!label || !text) {
+      setMsg({ type: 'err', text: '请填写快捷指令的按钮标题与提示内容' });
+      return;
+    }
+    const next = quickPresets.map((item) => ({ ...item }));
+    if (editingPresetIdx !== null && editingPresetIdx >= 0 && editingPresetIdx < next.length) {
+      next[editingPresetIdx] = { label, text };
+    } else {
+      if (next.length >= 20) {
+        setMsg({ type: 'err', text: '最多支持配置 20 条快捷指令' });
+        return;
+      }
+      next.push({ label, text });
+    }
+    setQuickPresets(next);
+    setPresetFormOpen(false);
+    setEditingPresetIdx(null);
+    setPresetLabel('');
+    setPresetText('');
+    await persistQuickPresets(next, editingPresetIdx !== null ? '快捷指令已更新' : '快捷指令已添加');
+  };
+
+  const handleMovePreset = async (idx: number, delta: -1 | 1) => {
+    const target = idx + delta;
+    if (target < 0 || target >= quickPresets.length) return;
+    const next = quickPresets.map((item) => ({ ...item }));
+    const [moved] = next.splice(idx, 1);
+    next.splice(target, 0, moved);
+    setQuickPresets(next);
+    await persistQuickPresets(next, '快捷指令排序已保存');
+  };
+
+  const handleDeletePreset = async (idx: number) => {
+    const next = quickPresets.filter((_, i) => i !== idx);
+    setQuickPresets(next);
+    if (editingPresetIdx === idx) {
+      setPresetFormOpen(false);
+      setEditingPresetIdx(null);
+    }
+    await persistQuickPresets(next, '快捷指令已删除');
+  };
+
+  const handleResetQuickPresets = async () => {
+    const ok = await confirmDialog({
+      title: '恢复默认快捷指令',
+      message: '确认将「需求快捷指令」恢复为系统内置默认列表吗？',
+      confirmLabel: '恢复默认',
+      tone: 'warning',
+    });
+    if (!ok) return;
+    setPresetFormOpen(false);
+    setEditingPresetIdx(null);
+    setQuickPresets(DEFAULT_QUICK_PROMPT_PRESETS.map((item) => ({ ...item })));
+    await persistQuickPresets(null, '已恢复默认快捷指令');
   };
 
   const handleRefreshClis = async () => {
@@ -665,6 +790,12 @@ export function SettingsModal({
                                   : '智能隔离'}
                           </span>
                         </div>
+                        {(r.protected_branches?.trim() || r.release_branches?.trim()) && (
+                          <div className="text-[10.5px] text-[#71717A] font-mono truncate">
+                            护栏：{r.protected_branches?.trim() || DEFAULT_PROTECTED_BRANCH_SPEC}
+                            {' · '}发布：{r.release_branches?.trim() || DEFAULT_RELEASE_BRANCH_SPEC}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -772,6 +903,36 @@ export function SettingsModal({
                     />
                   </div>
                 </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                      受保护主干分支（禁止 AI 修改与合并）
+                    </label>
+                    <input
+                      type="text"
+                      value={protectedBranches}
+                      onChange={(e) => setProtectedBranches(e.target.value)}
+                      placeholder={`留空默认：${DEFAULT_PROTECTED_BRANCH_SPEC}`}
+                      className={`${INPUT_CLS} font-mono`}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                      发布分支规则（合并前二次确认）
+                    </label>
+                    <input
+                      type="text"
+                      value={releaseBranches}
+                      onChange={(e) => setReleaseBranches(e.target.value)}
+                      placeholder={`留空默认：${DEFAULT_RELEASE_BRANCH_SPEC}`}
+                      className={`${INPUT_CLS} font-mono`}
+                    />
+                  </div>
+                </div>
+                <p className="-mt-2 text-[10.5px] text-[#71717A] leading-relaxed">
+                  支持逗号分隔与 <code className="font-mono">*</code> 通配符（如 <code className="font-mono">prod/*, pre/*</code>）；留空走默认护栏，填 <code className="font-mono">none</code> 可针对该仓库单独关闭。
+                </p>
 
                 <div>
                   <label className="block text-[11px] font-medium text-[#52525B] mb-1">
@@ -1175,7 +1336,7 @@ export function SettingsModal({
               {/* Footer tip & Offline Mock toggle */}
               <div className="rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap text-[11px] text-[#71717A]">
                 <span>
-                  每个主体独立记住各自上次选择的项目与迭代；本机 <code className="px-1 py-0.5 rounded bg-[#EEF4FF] text-[#052563]">.local/云效token.txt</code> 会自动作为默认主体加载。
+                  每个主体独立记住各自上次选择的项目与迭代；也可通过环境变量 <code className="px-1 py-0.5 rounded bg-[#EEF4FF] text-[#052563]">YUNXIAO_TOKEN</code> 注入默认令牌。
                 </span>
                 <label className="inline-flex items-center gap-1.5 text-xs text-[#3F3F46] cursor-pointer shrink-0">
                   <input
@@ -1206,7 +1367,7 @@ export function SettingsModal({
                     <span>{refreshingClis ? '检测中...' : '重新检测'}</span>
                   </button>
                 </div>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
                   {cliList.map((c) => {
                     const isFocused = capPanelOpen && c.id === selectedCapCli;
                     const skillCount = c.capabilities?.skills.length ?? 0;
@@ -1396,6 +1557,159 @@ export function SettingsModal({
                 >
                   {saving ? '保存中...' : '保存 AI 配置'}
                 </button>
+              </div>
+
+              {/* Configurable & reorderable Quick Prompt Presets */}
+              <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-[#52525B]" />
+                    <span className="text-xs font-semibold text-[#111113]">需求快捷指令</span>
+                    <span className="text-[11px] font-mono text-[#71717A]">
+                      ({quickPresets.length}/20)
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={savingPresets}
+                      onClick={() => void handleResetQuickPresets()}
+                      className="inline-flex items-center gap-1 text-[11px] text-[#71717A] hover:text-[#111113] cursor-pointer disabled:opacity-45 transition"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>恢复默认</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingPresets || quickPresets.length >= 20}
+                      onClick={openAddPresetForm}
+                      className="btn-jdix-secondary px-2.5 py-1 text-[11px] disabled:opacity-45"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>新增指令</span>
+                    </button>
+                  </div>
+                </div>
+
+                <p className="text-[11px] text-[#71717A] -mt-1">
+                  在「01 需求与补充」一键追加到人工补充要求中，支持自由增删、修改与上下调整展示顺序（修改即时保存）。
+                </p>
+
+                {presetFormOpen && (
+                  <div className="rounded-lg border border-[#D4D4D8] bg-white p-3 space-y-2.5">
+                    <div>
+                      <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                        按钮标题（最多 40 字）
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={40}
+                        value={presetLabel}
+                        onChange={(e) => setPresetLabel(e.target.value)}
+                        placeholder="如：接口变更同步更新单测 / 浏览器测试复用调试端口"
+                        className={INPUT_CLS}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                        注入给 AI 的提示正文
+                      </label>
+                      <textarea
+                        rows={2}
+                        maxLength={1000}
+                        value={presetText}
+                        onChange={(e) => setPresetText(e.target.value)}
+                        placeholder="点击该快捷指令后追加到「人工补充要求」的具体指令内容..."
+                        className={INPUT_CLS}
+                      />
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPresetFormOpen(false);
+                          setEditingPresetIdx(null);
+                        }}
+                        className="px-2.5 py-1 rounded-md text-[11px] text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] cursor-pointer transition"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingPresets || !presetLabel.trim() || !presetText.trim()}
+                        onClick={() => void handleSavePresetForm()}
+                        className="btn-jdix-primary px-3 py-1 text-[11px]"
+                      >
+                        {editingPresetIdx !== null ? '保存修改' : '确认添加'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {quickPresets.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-[#D4D4D8] bg-white px-3.5 py-4 text-center text-[11.5px] text-[#71717A]">
+                    当前无快捷指令，点击上方「新增指令」或「恢复默认」。
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {quickPresets.map((item, idx) => (
+                      <div
+                        key={`${item.label}-${idx}`}
+                        className="rounded-lg border border-[#E4E4E7] bg-white px-3 py-2 flex items-center gap-2.5"
+                      >
+                        <span className="text-[10.5px] font-mono text-[#A1A1AA] w-4 text-right shrink-0">
+                          {idx + 1}.
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-medium text-[#111113] truncate">
+                            {item.label}
+                          </div>
+                          <div className="text-[11px] text-[#71717A] truncate" title={item.text}>
+                            {item.text}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={savingPresets || idx === 0}
+                            onClick={() => void handleMovePreset(idx, -1)}
+                            className="p-1 rounded text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed transition"
+                            title="上移"
+                          >
+                            <ChevronUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingPresets || idx === quickPresets.length - 1}
+                            onClick={() => void handleMovePreset(idx, 1)}
+                            className="p-1 rounded text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed transition"
+                            title="下移"
+                          >
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingPresets}
+                            onClick={() => openEditPresetForm(idx)}
+                            className="p-1 rounded text-[#71717A] hover:text-[#0757F3] hover:bg-[#EEF4FF] disabled:opacity-30 cursor-pointer transition"
+                            title="编辑"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingPresets}
+                            onClick={() => void handleDeletePreset(idx)}
+                            className="p-1 rounded text-[#94A3B8] hover:text-rose-600 hover:bg-rose-50 disabled:opacity-30 cursor-pointer transition"
+                            title="删除"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}
