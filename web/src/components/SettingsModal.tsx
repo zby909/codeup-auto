@@ -38,10 +38,12 @@ import { StorageCleanupTab } from './StorageCleanupTab';
 import { DEFAULT_QUICK_PROMPT_PRESETS } from './TaskDetailPane';
 import type {
   CliInfo,
+  ModelOption,
   PermissionMode,
   QuickPromptPreset,
   RepoInspection,
   RepoRecord,
+  RunnerModelsCatalog,
   RunnerType,
   SafeSettings,
   SafeYunxiaoProfile,
@@ -57,6 +59,7 @@ interface SettingsModalProps {
   settings: SafeSettings | null;
   yunxiaoProfiles: SafeYunxiaoProfile[];
   clis: CliInfo[];
+  modelsCatalog: RunnerModelsCatalog | null;
   repos: RepoRecord[];
   themeMode: ThemeMode;
   hasUpdate: boolean;
@@ -65,11 +68,86 @@ interface SettingsModalProps {
   onOpenUpdateModal: () => void;
   onClose: () => void;
   onSaved: () => Promise<void>;
+  onModelsCatalogUpdated?: (catalog: RunnerModelsCatalog) => void;
   onStorageCleaned?: () => Promise<void>;
 }
 
 const INPUT_CLS =
   'w-full bg-white border border-[#E4E4E7] rounded-md px-3 py-1.5 text-xs text-[#111113] placeholder:text-[#71717A] focus:outline-none focus:border-[#18181B] transition';
+
+const CUSTOM_MODEL_SENTINEL = '__custom__';
+
+function RunnerModelField({
+  label,
+  value,
+  onChange,
+  customOpen,
+  onToggleCustom,
+  options,
+  defaultModelId,
+  available,
+  placeholder,
+}: {
+  label: string;
+  value: string;
+  onChange: (next: string) => void;
+  customOpen: boolean;
+  onToggleCustom: (open: boolean) => void;
+  options: ModelOption[];
+  defaultModelId: string;
+  available: boolean;
+  placeholder: string;
+}) {
+  const matched = value ? options.find((m) => m.id === value) : undefined;
+  const isCustom = customOpen || (Boolean(value) && !matched);
+  const selectValue = isCustom ? CUSTOM_MODEL_SENTINEL : value;
+  const defaultOpt = defaultModelId
+    ? options.find((m) => m.id.toLowerCase() === defaultModelId.toLowerCase())
+    : undefined;
+  const defaultDisplay = defaultOpt ? defaultOpt.label : defaultModelId;
+  const defaultOptionLabel = defaultDisplay
+    ? `跟随本机默认（${defaultDisplay}）`
+    : available
+      ? '跟随本机默认配置'
+      : '跟随本机默认（未检测到 CLI）';
+
+  return (
+    <div>
+      <label className="block text-[11px] font-medium text-[#52525B] mb-1">{label}</label>
+      <select
+        value={selectValue}
+        onChange={(e) => {
+          const next = e.target.value;
+          if (next === CUSTOM_MODEL_SENTINEL) {
+            onToggleCustom(true);
+            return;
+          }
+          onToggleCustom(false);
+          onChange(next);
+        }}
+        className={`${INPUT_CLS} cursor-pointer`}
+      >
+        <option value="">{defaultOptionLabel}</option>
+        {options.map((m) => (
+          <option key={m.id} value={m.id}>
+            {m.label}
+            {m.label !== m.id && !m.label.includes(m.id) ? ` (${m.id})` : ''}
+          </option>
+        ))}
+        <option value={CUSTOM_MODEL_SENTINEL}>自定义模型 ID…</option>
+      </select>
+      {isCustom && (
+        <input
+          type="text"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={placeholder}
+          className={`${INPUT_CLS} font-mono mt-1.5`}
+        />
+      )}
+    </div>
+  );
+}
 
 export function SettingsModal({
   open,
@@ -79,6 +157,7 @@ export function SettingsModal({
   settings,
   yunxiaoProfiles,
   clis,
+  modelsCatalog,
   repos,
   themeMode,
   hasUpdate,
@@ -87,6 +166,7 @@ export function SettingsModal({
   onOpenUpdateModal,
   onClose,
   onSaved,
+  onModelsCatalogUpdated,
   onStorageCleaned,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<'repos' | 'yunxiao' | 'ai' | 'storage'>(initialTab);
@@ -128,8 +208,14 @@ export function SettingsModal({
   const [agyModel, setAgyModel] = useState('');
   const [codexModel, setCodexModel] = useState('');
   const [claudeModel, setClaudeModel] = useState('');
-  const [piProvider, setPiProvider] = useState('');
   const [piModel, setPiModel] = useState('');
+  const [customModelOpen, setCustomModelOpen] = useState<Record<RunnerType, boolean>>({
+    agy: false,
+    codex: false,
+    claude: false,
+    pi: false,
+  });
+  const [refreshingModels, setRefreshingModels] = useState(false);
   const [selectedCapCli, setSelectedCapCli] = useState<RunnerType>('agy');
   const [capPanelOpen, setCapPanelOpen] = useState(false);
 
@@ -199,8 +285,12 @@ export function SettingsModal({
     setAgyModel(settings.agy_model || '');
     setCodexModel(settings.codex_model || '');
     setClaudeModel(settings.claude_model || '');
-    setPiProvider(settings.pi_provider || '');
-    setPiModel(settings.pi_model || '');
+    const hydratedPiModel =
+      settings.pi_model && settings.pi_provider && !settings.pi_model.includes('/')
+        ? `${settings.pi_provider}/${settings.pi_model}`
+        : settings.pi_model || '';
+    setPiModel(hydratedPiModel);
+    setCustomModelOpen({ agy: false, codex: false, claude: false, pi: false });
     setQuickPresets(
       settings.quick_prompt_presets
         ? settings.quick_prompt_presets.map((item) => ({ ...item }))
@@ -473,7 +563,7 @@ export function SettingsModal({
         agy_model: agyModel,
         codex_model: codexModel,
         claude_model: claudeModel,
-        pi_provider: piProvider,
+        pi_provider: '',
         pi_model: piModel,
       });
       await onSaved();
@@ -592,17 +682,34 @@ export function SettingsModal({
     setRefreshingClis(true);
     setMsg(null);
     try {
-      const [res] = await Promise.all([
+      const [res, catalog] = await Promise.all([
         api.refreshClis(),
         api.getModelsCatalog(true).catch(() => null),
       ]);
       setCliList(res.clis);
+      if (catalog && onModelsCatalogUpdated) {
+        onModelsCatalogUpdated(catalog);
+      }
       await onSaved();
       setMsg({ type: 'ok', text: '已重新检测本机 AI CLI、全局 Skills / MCP 与模型列表' });
     } catch (e) {
       setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
     } finally {
       setRefreshingClis(false);
+    }
+  };
+
+  const handleRefreshModels = async () => {
+    setRefreshingModels(true);
+    setMsg(null);
+    try {
+      const catalog = await api.getModelsCatalog(true);
+      onModelsCatalogUpdated?.(catalog);
+      setMsg({ type: 'ok', text: '已刷新各 CLI 的可用模型列表' });
+    } catch (e) {
+      setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setRefreshingModels(false);
     }
   };
 
@@ -1484,10 +1591,21 @@ export function SettingsModal({
               {/* Engine defaults */}
               <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div className="text-xs font-semibold text-[#111113]">CLI 默认参数</div>
-                  <span className="text-[11px] text-[#71717A]">
-                    各 CLI 直接复用本机登录与模型配置，此处可按需覆盖默认值
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <div className="text-xs font-semibold text-[#111113]">CLI 默认参数</div>
+                    <span className="text-[11px] text-[#71717A]">
+                      仅作用于工作台内默认启动项，不改动本机 CLI 配置文件
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={refreshingModels}
+                    onClick={() => void handleRefreshModels()}
+                    className="inline-flex items-center gap-1 text-[11px] text-[#0757F3] hover:text-[#052563] hover:underline font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${refreshingModels ? 'animate-spin' : ''}`} />
+                    <span>{refreshingModels ? '刷新中...' : '刷新模型列表'}</span>
+                  </button>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   <div>
@@ -1523,66 +1641,58 @@ export function SettingsModal({
                       </option>
                     </select>
                   </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
-                      Antigravity (agy) 指定模型（留空使用本机默认）
-                    </label>
-                    <input
-                      type="text"
-                      value={agyModel}
-                      onChange={(e) => setAgyModel(e.target.value)}
-                      placeholder="如 gemini-4-neon-xhigh / claude-sonnet-5-5-high"
-                      className={`${INPUT_CLS} font-mono`}
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
-                      Codex 指定模型（留空使用本机 ~/.codex 默认）
-                    </label>
-                    <input
-                      type="text"
-                      value={codexModel}
-                      onChange={(e) => setCodexModel(e.target.value)}
-                      placeholder="留空走默认配置"
-                      className={`${INPUT_CLS} font-mono`}
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
-                      Claude Code 指定模型（留空使用本机 ~/.claude 默认）
-                    </label>
-                    <input
-                      type="text"
-                      value={claudeModel}
-                      onChange={(e) => setClaudeModel(e.target.value)}
-                      placeholder="如 sonnet / opus / haiku 或完整模型 ID"
-                      className={`${INPUT_CLS} font-mono`}
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
-                      Pi Provider（可选，留空走本机 Pi 默认）
-                    </label>
-                    <input
-                      type="text"
-                      value={piProvider}
-                      onChange={(e) => setPiProvider(e.target.value)}
-                      placeholder="留空走本机配置"
-                      className={`${INPUT_CLS} font-mono`}
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
-                      Pi Model（可选，留空走本机 Pi 默认）
-                    </label>
-                    <input
-                      type="text"
-                      value={piModel}
-                      onChange={(e) => setPiModel(e.target.value)}
-                      placeholder="留空走本机配置"
-                      className={`${INPUT_CLS} font-mono`}
-                    />
-                  </div>
+                  <RunnerModelField
+                    label="Antigravity (agy) 默认模型"
+                    value={agyModel}
+                    onChange={setAgyModel}
+                    customOpen={customModelOpen.agy}
+                    onToggleCustom={(isOpen) =>
+                      setCustomModelOpen((prev) => ({ ...prev, agy: isOpen }))
+                    }
+                    options={modelsCatalog?.models.agy || []}
+                    defaultModelId={modelsCatalog?.defaults.agy || ''}
+                    available={Boolean(cliList.find((c) => c.id === 'agy')?.available)}
+                    placeholder="输入自定义 AGY 模型 ID"
+                  />
+                  <RunnerModelField
+                    label="Codex 默认模型"
+                    value={codexModel}
+                    onChange={setCodexModel}
+                    customOpen={customModelOpen.codex}
+                    onToggleCustom={(isOpen) =>
+                      setCustomModelOpen((prev) => ({ ...prev, codex: isOpen }))
+                    }
+                    options={modelsCatalog?.models.codex || []}
+                    defaultModelId={modelsCatalog?.defaults.codex || ''}
+                    available={Boolean(cliList.find((c) => c.id === 'codex')?.available)}
+                    placeholder="输入自定义 Codex 模型 ID"
+                  />
+                  <RunnerModelField
+                    label="Claude Code 默认模型"
+                    value={claudeModel}
+                    onChange={setClaudeModel}
+                    customOpen={customModelOpen.claude}
+                    onToggleCustom={(isOpen) =>
+                      setCustomModelOpen((prev) => ({ ...prev, claude: isOpen }))
+                    }
+                    options={modelsCatalog?.models.claude || []}
+                    defaultModelId={modelsCatalog?.defaults.claude || ''}
+                    available={Boolean(cliList.find((c) => c.id === 'claude')?.available)}
+                    placeholder="如 sonnet / opus / haiku 或 Bedrock / 代理完整模型 ID"
+                  />
+                  <RunnerModelField
+                    label="Pi 默认模型"
+                    value={piModel}
+                    onChange={setPiModel}
+                    customOpen={customModelOpen.pi}
+                    onToggleCustom={(isOpen) =>
+                      setCustomModelOpen((prev) => ({ ...prev, pi: isOpen }))
+                    }
+                    options={modelsCatalog?.models.pi || []}
+                    defaultModelId={modelsCatalog?.defaults.pi || ''}
+                    available={Boolean(cliList.find((c) => c.id === 'pi')?.available)}
+                    placeholder="格式：provider/model"
+                  />
                 </div>
               </div>
 

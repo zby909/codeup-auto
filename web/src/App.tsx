@@ -3154,6 +3154,7 @@ export default function App() {
           settings={settings}
           yunxiaoProfiles={yunxiaoProfiles}
           clis={clis}
+          modelsCatalog={modelsCatalog}
           repos={repos}
           themeMode={themeMode}
           hasUpdate={Boolean(updateInfo?.hasUpdate)}
@@ -3162,6 +3163,7 @@ export default function App() {
           onOpenUpdateModal={onTopBarOpenUpdateModal}
           onClose={handleCloseSettings}
           onSaved={loadBootstrap}
+          onModelsCatalogUpdated={setModelsCatalog}
           onStorageCleaned={handleStorageCleaned}
         />
       )}
