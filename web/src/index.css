@@ -623,6 +623,7 @@ html.dark .yunxiao-html code {
     background-color: #18181c;
   }
   :where(html.dark) .hover\:bg-\[\#F4F4F5\]:hover,
+  :where(html.dark) .hover\:bg-\[\#F4F4F5\]\/80:hover,
   :where(html.dark) .focus\:bg-\[\#F4F4F5\]:focus,
   :where(html.dark) .hover\:bg-\[\#F4F5F7\]:hover,
   :where(html.dark) .focus\:bg-\[\#F4F5F7\]:focus {
@@ -645,6 +646,9 @@ html.dark .yunxiao-html code {
   :where(html.dark) .hover\:bg-emerald-100\/70:hover,
   :where(html.dark) .hover\:bg-emerald-100\/60:hover {
     background-color: rgba(16, 185, 129, 0.2);
+  }
+  :where(html.dark) .hover\:bg-amber-50:hover {
+    background-color: rgba(245, 158, 11, 0.14);
   }
   :where(html.dark) .hover\:bg-amber-100:hover,
   :where(html.dark) .hover\:bg-amber-100\/80:hover {

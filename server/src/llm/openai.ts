@@ -339,8 +339,12 @@ async function runClaudeDraftLlm(prompt: string): Promise<Partial<DraftDeliveryO
         'text',
         '--permission-mode',
         'plan',
+        '--no-session-persistence',
+        '--strict-mcp-config',
+        '--tools',
+        '',
         '--disallowedTools',
-        'Bash,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch',
+        'Bash,PowerShell,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch',
       ],
       {
         cwd: os.tmpdir(),

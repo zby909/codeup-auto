@@ -216,7 +216,8 @@ function copyDirFiltered(srcDir, destDir, skipForbidden = true) {
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
     const srcPath = path.join(srcDir, entry.name);
     const destPath = path.join(destDir, entry.name);
-    if (skipForbidden && FORBIDDEN_PATTERNS.some((re) => re.test(srcPath))) continue;
+    const relPath = path.relative(ROOT_DIR, srcPath);
+    if (skipForbidden && FORBIDDEN_PATTERNS.some((re) => re.test(relPath))) continue;
     if (entry.isSymbolicLink()) {
       const linkTarget = fs.readlinkSync(srcPath);
       fs.symlinkSync(linkTarget, destPath);

@@ -281,7 +281,7 @@ export function PermissionSelect({
 
           <div className="rounded-lg bg-[#FAFAFA] border border-[#E4E4E7] px-3 py-2 text-[10.5px] text-[#71717A] leading-relaxed">
             提示：<strong className="text-[#111113]">「只读出方案」</strong>
-            下无论选哪一档都会强制只读；日常编码保持第一档即可，仅 Codex 需要联网装包或访问本地服务时切「完全访问」。
+            下无论选哪一档都会强制只读；日常编码保持第一档即可，仅 Codex / Claude Code 需要越过工作区限制或联网装包时切「完全访问」。
           </div>
         </div>
       )}

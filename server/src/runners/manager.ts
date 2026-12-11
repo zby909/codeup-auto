@@ -16,6 +16,7 @@ import {
 import {
   assertWorktreeBranchMatch,
   createTaskWorktree,
+  deleteWorktreeRegistryEntry,
   getRepoIdentityFingerprint,
   getWorktreeDiff,
   prepareDirectWorkspace,
@@ -1628,6 +1629,9 @@ export async function recreateRunWorktree(runId: string): Promise<{
       });
     }
 
+    if (existing.worktree_path) {
+      deleteWorktreeRegistryEntry(existing.worktree_path);
+    }
     const wt = await createTaskWorktree(
       repo,
       existing.workitem_serial,

@@ -8,7 +8,7 @@ import type { RunnerExecutionParams, RunningHandle } from './types.js';
 
 const CLAUDE_WORKSPACE_TOOLS =
   'Read,Glob,Grep,Edit,Write,MultiEdit,NotebookEdit,Bash,LS,WebFetch,WebSearch';
-const CLAUDE_READONLY_DISALLOWED_TOOLS = 'Edit,Write,MultiEdit,NotebookEdit';
+const CLAUDE_READONLY_DISALLOWED_TOOLS = 'Edit,Write,MultiEdit,NotebookEdit,Bash,PowerShell';
 
 function summarizeClaudeToolInput(toolName: string, input: unknown): string {
   if (!input || typeof input !== 'object') return '';
@@ -207,12 +207,16 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
   const handleJsonLine = (line: string) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    let ev: Record<string, unknown>;
+    let rawParsed: unknown;
     try {
-      ev = JSON.parse(trimmed) as Record<string, unknown>;
+      rawParsed = JSON.parse(trimmed);
     } catch {
       return;
     }
+    if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
+      return;
+    }
+    const ev = rawParsed as Record<string, unknown>;
 
     reportSession(ev.session_id);
     const type = String(ev.type || '');
@@ -350,18 +354,30 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
     }
   };
 
-  child.stdout.on('data', (chunk: Buffer) => {
-    buffer += chunk.toString('utf8');
+  const safeHandleJsonLine = (line: string) => {
+    try {
+      handleJsonLine(line);
+    } catch (err) {
+      console.warn('[claude] ignored malformed event line:', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+
+  child.stdout.on('data', (chunk: string) => {
+    buffer += chunk;
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() || '';
     for (const line of lines) {
-      handleJsonLine(line);
+      safeHandleJsonLine(line);
     }
   });
 
-  child.stderr.on('data', (chunk: Buffer) => {
-    const text = chunk.toString('utf8');
-    stderrText += text;
+  child.stderr.on('data', (text: string) => {
+    if (stderrText.length < 32_768) {
+      stderrText += text.slice(0, 32_768 - stderrText.length);
+    }
     const clean = text.trim();
     if (clean && !/ExperimentalWarning|DeprecationWarning/i.test(clean)) {
       params.onEvent({
@@ -374,7 +390,7 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
 
   const done = new Promise<{ exitCode: number; summary: string; error?: string }>((resolve) => {
     child.on('close', (code) => {
-      if (buffer.trim()) handleJsonLine(buffer);
+      if (buffer.trim()) safeHandleJsonLine(buffer);
       if (streamingAcc) {
         params.onStreamDelta?.({ stepKey: streamKey, text: '', done: true });
       }

@@ -360,11 +360,15 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           ? savedRunner
           : null;
       const availableClis = clis.filter((c) => c.available);
+      const savedIsAvailable =
+        validSavedRunner !== null &&
+        (clis.length === 0 || availableClis.some((c) => c.id === validSavedRunner));
+      const usableSavedRunner = savedIsAvailable ? validSavedRunner : null;
       const different = availableClis.find((c) => c.id !== run.runner);
-      const nextRevRunner = (validSavedRunner || different?.id || availableClis[0]?.id || 'codex') as RunnerType;
+      const nextRevRunner = (usableSavedRunner || different?.id || availableClis[0]?.id || 'codex') as RunnerType;
       setReviewRunner(nextRevRunner);
-      setReviewModel(validSavedRunner ? workitemPrefs?.review_model || '' : '');
-      setReviewEffort(validSavedRunner ? workitemPrefs?.review_effort || '' : '');
+      setReviewModel(usableSavedRunner ? workitemPrefs?.review_model || '' : '');
+      setReviewEffort(usableSavedRunner ? workitemPrefs?.review_effort || '' : '');
       const savedMode = workitemPrefs?.review_dialogue_mode as string | undefined;
       setDialogueMode(
         savedMode === 'single' || savedMode === 'loop-2' || savedMode === 'until-pass'
@@ -420,6 +424,46 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       setDraftHint({});
     }
   }, [run?.id, workitem.id]);
+
+  // Keep merge source branch & delivery state synced when worktree is recreated in-place for the same run
+  const lastRunWtRef = useRef<{ runId: string; branch: string; wtPath: string }>({
+    runId: '',
+    branch: '',
+    wtPath: '',
+  });
+  useEffect(() => {
+    const curRunId = run?.id || '';
+    const curBranch = run?.branch_name || '';
+    const curWt = run?.worktree_path || '';
+    const prev = lastRunWtRef.current;
+    lastRunWtRef.current = { runId: curRunId, branch: curBranch, wtPath: curWt };
+    if (!curRunId || prev.runId !== curRunId) return;
+    if (curBranch !== prev.branch || (curWt && curWt !== prev.wtPath)) {
+      const nextSrc = curBranch || run?.base_branch || 'develop';
+      setMergeSourceBranch(nextSrc);
+      setCommitResult(null);
+      setMergeResult(null);
+      setMrResult(null);
+      setCheckResult(null);
+      const targetRepoId = repo?.id || run?.repo_id;
+      if (targetRepoId) {
+        void loadRepoBranches(targetRepoId, false);
+      }
+    }
+  }, [run?.id, run?.branch_name, run?.worktree_path, run?.base_branch, run?.repo_id, repo?.id, loadRepoBranches]);
+
+  // Re-validate reviewRunner if CLI availability changes (e.g. after re-detect in Settings)
+  useEffect(() => {
+    if (clis.length === 0) return;
+    const avail = clis.filter((c) => c.available);
+    if (avail.length === 0) return;
+    if (!avail.some((c) => c.id === reviewRunner)) {
+      const alt = avail.find((c) => c.id !== run?.runner) || avail[0];
+      setReviewRunner(alt.id);
+      setReviewModel('');
+      setReviewEffort('');
+    }
+  }, [clis, reviewRunner, run?.runner]);
 
   // Restore Tab 03 scrollTop when returning from CSS hidden (`display: none`)
   useEffect(() => {
@@ -576,9 +620,11 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
   const selectableTargetBranches = useMemo(() => {
     return repoBranches.filter(
-      (b) => !b.isHardProtected && b.name !== effectiveSourceBranch
+      (b) =>
+        !isHardProtectedBranchName(b.name, repo?.protected_branches) &&
+        b.name !== effectiveSourceBranch
     );
-  }, [repoBranches, effectiveSourceBranch]);
+  }, [repoBranches, effectiveSourceBranch, repo?.protected_branches]);
 
   const filteredTargetBranches = useMemo(() => {
     const q = targetSearching ? targetQuery.trim().toLowerCase() : '';
@@ -622,11 +668,11 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     return repoBranches.filter(
       (b) =>
         b.hasLocal &&
-        !b.isHardProtected &&
+        !isHardProtectedBranchName(b.name, repo?.protected_branches) &&
         b.name !== run?.branch_name &&
         b.name !== run?.base_branch
     );
-  }, [repoBranches, run?.branch_name, run?.base_branch]);
+  }, [repoBranches, run?.branch_name, run?.base_branch, repo?.protected_branches]);
 
   const selectedTargetIsRelease = useMemo(
     () =>
@@ -1254,13 +1300,22 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           )}
 
           <span className="text-[#D4D4D8] hidden md:inline">·</span>
-          <span
-            className="hidden md:inline-flex items-center gap-1 text-emerald-700 font-medium"
-            title={`受保护主干（禁止直改/合并）：${repo?.protected_branches?.trim() || DEFAULT_PROTECTED_BRANCH_SPEC}；发布分支（二次确认）：${repo?.release_branches?.trim() || DEFAULT_RELEASE_BRANCH_SPEC}（可在设置 → 仓库配置中自定义）`}
-          >
-            <ShieldCheck className="w-3 h-3" />
-            <span>分支护栏已启用</span>
-          </span>
+          {(() => {
+            const hardDisabled = /^(?:none|off|无)$/i.test((repo?.protected_branches || '').trim());
+            const relDisabled = /^(?:none|off|无)$/i.test((repo?.release_branches || '').trim());
+            const bothDisabled = hardDisabled && relDisabled;
+            return (
+              <span
+                className={`hidden md:inline-flex items-center gap-1 font-medium ${
+                  bothDisabled ? 'text-[#71717A]' : 'text-emerald-700'
+                }`}
+                title={`受保护主干（禁止直改/合并）：${repo?.protected_branches?.trim() || DEFAULT_PROTECTED_BRANCH_SPEC}；发布分支（二次确认）：${repo?.release_branches?.trim() || DEFAULT_RELEASE_BRANCH_SPEC}（可在设置 → 仓库配置中自定义）`}
+              >
+                <ShieldCheck className="w-3 h-3" />
+                <span>{bothDisabled ? '分支护栏已关闭' : '分支护栏已启用'}</span>
+              </span>
+            );
+          })()}
         </div>
 
         <div className="flex items-center gap-0.5 flex-wrap">
@@ -1567,6 +1622,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       {m.label}
                     </option>
                   ))}
+                  {reviewModel && !reviewRunnerModels.some((m) => m.id === reviewModel) && (
+                    <option value={reviewModel}>{reviewModel} (自定义)</option>
+                  )}
                 </select>
 
                 {reviewRunnerEfforts.length > 0 && (
@@ -1713,10 +1771,14 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                         disabled={startingReview || run.status === 'running'}
                         onClick={() => {
                           if (added) {
-                            const next = reviewCustomPrompt
-                              .split(/\r?\n/)
-                              .filter((line) => line.trim() !== `- ${preset.text}` && line.trim() !== preset.text)
-                              .join('\n')
+                            const normalizedPrompt = reviewCustomPrompt.replace(/\r\n/g, '\n');
+                            const normalizedPreset = preset.text.replace(/\r\n/g, '\n');
+                            const escaped = normalizedPreset.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                            const blockRe = new RegExp(`(?:^|\\n)(?:-\\s*)?${escaped}(?=\\n|$)`, 'g');
+                            const next = normalizedPrompt
+                              .replace(blockRe, '')
+                              .replace(/^\n+|\n+$/g, '')
+                              .replace(/\n{3,}/g, '\n\n')
                               .trim();
                             setReviewCustomPrompt(next);
                             persistReviewPrompt(next, true);
@@ -2261,7 +2323,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                                       常用
                                     </span>
                                   )}
-                                  {b.isReleaseBranch && (
+                                  {isReleaseBranchName(b.name, repo?.release_branches) && (
                                     <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200/70 text-[10px]">
                                       发布
                                     </span>
@@ -2330,7 +2392,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   </div>
                 )}
 
-                {selectedTargetIsRelease && (
+                {selectedTargetIsRelease && !selectedTargetIsHardProtected && (
                   <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 flex items-start gap-1.5 leading-relaxed">
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600" />
                     <span>
@@ -2364,7 +2426,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     }
                     onClick={() => void handleMergeLocal()}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border disabled:opacity-40 disabled:cursor-not-allowed text-xs font-medium cursor-pointer transition ${
-                      selectedTargetIsRelease
+                      selectedTargetIsRelease && !selectedTargetIsHardProtected
                         ? 'bg-amber-50 hover:bg-amber-100 border-amber-300 text-amber-800'
                         : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-700'
                     }`}

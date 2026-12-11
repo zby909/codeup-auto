@@ -807,6 +807,41 @@ test('recreateRunWorktree rebuilds a clean worktree on latest base branch while 
 
     // Calling recreate again while worktree exists must reject with 409
     await assert.rejects(() => recreateRunWorktree(runId), /仍然存在/);
+
+    // External manual deletion of worktree folder (without `git worktree prune`) must still recreate cleanly
+    fs.rmSync(createdWtPath, { recursive: true, force: true });
+    const res2 = await recreateRunWorktree(runId);
+    createdWtPath = res2.worktree.worktreePath;
+    assert.ok(fs.existsSync(createdWtPath));
+    assert.equal(res2.run.worktree_path, createdWtPath);
+
+    // Claude Code cross-review checkpoint must be recognized as resumable
+    const cpRun = db.updateRunRecord(runId, {
+      cross_state: JSON.stringify({
+        crossSessionId: 'cross-claude-1',
+        reviewerRunner: 'claude',
+        reviewerModel: 'sonnet',
+        reviewerEffort: 'high',
+        reviewScope: 'full',
+        baseHeadOid: '',
+        autoFix: true,
+        untilPass: true,
+        maxRounds: 4,
+        customPrompt: '',
+        stage: 'reviewer',
+        round: 1,
+        reviewerSessionId: 'rev-sid-1',
+        lastReviewSummary: '',
+        lastCoderSummary: '',
+        lastDiffHash: '',
+        status: 'running',
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+      }),
+    });
+    const parsedCp = crossReview.getResumableCrossCheckpoint(cpRun, []);
+    assert.ok(parsedCp);
+    assert.equal(parsedCp.reviewerRunner, 'claude');
   } finally {
     if (createdWtPath) {
       await gitService.cleanupWorktree(repoDir, createdWtPath, undefined, false, { force: true }).catch(() => {});

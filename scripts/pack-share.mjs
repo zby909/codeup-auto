@@ -50,7 +50,8 @@ function copyDirFiltered(srcDir, destDir) {
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
     const srcPath = path.join(srcDir, entry.name);
     const destPath = path.join(destDir, entry.name);
-    if (FORBIDDEN_PATTERNS.some((re) => re.test(srcPath))) continue;
+    const relPath = path.relative(ROOT_DIR, srcPath);
+    if (FORBIDDEN_PATTERNS.some((re) => re.test(relPath))) continue;
     if (entry.isDirectory()) {
       count += copyDirFiltered(srcPath, destPath);
     } else if (entry.isFile()) {

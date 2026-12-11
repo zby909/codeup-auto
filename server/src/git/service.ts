@@ -1515,6 +1515,9 @@ export async function createTaskWorktree(
     );
   }
 
+  // Prune any stale missing worktree entries (e.g. if user deleted folder manually) before adding
+  await runGit(repo.local_path, ['worktree', 'prune'], 10_000).catch(() => {});
+
   const addRes = await runGit(
     repo.local_path,
     ['worktree', 'add', '-b', branchName, worktreePath, baseRef],

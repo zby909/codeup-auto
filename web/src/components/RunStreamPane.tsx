@@ -1021,7 +1021,7 @@ const RunComposer = memo(function RunComposer({
             }}
             placeholder={
               !run.worktree_path
-                ? run.status === 'failed'
+                ? run.status === 'failed' && !run.summary
                   ? '该任务初始化失败（未生成工作目录），请返回「01 需求与补充」调整配置后重新启动'
                   : '该任务 Worktree 已清理，可点击上方「重建 Worktree 继续此会话」保留上下文继续，或右上角新建会话'
                 : isCrossReviewRunning
@@ -1116,6 +1116,9 @@ const RunComposer = memo(function RunComposer({
                         {m.label}
                       </option>
                     ))}
+                    {nextModel && !runnerModels.some((m) => m.id === nextModel) && (
+                      <option value={nextModel}>{nextModel} (自定义)</option>
+                    )}
                   </select>
 
                   {runnerEfforts.length > 0 && (

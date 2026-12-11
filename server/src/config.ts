@@ -156,11 +156,13 @@ export function ensureDataDirs(): void {
 }
 
 export function readLocalYunxiaoToken(): { token: string; source: string } | null {
-  if (process.env.YUNXIAO_TOKEN) {
-    return { token: process.env.YUNXIAO_TOKEN.trim(), source: 'env:YUNXIAO_TOKEN' };
+  const envToken = process.env.YUNXIAO_TOKEN?.trim();
+  if (envToken) {
+    return { token: envToken, source: 'env:YUNXIAO_TOKEN' };
   }
-  if (process.env.YUNXIAO_ACCESS_TOKEN) {
-    return { token: process.env.YUNXIAO_ACCESS_TOKEN.trim(), source: 'env:YUNXIAO_ACCESS_TOKEN' };
+  const legacyEnvToken = process.env.YUNXIAO_ACCESS_TOKEN?.trim();
+  if (legacyEnvToken) {
+    return { token: legacyEnvToken, source: 'env:YUNXIAO_ACCESS_TOKEN' };
   }
   if (!fs.existsSync(LOCAL_SECRETS_DIR)) return null;
 

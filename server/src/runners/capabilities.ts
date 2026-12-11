@@ -1205,11 +1205,11 @@ function scanClaudeCapabilities(homeDir: string): CliCapabilities {
   const settingsJsonPath = path.join(claudeDir, 'settings.json');
 
   const locations: CliScannedLocation[] = [
-    makeLocation('skills', '用户 Skills', skillsDir, homeDir, isDirSafe(skillsDir)),
-    makeLocation('skills', '共享 Agent Skills', sharedSkillsDir, homeDir, isDirSafe(sharedSkillsDir)),
-    makeLocation('plugins', '已安装 Plugins', pluginsDir, homeDir, isDirSafe(pluginsDir)),
-    makeLocation('mcp', '全局 MCP 配置 (.claude.json)', claudeJsonPath, homeDir, isFileSafe(claudeJsonPath)),
-    makeLocation('mcp', '全局设置 (settings.json)', settingsJsonPath, homeDir, isFileSafe(settingsJsonPath)),
+    makeLocation('skills', '用户 Skills', skillsDir, homeDir, true),
+    makeLocation('skills', '共享 Agent Skills', sharedSkillsDir, homeDir, true),
+    makeLocation('plugins', '已安装 Plugins', pluginsDir, homeDir, true),
+    makeLocation('mcp', '全局 MCP 配置 (.claude.json)', claudeJsonPath, homeDir, false),
+    makeLocation('mcp', '全局设置 (settings.json)', settingsJsonPath, homeDir, false),
   ];
 
   const skills: CliSkillItem[] = [

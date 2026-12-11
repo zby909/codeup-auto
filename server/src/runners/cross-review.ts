@@ -215,7 +215,7 @@ export function getResumableCrossCheckpoint(
       if (
         parsed &&
         parsed.crossSessionId &&
-        ['agy', 'codex', 'pi'].includes(parsed.reviewerRunner) &&
+        ['agy', 'codex', 'claude', 'pi'].includes(parsed.reviewerRunner) &&
         (parsed.stage === 'brief' || parsed.stage === 'reviewer' || parsed.stage === 'coder')
       ) {
         return { ...parsed, status: 'interrupted' };

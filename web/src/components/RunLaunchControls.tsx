@@ -280,6 +280,9 @@ export function StepOneLaunchBar(props: StepOneLaunchBarProps) {
               {m.label}
             </option>
           ))}
+          {selectedModel && !selectedRunnerModels.some((m) => m.id === selectedModel) && (
+            <option value={selectedModel}>{selectedModel} (自定义)</option>
+          )}
         </select>
 
         {selectedRunnerEfforts.length > 0 && (
@@ -523,6 +526,9 @@ export function NewRunModal(props: NewRunModalProps) {
                     {m.label}
                   </option>
                 ))}
+                {selectedModel && !selectedRunnerModels.some((m) => m.id === selectedModel) && (
+                  <option value={selectedModel}>{selectedModel} (自定义)</option>
+                )}
               </select>
             </div>
           </div>

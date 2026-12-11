@@ -270,6 +270,38 @@ function resolveNpmCmdShimNodeEntry(shimPath: string): { nodeExe: string; jsEntr
   }
 }
 
+function resolveNpmCmdShimExeEntry(shimPath: string, bin: string): string | null {
+  const shimDir = path.dirname(shimPath);
+  try {
+    const raw = fs.readFileSync(shimPath, 'utf8');
+    const match =
+      raw.match(/"%dp0%\\([^"]+\.exe)"\s+%\*/i) ||
+      raw.match(/"%~dp0\\?([^"]+\.exe)"\s+%\*/i);
+    if (match?.[1]) {
+      const candidate = path.resolve(shimDir, match[1]);
+      if (path.basename(candidate).toLowerCase() !== 'node.exe' && isRegularFileSafe(candidate)) {
+        return candidate;
+      }
+    }
+  } catch {
+    // ignore unreadable shim
+  }
+  if (bin === 'claude') {
+    const claudeExe = path.join(
+      shimDir,
+      'node_modules',
+      '@anthropic-ai',
+      'claude-code',
+      'bin',
+      'claude.exe'
+    );
+    if (isRegularFileSafe(claudeExe)) {
+      return claudeExe;
+    }
+  }
+  return null;
+}
+
 /**
  * Resolve the cleanest direct executable + prefixArgs for a CLI so Windows never needs
  * to spawn cmd.exe / .cmd shims (which flash transient black console windows and break
@@ -302,6 +334,15 @@ export function resolveCliSpawnSpec(bin: string, explicitPath?: string): CliSpaw
         prefixArgs: [shimNode.jsEntry],
         shell: false,
         displayPath: resolved,
+      };
+    }
+    const shimExe = resolveNpmCmdShimExeEntry(resolved, bin);
+    if (shimExe) {
+      return {
+        command: shimExe,
+        prefixArgs: [],
+        shell: false,
+        displayPath: shimExe,
       };
     }
     const quoted = resolved.includes(' ') ? `"${resolved}"` : resolved;

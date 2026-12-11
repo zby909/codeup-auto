@@ -400,6 +400,8 @@ export default function App() {
   reposRef.current = repos;
   const clisRef = useRef<CliInfo[]>(clis);
   clisRef.current = clis;
+  const selectedRunnerRef = useRef<RunnerType>(selectedRunner);
+  selectedRunnerRef.current = selectedRunner;
   notificationsEnabledRef.current = notificationsEnabled;
 
   const refreshAllRuns = useCallback(async () => {
@@ -591,12 +593,25 @@ export default function App() {
       const fallbackRunner: RunnerType = preferredAvailable
         ? preferredRunner
         : firstAvailableCli || preferredRunner;
-      setSelectedRunner(fallbackRunner);
-      setSelectedPermission(
-        (settingsRes.settings.last_used_permission_mode as PermissionMode) ||
-          settingsRes.settings.default_permission_mode ||
-          'workspace'
-      );
+
+      if (!selectedWorkitemIdRef.current) {
+        setSelectedRunner(fallbackRunner);
+        setSelectedPermission(
+          (settingsRes.settings.last_used_permission_mode as PermissionMode) ||
+            settingsRes.settings.default_permission_mode ||
+            'workspace'
+        );
+      } else {
+        const curRunner = selectedRunnerRef.current;
+        const curStillAvailable =
+          settingsRes.clis.length === 0 ||
+          settingsRes.clis.some((c) => c.id === curRunner && c.available);
+        if (!curStillAvailable && firstAvailableCli) {
+          setSelectedRunner(firstAvailableCli);
+          setSelectedModel('');
+          setSelectedEffort('');
+        }
+      }
 
       // Fetch available models per CLI in background so UI paints immediately
       void api.getModelsCatalog().then(setModelsCatalog).catch(() => {});
@@ -831,16 +846,19 @@ export default function App() {
         curClis.some((c) => c.id === rawResolvedRunner && c.available)
           ? rawResolvedRunner
           : firstAvailCli || rawResolvedRunner;
+      const canInheritGlobalLastModel =
+        !hasExplicitPrefsOrRun && resolvedRunner === curSettings?.last_used_runner;
       setSelectedRunner(resolvedRunner);
       setSelectedModel(
         prefs?.model !== undefined && prefs.runner
           ? prefs.model
-          : latestRun?.model || (!hasExplicitPrefsOrRun ? curSettings?.last_used_model || '' : '')
+          : latestRun?.model || (canInheritGlobalLastModel ? curSettings?.last_used_model || '' : '')
       );
       setSelectedEffort(
         prefs?.effort !== undefined && prefs.runner
           ? prefs.effort
-          : latestRun?.effort || (!hasExplicitPrefsOrRun ? curSettings?.last_used_effort || '' : '')
+          : latestRun?.effort ||
+              (canInheritGlobalLastModel ? curSettings?.last_used_effort || '' : '')
       );
       setSelectedPermission(
         ((prefs?.permission_mode ||
@@ -2083,6 +2101,7 @@ export default function App() {
     syncRunSnapshotToLists(res.run);
     if (activeRunIdRef.current === reqRunId) {
       setActiveRun(res.run);
+      setDiffRefreshSeq((n) => n + 1);
       void resyncActiveRun(reqRunId);
     }
     void refreshAllRuns();
@@ -2237,7 +2256,24 @@ export default function App() {
     [repos, selectedRepoId]
   );
 
-  const selectedRunnerModels = modelsCatalog?.models?.[selectedRunner] || [];
+  const effectiveModelsCatalog = useMemo<RunnerModelsCatalog | null>(() => {
+    if (!modelsCatalog) return null;
+    const piOverride =
+      settings?.pi_model && settings?.pi_provider && !settings.pi_model.includes('/')
+        ? `${settings.pi_provider}/${settings.pi_model}`
+        : settings?.pi_model || '';
+    return {
+      ...modelsCatalog,
+      defaults: {
+        agy: settings?.agy_model?.trim() || modelsCatalog.defaults.agy || '',
+        codex: settings?.codex_model?.trim() || modelsCatalog.defaults.codex || '',
+        claude: settings?.claude_model?.trim() || modelsCatalog.defaults.claude || '',
+        pi: piOverride.trim() || modelsCatalog.defaults.pi || '',
+      },
+    };
+  }, [modelsCatalog, settings]);
+
+  const selectedRunnerModels = effectiveModelsCatalog?.models?.[selectedRunner] || [];
   const selectedModelOption = useMemo(() => {
     if (selectedModel) {
       return (
@@ -2246,21 +2282,21 @@ export default function App() {
         ) || null
       );
     }
-    const def = modelsCatalog?.defaults?.[selectedRunner] || '';
+    const def = effectiveModelsCatalog?.defaults?.[selectedRunner] || '';
     if (!def) return selectedRunnerModels[0] || null;
     return (
       selectedRunnerModels.find(
         (m) => m.id === def || Object.values(m.variantMap || {}).includes(def)
       ) || null
     );
-  }, [selectedModel, selectedRunnerModels, modelsCatalog, selectedRunner]);
+  }, [selectedModel, selectedRunnerModels, effectiveModelsCatalog, selectedRunner]);
 
   const selectedRunnerEfforts = useMemo(() => {
     if (selectedModelOption && Array.isArray(selectedModelOption.efforts)) {
       return selectedModelOption.efforts;
     }
-    return modelsCatalog?.efforts?.[selectedRunner] || [];
-  }, [selectedModelOption, modelsCatalog, selectedRunner]);
+    return effectiveModelsCatalog?.efforts?.[selectedRunner] || [];
+  }, [selectedModelOption, effectiveModelsCatalog, selectedRunner]);
 
   useEffect(() => {
     if (selectedEffort && selectedRunnerEfforts.length > 0 && !selectedRunnerEfforts.includes(selectedEffort)) {
@@ -2573,7 +2609,7 @@ export default function App() {
                         .filter((c) => c.available)
                         .map((c) => c.id.toUpperCase())
                         .join(' / ')}`
-                    : '③ 检测或安装本机 AI CLI (AGY / Codex / Pi)'}
+                    : '③ 检测或安装本机 AI CLI (AGY / Codex / Claude Code / Pi)'}
                 </span>
               </button>
             </div>
@@ -2932,7 +2968,7 @@ export default function App() {
                   selectedModel,
                   selectedEffort,
                   selectedPermission,
-                  modelsCatalog,
+                  modelsCatalog: effectiveModelsCatalog,
                   selectedRunnerModels,
                   selectedRunnerEfforts,
                   effectiveDefaultEffort,
@@ -3060,7 +3096,7 @@ export default function App() {
                         onLoadOlderEvents={handleLoadOlderEvents}
                         streamingDelta={streamingDelta}
                         clis={clis}
-                        modelsCatalog={modelsCatalog}
+                        modelsCatalog={effectiveModelsCatalog}
                         workitem={detail}
                         hasPendingContextSync={hasPendingContextSync}
                         hasPendingYunxiaoSync={yunxiaoSyncInfo.hasPending}
@@ -3106,7 +3142,7 @@ export default function App() {
                         crossCheckpoint={activeCrossCheckpoint}
                         diffRefreshSeq={diffRefreshSeq}
                         clis={clis}
-                        modelsCatalog={modelsCatalog}
+                        modelsCatalog={effectiveModelsCatalog}
                         reviewPromptPresets={settings?.review_prompt_presets}
                         onManageReviewPrompts={handleManageReviewPrompts}
                         onSaveReviewPrefs={persistPrefs}

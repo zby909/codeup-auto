@@ -233,6 +233,8 @@ export function SettingsModal({
   const [presetText, setPresetText] = useState('');
   const [savingPresets, setSavingPresets] = useState(false);
   const presetSectionRef = useRef<HTMLDivElement>(null);
+  const lastScrolledTokenRef = useRef(0);
+  const aiHydratedOpenRef = useRef(false);
 
   const [saving, setSaving] = useState(false);
   const [refreshingClis, setRefreshingClis] = useState(false);
@@ -257,11 +259,20 @@ export function SettingsModal({
 
   useEffect(() => {
     if (!open || tab !== 'ai' || !focusPresetsToken) return;
+    if (lastScrolledTokenRef.current === focusPresetsToken) return;
+    lastScrolledTokenRef.current = focusPresetsToken;
     const raf = window.requestAnimationFrame(() => {
       presetSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
     return () => window.cancelAnimationFrame(raf);
   }, [open, tab, focusPresetsToken]);
+
+  useEffect(() => {
+    if (!open) {
+      lastScrolledTokenRef.current = 0;
+      aiHydratedOpenRef.current = false;
+    }
+  }, [open]);
 
   useEffect(() => {
     setCliList(clis);
@@ -276,21 +287,25 @@ export function SettingsModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
+  // Hydrate AI form fields only once per modal open so saving presets or re-detecting CLIs never wipes unsaved edits
   useEffect(() => {
-    if (!settings) return;
+    if (!open || !settings) return;
     setYunxiaoUseMock(settings.yunxiao_use_mock);
-    setDefaultRunner(settings.default_runner || 'agy');
-    setSelectedCapCli(settings.default_runner || 'agy');
-    setDefaultPermMode(settings.default_permission_mode || 'workspace');
-    setAgyModel(settings.agy_model || '');
-    setCodexModel(settings.codex_model || '');
-    setClaudeModel(settings.claude_model || '');
-    const hydratedPiModel =
-      settings.pi_model && settings.pi_provider && !settings.pi_model.includes('/')
-        ? `${settings.pi_provider}/${settings.pi_model}`
-        : settings.pi_model || '';
-    setPiModel(hydratedPiModel);
-    setCustomModelOpen({ agy: false, codex: false, claude: false, pi: false });
+    if (!aiHydratedOpenRef.current) {
+      aiHydratedOpenRef.current = true;
+      setDefaultRunner(settings.default_runner || 'agy');
+      setSelectedCapCli(settings.default_runner || 'agy');
+      setDefaultPermMode(settings.default_permission_mode || 'workspace');
+      setAgyModel(settings.agy_model || '');
+      setCodexModel(settings.codex_model || '');
+      setClaudeModel(settings.claude_model || '');
+      const hydratedPiModel =
+        settings.pi_model && settings.pi_provider && !settings.pi_model.includes('/')
+          ? `${settings.pi_provider}/${settings.pi_model}`
+          : settings.pi_model || '';
+      setPiModel(hydratedPiModel);
+      setCustomModelOpen({ agy: false, codex: false, claude: false, pi: false });
+    }
     setQuickPresets(
       settings.quick_prompt_presets
         ? settings.quick_prompt_presets.map((item) => ({ ...item }))
@@ -586,15 +601,20 @@ export function SettingsModal({
     else setQuickPresets(next);
   };
 
-  const persistPresets = async (next: QuickPromptPreset[] | null, okText: string) => {
+  const persistPresets = async (
+    next: QuickPromptPreset[] | null,
+    okText: string
+  ): Promise<boolean> => {
     setSavingPresets(true);
     setMsg(null);
     try {
       await api.saveSettings({ [activePresetField]: next });
       await onSaved();
       setMsg({ type: 'ok', text: okText });
+      return true;
     } catch (e) {
       setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      return false;
     } finally {
       setSavingPresets(false);
     }
@@ -623,8 +643,10 @@ export function SettingsModal({
       setMsg({ type: 'err', text: '请填写快捷指令的按钮标题与提示内容' });
       return;
     }
+    const prev = activePresets.map((item) => ({ ...item }));
     const next = activePresets.map((item) => ({ ...item }));
-    if (editingPresetIdx !== null && editingPresetIdx >= 0 && editingPresetIdx < next.length) {
+    const isEdit = editingPresetIdx !== null && editingPresetIdx >= 0 && editingPresetIdx < next.length;
+    if (isEdit && editingPresetIdx !== null) {
       next[editingPresetIdx] = { label, text };
     } else {
       if (next.length >= 20) {
@@ -634,48 +656,64 @@ export function SettingsModal({
       next.push({ label, text });
     }
     setActivePresets(next);
-    setPresetFormOpen(false);
-    setEditingPresetIdx(null);
-    setPresetLabel('');
-    setPresetText('');
-    await persistPresets(
+    const ok = await persistPresets(
       next,
-      editingPresetIdx !== null ? `${activePresetTitle}已更新` : `${activePresetTitle}已添加`
+      isEdit ? `${activePresetTitle}已更新` : `${activePresetTitle}已添加`
     );
+    if (ok) {
+      setPresetFormOpen(false);
+      setEditingPresetIdx(null);
+      setPresetLabel('');
+      setPresetText('');
+    } else {
+      setActivePresets(prev);
+    }
   };
 
   const handleMovePreset = async (idx: number, delta: -1 | 1) => {
     const target = idx + delta;
     if (target < 0 || target >= activePresets.length) return;
+    const prev = activePresets.map((item) => ({ ...item }));
     const next = activePresets.map((item) => ({ ...item }));
     const [moved] = next.splice(idx, 1);
     next.splice(target, 0, moved);
+    setPresetFormOpen(false);
+    setEditingPresetIdx(null);
     setActivePresets(next);
-    await persistPresets(next, `${activePresetTitle}排序已保存`);
+    const ok = await persistPresets(next, `${activePresetTitle}排序已保存`);
+    if (!ok) {
+      setActivePresets(prev);
+    }
   };
 
   const handleDeletePreset = async (idx: number) => {
+    const prev = activePresets.map((item) => ({ ...item }));
     const next = activePresets.filter((_, i) => i !== idx);
+    setPresetFormOpen(false);
+    setEditingPresetIdx(null);
     setActivePresets(next);
-    if (editingPresetIdx === idx) {
-      setPresetFormOpen(false);
-      setEditingPresetIdx(null);
+    const ok = await persistPresets(next, `${activePresetTitle}已删除`);
+    if (!ok) {
+      setActivePresets(prev);
     }
-    await persistPresets(next, `${activePresetTitle}已删除`);
   };
 
   const handleResetQuickPresets = async () => {
-    const ok = await confirmDialog({
+    const okConfirm = await confirmDialog({
       title: `恢复默认${activePresetTitle}`,
       message: `确认将「${activePresetTitle}」恢复为系统内置默认列表吗？`,
       confirmLabel: '恢复默认',
       tone: 'warning',
     });
-    if (!ok) return;
+    if (!okConfirm) return;
+    const prev = activePresets.map((item) => ({ ...item }));
     setPresetFormOpen(false);
     setEditingPresetIdx(null);
     setActivePresets(activePresetDefaults.map((item) => ({ ...item })));
-    await persistPresets(null, `已恢复默认${activePresetTitle}`);
+    const ok = await persistPresets(null, `已恢复默认${activePresetTitle}`);
+    if (!ok) {
+      setActivePresets(prev);
+    }
   };
 
   const handleRefreshClis = async () => {
@@ -1615,10 +1653,24 @@ export function SettingsModal({
                       onChange={(e) => setDefaultRunner(e.target.value as RunnerType)}
                       className={INPUT_CLS}
                     >
-                      <option value="agy">Antigravity CLI (agy)</option>
-                      <option value="codex">Codex CLI</option>
-                      <option value="claude">Claude Code CLI</option>
-                      <option value="pi">Pi CLI</option>
+                      {(cliList.length > 0
+                        ? cliList
+                        : ([
+                            { id: 'agy', name: 'Antigravity CLI (agy)', available: true },
+                            { id: 'codex', name: 'Codex CLI', available: true },
+                            { id: 'claude', name: 'Claude Code CLI', available: true },
+                            { id: 'pi', name: 'Pi CLI', available: true },
+                          ] as Array<{ id: RunnerType; name: string; available: boolean }>)
+                      ).map((c) => {
+                        const anyAvailable = cliList.some((x) => x.available);
+                        const disabled = anyAvailable && !c.available && c.id !== defaultRunner;
+                        return (
+                          <option key={c.id} value={c.id} disabled={disabled}>
+                            {c.name}
+                            {c.available ? '' : '（未安装）'}
+                          </option>
+                        );
+                      })}
                     </select>
                   </div>
                   <div>

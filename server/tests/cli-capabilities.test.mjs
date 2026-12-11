@@ -417,6 +417,14 @@ test('scanCliGlobalCapabilities scans claude skills, installed_plugins.json, and
       cap.mcps.map((m) => `${m.name}:${m.transport}`),
       ['postgres:stdio', 'remote_docs:http']
     );
+    assert.ok(
+      cap.locations.some((l) => l.path === '~/.claude.json' && l.exists === true),
+      'existing ~/.claude.json file must report exists=true'
+    );
+    assert.ok(
+      cap.locations.some((l) => l.path === '~/.claude/settings.json' && l.exists === false),
+      'absent settings.json file must report exists=false'
+    );
     const serialized = JSON.stringify(cap);
     assert.equal(serialized.includes('CLAUDE_DB_SECRET'), false);
     assert.equal(serialized.includes('CLAUDE_API_SECRET'), false);

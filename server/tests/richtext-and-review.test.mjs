@@ -18,7 +18,7 @@ import { buildCodexExecArgs } from '../dist/runners/codex.js';
 import { extractPiMessageEndError } from '../dist/runners/pi.js';
 import { extractAttachmentFile } from '../dist/uploads/extract.js';
 import { buildFollowupPrompt, buildInitialPrompt } from '../dist/runners/prompt.js';
-import { shouldHideChildWindow } from '../dist/runners/detect.js';
+import { resolveCliSpawnSpec, shouldHideChildWindow } from '../dist/runners/detect.js';
 
 test('parseYunxiaoRichText strips XSS bypass variants without corrupting safe URLs', () => {
   const dirty = [
@@ -799,6 +799,8 @@ test('buildClaudeExecArgs honors plan readonly, workspace acceptEdits, full bypa
     assert.ok(planArgs.includes('--permission-mode'));
     assert.equal(planArgs[planArgs.indexOf('--permission-mode') + 1], 'plan');
     assert.ok(planArgs.includes('--disallowedTools'));
+    const disallowed = planArgs[planArgs.indexOf('--disallowedTools') + 1];
+    assert.ok(disallowed.includes('Edit') && disallowed.includes('Bash') && disallowed.includes('PowerShell'));
     assert.ok(!planArgs.includes('--dangerously-skip-permissions'));
     assert.equal(planArgs[planArgs.indexOf('--model') + 1], 'sonnet');
     assert.equal(planArgs[planArgs.indexOf('--effort') + 1], 'high');
@@ -830,6 +832,27 @@ test('buildClaudeExecArgs honors plan readonly, workspace acceptEdits, full bypa
       extractClaudeResultError({ type: 'result', is_error: false, subtype: 'success', result: 'ok' }),
       ''
     );
+
+    if (process.platform === 'win32') {
+      const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-claude-shim-'));
+      try {
+        const fakeExe = path.join(shimDir, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+        fs.mkdirSync(path.dirname(fakeExe), { recursive: true });
+        fs.writeFileSync(fakeExe, 'MZ', 'utf8');
+        const shimCmd = path.join(shimDir, 'claude.cmd');
+        fs.writeFileSync(
+          shimCmd,
+          '@ECHO off\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n',
+          'utf8'
+        );
+        const spec = resolveCliSpawnSpec('claude', shimCmd);
+        assert.ok(spec);
+        assert.equal(spec.shell, false);
+        assert.equal(spec.command.toLowerCase(), fakeExe.toLowerCase());
+      } finally {
+        fs.rmSync(shimDir, { recursive: true, force: true });
+      }
+    }
   } finally {
     fs.rmSync(assetsDir, { recursive: true, force: true });
   }
