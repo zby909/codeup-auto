@@ -272,6 +272,29 @@ export const DEFAULT_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
   },
 ];
 
+export const DEFAULT_REVIEW_PROMPT_PRESETS: QuickPromptPreset[] = [
+  {
+    label: '禁止过度防御',
+    text: '严禁过度防御性编程：不要为极窄时序窗口或低概率假设场景扩写兜底代码，禁止顺着上轮修复继续套娃加复杂度，也不要为小概率边界去牵连改动无关组件；修补成本远大于收益的边缘风险请直接放行或采用最简局部方案。',
+  },
+  {
+    label: '只查阻塞 Bug 忽略风格',
+    text: '仅报告会导致功能错误、数据错乱、类型报错或回归的阻塞问题，忽略纯代码风格偏好。',
+  },
+  {
+    label: '核对需求有无遗漏',
+    text: '逐条核对本次代码改动是否完整覆盖工作项需求与验收点，指出任何遗漏或偏差。',
+  },
+  {
+    label: '严查空值与边界态',
+    text: '重点检查空数据、分页切换、异步竞态、接口失败重试与权限边界，防止运行时崩溃。',
+  },
+  {
+    label: '检查性能与重复请求',
+    text: '重点排查是否存在不必要的重复接口请求、全量重渲染或内存/监听泄漏风险。',
+  },
+];
+
 export function sanitizeQuickPromptPresets(input: unknown): QuickPromptPreset[] {
   if (!Array.isArray(input)) {
     throw new Error('快捷指令配置必须为数组');
@@ -303,15 +326,18 @@ export function sanitizeQuickPromptPresets(input: unknown): QuickPromptPreset[] 
   return result;
 }
 
-export function parseQuickPromptPresets(raw: string | undefined): QuickPromptPreset[] {
+export function parseQuickPromptPresets(
+  raw: string | undefined,
+  defaults: QuickPromptPreset[] = DEFAULT_QUICK_PROMPT_PRESETS
+): QuickPromptPreset[] {
   const trimmed = (raw || '').trim();
   if (!trimmed) {
-    return DEFAULT_QUICK_PROMPT_PRESETS.map((item) => ({ ...item }));
+    return defaults.map((item) => ({ ...item }));
   }
   try {
     const parsed = JSON.parse(trimmed);
     if (!Array.isArray(parsed)) {
-      return DEFAULT_QUICK_PROMPT_PRESETS.map((item) => ({ ...item }));
+      return defaults.map((item) => ({ ...item }));
     }
     return parsed
       .filter(
@@ -329,6 +355,6 @@ export function parseQuickPromptPresets(raw: string | undefined): QuickPromptPre
       .filter((item) => item.label && item.text)
       .slice(0, 20);
   } catch {
-    return DEFAULT_QUICK_PROMPT_PRESETS.map((item) => ({ ...item }));
+    return defaults.map((item) => ({ ...item }));
   }
 }

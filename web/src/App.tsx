@@ -350,6 +350,8 @@ export default function App() {
   // Modals & notifications
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'repos' | 'yunxiao' | 'ai' | 'storage'>('repos');
+  const [settingsPresetGroup, setSettingsPresetGroup] = useState<'task' | 'review'>('task');
+  const [focusPresetsToken, setFocusPresetsToken] = useState(0);
   const [helpOpen, setHelpOpen] = useState(false);
   const [helpSection, setHelpSection] = useState<HelpGuideSection>('quickstart');
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -1574,9 +1576,20 @@ export default function App() {
   }, []);
 
   const handleCloseRunsDrawer = useCallback(() => setRunsDrawerOpen(false), []);
-  const handleCloseSettings = useCallback(() => setSettingsOpen(false), []);
+  const handleCloseSettings = useCallback(() => {
+    setSettingsOpen(false);
+    setFocusPresetsToken(0);
+  }, []);
   const handleManageQuickPrompts = useCallback(() => {
     setSettingsTab('ai');
+    setSettingsPresetGroup('task');
+    setFocusPresetsToken((n) => n + 1);
+    setSettingsOpen(true);
+  }, []);
+  const handleManageReviewPrompts = useCallback(() => {
+    setSettingsTab('ai');
+    setSettingsPresetGroup('review');
+    setFocusPresetsToken((n) => n + 1);
     setSettingsOpen(true);
   }, []);
   const handleCloseUpdateModal = useCallback(() => setUpdateModalOpen(false), []);
@@ -3094,6 +3107,8 @@ export default function App() {
                         diffRefreshSeq={diffRefreshSeq}
                         clis={clis}
                         modelsCatalog={modelsCatalog}
+                        reviewPromptPresets={settings?.review_prompt_presets}
+                        onManageReviewPrompts={handleManageReviewPrompts}
                         onSaveReviewPrefs={persistPrefs}
                         onBeforeCrossReview={flushPendingNotesSave}
                         onResumeCrossReview={handleResumeCrossReview}
@@ -3134,6 +3149,8 @@ export default function App() {
         <SettingsModal
           open={settingsOpen}
           initialTab={settingsTab}
+          initialPresetGroup={settingsPresetGroup}
+          focusPresetsToken={focusPresetsToken}
           settings={settings}
           yunxiaoProfiles={yunxiaoProfiles}
           clis={clis}

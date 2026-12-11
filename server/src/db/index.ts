@@ -223,6 +223,7 @@ export interface AppSettings {
   openai_api_key: string;
   openai_model: string;
   quick_prompt_presets: string;
+  review_prompt_presets: string;
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -250,6 +251,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   openai_api_key: '',
   openai_model: 'gpt-4o',
   quick_prompt_presets: '',
+  review_prompt_presets: '',
 };
 
 export function getSettings(): AppSettings {

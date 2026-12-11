@@ -23,6 +23,7 @@ import {
   Search,
   Send,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Square,
   TerminalSquare,
@@ -54,6 +55,7 @@ import type {
   CrossReviewCheckpoint,
   CrossReviewScope,
   OpenWorktreeTarget,
+  QuickPromptPreset,
   RepoBranchItem,
   RepoRecord,
   RunEventRecord,
@@ -79,6 +81,8 @@ interface DiffDeliveryPaneProps {
   visible?: boolean;
   clis: CliInfo[];
   modelsCatalog: RunnerModelsCatalog | null;
+  reviewPromptPresets?: QuickPromptPreset[];
+  onManageReviewPrompts?: () => void;
   onSaveReviewPrefs: (workitemId: string, patch: Partial<WorkitemPrefs>) => void;
   onBeforeCrossReview?: () => Promise<void>;
   onResumeCrossReview?: () => Promise<void>;
@@ -102,6 +106,8 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   visible = true,
   clis,
   modelsCatalog,
+  reviewPromptPresets,
+  onManageReviewPrompts,
   onSaveReviewPrefs,
   onBeforeCrossReview,
   onResumeCrossReview,
@@ -1698,11 +1704,11 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     <Sparkles className="w-3 h-3 text-[#71717A]" />
                     <span>互审 / 修复补充 Prompt（可选，最高优先级）：</span>
                   </span>
-                  {REVIEW_PROMPT_PRESETS.map((preset) => {
+                  {(reviewPromptPresets ?? REVIEW_PROMPT_PRESETS).map((preset, idx) => {
                     const added = reviewCustomPrompt.includes(preset.text);
                     return (
                       <button
-                        key={preset.label}
+                        key={`${preset.label}-${idx}`}
                         type="button"
                         disabled={startingReview || run.status === 'running'}
                         onClick={() => {
@@ -1732,6 +1738,17 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       </button>
                     );
                   })}
+                  {onManageReviewPrompts && (
+                    <button
+                      type="button"
+                      onClick={onManageReviewPrompts}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-dashed border-[#D4D4D8] text-[10.5px] text-[#71717A] hover:text-[#111113] hover:border-[#A1A1AA] transition cursor-pointer"
+                      title="自定义、编辑或排序互审快捷指令"
+                    >
+                      <SlidersHorizontal className="w-2.5 h-2.5" />
+                      <span>管理</span>
+                    </button>
+                  )}
                 </div>
                 {reviewCustomPrompt.trim() && (
                   <button

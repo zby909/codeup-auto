@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
   BookOpen,
@@ -31,6 +31,7 @@ import { confirmDialog } from './ConfirmDialogHost';
 import {
   DEFAULT_PROTECTED_BRANCH_SPEC,
   DEFAULT_RELEASE_BRANCH_SPEC,
+  REVIEW_PROMPT_PRESETS,
 } from './diff/deliveryHelpers';
 import { YUNXIAO_PAT_URL, type HelpGuideSection } from './HelpGuideModal';
 import { StorageCleanupTab } from './StorageCleanupTab';
@@ -51,6 +52,8 @@ import type {
 interface SettingsModalProps {
   open: boolean;
   initialTab: 'repos' | 'yunxiao' | 'ai' | 'storage';
+  initialPresetGroup?: 'task' | 'review';
+  focusPresetsToken?: number;
   settings: SafeSettings | null;
   yunxiaoProfiles: SafeYunxiaoProfile[];
   clis: CliInfo[];
@@ -71,6 +74,8 @@ const INPUT_CLS =
 export function SettingsModal({
   open,
   initialTab,
+  initialPresetGroup = 'task',
+  focusPresetsToken = 0,
   settings,
   yunxiaoProfiles,
   clis,
@@ -128,15 +133,20 @@ export function SettingsModal({
   const [selectedCapCli, setSelectedCapCli] = useState<RunnerType>('agy');
   const [capPanelOpen, setCapPanelOpen] = useState(false);
 
-  // Quick Prompt Presets manager
+  // Quick Prompt Presets manager (01 需求快捷指令 & 03 互审快捷指令)
+  const [presetGroup, setPresetGroup] = useState<'task' | 'review'>(initialPresetGroup);
   const [quickPresets, setQuickPresets] = useState<QuickPromptPreset[]>(
     () => DEFAULT_QUICK_PROMPT_PRESETS
+  );
+  const [reviewPresets, setReviewPresets] = useState<QuickPromptPreset[]>(
+    () => REVIEW_PROMPT_PRESETS
   );
   const [presetFormOpen, setPresetFormOpen] = useState(false);
   const [editingPresetIdx, setEditingPresetIdx] = useState<number | null>(null);
   const [presetLabel, setPresetLabel] = useState('');
   const [presetText, setPresetText] = useState('');
   const [savingPresets, setSavingPresets] = useState(false);
+  const presetSectionRef = useRef<HTMLDivElement>(null);
 
   const [saving, setSaving] = useState(false);
   const [refreshingClis, setRefreshingClis] = useState(false);
@@ -145,6 +155,7 @@ export function SettingsModal({
 
   useEffect(() => {
     setTab(initialTab);
+    setPresetGroup(initialPresetGroup);
     if (open) {
       setMsg(null);
       setProfileTestResult(null);
@@ -156,7 +167,15 @@ export function SettingsModal({
       setPresetLabel('');
       setPresetText('');
     }
-  }, [initialTab, open]);
+  }, [initialTab, initialPresetGroup, open]);
+
+  useEffect(() => {
+    if (!open || tab !== 'ai' || !focusPresetsToken) return;
+    const raf = window.requestAnimationFrame(() => {
+      presetSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [open, tab, focusPresetsToken]);
 
   useEffect(() => {
     setCliList(clis);
@@ -186,6 +205,11 @@ export function SettingsModal({
       settings.quick_prompt_presets
         ? settings.quick_prompt_presets.map((item) => ({ ...item }))
         : DEFAULT_QUICK_PROMPT_PRESETS.map((item) => ({ ...item }))
+    );
+    setReviewPresets(
+      settings.review_prompt_presets
+        ? settings.review_prompt_presets.map((item) => ({ ...item }))
+        : REVIEW_PROMPT_PRESETS.map((item) => ({ ...item }))
     );
   }, [settings, open]);
 
@@ -461,11 +485,22 @@ export function SettingsModal({
     }
   };
 
-  const persistQuickPresets = async (next: QuickPromptPreset[] | null, okText: string) => {
+  const activePresets = presetGroup === 'review' ? reviewPresets : quickPresets;
+  const activePresetField =
+    presetGroup === 'review' ? 'review_prompt_presets' : 'quick_prompt_presets';
+  const activePresetTitle = presetGroup === 'review' ? '互审快捷指令' : '需求快捷指令';
+  const activePresetDefaults =
+    presetGroup === 'review' ? REVIEW_PROMPT_PRESETS : DEFAULT_QUICK_PROMPT_PRESETS;
+  const setActivePresets = (next: QuickPromptPreset[]) => {
+    if (presetGroup === 'review') setReviewPresets(next);
+    else setQuickPresets(next);
+  };
+
+  const persistPresets = async (next: QuickPromptPreset[] | null, okText: string) => {
     setSavingPresets(true);
     setMsg(null);
     try {
-      await api.saveSettings({ quick_prompt_presets: next });
+      await api.saveSettings({ [activePresetField]: next });
       await onSaved();
       setMsg({ type: 'ok', text: okText });
     } catch (e) {
@@ -483,7 +518,7 @@ export function SettingsModal({
   };
 
   const openEditPresetForm = (idx: number) => {
-    const item = quickPresets[idx];
+    const item = activePresets[idx];
     if (!item) return;
     setEditingPresetIdx(idx);
     setPresetLabel(item.label);
@@ -498,7 +533,7 @@ export function SettingsModal({
       setMsg({ type: 'err', text: '请填写快捷指令的按钮标题与提示内容' });
       return;
     }
-    const next = quickPresets.map((item) => ({ ...item }));
+    const next = activePresets.map((item) => ({ ...item }));
     if (editingPresetIdx !== null && editingPresetIdx >= 0 && editingPresetIdx < next.length) {
       next[editingPresetIdx] = { label, text };
     } else {
@@ -508,46 +543,49 @@ export function SettingsModal({
       }
       next.push({ label, text });
     }
-    setQuickPresets(next);
+    setActivePresets(next);
     setPresetFormOpen(false);
     setEditingPresetIdx(null);
     setPresetLabel('');
     setPresetText('');
-    await persistQuickPresets(next, editingPresetIdx !== null ? '快捷指令已更新' : '快捷指令已添加');
+    await persistPresets(
+      next,
+      editingPresetIdx !== null ? `${activePresetTitle}已更新` : `${activePresetTitle}已添加`
+    );
   };
 
   const handleMovePreset = async (idx: number, delta: -1 | 1) => {
     const target = idx + delta;
-    if (target < 0 || target >= quickPresets.length) return;
-    const next = quickPresets.map((item) => ({ ...item }));
+    if (target < 0 || target >= activePresets.length) return;
+    const next = activePresets.map((item) => ({ ...item }));
     const [moved] = next.splice(idx, 1);
     next.splice(target, 0, moved);
-    setQuickPresets(next);
-    await persistQuickPresets(next, '快捷指令排序已保存');
+    setActivePresets(next);
+    await persistPresets(next, `${activePresetTitle}排序已保存`);
   };
 
   const handleDeletePreset = async (idx: number) => {
-    const next = quickPresets.filter((_, i) => i !== idx);
-    setQuickPresets(next);
+    const next = activePresets.filter((_, i) => i !== idx);
+    setActivePresets(next);
     if (editingPresetIdx === idx) {
       setPresetFormOpen(false);
       setEditingPresetIdx(null);
     }
-    await persistQuickPresets(next, '快捷指令已删除');
+    await persistPresets(next, `${activePresetTitle}已删除`);
   };
 
   const handleResetQuickPresets = async () => {
     const ok = await confirmDialog({
-      title: '恢复默认快捷指令',
-      message: '确认将「需求快捷指令」恢复为系统内置默认列表吗？',
+      title: `恢复默认${activePresetTitle}`,
+      message: `确认将「${activePresetTitle}」恢复为系统内置默认列表吗？`,
       confirmLabel: '恢复默认',
       tone: 'warning',
     });
     if (!ok) return;
     setPresetFormOpen(false);
     setEditingPresetIdx(null);
-    setQuickPresets(DEFAULT_QUICK_PROMPT_PRESETS.map((item) => ({ ...item })));
-    await persistQuickPresets(null, '已恢复默认快捷指令');
+    setActivePresets(activePresetDefaults.map((item) => ({ ...item })));
+    await persistPresets(null, `已恢复默认${activePresetTitle}`);
   };
 
   const handleRefreshClis = async () => {
@@ -1559,15 +1597,49 @@ export function SettingsModal({
                 </button>
               </div>
 
-              {/* Configurable & reorderable Quick Prompt Presets */}
-              <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-3">
+              {/* Configurable & reorderable Quick Prompt Presets (Task & Cross-Review) */}
+              <div
+                ref={presetSectionRef}
+                className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-3"
+              >
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div className="flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-[#52525B]" />
-                    <span className="text-xs font-semibold text-[#111113]">需求快捷指令</span>
-                    <span className="text-[11px] font-mono text-[#71717A]">
-                      ({quickPresets.length}/20)
-                    </span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-[#52525B]" />
+                      <span className="text-xs font-semibold text-[#111113]">快捷指令管理</span>
+                    </div>
+                    <div className="inline-flex items-center rounded-lg border border-[#E4E4E7] bg-white p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPresetGroup('task');
+                          setPresetFormOpen(false);
+                          setEditingPresetIdx(null);
+                        }}
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                          presetGroup === 'task'
+                            ? 'bg-[#18181B] text-white'
+                            : 'text-[#52525B] hover:text-[#111113]'
+                        }`}
+                      >
+                        01 需求补充 ({quickPresets.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPresetGroup('review');
+                          setPresetFormOpen(false);
+                          setEditingPresetIdx(null);
+                        }}
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                          presetGroup === 'review'
+                            ? 'bg-[#18181B] text-white'
+                            : 'text-[#52525B] hover:text-[#111113]'
+                        }`}
+                      >
+                        03 互审 / 修复 ({reviewPresets.length})
+                      </button>
+                    </div>
                   </div>
                   <div className="flex items-center gap-2">
                     <button
@@ -1581,7 +1653,7 @@ export function SettingsModal({
                     </button>
                     <button
                       type="button"
-                      disabled={savingPresets || quickPresets.length >= 20}
+                      disabled={savingPresets || activePresets.length >= 20}
                       onClick={openAddPresetForm}
                       className="btn-jdix-secondary px-2.5 py-1 text-[11px] disabled:opacity-45"
                     >
@@ -1592,7 +1664,9 @@ export function SettingsModal({
                 </div>
 
                 <p className="text-[11px] text-[#71717A] -mt-1">
-                  在「01 需求与补充」一键追加到人工补充要求中，支持自由增删、修改与上下调整展示顺序（修改即时保存）。
+                  {presetGroup === 'review'
+                    ? '在「03 审阅与交付」的双 AI 互审 / 修复补充 Prompt 中一键注入（最高优先级），支持自由增删、修改与上下调整顺序（即时保存，上限 20 条）。'
+                    : '在「01 需求与补充」的人工补充要求中一键注入，支持自由增删、修改与上下调整顺序（即时保存，上限 20 条）。'}
                 </p>
 
                 {presetFormOpen && (
@@ -1606,7 +1680,11 @@ export function SettingsModal({
                         maxLength={40}
                         value={presetLabel}
                         onChange={(e) => setPresetLabel(e.target.value)}
-                        placeholder="如：接口变更同步更新单测 / 浏览器测试复用调试端口"
+                        placeholder={
+                          presetGroup === 'review'
+                            ? '如：禁止过度防御 / 重点核对鉴权与越权'
+                            : '如：接口变更同步更新单测 / 浏览器测试复用调试端口'
+                        }
                         className={INPUT_CLS}
                       />
                     </div>
@@ -1619,7 +1697,11 @@ export function SettingsModal({
                         maxLength={1000}
                         value={presetText}
                         onChange={(e) => setPresetText(e.target.value)}
-                        placeholder="点击该快捷指令后追加到「人工补充要求」的具体指令内容..."
+                        placeholder={
+                          presetGroup === 'review'
+                            ? '点击后追加到「互审 / 修复补充 Prompt」的具体要求...'
+                            : '点击后追加到「人工补充要求」的具体指令内容...'
+                        }
                         className={INPUT_CLS}
                       />
                     </div>
@@ -1646,15 +1728,15 @@ export function SettingsModal({
                   </div>
                 )}
 
-                {quickPresets.length === 0 ? (
+                {activePresets.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-[#D4D4D8] bg-white px-3.5 py-4 text-center text-[11.5px] text-[#71717A]">
-                    当前无快捷指令，点击上方「新增指令」或「恢复默认」。
+                    当前无{activePresetTitle}，点击上方「新增指令」或「恢复默认」。
                   </div>
                 ) : (
                   <div className="space-y-1.5">
-                    {quickPresets.map((item, idx) => (
+                    {activePresets.map((item, idx) => (
                       <div
-                        key={`${item.label}-${idx}`}
+                        key={`${presetGroup}-${item.label}-${idx}`}
                         className="rounded-lg border border-[#E4E4E7] bg-white px-3 py-2 flex items-center gap-2.5"
                       >
                         <span className="text-[10.5px] font-mono text-[#A1A1AA] w-4 text-right shrink-0">
@@ -1680,7 +1762,7 @@ export function SettingsModal({
                           </button>
                           <button
                             type="button"
-                            disabled={savingPresets || idx === quickPresets.length - 1}
+                            disabled={savingPresets || idx === activePresets.length - 1}
                             onClick={() => void handleMovePreset(idx, 1)}
                             className="p-1 rounded text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] disabled:opacity-30 cursor-pointer disabled:cursor-not-allowed transition"
                             title="下移"

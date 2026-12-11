@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import {
+  DEFAULT_REVIEW_PROMPT_PRESETS,
   maskSecret,
   parseQuickPromptPresets,
   readLocalYunxiaoToken,
@@ -124,6 +125,10 @@ settingsRouter.get('/', async (_req, res, next) => {
         openai_api_key_masked: maskSecret(settings.openai_api_key.trim()),
         openai_model: settings.openai_model,
         quick_prompt_presets: parseQuickPromptPresets(settings.quick_prompt_presets),
+        review_prompt_presets: parseQuickPromptPresets(
+          settings.review_prompt_presets,
+          DEFAULT_REVIEW_PROMPT_PRESETS
+        ),
       },
       yunxiaoProfiles: profiles.map((p) => toSafeProfile(p, auth.profileId)),
       clis,
@@ -441,16 +446,18 @@ settingsRouter.put('/', async (req, res, next) => {
     } else if (body.clear_openai_key === true) {
       patch.openai_api_key = '';
     }
-    if (body.quick_prompt_presets !== undefined) {
-      if (body.quick_prompt_presets === null || body.quick_prompt_presets === '') {
-        patch.quick_prompt_presets = '';
-      } else {
-        try {
-          const cleaned = sanitizeQuickPromptPresets(body.quick_prompt_presets);
-          patch.quick_prompt_presets = JSON.stringify(cleaned);
-        } catch (err) {
-          res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
-          return;
+    for (const presetField of ['quick_prompt_presets', 'review_prompt_presets'] as const) {
+      if (body[presetField] !== undefined) {
+        if (body[presetField] === null || body[presetField] === '') {
+          patch[presetField] = '';
+        } else {
+          try {
+            const cleaned = sanitizeQuickPromptPresets(body[presetField]);
+            patch[presetField] = JSON.stringify(cleaned);
+          } catch (err) {
+            res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+            return;
+          }
         }
       }
     }

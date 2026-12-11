@@ -10,6 +10,7 @@ process.env.CODEUP_DB_PATH = path.join(testDataRoot, 'git-test.db');
 
 const {
   DEFAULT_QUICK_PROMPT_PRESETS,
+  DEFAULT_REVIEW_PROMPT_PRESETS,
   isHardProtectedBranch,
   isProtectedBranch,
   isReleaseBranch,
@@ -92,9 +93,12 @@ test('branch protection and branch name validation rules', () => {
   assert.equal(isReleaseBranch('release/1.0', disabledRules), false);
   assert.equal(isProtectedBranch('main', disabledRules), false);
 
-  // Quick prompt presets parsing & validation
+  // Quick prompt presets parsing & validation (task & review groups)
   const defaults = parseQuickPromptPresets('');
   assert.equal(defaults.length, DEFAULT_QUICK_PROMPT_PRESETS.length);
+  const reviewDefaults = parseQuickPromptPresets('', DEFAULT_REVIEW_PROMPT_PRESETS);
+  assert.equal(reviewDefaults.length, DEFAULT_REVIEW_PROMPT_PRESETS.length);
+  assert.equal(reviewDefaults[0].label, '禁止过度防御');
   const custom = sanitizeQuickPromptPresets([
     { label: ' 核对单测 ', text: ' 改动接口后补齐对应单测 ' },
     { label: '仅后端', text: '仅修改服务端逻辑' },

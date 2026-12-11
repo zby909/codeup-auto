@@ -140,6 +140,7 @@ export interface SafeSettings {
   openai_api_key_masked: string;
   openai_model: string;
   quick_prompt_presets?: QuickPromptPreset[];
+  review_prompt_presets?: QuickPromptPreset[];
 }
 
 export interface RepoInspection {
