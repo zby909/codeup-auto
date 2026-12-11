@@ -420,6 +420,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ deleteBranch }),
     }),
+  recreateRunWorktree: (runId: string) =>
+    request<{
+      run: RunRecord;
+      worktree: {
+        worktreePath: string;
+        branchName: string;
+        baseBranch: string;
+        baseRef: string;
+        fetchNote: string;
+      };
+    }>(`/api/runs/${encodeURIComponent(runId)}/recreate-worktree`, {
+      method: 'POST',
+    }),
   cleanupCompletedRuns: (runIds?: string[]) =>
     request<{
       ok: boolean;

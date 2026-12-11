@@ -764,3 +764,23 @@ test('cross-review keeps Round 1 unconstrained while lightly guarding Round 2+ s
   });
   assert.ok(r2.includes('避免顺着上轮修补无谓扩大改动面'));
 });
+
+test('buildFollowupPrompt renders same-engine session relay with previous user instructions cleanly', () => {
+  const prompt = buildFollowupPrompt('请返工调整按钮位置', 'execute', [], {
+    workspaceMode: 'worktree',
+    handoff: {
+      isEngineSwitch: false,
+      workitemSerial: 'FGWH-1381',
+      workitemSubject: '测试返工',
+      workitemType: '缺陷',
+      previousRunner: 'AGY (gemini-4)',
+      previousUserInstructions: ['先把弹窗对齐', '不要改动接口字段'],
+      previousSummary: '已完成第一版修复',
+    },
+  });
+  assert.ok(prompt.includes('历史会话上下文接力'));
+  assert.ok(prompt.includes('历史对话中开发者的关键追问与要求'));
+  assert.ok(prompt.includes('先把弹窗对齐'));
+  assert.ok(prompt.includes('不要改动接口字段'));
+  assert.ok(prompt.includes('上一轮最新进展总结'));
+});

@@ -2050,6 +2050,18 @@ export default function App() {
     }
   };
 
+  const handleRecreateWorktree = useCallback(async () => {
+    const reqRunId = activeRunIdRef.current;
+    if (!reqRunId) return;
+    const res = await api.recreateRunWorktree(reqRunId);
+    syncRunSnapshotToLists(res.run);
+    if (activeRunIdRef.current === reqRunId) {
+      setActiveRun(res.run);
+      void resyncActiveRun(reqRunId);
+    }
+    void refreshAllRuns();
+  }, [refreshAllRuns, resyncActiveRun, syncRunSnapshotToLists]);
+
   const handleStorageCleaned = useCallback(async () => {
     await refreshAllRuns();
     const curRunId = activeRunIdRef.current;
@@ -3040,6 +3052,7 @@ export default function App() {
                         onGoToDiff={handleGoToDiff}
                         onGoToContext={handleGoToContext}
                         onOpenNewRunModal={handleOpenNewRunModal}
+                        onRecreateWorktree={handleRecreateWorktree}
                       />
                     </div>
 

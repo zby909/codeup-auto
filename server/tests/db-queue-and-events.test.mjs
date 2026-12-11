@@ -13,7 +13,8 @@ const db = await import('../dist/db/index.js');
 const storage = await import('../dist/storage/service.js');
 const contextSync = await import('../dist/runners/context-sync.js');
 const queueStore = await import('../dist/runners/queue-store.js');
-const { abortAndWaitRun, runQueuedFollowupNow, subscribeRunStream } = await import('../dist/runners/manager.js');
+const { abortAndWaitRun, recreateRunWorktree, runQueuedFollowupNow, subscribeRunStream } = await import('../dist/runners/manager.js');
+const gitService = await import('../dist/git/service.js');
 const uploads = await import('../dist/routes/uploads.js');
 const crossReview = await import('../dist/runners/cross-review.js');
 const runtimeState = await import('../dist/runners/runtime-state.js');
@@ -753,4 +754,64 @@ test('getActiveWriteOperationCount tracks workspace write locks and repo merges 
     release(); // idempotent release
   }
   assert.equal(runtimeState.getActiveWriteOperationCount(), before);
+});
+
+test('recreateRunWorktree rebuilds a clean worktree on latest base branch while preserving run history and resetting session_id', async () => {
+  const repoDir = fs.mkdtempSync(path.join(tmpDir, 'recreate-wt-repo-'));
+  execFileSync('git', ['init'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['checkout', '-B', 'develop'], { cwd: repoDir, stdio: 'ignore' });
+  fs.writeFileSync(path.join(repoDir, 'README.md'), 'v1\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: repoDir, stdio: 'ignore' });
+
+  db.upsertRepo({
+    id: 'repo-1',
+    name: 'recreate-demo',
+    local_path: repoDir,
+    base_branch: 'develop',
+    branch_prefix: 'ai/',
+    check_command: '',
+    codeup_repo_id: '',
+    extra_rules: '',
+    worktree_deps_mode: 'none',
+    created_at: Date.now(),
+  });
+
+  const runId = 'recreate-run-1';
+  makeRun(runId);
+  db.updateRunRecord(runId, {
+    workspace_mode: 'worktree',
+    status: 'completed',
+    branch_name: 'ai/test-recreate-old',
+    base_branch: 'develop',
+    worktree_path: '',
+    session_id: 'old-session-123',
+    mr_url: 'https://codeup.example/mr/1',
+    summary: '上一轮已完成核心修复',
+  });
+
+  let createdWtPath = '';
+  try {
+    const res = await recreateRunWorktree(runId);
+    createdWtPath = res.worktree.worktreePath;
+    assert.ok(fs.existsSync(createdWtPath));
+    assert.equal(res.run.worktree_path, createdWtPath);
+    assert.equal(res.run.session_id, '');
+    assert.equal(res.run.mr_url, '');
+    assert.equal(res.run.status, 'waiting_review');
+    assert.match(res.run.branch_name, /^ai\//);
+    const events = db.listRunEvents(runId);
+    assert.ok(events.some((e) => e.title.includes('已重建隔离 Worktree')));
+
+    // Calling recreate again while worktree exists must reject with 409
+    await assert.rejects(() => recreateRunWorktree(runId), /仍然存在/);
+  } finally {
+    if (createdWtPath) {
+      await gitService.cleanupWorktree(repoDir, createdWtPath, undefined, false, { force: true }).catch(() => {});
+    }
+    db.deleteRunRecord(runId);
+    db.deleteRepo('repo-1');
+  }
 });

@@ -46,6 +46,7 @@ import {
   interjectCrossReviewSession,
   isRunActive,
   recordAndEmit,
+  recreateRunWorktree,
   removeQueuedFollowup,
   resumeCrossReviewSession,
   runQueuedFollowupNow,
@@ -1072,6 +1073,15 @@ runsRouter.post('/:id/cleanup', async (req, res, next) => {
       releaseCleanupLock();
     }
     res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+runsRouter.post('/:id/recreate-worktree', async (req, res, next) => {
+  try {
+    const result = await recreateRunWorktree(req.params.id);
+    res.json(result);
   } catch (err) {
     next(err);
   }

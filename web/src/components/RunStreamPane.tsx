@@ -95,6 +95,7 @@ interface RunStreamPaneProps {
   onGoToDiff: () => void;
   onGoToContext?: () => void;
   onOpenNewRunModal?: () => void;
+  onRecreateWorktree?: () => Promise<void>;
   visible?: boolean;
 }
 
@@ -120,6 +121,7 @@ const RunComposer = memo(function RunComposer({
   onClearQueue,
   onResumeCrossReview,
   onInterjectCrossReview,
+  onRecreateWorktree,
   onAfterSend,
   onGoToDiff,
   onPreviewImage,
@@ -141,6 +143,7 @@ const RunComposer = memo(function RunComposer({
   onClearQueue?: RunStreamPaneProps['onClearQueue'];
   onResumeCrossReview?: () => Promise<void>;
   onInterjectCrossReview?: RunStreamPaneProps['onInterjectCrossReview'];
+  onRecreateWorktree?: () => Promise<void>;
   onAfterSend: () => void;
   onGoToDiff: () => void;
   onPreviewImage?: (url: string) => void;
@@ -169,6 +172,7 @@ const RunComposer = memo(function RunComposer({
   >(null);
   const [busyQueueId, setBusyQueueId] = useState<string | null>(null);
   const [resumingCross, setResumingCross] = useState(false);
+  const [recreatingWorktree, setRecreatingWorktree] = useState(false);
   const [err, setErr] = useState('');
   const [inputHeight, setInputHeight] = useState<number>(() => {
     try {
@@ -555,7 +559,7 @@ const RunComposer = memo(function RunComposer({
   return (
     <div className="bg-[#FAFAFA] px-6 pb-3.5 pt-2 shrink-0">
       <div className="w-full space-y-2">
-        {!isRunning && run.mode === 'plan' && run.status === 'waiting_review' && (
+        {!isRunning && run.mode === 'plan' && run.status === 'waiting_review' && run.worktree_path && (
           <div className="flex items-center justify-between gap-3 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-2.5">
             <div className="text-xs text-[#111113]">
               {run.workspace_mode === 'direct'
@@ -578,6 +582,49 @@ const RunComposer = memo(function RunComposer({
             </button>
           </div>
         )}
+
+        {!isRunning &&
+          !run.worktree_path &&
+          run.workspace_mode !== 'direct' &&
+          onRecreateWorktree &&
+          (run.status !== 'failed' || Boolean(run.summary)) && (
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-2.5 flex-wrap">
+              <div className="text-xs text-[#111113] min-w-0">
+                隔离 Worktree 已清理，当前完整历史对话上下文仍保留；可基于最新{' '}
+                <span className="font-mono font-medium">{run.base_branch || 'develop'}</span>{' '}
+                一键重建 Worktree 继续追问或返工。
+              </div>
+              <button
+                type="button"
+                disabled={recreatingWorktree || Boolean(sending)}
+                onClick={async () => {
+                  const reqRunId = run.id;
+                  setRecreatingWorktree(true);
+                  setErr('');
+                  try {
+                    await onRecreateWorktree();
+                    if (activeDraftRunIdRef.current === reqRunId) {
+                      onAfterSend();
+                    }
+                  } catch (e) {
+                    if (activeDraftRunIdRef.current === reqRunId) {
+                      setErr(e instanceof Error ? e.message : String(e));
+                    }
+                  } finally {
+                    setRecreatingWorktree(false);
+                  }
+                }}
+                className="btn-primary px-3.5 py-1.5 text-xs shrink-0"
+              >
+                {recreatingWorktree ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <GitBranch className="w-3.5 h-3.5" />
+                )}
+                <span>{recreatingWorktree ? '正在重建 Worktree...' : '重建 Worktree 继续此会话'}</span>
+              </button>
+            </div>
+          )}
 
         {!isRunning && run.status === 'failed' && run.error_message && (
           <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">
@@ -976,7 +1023,7 @@ const RunComposer = memo(function RunComposer({
               !run.worktree_path
                 ? run.status === 'failed'
                   ? '该任务初始化失败（未生成工作目录），请返回「01 需求与补充」调整配置后重新启动'
-                  : '该任务 Worktree 已清理，请重新启动新运行'
+                  : '该任务 Worktree 已清理，可点击上方「重建 Worktree 继续此会话」保留上下文继续，或右上角新建会话'
                 : isCrossReviewRunning
                   ? '双 AI 互审中：随时输入指导意见或人工裁决（Enter 下一棒注入继续互审 · Ctrl+Enter 打断当前棒并继续互审 · Shift+Enter 换行）...'
                   : isRunning
@@ -1261,6 +1308,7 @@ export const RunStreamPane = memo(function RunStreamPane({
   onGoToDiff,
   onGoToContext,
   onOpenNewRunModal,
+  onRecreateWorktree,
   visible = true,
 }: RunStreamPaneProps) {
   const streamingText = streamingDelta?.text || '';
@@ -1860,6 +1908,7 @@ export const RunStreamPane = memo(function RunStreamPane({
         onClearQueue={onClearQueue}
         onResumeCrossReview={onResumeCrossReview}
         onInterjectCrossReview={onInterjectCrossReview}
+        onRecreateWorktree={onRecreateWorktree}
         onAfterSend={handleAfterSend}
         onGoToDiff={onGoToDiff}
         onPreviewImage={setPreviewImg}

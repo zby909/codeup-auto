@@ -843,6 +843,25 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             return !['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'].includes(ext);
           });
 
+          const previousUserInstructions = prevEvents
+            .filter((ev) => {
+              if (ev.kind !== 'user' || !ev.content.trim()) return false;
+              if (ev.meta) {
+                try {
+                  const m = JSON.parse(ev.meta) as { isCrossDialogue?: boolean };
+                  if (m?.isCrossDialogue === true) return false;
+                } catch {
+                  // ignore
+                }
+              }
+              return true;
+            })
+            .slice(-5)
+            .map((ev) => {
+              const t = ev.content.trim();
+              return t.length > 800 ? `${t.slice(0, 800)}...(已截断)` : t;
+            });
+
           const handoffParts = [
             workitem?.descriptionMarkdown ? '最新原单需求描述' : '',
             workitem && workitem.comments.length > 0 ? `${workitem.comments.length} 条云效评论` : '',
@@ -850,6 +869,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             delta.latestNotes.trim() ? `最新人工补充要求 (${delta.latestNotes.trim().length} 字)` : '',
             ctxAttachments.length > 0 ? `${ctxAttachments.length} 份需求附件` : '',
             ctxImagePaths.length > 0 ? `${ctxImagePaths.length} 张补充截图` : '',
+            previousUserInstructions.length > 0 ? `${previousUserInstructions.length} 条历史追问` : '',
             capturedExisting.summary.trim() ? '上一轮进展摘要' : '',
             diff && diff.files.length > 0 ? `${diff.files.length} 个已改动文件清单` : '',
           ].filter(Boolean);
@@ -883,6 +903,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             workspaceMode: capturedExisting.workspace_mode,
             steeredFromAbort: input.steeredFromAbort,
             handoff: {
+              isEngineSwitch: switchingRunner,
               workitemSerial: capturedExisting.workitem_serial,
               workitemSubject: workitem?.subject?.trim() || capturedExisting.workitem_subject,
               workitemType: capturedExisting.workitem_type,
@@ -899,6 +920,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
               repoExtraRules: repo?.extra_rules || '',
               latestUserNotes: delta.latestNotes,
               previousRunner: prevRunnerLabel,
+              previousUserInstructions,
               previousSummary: fullPrevSummary,
               previousSummaryFilePath,
               changedFilesSummary,
@@ -1555,5 +1577,90 @@ export function abortAllActiveRuns(): void {
     } catch {
       // ignore
     }
+  }
+}
+
+export async function recreateRunWorktree(runId: string): Promise<{
+  run: RunRecord;
+  worktree: {
+    worktreePath: string;
+    branchName: string;
+    baseBranch: string;
+    baseRef: string;
+    fetchNote: string;
+  };
+}> {
+  if (isUpdateInProgress()) {
+    throw Object.assign(new Error('平台正在执行在线更新，请等待更新完成后再重建 Worktree'), {
+      status: 409,
+    });
+  }
+  const releaseControl = acquireRunControlLock(runId, '重建 Worktree');
+  pendingRunStarts.add(runId);
+  try {
+    const existing = getRunById(runId);
+    if (!existing) {
+      throw Object.assign(new Error('未找到执行记录'), { status: 404 });
+    }
+    if (
+      activeHandles.has(runId) ||
+      steeringRuns.has(runId) ||
+      existing.status === 'running' ||
+      existing.status === 'queued'
+    ) {
+      throw Object.assign(new Error('任务仍在运行中，无法重建 Worktree'), { status: 409 });
+    }
+    if (existing.workspace_mode === 'direct') {
+      throw Object.assign(new Error('主目录直连模式无需重建隔离 Worktree'), { status: 400 });
+    }
+    if (existing.worktree_path && fs.existsSync(existing.worktree_path)) {
+      throw Object.assign(new Error('该任务的隔离 Worktree 目录仍然存在，可直接继续追问'), {
+        status: 409,
+      });
+    }
+    const repo = getRepoById(existing.repo_id);
+    if (!repo || !fs.existsSync(repo.local_path)) {
+      throw Object.assign(new Error('关联本地仓库不存在或目录已移除，请先检查仓库配置'), {
+        status: 400,
+      });
+    }
+
+    const wt = await createTaskWorktree(
+      repo,
+      existing.workitem_serial,
+      existing.id,
+      existing.base_branch
+    );
+    const repoFingerprint = await getRepoIdentityFingerprint(repo.local_path);
+    const updated =
+      updateAndBroadcastRun(existing.id, {
+        worktree_path: wt.worktreePath,
+        branch_name: wt.branchName,
+        base_branch: wt.baseBranch,
+        repo_common_dir: repoFingerprint || existing.repo_common_dir,
+        session_id: '',
+        cross_state: '',
+        mr_url: '',
+        status: 'waiting_review',
+        error_message: '',
+      }) || existing;
+
+    recordAndEmit(existing.id, {
+      kind: 'system',
+      title: '已重建隔离 Worktree，可继续此会话',
+      content: [
+        `新分支：${wt.branchName}（基于 ${wt.baseRef}）`,
+        `新目录：${wt.worktreePath}`,
+        wt.fetchNote,
+        '下一条追问将自动携带本会话历史追问、上轮进展总结与最新需求接力执行。',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    });
+
+    return { run: updated, worktree: wt };
+  } finally {
+    pendingRunStarts.delete(runId);
+    releaseControl();
   }
 }

@@ -161,6 +161,7 @@ export interface FollowupContextExtras {
   steeredFromAbort?: boolean;
   yunxiaoDelta?: YunxiaoDeltaPromptExtras | null;
   handoff?: {
+    isEngineSwitch?: boolean;
     workitemSerial: string;
     workitemSubject: string;
     workitemType: string;
@@ -170,6 +171,7 @@ export interface FollowupContextExtras {
     repoExtraRules?: string;
     latestUserNotes?: string;
     previousRunner: string;
+    previousUserInstructions?: string[];
     previousSummary?: string;
     previousSummaryFilePath?: string;
     changedFilesSummary?: string;
@@ -208,8 +210,11 @@ export function buildFollowupPrompt(
   }
 
   if (handoff) {
+    const isSwitch = handoff.isEngineSwitch !== false;
     const handoffLines: string[] = [
-      `# 跨引擎会话交接上下文（原引擎 ${handoff.previousRunner} → 当前接力执行）`,
+      isSwitch
+        ? `# 跨引擎会话交接上下文（原引擎 ${handoff.previousRunner} → 当前接力执行）`
+        : `# 历史会话上下文接力（基于原 ${handoff.previousRunner} 会话接续执行）`,
       `- **任务**：[${handoff.workitemSerial}] (${handoff.workitemType || '任务'}) ${handoff.workitemSubject}`,
     ];
     if (handoff.workitemDescription?.trim()) {
@@ -238,6 +243,10 @@ export function buildFollowupPrompt(
         `\n## 开发者最新人工补充要求（最高优先级）\n${handoff.latestUserNotes.trim()}`
       );
     }
+    if (handoff.previousUserInstructions && handoff.previousUserInstructions.length > 0) {
+      const instrLines = handoff.previousUserInstructions.map((txt, idx) => `${idx + 1}. ${txt}`);
+      handoffLines.push(`\n## 历史对话中开发者的关键追问与要求\n${instrLines.join('\n')}`);
+    }
     if (handoff.previousSummary?.trim()) {
       const prevFull = handoff.previousSummary.trim();
       const HANDOFF_SUMMARY_LIMIT = 12_000;
@@ -250,7 +259,11 @@ export function buildFollowupPrompt(
             }）`
           : '';
       handoffLines.push(
-        `\n## 上一引擎最新进展总结\n> 以下为上一引擎的阶段分析，仅供参考；请结合代码现状与实际运行现象独立判断，不必被前任假设局限。\n\n${prevFull.slice(0, HANDOFF_SUMMARY_LIMIT)}${truncatedNote}`
+        `\n## ${isSwitch ? '上一引擎最新进展总结' : '上一轮最新进展总结'}\n> ${
+          isSwitch
+            ? '以下为上一引擎的阶段分析，仅供参考；请结合代码现状与实际运行现象独立判断，不必被前任假设局限。'
+            : '以下为前序阶段分析，仅供参考；请结合当前代码现状与实际运行现象独立判断。'
+        }\n\n${prevFull.slice(0, HANDOFF_SUMMARY_LIMIT)}${truncatedNote}`
       );
     }
     if (handoff.changedFilesSummary?.trim()) {
