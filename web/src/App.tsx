@@ -376,6 +376,12 @@ export default function App() {
   userAttachmentsMapRef.current = userAttachmentsMap;
   const detailReqSeqRef = useRef(0);
   const listReqSeqRef = useRef(0);
+  const loadingListRef = useRef(loadingList);
+  loadingListRef.current = loadingList;
+  const detailRef = useRef(detail);
+  detailRef.current = detail;
+  const lastWorkitemsSyncAtRef = useRef(0);
+  const silentWorkitemsRefreshInFlightRef = useRef(false);
   const selectedWorkitemIdRef = useRef<string | null>(selectedWorkitemId);
   selectedWorkitemIdRef.current = selectedWorkitemId;
   const notesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -633,6 +639,7 @@ export default function App() {
 
         const wiRes = await api.listWorkitems(targetProj, targetSprint);
         if (seq !== listReqSeqRef.current) return;
+        lastWorkitemsSyncAtRef.current = Date.now();
         setWorkitems(wiRes.items);
         setSelectedWorkitemId((prev) => {
           if (prev && wiRes.items.some((i) => i.id === prev)) return prev;
@@ -644,6 +651,7 @@ export default function App() {
         setSprintId('');
         const wiRes = await api.listWorkitems('', '');
         if (seq !== listReqSeqRef.current) return;
+        lastWorkitemsSyncAtRef.current = Date.now();
         setWorkitems(wiRes.items);
         setSelectedWorkitemId((prev) =>
           prev && wiRes.items.some((i) => i.id === prev) ? prev : wiRes.items[0]?.id || null
@@ -751,6 +759,28 @@ export default function App() {
       setDetail(res.workitem);
       setWorkitemPrefs(res.prefs || null);
       setTaskRuns(res.runs);
+      setWorkitems((prev) =>
+        prev.map((item) =>
+          item.id === workitemId
+            ? {
+                ...item,
+                subject: res.workitem.subject,
+                statusId: res.workitem.statusId,
+                statusName: res.workitem.statusName,
+                assignedToId: res.workitem.assignedToId,
+                assignedToName: res.workitem.assignedToName,
+                verifierIds: res.workitem.verifierIds,
+                verifierNames: res.workitem.verifierNames,
+                verifierName: res.workitem.verifierName,
+                participantIds: res.workitem.participantIds,
+                participantNames: res.workitem.participantNames,
+                priority: res.workitem.priority,
+                seriousLevel: res.workitem.seriousLevel,
+                updatedAt: res.workitem.updatedAt,
+              }
+            : item
+        )
+      );
 
       // Hydrate per-task cached preferences (repo, branch, engine, model, effort, permission, notes, images, attachments)
       const prefs = res.prefs;
@@ -1354,6 +1384,7 @@ export default function App() {
       }
       const wiRes = await api.listWorkitems(nextProjId, nextSprint);
       if (seq !== listReqSeqRef.current) return;
+      lastWorkitemsSyncAtRef.current = Date.now();
       setWorkitems(wiRes.items);
       setSelectedWorkitemId(wiRes.items[0]?.id || null);
     } catch (e) {
@@ -1377,6 +1408,7 @@ export default function App() {
       }
       const wiRes = await api.listWorkitems(projectId, nextSprintId);
       if (seq !== listReqSeqRef.current) return;
+      lastWorkitemsSyncAtRef.current = Date.now();
       setWorkitems(wiRes.items);
       setSelectedWorkitemId(wiRes.items[0]?.id || null);
     } catch (e) {
@@ -1417,6 +1449,7 @@ export default function App() {
       }
       const wiRes = await api.listWorkitems(nextProj, resolvedSprint);
       if (seq !== listReqSeqRef.current) return;
+      lastWorkitemsSyncAtRef.current = Date.now();
       setWorkitems(wiRes.items);
       if (parsed.workitemId && wiRes.items.some((i) => i.id === parsed.workitemId)) {
         setSelectedWorkitemId(parsed.workitemId);
@@ -1436,6 +1469,7 @@ export default function App() {
       try {
         const wiRes = await api.listWorkitems(projectIdRef.current, sprintIdRef.current);
         if (seq !== listReqSeqRef.current) return;
+        lastWorkitemsSyncAtRef.current = Date.now();
         setWorkitems(wiRes.items);
         if (reloadDetail && selectedWorkitemIdRef.current) {
           await loadWorkitemDetail(selectedWorkitemIdRef.current);
@@ -1449,6 +1483,86 @@ export default function App() {
     },
     [loadWorkitemDetail]
   );
+
+  // Quietly refresh sidebar Yunxiao statuses when returning from an external tab/window (e.g. Yunxiao web UI)
+  useEffect(() => {
+    const SILENT_REFRESH_COOLDOWN_MS = 5_000;
+    const triggerSilentRefresh = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (silentWorkitemsRefreshInFlightRef.current || loadingListRef.current) return;
+      const reqProj = projectIdRef.current;
+      const reqSprint = sprintIdRef.current;
+      if (!reqProj) return;
+      if (Date.now() - lastWorkitemsSyncAtRef.current < SILENT_REFRESH_COOLDOWN_MS) return;
+
+      const seqAtStart = listReqSeqRef.current;
+      lastWorkitemsSyncAtRef.current = Date.now();
+      silentWorkitemsRefreshInFlightRef.current = true;
+      void api
+        .listWorkitems(reqProj, reqSprint)
+        .then((wiRes) => {
+          if (
+            seqAtStart !== listReqSeqRef.current ||
+            reqProj !== projectIdRef.current ||
+            reqSprint !== sprintIdRef.current
+          ) {
+            return;
+          }
+          lastWorkitemsSyncAtRef.current = Date.now();
+          setWorkitems((prev) => {
+            const prevById = new Map(prev.map((item) => [item.id, item]));
+            return wiRes.items.map((fresh) => {
+              const old = prevById.get(fresh.id);
+              if (
+                old?.latestRun &&
+                (!fresh.latestRun || old.latestRun.updated_at > fresh.latestRun.updated_at)
+              ) {
+                return { ...fresh, latestRun: old.latestRun };
+              }
+              return fresh;
+            });
+          });
+          const curDetail = detailRef.current;
+          if (curDetail && !curDetail.isLocal) {
+            const freshMatch = wiRes.items.find((i) => i.id === curDetail.id);
+            if (
+              freshMatch &&
+              (freshMatch.statusId !== curDetail.statusId ||
+                freshMatch.statusName !== curDetail.statusName ||
+                freshMatch.subject !== curDetail.subject ||
+                freshMatch.updatedAt !== curDetail.updatedAt)
+            ) {
+              const targetId = curDetail.id;
+              void api
+                .getWorkitemDetail(targetId)
+                .then((res) => {
+                  setDetail((prev) => (prev && prev.id === targetId ? res.workitem : prev));
+                })
+                .catch(() => {});
+            }
+          }
+        })
+        .catch(() => {
+          // Non-fatal background sync; keep current list intact
+        })
+        .finally(() => {
+          silentWorkitemsRefreshInFlightRef.current = false;
+        });
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') triggerSilentRefresh();
+    };
+    const onWindowFocus = () => {
+      triggerSilentRefresh();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onWindowFocus);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onWindowFocus);
+    };
+  }, []);
 
   const handleCloseRunsDrawer = useCallback(() => setRunsDrawerOpen(false), []);
   const handleCloseSettings = useCallback(() => setSettingsOpen(false), []);
