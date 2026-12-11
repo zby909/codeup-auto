@@ -345,7 +345,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     if (run) {
       const savedRunner = workitemPrefs?.review_runner;
       const validSavedRunner =
-        savedRunner === 'agy' || savedRunner === 'codex' || savedRunner === 'pi'
+        savedRunner === 'agy' ||
+        savedRunner === 'codex' ||
+        savedRunner === 'claude' ||
+        savedRunner === 'pi'
           ? savedRunner
           : null;
       const availableClis = clis.filter((c) => c.available);
@@ -439,7 +442,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       const m = parseEventMeta(events[i].meta);
       if (m.isCrossBanner === true && typeof m.reviewerRunner === 'string') {
         const rr = m.reviewerRunner;
-        if (rr === 'agy' || rr === 'codex' || rr === 'pi') {
+        if (rr === 'agy' || rr === 'codex' || rr === 'claude' || rr === 'pi') {
           hydratedHistoryRunRef.current = run.id;
           setReviewRunner(rr);
           if (typeof m.reviewerModel === 'string') setReviewModel(m.reviewerModel);

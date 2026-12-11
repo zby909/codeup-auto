@@ -34,6 +34,29 @@ const PERMISSION_META: Record<RunnerType, PermissionTierInfo[]> = {
       summary: '传参 -s read-only + 全盘只读：可读取代码与你附带的外部文档/截图，但禁止写入任何文件，适合排查分析与 Review。',
     },
   ],
+  claude: [
+    {
+      mode: 'workspace',
+      optionLabel: '权限: 工作区自动 (AcceptEdits)',
+      shortLabel: '工作区自动',
+      clientEquivalent: '对应 Claude Code「Accept Edits + 工作区工具」',
+      summary: '传参 --permission-mode acceptEdits 并放行读写与终端工具：自动完成编码与测试校验，同时遵守本机 ~/.claude/settings.json 拒绝规则（日常编码推荐）。',
+    },
+    {
+      mode: 'full',
+      optionLabel: '权限: 完全放行 (Skip Perms)',
+      shortLabel: '完全放行',
+      clientEquivalent: '对应 Claude Code「--dangerously-skip-permissions」',
+      summary: '跳过所有交互审批与权限拦截，可自由执行任意命令与 MCP 工具，适合完全隔离的 Worktree 或自动化任务。',
+    },
+    {
+      mode: 'readonly',
+      optionLabel: '权限: 严格只读 (Plan)',
+      shortLabel: '严格只读',
+      clientEquivalent: '对应 Claude Code「Plan 只读模式」',
+      summary: '传参 --permission-mode plan 并禁用 Edit/Write/MultiEdit/NotebookEdit：仅可阅读与检索代码，严禁改写文件，适合方案规划与只读审查。',
+    },
+  ],
   agy: [
     {
       mode: 'workspace',
@@ -73,7 +96,7 @@ export function normalizePermissionForRunner(
   mode?: PermissionMode
 ): PermissionMode {
   if (mode === 'readonly') return 'readonly';
-  if (runner === 'codex' && mode === 'full') return 'full';
+  if ((runner === 'codex' || runner === 'claude') && mode === 'full') return 'full';
   return 'workspace';
 }
 
@@ -138,9 +161,11 @@ export function PermissionSelect({
   const runnerTitle =
     runner === 'codex'
       ? 'Codex CLI'
-      : runner === 'pi'
-        ? 'Pi CLI'
-        : 'Antigravity CLI (agy)';
+      : runner === 'claude'
+        ? 'Claude Code CLI'
+        : runner === 'pi'
+          ? 'Pi CLI'
+          : 'Antigravity CLI (agy)';
 
   return (
     <div ref={wrapRef} className="relative inline-flex items-center gap-0.5">

@@ -1,0 +1,423 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { RUN_ASSETS_DIR } from '../config.js';
+import { killChildProcessTree, resolveCliSpawnSpec, shouldHideChildWindow } from './detect.js';
+import { readClaudeConfigDefaults } from './models.js';
+import type { RunnerExecutionParams, RunningHandle } from './types.js';
+
+const CLAUDE_WORKSPACE_TOOLS =
+  'Read,Glob,Grep,Edit,Write,MultiEdit,NotebookEdit,Bash,LS,WebFetch,WebSearch';
+const CLAUDE_READONLY_DISALLOWED_TOOLS = 'Edit,Write,MultiEdit,NotebookEdit';
+
+function summarizeClaudeToolInput(toolName: string, input: unknown): string {
+  if (!input || typeof input !== 'object') return '';
+  const p = input as Record<string, unknown>;
+  const filePath = p.file_path || p.path || p.notebook_path || p.target_file;
+  if (typeof filePath === 'string' && filePath.trim()) {
+    const clean = filePath.trim();
+    return path.basename(clean) || clean.slice(-48);
+  }
+  const cmd = p.command;
+  if (typeof cmd === 'string' && cmd.trim()) {
+    const single = cmd.replace(/\s+/g, ' ').trim();
+    return single.length > 64 ? `${single.slice(0, 64)}...` : single;
+  }
+  const query = p.pattern || p.query || p.url;
+  if (typeof query === 'string' && query.trim()) {
+    return query.trim().slice(0, 48);
+  }
+  if (toolName === 'TodoWrite' && Array.isArray(p.todos)) {
+    return `${p.todos.length} 项待办`;
+  }
+  return '';
+}
+
+export function buildClaudeExecArgs(opts: {
+  mode: RunnerExecutionParams['mode'];
+  permissionMode?: RunnerExecutionParams['permissionMode'];
+  assetsDir?: string;
+  resumeSessionId?: string;
+  model?: string;
+  effort?: string;
+}): string[] {
+  const isReadOnly = opts.mode !== 'execute' || opts.permissionMode === 'readonly';
+  const isFullBypass = !isReadOnly && opts.permissionMode === 'full';
+
+  const args: string[] = [
+    '-p',
+    '--output-format',
+    'stream-json',
+    '--verbose',
+    '--include-partial-messages',
+  ];
+
+  if (isReadOnly) {
+    args.push('--permission-mode', 'plan', '--disallowedTools', CLAUDE_READONLY_DISALLOWED_TOOLS);
+  } else if (isFullBypass) {
+    args.push('--dangerously-skip-permissions');
+  } else {
+    args.push('--permission-mode', 'acceptEdits', '--allowedTools', CLAUDE_WORKSPACE_TOOLS);
+  }
+
+  if (opts.resumeSessionId) {
+    args.push('--resume', opts.resumeSessionId);
+  }
+
+  if (opts.model) {
+    args.push('--model', opts.model);
+  }
+
+  if (opts.effort) {
+    args.push('--effort', opts.effort);
+  }
+
+  if (opts.assetsDir && fs.existsSync(opts.assetsDir)) {
+    args.push('--add-dir', opts.assetsDir);
+  }
+
+  return args;
+}
+
+export function extractClaudeResultError(ev: Record<string, unknown>): string {
+  const isErr =
+    ev.is_error === true ||
+    (typeof ev.subtype === 'string' && ev.subtype.toLowerCase().startsWith('error'));
+  if (!isErr) return '';
+  if (Array.isArray(ev.errors) && ev.errors.length > 0) {
+    const msgs = ev.errors
+      .map((x) => (typeof x === 'string' ? x.trim() : ''))
+      .filter(Boolean);
+    if (msgs.length > 0) return msgs.join('\n').slice(0, 1200);
+  }
+  if (typeof ev.result === 'string' && ev.result.trim()) {
+    return ev.result.trim().slice(0, 1200);
+  }
+  if (typeof ev.error === 'string' && ev.error.trim()) {
+    return ev.error.trim().slice(0, 1200);
+  }
+  return `Claude Code 执行失败（${String(ev.subtype || 'error')}）`;
+}
+
+export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
+  const isWin = process.platform === 'win32';
+  const assetsDir = path.join(RUN_ASSETS_DIR, params.runId);
+  fs.mkdirSync(assetsDir, { recursive: true });
+
+  const claudeDefaults = readClaudeConfigDefaults();
+  const isReadOnly = params.mode !== 'execute' || params.permissionMode === 'readonly';
+  const isFullBypass = !isReadOnly && params.permissionMode === 'full';
+  const permLabel = isReadOnly
+    ? 'plan (只读禁写)'
+    : isFullBypass
+      ? 'dangerously-skip-permissions (完全放行)'
+      : 'acceptEdits + workspace tools (工作区自动)';
+
+  const effectiveModel = params.model || claudeDefaults.model || 'Claude 默认';
+  const args = buildClaudeExecArgs({
+    mode: params.mode,
+    permissionMode: params.permissionMode,
+    assetsDir,
+    resumeSessionId: params.resumeSessionId,
+    model: params.model,
+    effort: params.effort,
+  });
+
+  params.onTelemetry?.({
+    actualModel: effectiveModel,
+    actualEffort: params.effort || 'default',
+    usage: { verified: Boolean(params.model || claudeDefaults.model) },
+  });
+
+  const spec = resolveCliSpawnSpec('claude');
+  if (!spec || spec.shell) {
+    return {
+      abort: () => {},
+      failedBeforeSpawn: true,
+      done: Promise.resolve({
+        exitCode: 1,
+        summary: '',
+        error: !spec
+          ? '未找到 Claude Code CLI (claude) 可执行文件，请先安装并确认 PATH 配置正确'
+          : `检测到无法直接安全传递参数的 Windows 批处理封装（${spec.displayPath}），已拒绝通过 cmd.exe 启动 claude`,
+      }),
+    };
+  }
+
+  const spawnCmd = spec.command;
+  const spawnArgs = [...spec.prefixArgs, ...args];
+  const child = spawn(spawnCmd, spawnArgs, {
+    cwd: params.worktreePath,
+    shell: false,
+    detached: !isWin,
+    windowsHide: shouldHideChildWindow(),
+    env: { ...process.env, ...params.extraEnv },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  params.onEvent({
+    kind: 'system',
+    title: 'Claude Code CLI 已启动',
+    content: `Mode: ${permLabel} | Model: ${effectiveModel}${params.effort ? ` | Effort: ${params.effort}` : ''}`,
+  });
+
+  const imageLines =
+    params.imagePaths.length > 0
+      ? `\n\n附带需求截图本地路径（请使用 Read 工具查看这些图片）：\n${params.imagePaths.map((p) => `- ${p}`).join('\n')}`
+      : '';
+  const fullPrompt = params.prompt + imageLines;
+
+  let stdinErrored = false;
+  let spawnConfirmed = false;
+  child.stdin.on('error', () => {
+    stdinErrored = true;
+  });
+  child.stdin.once('finish', () => {
+    if (!stdinErrored && !spawnConfirmed) {
+      spawnConfirmed = true;
+      params.onSpawned?.();
+    }
+  });
+  child.once('spawn', () => {
+    child.stdin.write(fullPrompt, 'utf8', (writeErr) => {
+      if (writeErr || stdinErrored) {
+        stdinErrored = true;
+        return;
+      }
+      child.stdin.end();
+    });
+  });
+
+  let buffer = '';
+  let lastSummary = '';
+  let stderrText = '';
+  let aborted = false;
+  let terminalError = '';
+  let sessionReported = false;
+  let streamingAcc = '';
+  const seenToolIds = new Set<string>();
+  const streamKey = `claude-t${params.turnIndex}`;
+
+  const reportSession = (sid: unknown) => {
+    if (sessionReported || typeof sid !== 'string' || !sid.trim()) return;
+    sessionReported = true;
+    params.onSessionId(sid.trim());
+  };
+
+  const handleJsonLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let ev: Record<string, unknown>;
+    try {
+      ev = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    reportSession(ev.session_id);
+    const type = String(ev.type || '');
+
+    if (type === 'system' && ev.subtype === 'init') {
+      const model = typeof ev.model === 'string' && ev.model.trim() ? ev.model.trim() : effectiveModel;
+      const perm = typeof ev.permissionMode === 'string' ? ev.permissionMode : permLabel;
+      params.onTelemetry?.({
+        actualModel: model,
+        actualEffort: params.effort || 'default',
+        usage: { verified: true },
+      });
+      params.onEvent({
+        kind: 'system',
+        title: 'Claude Code 会话已就绪',
+        content: `Session: ${String(ev.session_id || 'new')} | Model: ${model} (CLI已确认) | Permission: ${perm}`,
+      });
+      return;
+    }
+
+    if (type === 'stream_event') {
+      const inner = ev.event as Record<string, unknown> | undefined;
+      if (!inner) return;
+      const innerType = String(inner.type || '');
+      if (innerType === 'content_block_delta') {
+        const delta = inner.delta as Record<string, unknown> | undefined;
+        if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
+          streamingAcc += delta.text;
+          params.onStreamDelta?.({ stepKey: streamKey, text: streamingAcc });
+        }
+      }
+      return;
+    }
+
+    if (type === 'assistant') {
+      const msg = (ev.message || {}) as Record<string, unknown>;
+      if (typeof msg.model === 'string' && msg.model.trim()) {
+        params.onTelemetry?.({
+          actualModel: msg.model.trim(),
+          actualEffort: params.effort || 'default',
+          usage: { verified: true },
+        });
+      }
+      const blocks = Array.isArray(msg.content) ? msg.content : [];
+      const textParts: string[] = [];
+      const thinkingParts: string[] = [];
+
+      for (const rawBlock of blocks) {
+        if (!rawBlock || typeof rawBlock !== 'object') continue;
+        const b = rawBlock as Record<string, unknown>;
+        const bType = String(b.type || '');
+        if (bType === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) {
+          thinkingParts.push(b.thinking.trim());
+        } else if (bType === 'text' && typeof b.text === 'string' && b.text.trim()) {
+          textParts.push(b.text.trim());
+        } else if (bType === 'tool_use') {
+          const toolId = typeof b.id === 'string' ? b.id : '';
+          if (toolId && seenToolIds.has(toolId)) continue;
+          if (toolId) seenToolIds.add(toolId);
+          const toolName = String(b.name || 'Tool');
+          const target = summarizeClaudeToolInput(toolName, b.input);
+          const isCmd = toolName === 'Bash';
+          params.onEvent({
+            kind: isCmd ? 'command' : 'tool_call',
+            title: isCmd
+              ? `执行命令${target ? `: ${target}` : ''}`
+              : `调用工具: ${toolName}${target ? ` (${target})` : ''}`,
+            content: target || toolName,
+          });
+        }
+      }
+
+      if (thinkingParts.length > 0) {
+        params.onEvent({
+          kind: 'thinking',
+          title: 'Claude Code 思考过程',
+          content: thinkingParts.join('\n\n').slice(0, 4000),
+        });
+      }
+      if (textParts.length > 0) {
+        const text = textParts.join('\n\n');
+        lastSummary = text;
+        streamingAcc = '';
+        params.onStreamDelta?.({ stepKey: streamKey, text: '', done: true });
+        params.onSummary(text);
+        params.onEvent({
+          kind: 'message',
+          title: 'Claude Code 回复',
+          content: text,
+        });
+      }
+      return;
+    }
+
+    if (type === 'result') {
+      const usage = (ev.usage || {}) as Record<string, unknown>;
+      const inputTokens = Number(usage.input_tokens || 0);
+      const outputTokens = Number(usage.output_tokens || 0);
+      const cacheReadTokens = Number(usage.cache_read_input_tokens || 0);
+      const cacheCreateTokens = Number(usage.cache_creation_input_tokens || 0);
+      const totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheCreateTokens;
+      const durationMs = Number(ev.duration_ms || 0);
+      if (totalTokens > 0 || durationMs > 0) {
+        params.onTelemetry?.({
+          usage: {
+            input_tokens: inputTokens + cacheCreateTokens,
+            output_tokens: outputTokens,
+            cache_read_tokens: cacheReadTokens,
+            total_tokens: totalTokens || undefined,
+            duration_seconds: durationMs > 0 ? durationMs / 1000 : undefined,
+            verified: true,
+          },
+        });
+      }
+
+      const errMsg = extractClaudeResultError(ev);
+      if (errMsg) {
+        terminalError = errMsg;
+        params.onEvent({
+          kind: 'error',
+          title: 'Claude Code 执行异常',
+          content: errMsg,
+        });
+      } else if (typeof ev.result === 'string' && ev.result.trim() && !lastSummary) {
+        lastSummary = ev.result.trim();
+        streamingAcc = '';
+        params.onStreamDelta?.({ stepKey: streamKey, text: '', done: true });
+        params.onSummary(lastSummary);
+        params.onEvent({
+          kind: 'message',
+          title: 'Claude Code 回复',
+          content: lastSummary,
+        });
+      }
+    }
+  };
+
+  child.stdout.on('data', (chunk: Buffer) => {
+    buffer += chunk.toString('utf8');
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      handleJsonLine(line);
+    }
+  });
+
+  child.stderr.on('data', (chunk: Buffer) => {
+    const text = chunk.toString('utf8');
+    stderrText += text;
+    const clean = text.trim();
+    if (clean && !/ExperimentalWarning|DeprecationWarning/i.test(clean)) {
+      params.onEvent({
+        kind: 'system',
+        title: 'Claude Code 输出',
+        content: clean.slice(0, 1000),
+      });
+    }
+  });
+
+  const done = new Promise<{ exitCode: number; summary: string; error?: string }>((resolve) => {
+    child.on('close', (code) => {
+      if (buffer.trim()) handleJsonLine(buffer);
+      if (streamingAcc) {
+        params.onStreamDelta?.({ stepKey: streamKey, text: '', done: true });
+      }
+      const exitCode = code ?? 1;
+      if (aborted) {
+        resolve({ exitCode: 130, summary: lastSummary, error: '已手动中止执行' });
+      } else if (stdinErrored && !spawnConfirmed) {
+        resolve({
+          exitCode: exitCode || 1,
+          summary: lastSummary,
+          error:
+            terminalError ||
+            stderrText.trim().slice(0, 1200) ||
+            '向 Claude Code CLI 标准输入投递任务指令失败（子进程提前关闭管道）',
+        });
+      } else if (terminalError || exitCode !== 0) {
+        resolve({
+          exitCode: exitCode || 1,
+          summary: lastSummary,
+          error:
+            terminalError ||
+            stderrText.trim().slice(0, 1200) ||
+            `Claude Code 退出码 ${exitCode}`,
+        });
+      } else {
+        resolve({ exitCode: 0, summary: lastSummary });
+      }
+    });
+
+    child.on('error', (err) => {
+      resolve({
+        exitCode: 1,
+        summary: lastSummary,
+        error: `无法启动 Claude Code CLI (claude)：${err.message}`,
+      });
+    });
+  });
+
+  return {
+    abort: () => {
+      aborted = true;
+      killChildProcessTree(child);
+    },
+    done,
+  };
+}

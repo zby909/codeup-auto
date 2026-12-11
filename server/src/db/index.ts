@@ -201,7 +201,7 @@ export interface AppSettings {
   yunxiao_project_id: string;
   yunxiao_sprint_id: string;
   yunxiao_use_mock: string;
-  default_runner: 'agy' | 'codex' | 'pi';
+  default_runner: 'agy' | 'codex' | 'claude' | 'pi';
   default_permission_mode: 'workspace' | 'full' | 'readonly';
   last_used_repo_id: string;
   last_used_runner: string;
@@ -210,6 +210,7 @@ export interface AppSettings {
   last_used_permission_mode: string;
   agy_model: string;
   codex_model: string;
+  claude_model: string;
   pi_provider: string;
   pi_model: string;
   openai_base_url: string;
@@ -235,6 +236,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   last_used_permission_mode: 'workspace',
   agy_model: '',
   codex_model: '',
+  claude_model: '',
   pi_provider: '',
   pi_model: '',
   openai_base_url: '',
@@ -448,7 +450,7 @@ export interface CrossUserInterjection {
 
 export interface CrossReviewCheckpoint {
   crossSessionId: string;
-  reviewerRunner: 'agy' | 'codex' | 'pi';
+  reviewerRunner: 'agy' | 'codex' | 'claude' | 'pi';
   reviewerModel: string;
   reviewerEffort: string;
   autoFix: boolean;
@@ -479,7 +481,7 @@ export interface RunRecord {
   workitem_subject: string;
   workitem_type: string;
   repo_id: string;
-  runner: 'agy' | 'codex' | 'pi';
+  runner: 'agy' | 'codex' | 'claude' | 'pi';
   model: string;
   effort: string;
   actual_model: string;
@@ -903,7 +905,7 @@ export interface PersistedQueuedFollowupItem {
   id: string;
   message: string;
   mode?: 'plan' | 'execute';
-  runner?: 'agy' | 'codex' | 'pi';
+  runner?: 'agy' | 'codex' | 'claude' | 'pi';
   model?: string;
   effort?: string;
   permissionMode?: 'workspace' | 'full' | 'readonly';

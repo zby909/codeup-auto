@@ -63,6 +63,7 @@ interface StepOneLaunchBarProps extends LaunchConfigProps {
 const SHORT_RUNNER_LABEL: Record<RunnerType, string> = {
   agy: 'AGY',
   codex: 'Codex',
+  claude: 'Claude Code',
   pi: 'Pi CLI',
 };
 

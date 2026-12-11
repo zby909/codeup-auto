@@ -1,4 +1,4 @@
-export type RunnerType = 'agy' | 'codex' | 'pi';
+export type RunnerType = 'agy' | 'codex' | 'claude' | 'pi';
 export type RunMode = 'plan' | 'execute';
 export type PermissionMode = 'workspace' | 'full' | 'readonly';
 export type WorkspaceMode = 'worktree' | 'direct';

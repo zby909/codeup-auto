@@ -10,6 +10,7 @@ import type {
   YunxiaoWorkitemDetail,
 } from '../yunxiao/types.js';
 import { startAgyRun } from './agy.js';
+import { startClaudeRun } from './claude.js';
 import { startCodexRun } from './codex.js';
 import { getPreferredPiDefaultModel } from './models.js';
 import { startPiRun } from './pi.js';
@@ -49,6 +50,14 @@ export function resolveModelAndProvider(
       '';
     return { model, provider: '' };
   }
+  if (runner === 'claude') {
+    const model =
+      validateOptionalCliArg(
+        'Claude Code 模型',
+        requestedModel?.trim() || settings.claude_model.trim()
+      ) || '';
+    return { model, provider: '' };
+  }
   if (runner === 'pi') {
     const model =
       validateOptionalCliArg(
@@ -68,6 +77,7 @@ export function launchRunnerProcess(
   execParams: RunnerExecutionParams
 ): RunningHandle {
   if (runner === 'codex') return startCodexRun(execParams);
+  if (runner === 'claude') return startClaudeRun(execParams);
   if (runner === 'pi') return startPiRun(execParams);
   return startAgyRun(execParams);
 }

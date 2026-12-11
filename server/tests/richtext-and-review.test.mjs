@@ -13,6 +13,7 @@ import {
   parseReviewVerdict,
 } from '../dist/runners/review.js';
 import { AGY_READONLY_MUTATING_CMD_REGEX, buildAgyPlanSettings } from '../dist/runners/agy.js';
+import { buildClaudeExecArgs, extractClaudeResultError } from '../dist/runners/claude.js';
 import { buildCodexExecArgs } from '../dist/runners/codex.js';
 import { extractPiMessageEndError } from '../dist/runners/pi.js';
 import { extractAttachmentFile } from '../dist/uploads/extract.js';
@@ -783,4 +784,53 @@ test('buildFollowupPrompt renders same-engine session relay with previous user i
   assert.ok(prompt.includes('先把弹窗对齐'));
   assert.ok(prompt.includes('不要改动接口字段'));
   assert.ok(prompt.includes('上一轮最新进展总结'));
+});
+
+test('buildClaudeExecArgs honors plan readonly, workspace acceptEdits, full bypass, resume, model, effort, and add-dir', () => {
+  const assetsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-claude-assets-'));
+  try {
+    const planArgs = buildClaudeExecArgs({
+      mode: 'plan',
+      permissionMode: 'workspace',
+      model: 'sonnet',
+      effort: 'high',
+      assetsDir,
+    });
+    assert.ok(planArgs.includes('--permission-mode'));
+    assert.equal(planArgs[planArgs.indexOf('--permission-mode') + 1], 'plan');
+    assert.ok(planArgs.includes('--disallowedTools'));
+    assert.ok(!planArgs.includes('--dangerously-skip-permissions'));
+    assert.equal(planArgs[planArgs.indexOf('--model') + 1], 'sonnet');
+    assert.equal(planArgs[planArgs.indexOf('--effort') + 1], 'high');
+    assert.equal(planArgs[planArgs.indexOf('--add-dir') + 1], assetsDir);
+
+    const wsArgs = buildClaudeExecArgs({
+      mode: 'execute',
+      permissionMode: 'workspace',
+      resumeSessionId: 'sess-abc-123',
+    });
+    assert.equal(wsArgs[wsArgs.indexOf('--permission-mode') + 1], 'acceptEdits');
+    assert.ok(wsArgs.includes('--allowedTools'));
+    assert.equal(wsArgs[wsArgs.indexOf('--resume') + 1], 'sess-abc-123');
+    assert.ok(!wsArgs.includes('--dangerously-skip-permissions'));
+
+    const fullArgs = buildClaudeExecArgs({
+      mode: 'execute',
+      permissionMode: 'full',
+      model: 'opus',
+    });
+    assert.ok(fullArgs.includes('--dangerously-skip-permissions'));
+    assert.ok(!fullArgs.includes('--permission-mode'));
+
+    assert.equal(
+      extractClaudeResultError({ type: 'result', is_error: true, errors: ['Rate limit exceeded'] }),
+      'Rate limit exceeded'
+    );
+    assert.equal(
+      extractClaudeResultError({ type: 'result', is_error: false, subtype: 'success', result: 'ok' }),
+      ''
+    );
+  } finally {
+    fs.rmSync(assetsDir, { recursive: true, force: true });
+  }
 });

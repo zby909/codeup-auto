@@ -1195,6 +1195,112 @@ function scanPiCapabilities(homeDir: string, explicitPiAgentDir?: string): CliCa
   };
 }
 
+function scanClaudeCapabilities(homeDir: string): CliCapabilities {
+  const claudeDir = path.join(homeDir, '.claude');
+  const skillsDir = path.join(claudeDir, 'skills');
+  const sharedSkillsDir = path.join(homeDir, '.agents', 'skills');
+  const pluginsDir = path.join(claudeDir, 'plugins');
+  const installedPluginsJson = path.join(pluginsDir, 'installed_plugins.json');
+  const claudeJsonPath = path.join(homeDir, '.claude.json');
+  const settingsJsonPath = path.join(claudeDir, 'settings.json');
+
+  const locations: CliScannedLocation[] = [
+    makeLocation('skills', '用户 Skills', skillsDir, homeDir, isDirSafe(skillsDir)),
+    makeLocation('skills', '共享 Agent Skills', sharedSkillsDir, homeDir, isDirSafe(sharedSkillsDir)),
+    makeLocation('plugins', '已安装 Plugins', pluginsDir, homeDir, isDirSafe(pluginsDir)),
+    makeLocation('mcp', '全局 MCP 配置 (.claude.json)', claudeJsonPath, homeDir, isFileSafe(claudeJsonPath)),
+    makeLocation('mcp', '全局设置 (settings.json)', settingsJsonPath, homeDir, isFileSafe(settingsJsonPath)),
+  ];
+
+  const skills: CliSkillItem[] = [
+    ...scanSkillsDirectory(skillsDir, {
+      homeDir,
+      source: 'user',
+      sourceLabel: '用户 Skills',
+      allowStandaloneMd: true,
+    }),
+    ...scanSkillsDirectory(sharedSkillsDir, {
+      homeDir,
+      source: 'shared',
+      sourceLabel: '共享 Skills',
+      allowStandaloneMd: false,
+    }),
+  ];
+
+  const plugins: CliPluginItem[] = [];
+  if (isFileSafe(installedPluginsJson)) {
+    const parsed = readJsonSafe(installedPluginsJson) as Record<string, unknown> | null;
+    const pluginsObj =
+      parsed && typeof parsed === 'object' && parsed.plugins && typeof parsed.plugins === 'object'
+        ? (parsed.plugins as Record<string, unknown>)
+        : parsed && typeof parsed === 'object'
+          ? parsed
+          : null;
+    if (pluginsObj) {
+      for (const [key, val] of Object.entries(pluginsObj)) {
+        if (key === 'version' || !val) continue;
+        const firstEntry = Array.isArray(val) ? val[0] : val;
+        const rec =
+          firstEntry && typeof firstEntry === 'object'
+            ? (firstEntry as Record<string, unknown>)
+            : {};
+        const installPath =
+          typeof rec.installPath === 'string' && rec.installPath.trim()
+            ? path.resolve(rec.installPath.trim())
+            : pluginsDir;
+        plugins.push({
+          id: key,
+          name: key.split('@')[0] || key,
+          version: typeof rec.version === 'string' ? rec.version : undefined,
+          enabled: rec.enabled !== false,
+          source: 'user',
+          sourceLabel: 'Claude Plugins',
+          path: formatDisplayPath(installPath, homeDir),
+          fullPath: installPath,
+        });
+      }
+    }
+  } else if (isDirSafe(pluginsDir)) {
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(pluginsDir, { withFileTypes: true });
+    } catch {
+      entries = [];
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+      const full = path.join(pluginsDir, ent.name);
+      const manifest = readJsonSafe(path.join(full, '.claude-plugin', 'plugin.json')) as Record<
+        string,
+        unknown
+      > | null;
+      plugins.push({
+        id: ent.name,
+        name: (typeof manifest?.name === 'string' && manifest.name.trim()) || ent.name,
+        version: typeof manifest?.version === 'string' ? manifest.version : undefined,
+        description: typeof manifest?.description === 'string' ? manifest.description : undefined,
+        enabled: true,
+        source: 'user',
+        sourceLabel: 'Claude Plugins',
+        path: formatDisplayPath(full, homeDir),
+        fullPath: full,
+      });
+    }
+  }
+
+  const mcps: CliMcpItem[] = [
+    ...parseJsonMcpServers(claudeJsonPath, homeDir, 'user', '~/.claude.json'),
+    ...parseJsonMcpServers(settingsJsonPath, homeDir, 'user', 'settings.json'),
+  ];
+
+  return {
+    skills: dedupeSkills(skills),
+    plugins: dedupePlugins(plugins),
+    mcps: dedupeMcps(mcps),
+    locations,
+  };
+}
+
 export function scanCliGlobalCapabilities(
   runner: RunnerType,
   options?: ScanCapabilitiesOptions
@@ -1208,5 +1314,6 @@ export function scanCliGlobalCapabilities(
 
   if (runner === 'agy') return scanAgyCapabilities(homeDir);
   if (runner === 'codex') return scanCodexCapabilities(homeDir);
+  if (runner === 'claude') return scanClaudeCapabilities(homeDir);
   return scanPiCapabilities(homeDir, piAgentDir);
 }

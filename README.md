@@ -7,7 +7,7 @@
 # Codeup Auto
 
 **本地自托管的多引擎 AI 研发闭环工作台**  
-从云效需求/缺陷单出发，统一调度本机 `AGY / Codex / Pi` 在隔离 Git Worktree 中完成  
+从云效需求/缺陷单出发，统一调度本机 `AGY / Codex / Claude Code / Pi` 在隔离 Git Worktree 中完成  
 **方案规划 → 编码实现 → 双 AI 实时交叉审查 → 线性 Fast-Forward 交付与云效回写**
 
 <p>
@@ -17,7 +17,7 @@
   <a href="https://github.com/zby909/codeup-auto/actions/workflows/release.yml">
     <img src="https://github.com/zby909/codeup-auto/actions/workflows/release.yml/badge.svg" alt="Build & Release" />
   </a>
-  <img src="https://img.shields.io/badge/Engines-AGY%20%7C%20Codex%20%7C%20Pi-6366F1?style=flat-square" alt="Multi-Agent Engines" />
+  <img src="https://img.shields.io/badge/Engines-AGY%20%7C%20Codex%20%7C%20Claude%20Code%20%7C%20Pi-6366F1?style=flat-square" alt="Multi-Agent Engines" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-0F172A?style=flat-square" alt="Windows & macOS" />
   <img src="https://img.shields.io/badge/Runtime-Zero--Node%20Portable%20%7C%20Node%2022%2B-10B981?style=flat-square" alt="Portable or Node 22+" />
   <img src="https://img.shields.io/badge/Privacy-100%25%20Local--First-059669?style=flat-square" alt="Local First" />
@@ -57,7 +57,7 @@
 <img src="./docs/assets/preview-01-context.png" alt="01 需求与补充：任务筛选、人工补充要求快捷指令与云效上下文" width="100%" />
 
 ### `02` AI 规划与编码 — 多引擎流式编排与双 AI 互审实时对话
-统一调度 `AGY / Codex / Pi`（自动识别模型、思考强度、权限档位与本机 Skills / Plugins / MCP）；支持先只读 `Plan` 出方案再一键切 `Execute` 写代码、运行中排队追问 / `Ctrl+Enter` 立即打断插队、跨引擎热切换自动交接上下文，并可直接在对话流中观摩双 AI 互审全过程。
+统一调度 `AGY / Codex / Claude Code / Pi`（自动识别模型、思考强度、权限档位与本机 Skills / Plugins / MCP）；支持先只读 `Plan` 出方案再一键切 `Execute` 写代码、运行中排队追问 / `Ctrl+Enter` 立即打断插队、跨引擎热切换自动交接上下文，并可直接在对话流中观摩双 AI 互审全过程。
 
 <img src="./docs/assets/preview-02-coding.png" alt="02 AI 规划与编码：工具执行流、双 AI 互审结论与悬浮追问框" width="100%" />
 
@@ -73,7 +73,7 @@
 ```mermaid
 flowchart LR
     A["☁️ 云效 Projex / 本地任务\n多主体 · 迭代 · 富文本 · 截图/视频"] --> B["01 需求与补充\n人工高优补充 · 快捷指令\n蓝湖清洗 · 增量 Diff 同步"]
-    B --> C["02 AI 规划与编码\nAGY / Codex / Pi 统一编排\nGit Worktree 并行隔离"]
+    B --> C["02 AI 规划与编码\nAGY / Codex / Claude Code / Pi\nGit Worktree 并行隔离"]
     C --> D["🔄 双 AI 实时交叉验证\nReviewer ⇄ Coder 自动闭环\n中途人工插话 · 断点续跑"]
     D -->|"NEEDS_FIX 自动修复"| C
     D -->|"PASS 通过"| E["03 审阅与交付\nDiff 验收 · 自动 Rebase + FF 合并\n防重复回写云效评论与状态"]
@@ -89,7 +89,7 @@ flowchart LR
     <td width="50%" valign="top">
       <h3>🤖 多引擎统一编排 & 热切换</h3>
       <ul>
-        <li>原生集成 <strong>Antigravity (<code>agy</code>)</strong>、<strong>Codex CLI (<code>codex</code>)</strong>、<strong>Pi CLI (<code>pi</code>)</strong>，自动扫描本机已装 Skills / Plugins / MCP。</li>
+        <li>原生集成 <strong>Antigravity (<code>agy</code>)</strong>、<strong>Codex CLI (<code>codex</code>)</strong>、<strong>Claude Code (<code>claude</code>)</strong>、<strong>Pi CLI (<code>pi</code>)</strong>，自动扫描本机已装 Skills / Plugins / MCP。</li>
         <li>支持 <strong>只读 Plan → 一键 Execute</strong>，运行中不锁输入框，支持 <code>Enter</code> 排队与 <code>Ctrl+Enter</code> 立即打断执行。</li>
         <li>对话中途切换不同引擎自动触发<strong>上下文无损交接</strong>（12,000 字内联 + 超长回复自动落盘 <code>.md</code> 供新引擎读取）。</li>
       </ul>
@@ -135,7 +135,7 @@ flowchart LR
       <ul>
         <li>GitHub Actions 自动产出 <strong>Windows / macOS (Apple Silicon & Intel) 免装 Node 便携包</strong>，解压双击即用。</li>
         <li>工作台内置版本检测与<strong>一键在线更新并重启</strong>，仅拉取几百 KB 预编译包，严格保留 <code>.data/</code>、<code>.local/</code> 与 <code>.runtime/</code>。</li>
-        <li>内置存储管理面板、Windows 孙进程防黑框闪窗、POSIX 进程组级清理与 59 项自动化集成/安全单测。</li>
+        <li>内置存储管理面板、Windows 孙进程防黑框闪窗、POSIX 进程组级清理与 61 项自动化集成/安全单测。</li>
       </ul>
     </td>
   </tr>
@@ -179,6 +179,9 @@ pnpm dev
 ### 安装 AI CLI（按需安装 1~2 款，装 2 款即可开启双 AI 互审）
 
 ```bash
+# Claude Code CLI（Anthropic 官方编码代理）
+npm install -g @anthropic-ai/claude-code
+
 # Codex CLI（OpenAI / ChatGPT Pro）
 npm install -g @openai/codex
 
@@ -196,7 +199,7 @@ npm install -g @mariozechner/pi-coding-agent
 
 1. **配置云效个人访问令牌**：前往 [云效个人访问令牌](https://account-devops.aliyun.com/settings/personalAccessToken) 新建 Token，在工作台 **「设置 → 云效连接」** 添加 1 个或多个公司主体并点击「测试连接」。
 2. **绑定本地代码仓库**：在 **「设置 → 本地代码仓库」** 选取本地 Git 仓库，按需配置默认基准分支、依赖隔离策略（`auto / install / link / none`）与验收命令（如 `pnpm typecheck && pnpm build`）。
-3. **确认 AI 引擎**：在 **「设置 → AI 引擎」** 确认已探测到的 `AGY / Codex / Pi` 版本、默认模型与思考强度即可开始使用。
+3. **确认 AI 引擎**：在 **「设置 → AI 引擎」** 确认已探测到的 `AGY / Codex / Claude Code / Pi` 版本、默认模型与思考强度即可开始使用。
 
 <details>
 <summary><strong>点击展开：云效个人访问令牌最小权限清单（仅 2 项需读写，其余全只读）</strong></summary>
@@ -233,7 +236,7 @@ pnpm pack:portable -- --all                  # 构建 Windows + macOS 全平台�
 | :--- | :--- |
 | **后端运行时** | Node.js 22+（原生 `node:sqlite`）、Express 5、TypeScript、Server-Sent Events (SSE) |
 | **前端工作台** | React 19、Vite 6、Tailwind CSS v4、Lucide Icons |
-| **质量与验证** | `node:test`（59 项集成/安全测试，覆盖真实临时 Git 仓库、Worktree、Hooks 与 SQLite 队列）、GitHub Actions 双版本 CI 与自动 Release |
+| **质量与验证** | `node:test`（61 项集成/安全测试，覆盖真实临时 Git 仓库、Worktree、Hooks、多引擎协议与 SQLite 队列）、GitHub Actions 双版本 CI 与自动 Release |
 
 ---
 

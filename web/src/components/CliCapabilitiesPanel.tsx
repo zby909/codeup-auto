@@ -23,6 +23,7 @@ interface CliCapabilitiesPanelProps {
 const SHORT_NAMES: Record<RunnerType, string> = {
   agy: 'AGY',
   codex: 'Codex',
+  claude: 'Claude Code',
   pi: 'Pi',
 };
 

@@ -659,7 +659,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
     const prevModelLabel = existing.actual_model || existing.model || '默认';
     const prevEffortLabel = existing.actual_effort || existing.effort || '默认';
     const normalizePerm = (r: RunnerType, p?: PermissionMode): PermissionMode =>
-      r === 'codex' ? p || 'workspace' : p === 'readonly' ? 'readonly' : 'workspace';
+      r === 'codex' || r === 'claude' ? p || 'workspace' : p === 'readonly' ? 'readonly' : 'workspace';
     const prevPermLabel = normalizePerm(existing.runner, existing.permission_mode);
     const effectiveNextPerm = normalizePerm(nextRunner, nextPerm);
     const nextRunnerLabel = nextRunner.toUpperCase();

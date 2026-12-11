@@ -132,7 +132,7 @@ runsRouter.post('/', async (req, res, next) => {
     const workitemId = String(body.workitemId || '').trim();
     const repoId = String(body.repoId || '').trim();
     const rawRunner = String(body.runner || 'agy').trim();
-    const runner = (['agy', 'codex', 'pi'].includes(rawRunner) ? rawRunner : 'agy') as RunnerType;
+    const runner = (['agy', 'codex', 'claude', 'pi'].includes(rawRunner) ? rawRunner : 'agy') as RunnerType;
     let mode: RunMode;
     let model: string | undefined;
     let effort: string | undefined;
@@ -283,7 +283,7 @@ function parseFollowupBody(body: Record<string, unknown> | undefined) {
   const message = typeof body?.message === 'string' ? body.message.trim() : '';
   const mode = parseStrictRunMode(body?.mode);
   const rawRunner = typeof body?.runner === 'string' ? body.runner.trim() : '';
-  const runner = (['agy', 'codex', 'pi'].includes(rawRunner) ? rawRunner : undefined) as
+  const runner = (['agy', 'codex', 'claude', 'pi'].includes(rawRunner) ? rawRunner : undefined) as
     | RunnerType
     | undefined;
   const model = validateOptionalCliArg('模型名称', body?.model);
@@ -946,7 +946,7 @@ runsRouter.post('/:id/review-diff', async (req, res, next) => {
     }
     const rawReviewRunner = typeof req.body?.runner === 'string' ? req.body.runner.trim() : '';
     const reviewerRunner = (
-      ['agy', 'codex', 'pi'].includes(rawReviewRunner)
+      ['agy', 'codex', 'claude', 'pi'].includes(rawReviewRunner)
         ? rawReviewRunner
         : run.runner === 'agy'
           ? 'codex'

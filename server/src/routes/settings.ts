@@ -106,6 +106,7 @@ settingsRouter.get('/', async (_req, res, next) => {
         last_used_permission_mode: settings.last_used_permission_mode,
         agy_model: settings.agy_model,
         codex_model: settings.codex_model,
+        claude_model: settings.claude_model,
         pi_provider: settings.pi_provider,
         pi_model: settings.pi_model,
         openai_base_url: settings.openai_base_url,
@@ -314,6 +315,7 @@ settingsRouter.put('/', async (req, res, next) => {
       'default_permission_mode',
       'agy_model',
       'codex_model',
+      'claude_model',
       'pi_provider',
       'pi_model',
       'openai_base_url',
@@ -328,7 +330,7 @@ settingsRouter.put('/', async (req, res, next) => {
         patch[k] = body[k].trim();
       }
     }
-    if (patch.default_runner && !['agy', 'codex', 'pi'].includes(patch.default_runner)) {
+    if (patch.default_runner && !['agy', 'codex', 'claude', 'pi'].includes(patch.default_runner)) {
       res.status(400).json({ error: `无效的默认 CLI：${patch.default_runner}` });
       return;
     }
@@ -343,6 +345,7 @@ settingsRouter.put('/', async (req, res, next) => {
       for (const [key, label] of [
         ['agy_model', 'AGY 默认模型'],
         ['codex_model', 'Codex 默认模型'],
+        ['claude_model', 'Claude Code 默认模型'],
         ['pi_provider', 'Pi Provider'],
         ['pi_model', 'Pi 默认模型'],
         ['openai_model', 'OpenAI 模型名称'],

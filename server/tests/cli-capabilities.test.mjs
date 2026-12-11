@@ -366,3 +366,61 @@ test('scanCliGlobalCapabilities scans pi skills, extensions/packages, shared ski
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test('scanCliGlobalCapabilities scans claude skills, installed_plugins.json, and ~/.claude.json MCPs safely', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-cap-claude-'));
+  try {
+    writeFileEnsure(
+      path.join(tmpHome, '.claude', 'skills', 'code-review', 'SKILL.md'),
+      '---\nname: code-review\ndescription: Custom Claude review skill\n---\n# body'
+    );
+    writeFileEnsure(
+      path.join(tmpHome, '.agents', 'skills', 'shared-lint', 'SKILL.md'),
+      '---\nname: shared-lint\ndescription: Shared skill\n---\n# body'
+    );
+    writeFileEnsure(
+      path.join(tmpHome, '.claude', 'plugins', 'installed_plugins.json'),
+      JSON.stringify({
+        version: 2,
+        plugins: {
+          'frontend-design@official': [
+            { installPath: path.join(tmpHome, '.claude', 'plugins', 'cache', 'frontend-design'), version: '1.2.0' },
+          ],
+        },
+      })
+    );
+    writeFileEnsure(
+      path.join(tmpHome, '.claude.json'),
+      JSON.stringify({
+        mcpServers: {
+          postgres: {
+            command: 'npx',
+            args: ['-y', '@modelcontextprotocol/server-postgres', 'postgres://user:CLAUDE_DB_SECRET@localhost/db'],
+          },
+          remote_docs: {
+            url: 'https://docs.example.com/mcp?api_key=CLAUDE_API_SECRET',
+          },
+        },
+      })
+    );
+
+    const cap = scanCliGlobalCapabilities('claude', { homeDir: tmpHome });
+    assert.deepEqual(
+      cap.skills.map((s) => `${s.source}:${s.name}`),
+      ['user:code-review', 'shared:shared-lint']
+    );
+    assert.deepEqual(
+      cap.plugins.map((p) => `${p.name}:${p.version}`),
+      ['frontend-design:1.2.0']
+    );
+    assert.deepEqual(
+      cap.mcps.map((m) => `${m.name}:${m.transport}`),
+      ['postgres:stdio', 'remote_docs:http']
+    );
+    const serialized = JSON.stringify(cap);
+    assert.equal(serialized.includes('CLAUDE_DB_SECRET'), false);
+    assert.equal(serialized.includes('CLAUDE_API_SECRET'), false);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});

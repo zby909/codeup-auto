@@ -84,6 +84,38 @@ export function readAgyConfigDefaultModel(): string {
   }
 }
 
+export function readClaudeConfigDefaults(): { model: string; efforts: string[] } {
+  const cfgPath = path.join(os.homedir(), '.claude', 'settings.json');
+  const efforts = ['low', 'medium', 'high', 'max'];
+  if (!fs.existsSync(cfgPath)) return { model: '', efforts };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { model?: string };
+    return {
+      model: typeof parsed.model === 'string' ? parsed.model.trim() : '',
+      efforts,
+    };
+  } catch {
+    return { model: '', efforts };
+  }
+}
+
+function buildClaudeModelOptions(defaultModel: string, efforts: string[]): ModelOption[] {
+  const base: ModelOption[] = [
+    { id: 'sonnet', label: 'Claude Sonnet (推荐均衡)', efforts, defaultEffort: 'high' },
+    { id: 'opus', label: 'Claude Opus (深度推理)', efforts, defaultEffort: 'high' },
+    { id: 'haiku', label: 'Claude Haiku (快速轻量)', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+  ];
+  if (defaultModel && !base.some((m) => m.id.toLowerCase() === defaultModel.toLowerCase())) {
+    base.unshift({
+      id: defaultModel,
+      label: `${defaultModel} (本机默认)`,
+      efforts,
+      defaultEffort: 'high',
+    });
+  }
+  return base;
+}
+
 async function fetchAgyModelsGrouped(): Promise<ModelOption[]> {
   const spec = resolveCliSpawnSpec('agy');
   if (!spec) return [];
@@ -412,9 +444,11 @@ export async function getRunnerModelsCatalog(force = false): Promise<RunnerModel
     const piModels =
       fetchedPiModels.length > 0 ? fetchedPiModels : cachedCatalog?.data.models.pi || [];
     const codexCfg = readCodexConfigDefaults();
+    const claudeCfg = readClaudeConfigDefaults();
     const agyDefaultRaw = readAgyConfigDefaultModel();
 
     const codexModels = readCodexModelsFromCache(codexCfg.efforts, codexCfg.model);
+    const claudeModels = buildClaudeModelOptions(claudeCfg.model, claudeCfg.efforts);
 
     const agyAllEfforts = sortEfforts(agyModels.flatMap((m) => m.efforts || []));
     const agyDefaultMatched = findAgyFamilyByRaw(agyModels, agyDefaultRaw) || agyModels[0];
@@ -424,16 +458,19 @@ export async function getRunnerModelsCatalog(force = false): Promise<RunnerModel
       models: {
         agy: agyModels,
         codex: codexModels,
+        claude: claudeModels,
         pi: piModels,
       },
       defaults: {
         agy: agyDefaultId,
         codex: codexCfg.model || codexModels[0]?.id || '',
+        claude: claudeCfg.model || 'sonnet',
         pi: piModels[0]?.id || '',
       },
       efforts: {
         agy: agyAllEfforts,
         codex: codexCfg.efforts,
+        claude: claudeCfg.efforts,
         pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
       },
     };

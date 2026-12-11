@@ -1,4 +1,4 @@
-export type RunnerType = 'agy' | 'codex' | 'pi';
+export type RunnerType = 'agy' | 'codex' | 'claude' | 'pi';
 export type RunMode = 'plan' | 'execute';
 export type PermissionMode = 'workspace' | 'full' | 'readonly';
 export type WorkspaceMode = 'worktree' | 'direct';
@@ -127,6 +127,7 @@ export interface SafeSettings {
   last_used_permission_mode?: string;
   agy_model: string;
   codex_model: string;
+  claude_model?: string;
   pi_provider: string;
   pi_model: string;
   openai_base_url: string;

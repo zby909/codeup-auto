@@ -30,6 +30,13 @@ const CLI_DEFS: Array<{
     npmPkgs: ['@openai/codex'],
   },
   {
+    id: 'claude',
+    bin: 'claude',
+    name: 'Claude Code CLI',
+    hint: 'Anthropic 官方编码代理，支持 Opus/Sonnet/Haiku 多模型、Plan 只读规划、会话续聊与 Skills/MCP 生态',
+    npmPkgs: ['@anthropic-ai/claude-code'],
+  },
+  {
     id: 'pi',
     bin: 'pi',
     name: 'Pi CLI (多模型)',
@@ -45,6 +52,7 @@ function collectFallbackSearchDirs(): string[] {
   };
 
   if (process.platform === 'win32') {
+    addIfExists(path.join(os.homedir(), '.local', 'bin'));
     addIfExists(path.join(process.env.LOCALAPPDATA || '', 'agy', 'bin'));
     addIfExists(process.env.NVM_SYMLINK);
     addIfExists(process.env.NVM_HOME);

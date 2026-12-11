@@ -111,6 +111,7 @@ export function SettingsModal({
   const [defaultPermMode, setDefaultPermMode] = useState<PermissionMode>('workspace');
   const [agyModel, setAgyModel] = useState('');
   const [codexModel, setCodexModel] = useState('');
+  const [claudeModel, setClaudeModel] = useState('');
   const [piProvider, setPiProvider] = useState('');
   const [piModel, setPiModel] = useState('');
   const [selectedCapCli, setSelectedCapCli] = useState<RunnerType>('agy');
@@ -153,6 +154,7 @@ export function SettingsModal({
     setDefaultPermMode(settings.default_permission_mode || 'workspace');
     setAgyModel(settings.agy_model || '');
     setCodexModel(settings.codex_model || '');
+    setClaudeModel(settings.claude_model || '');
     setPiProvider(settings.pi_provider || '');
     setPiModel(settings.pi_model || '');
   }, [settings, open]);
@@ -410,6 +412,7 @@ export function SettingsModal({
         default_permission_mode: defaultPermMode,
         agy_model: agyModel,
         codex_model: codexModel,
+        claude_model: claudeModel,
         pi_provider: piProvider,
         pi_model: piModel,
       });
@@ -1297,6 +1300,7 @@ export function SettingsModal({
                     >
                       <option value="agy">Antigravity CLI (agy)</option>
                       <option value="codex">Codex CLI</option>
+                      <option value="claude">Claude Code CLI</option>
                       <option value="pi">Pi CLI</option>
                     </select>
                   </div>
@@ -1310,10 +1314,10 @@ export function SettingsModal({
                       className={`${INPUT_CLS} pr-6`}
                     >
                       <option value="workspace">
-                        默认读写（Codex 帮我批准 / AGY Turbo / Pi 默认）
+                        默认读写（Codex 帮我批准 / Claude 工作区自动 / AGY Turbo / Pi 默认）
                       </option>
                       <option value="full">
-                        完全放行（Codex 完全访问 / AGY 与 Pi 同默认）
+                        完全放行（Codex / Claude Skip Perms；AGY 与 Pi 同默认）
                       </option>
                       <option value="readonly">
                         严格只读（禁止文件写入，仅只读分析）
@@ -1341,6 +1345,18 @@ export function SettingsModal({
                       value={codexModel}
                       onChange={(e) => setCodexModel(e.target.value)}
                       placeholder="留空走默认配置"
+                      className={`${INPUT_CLS} font-mono`}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                      Claude Code 指定模型（留空使用本机 ~/.claude 默认）
+                    </label>
+                    <input
+                      type="text"
+                      value={claudeModel}
+                      onChange={(e) => setClaudeModel(e.target.value)}
+                      placeholder="如 sonnet / opus / haiku 或完整模型 ID"
                       className={`${INPUT_CLS} font-mono`}
                     />
                   </div>

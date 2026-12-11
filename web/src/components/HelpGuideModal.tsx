@@ -37,7 +37,7 @@ const NAV_ITEMS: Array<{
   { id: 'quickstart', label: '快速上手', desc: '3 步完成首次配置', Icon: Rocket },
   { id: 'yunxiao', label: '云效 Token 与权限', desc: '获取路径与最小授权', Icon: KeyRound },
   { id: 'workflow', label: '研发工作流', desc: '规划、追问与交付', Icon: Workflow },
-  { id: 'cli', label: 'AI 引擎', desc: 'AGY / Codex / Pi 安装', Icon: Cpu },
+  { id: 'cli', label: 'AI 引擎', desc: 'AGY / Codex / Claude / Pi', Icon: Cpu },
   { id: 'faq', label: '快捷键与常见问题', desc: '效率操作与排查', Icon: HelpCircle },
 ];
 
@@ -292,7 +292,7 @@ export function HelpGuideModal({
                         <span className="font-semibold text-[#171717]">确认本机 AI CLI 引擎</span>
                       </div>
                       <p className="text-[11.5px] text-[#52525B] pl-7">
-                        至少安装并登录 1 款 CLI（AGY / Codex / Pi）即可开始编码；安装 2 款即可开启「双 AI 实时交叉验证」自动互审修复。
+                        至少安装并登录 1 款 CLI（AGY / Codex / Claude Code / Pi）即可开始编码；安装 2 款即可开启「双 AI 实时交叉验证」自动互审修复。
                       </p>
                     </div>
                     <button
@@ -524,6 +524,10 @@ export function HelpGuideModal({
                   <CopyableCommand
                     label="Codex CLI（OpenAI / ChatGPT Pro，支持隔离沙箱与多档推理强度）"
                     cmd="npm install -g @openai/codex"
+                  />
+                  <CopyableCommand
+                    label="Claude Code CLI（Anthropic 官方编码代理，支持 Plan 只读规划、Opus/Sonnet 与 Skills/MCP）"
+                    cmd="npm install -g @anthropic-ai/claude-code"
                   />
                   <CopyableCommand
                     label="Pi CLI（多模型，按本机 Pi 配置直接使用）"

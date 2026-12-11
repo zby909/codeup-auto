@@ -274,7 +274,14 @@ export function getResumableCrossCheckpoint(
   if (bannerIdx < 0) return null;
 
   const rawRevRunner = String(bannerMeta.reviewerRunner || '');
-  if (rawRevRunner !== 'agy' && rawRevRunner !== 'codex' && rawRevRunner !== 'pi') return null;
+  if (
+    rawRevRunner !== 'agy' &&
+    rawRevRunner !== 'codex' &&
+    rawRevRunner !== 'claude' &&
+    rawRevRunner !== 'pi'
+  ) {
+    return null;
+  }
 
   const prefs = getWorkitemPrefs(run.workitem_id);
   const autoFix = bannerMeta.autoFix === true;
