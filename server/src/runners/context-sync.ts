@@ -480,6 +480,15 @@ export function computeYunxiaoWorkitemDelta(
   };
 }
 
+// Pi may prefix a session name with a timestamp. Both legacy and per-turn
+// names must resolve to one exact run ID before cleanup.
+export function extractPiSessionRunId(entryName: string): string | null {
+  const turnScoped = entryName.match(/codeup-([a-zA-Z0-9_-]+?)-t\d+(?:[-_.]|$)/);
+  if (turnScoped) return turnScoped[1];
+  const legacy = entryName.match(/codeup-([a-zA-Z0-9_-]+?)(?:\.[^.]+|$)/);
+  return legacy ? legacy[1] : null;
+}
+
 export function cleanupRunDiskAssets(runId: string): void {
   if (!runId || !/^[a-zA-Z0-9_-]+$/.test(runId)) return;
   const assetsDir = path.join(RUN_ASSETS_DIR, runId);
@@ -492,9 +501,8 @@ export function cleanupRunDiskAssets(runId: string): void {
   }
   if (fs.existsSync(PI_SESSIONS_DIR)) {
     try {
-      const marker = `codeup-${runId}`;
       for (const name of fs.readdirSync(PI_SESSIONS_DIR)) {
-        if (name.includes(marker)) {
+        if (extractPiSessionRunId(name) === runId) {
           try {
             fs.rmSync(path.join(PI_SESSIONS_DIR, name), {
               recursive: true,

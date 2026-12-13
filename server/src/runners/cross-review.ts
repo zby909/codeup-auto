@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
+  countRunUserEvents,
   getRepoById,
   getRunById,
   getWorkitemPrefs,
   listRunEvents,
+  recentRunMessages,
   upsertWorkitemPrefs,
   type CrossReviewCheckpoint,
   type CrossReviewIncrementalContext,
@@ -130,13 +132,11 @@ function hashDiffState(diff: WorktreeDiffResult): string {
 }
 
 export function extractIncrementalContext(runId: string): CrossReviewIncrementalContext {
-  const events = listRunEvents(runId);
   let coderSummary = '';
   const substantiveUsers: string[] = [];
   const fallbackUsers: string[] = [];
 
-  for (let i = events.length - 1; i >= 0; i--) {
-    const ev = events[i];
+  for (const ev of recentRunMessages(runId)) {
     const meta = parseSafeEventMeta(ev.meta);
     if (meta.isCrossDialogue === true) continue;
 
@@ -740,7 +740,7 @@ async function launchCrossReviewLoop(
     let lastSummary = checkpoint.lastReviewSummary || '';
     let lastReviewerActualModel =
       checkpoint.lastReviewerActualModel || revModel || initialCheckpoint.reviewerRunner.toUpperCase();
-    let stepTurn = listRunEvents(existing.id).filter((e) => e.kind === 'user').length + 1;
+    let stepTurn = countRunUserEvents(existing.id) + 1;
 
     const runActorTurn = async (cfg: {
       actor: 'reviewer' | 'coder';

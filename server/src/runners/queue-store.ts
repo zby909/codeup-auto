@@ -3,8 +3,6 @@ import {
   enqueueRunFollowupItem,
   finishRunFollowupDispatch,
   listRunFollowupQueue,
-  popNextRunFollowupItem,
-  prependRunFollowupItem,
   removeRunFollowupItem,
   reserveRunFollowupItem,
   type PersistedQueuedFollowupItem,
@@ -75,22 +73,6 @@ export function enqueueQueuedFollowup(
   const queue = enqueueRunFollowupItem(runId, item).map(toQueuedItem);
   broadcastRunQueue(runId, queue);
   return queue;
-}
-
-export function prependQueuedFollowup(
-  runId: string,
-  item: QueuedFollowupItem
-): QueuedFollowupItem[] {
-  const queue = prependRunFollowupItem(runId, item).map(toQueuedItem);
-  broadcastRunQueue(runId, queue);
-  return queue;
-}
-
-export function popQueuedFollowup(runId: string): QueuedFollowupItem | null {
-  const next = popNextRunFollowupItem(runId);
-  if (!next) return null;
-  broadcastRunQueue(runId);
-  return toQueuedItem(next);
 }
 
 export function clearRunQueue(runId: string): QueuedFollowupItem[] {

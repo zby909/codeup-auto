@@ -47,7 +47,7 @@ jobs:
         run: pnpm build
 
       - name: Run automated regression tests
-        run: pnpm test
+        run: pnpm run test:compiled
 
   release:
     needs: verify
@@ -72,14 +72,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck
-        run: pnpm typecheck
-
       - name: Build server & web
         run: pnpm build
-
-      - name: Run automated regression tests
-        run: pnpm test
 
       - name: Pack pre-built release archive
         run: pnpm pack:release
@@ -125,7 +119,7 @@ jobs:
               "",
               `- **最新提交**：\`${shortSha}\` — ${commitMsg}`,
               `- **内置 Node 版本（便携版）**：\`${portableManifest.nodeVersion}\`（免装 Node / 免装 pnpm / 解压双击即启）`,
-              `- **轻量预编译包**：\`${manifest.assetName}\`（${sizeKb} KB，用于工作台「一键在线更新」或已有 Node 22+ 环境）`,
+              `- **轻量预编译包** \`${manifest.assetName}\`（${sizeKb} KB，适用于工作台在线更新或已安装 Node.js \`${pkg.engines.node}\` 的环境）`,
               "",
               "### 免装 Node 便携版下载（推荐给未装 Node 的后端/全栈同事）",
               "",

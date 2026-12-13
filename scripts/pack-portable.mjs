@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stageProjectFiles } from './package-files.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -50,25 +51,6 @@ const TARGETS = {
     assetName: 'codeup-auto-portable-mac-x64.tar.gz',
   },
 };
-
-const INCLUDE_FILES = [
-  'package.json',
-  'pnpm-workspace.yaml',
-  'pnpm-lock.yaml',
-  'tsconfig.base.json',
-  '.gitignore',
-  '.gitattributes',
-  'README.md',
-  'scripts/start.mjs',
-  'server/package.json',
-  'server/tsconfig.json',
-  'web/package.json',
-  'web/tsconfig.json',
-  'web/vite.config.ts',
-  'web/index.html',
-];
-
-const INCLUDE_DIRS = ['server/dist', 'web/dist', 'web/public'];
 
 const FORBIDDEN_PATTERNS = [
   /(^|[\\/])\.data([\\/]|$)/i,
@@ -210,29 +192,6 @@ function extractArchive(archivePath, destDir) {
   }
 }
 
-function copyDirFiltered(srcDir, destDir, skipForbidden = true) {
-  if (!fs.existsSync(srcDir)) return;
-  fs.mkdirSync(destDir, { recursive: true });
-  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
-    const srcPath = path.join(srcDir, entry.name);
-    const destPath = path.join(destDir, entry.name);
-    const relPath = path.relative(ROOT_DIR, srcPath);
-    if (skipForbidden && FORBIDDEN_PATTERNS.some((re) => re.test(relPath))) continue;
-    if (entry.isSymbolicLink()) {
-      const linkTarget = fs.readlinkSync(srcPath);
-      fs.symlinkSync(linkTarget, destPath);
-    } else if (entry.isDirectory()) {
-      copyDirFiltered(srcPath, destPath, skipForbidden);
-    } else if (entry.isFile()) {
-      fs.copyFileSync(srcPath, destPath);
-      if (process.platform !== 'win32') {
-        const mode = fs.statSync(srcPath).mode;
-        fs.chmodSync(destPath, mode);
-      }
-    }
-  }
-}
-
 function prepareServerProdNodeModules(tmpRoot) {
   const serverPkg = JSON.parse(
     fs.readFileSync(path.join(ROOT_DIR, 'server', 'package.json'), 'utf8')
@@ -275,8 +234,10 @@ function prepareServerProdNodeModules(tmpRoot) {
     );
   }
   const nmDir = path.join(prodDir, 'node_modules');
-  if (!fs.existsSync(path.join(nmDir, 'express', 'package.json'))) {
-    throw new Error('生产依赖安装异常：未找到 server/node_modules/express');
+  for (const name of Object.keys(serverPkg.dependencies || {})) {
+    if (!fs.existsSync(path.join(nmDir, name, 'package.json'))) {
+      throw new Error(`生产依赖安装异常：未找到 server/node_modules/${name}`);
+    }
   }
   return nmDir;
 }
@@ -360,32 +321,10 @@ async function main() {
       const stageDir = path.join(targetWork, bundleFolderName);
       fs.mkdirSync(stageDir, { recursive: true });
 
-      // 1. Copy base project files + target launcher
-      const filesToCopy = [...INCLUDE_FILES, target.launcher];
-      for (const rel of filesToCopy) {
-        const src = path.join(ROOT_DIR, rel);
-        if (!fs.existsSync(src)) continue;
-        const dest = path.join(stageDir, rel);
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        if (rel.endsWith('.cmd') || rel.endsWith('.bat')) {
-          const raw = fs.readFileSync(src, 'utf8').replace(/\r?\n/g, '\r\n');
-          fs.writeFileSync(dest, raw, 'utf8');
-        } else if (rel.endsWith('.command') || rel.endsWith('.sh')) {
-          const raw = fs.readFileSync(src, 'utf8').replace(/\r\n/g, '\n');
-          fs.writeFileSync(dest, raw, 'utf8');
-          if (process.platform !== 'win32') fs.chmodSync(dest, 0o755);
-        } else {
-          fs.copyFileSync(src, dest);
-        }
-      }
-
-      // 2. Copy prebuilt server/dist, web/dist, web/public
-      for (const relDir of INCLUDE_DIRS) {
-        copyDirFiltered(path.join(ROOT_DIR, relDir), path.join(stageDir, relDir), true);
-      }
+      stageProjectFiles(stageDir, { includeDist: true, launcher: target.launcher });
 
       // 3. Copy clean flat production server/node_modules (express + cors only)
-      copyDirFiltered(prodNodeModulesDir, path.join(stageDir, 'server', 'node_modules'), false);
+      fs.cpSync(prodNodeModulesDir, path.join(stageDir, 'server', 'node_modules'), { recursive: true, verbatimSymlinks: true });
 
       // 4. Write release metadata so in-app "Check Update" knows the exact commit & version
       fs.writeFileSync(

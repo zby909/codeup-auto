@@ -4,6 +4,7 @@ import path from 'node:path';
 import cors from 'cors';
 import express from 'express';
 import {
+  DATA_DIR,
   ensureDataDirOwner,
   ensureDataDirs,
   PORT,
@@ -23,11 +24,12 @@ import { isUpdateInProgress, RESTART_EXIT_CODE, setUpdaterRestartHandler } from 
 
 ensureDataDirs();
 
+const webPort = Number(process.env.WEB_PORT || 5178);
 const ALLOWED_ORIGINS = new Set([
   `http://127.0.0.1:${PORT}`,
   `http://localhost:${PORT}`,
-  'http://127.0.0.1:5178',
-  'http://localhost:5178',
+  `http://127.0.0.1:${webPort}`,
+  `http://localhost:${webPort}`,
   'http://127.0.0.1:5173',
   'http://localhost:5173',
 ]);
@@ -87,6 +89,7 @@ app.get('/api/health', (_req, res) => {
     app: 'codeup-auto',
     pid: process.pid,
     rootDir: ROOT_DIR,
+    dataDir: DATA_DIR,
     dbPath: getDbPath(),
     activeRunCount: getActiveRunIds().length + getPendingRunStartCount() + activeWriteOps,
     activeWriteOps,

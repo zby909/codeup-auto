@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 const testDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-storage-test-'));
+delete process.env.CODEUP_DATA_DIR;
 const dbFile = path.join(testDataRoot, 'storage-test.db');
 process.env.CODEUP_DB_PATH = dbFile;
 

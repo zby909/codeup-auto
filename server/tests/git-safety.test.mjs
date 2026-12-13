@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 const testDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-git-data-'));
+delete process.env.CODEUP_DATA_DIR;
 process.env.CODEUP_DB_PATH = path.join(testDataRoot, 'git-test.db');
 
 const {
@@ -130,6 +131,22 @@ test('getWorktreeDiff preserves first file path, handles Chinese UTF-8 paths and
   assert.deepEqual(paths, ['alpha.ts', '中文文件.ts']);
   assert.ok(diff.patch.includes('export const a = 2;'));
   assert.ok(diff.patch.includes('你好'));
+  assert.equal(diff.files.find((f) => f.path === '中文文件.ts').additions, 1);
+});
+
+test('untracked diff matches Git line counts for empty files, CRLF and missing final newlines', async () => {
+  const cases = [['empty.txt', '', 0], ['blank.txt', '\r\n', 1], ['two.txt', 'a\r\nb', 2]];
+  try {
+    for (const [name, content] of cases) fs.writeFileSync(path.join(tmpRepo, name), content);
+    const diff = await getWorktreeDiff(tmpRepo, 'main');
+    for (const [name, , count] of cases) {
+      assert.equal(diff.files.find((f) => f.path === name).additions, count);
+    }
+    assert.ok(!diff.patch.includes('+++ b/empty.txt'));
+    assert.ok(diff.patch.includes('+b\n\\ No newline at end of file'));
+  } finally {
+    for (const [name] of cases) fs.rmSync(path.join(tmpRepo, name), { force: true });
+  }
 });
 
 test('revertWorktreeFile blocks traversal/.git and reverts tracked + newly staged files', async () => {

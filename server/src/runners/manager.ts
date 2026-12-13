@@ -3,12 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { RUN_ASSETS_DIR } from '../config.js';
 import {
+  countRunUserEvents,
   createRunRecord,
   getRepoById,
   getRunById,
   getSettings,
   getWorkitemPrefs,
-  listRunEvents,
+  recentRunMessages,
   saveSettings,
   upsertWorkitemPrefs,
   type RunRecord,
@@ -177,6 +178,18 @@ async function drainNextQueuedFollowup(runId: string): Promise<void> {
     });
   } finally {
     drainingQueueRuns.delete(runId);
+  }
+}
+
+async function waitForExit(done: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      done.catch(() => {}),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -618,6 +631,22 @@ async function validateContinuePreconditions(
   return { branchMismatchWarning: branchCheck.branchMismatchWarning };
 }
 
+function getHandoffInstructions(runId: string): string[] {
+  const instructions: string[] = [];
+  for (const ev of recentRunMessages(runId, true)) {
+    const text = ev.content.trim();
+    if (!text) continue;
+    try {
+      if (ev.meta && JSON.parse(ev.meta)?.isCrossDialogue === true) continue;
+    } catch {
+      // Legacy events with malformed metadata still contain usable instructions.
+    }
+    instructions.push(text.length > 800 ? `${text.slice(0, 800)}...(已截断)` : text);
+    if (instructions.length === 5) break;
+  }
+  return instructions.reverse();
+}
+
 export async function continueTaskRun(input: ContinueTaskInput): Promise<RunRecord> {
   if (isUpdateInProgress()) {
     throw Object.assign(
@@ -741,8 +770,9 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       });
     }
 
-    const prevEvents = listRunEvents(existing.id);
-    const turnIndex = prevEvents.filter((e) => e.kind === 'user').length + 1;
+    // Snapshot the history before appending the current follow-up.
+    const previousUserInstructions = needsHandoff ? getHandoffInstructions(existing.id) : [];
+    const turnIndex = countRunUserEvents(existing.id) + 1;
     const validComposerImages = resolveValidUploadImageFilenames(input.userImageFiles);
     const composerImagePaths = copyUserImagesForRun(
       validComposerImages,
@@ -844,25 +874,6 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             const ext = (att.suffix || att.name.split('.').pop() || '').replace(/^\./, '').toLowerCase();
             return !['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'].includes(ext);
           });
-
-          const previousUserInstructions = prevEvents
-            .filter((ev) => {
-              if (ev.kind !== 'user' || !ev.content.trim()) return false;
-              if (ev.meta) {
-                try {
-                  const m = JSON.parse(ev.meta) as { isCrossDialogue?: boolean };
-                  if (m?.isCrossDialogue === true) return false;
-                } catch {
-                  // ignore
-                }
-              }
-              return true;
-            })
-            .slice(-5)
-            .map((ev) => {
-              const t = ev.content.trim();
-              return t.length > 800 ? `${t.slice(0, 800)}...(已截断)` : t;
-            });
 
           const handoffParts = [
             workitem?.descriptionMarkdown ? '最新原单需求描述' : '',
@@ -1493,7 +1504,7 @@ export async function steerTaskRun(input: ContinueTaskInput): Promise<{
       if (handle) {
         steeredAbortHandles.add(handle);
         handle.abort();
-        await Promise.race([handle.done.catch(() => {}), sleepMs(8_000)]);
+        await waitForExit(handle.done, 8_000);
         for (
           let i = 0;
           i < 20 &&
@@ -1565,7 +1576,7 @@ export async function abortAndWaitRun(
   if (!handle) return { aborted: false, exited: !activeHandles.has(runId) };
   const deadline = Date.now() + Math.max(0, timeoutMs);
   handle.abort();
-  await Promise.race([handle.done.catch(() => {}), sleepMs(timeoutMs)]);
+  await waitForExit(handle.done, timeoutMs);
   while (activeHandles.has(runId) && Date.now() < deadline) {
     await sleepMs(50);
   }

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   DATA_DIR,
+  PORT,
   isHardProtectedBranch,
   isProtectedBranch,
   isReleaseBranch,
@@ -1225,13 +1226,11 @@ export async function installWorktreeDependencies(
 
     let output = '';
     const cap = 40_000;
-    const append = (chunk: Buffer | string) => {
-      if (output.length < cap) {
-        output += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-      }
+    const append = (chunk: string) => {
+      if (output.length < cap) output += chunk.slice(0, cap - output.length);
     };
-    child.stdout?.on('data', append);
-    child.stderr?.on('data', append);
+    child.stdout.setEncoding('utf8').on('data', append);
+    child.stderr.setEncoding('utf8').on('data', append);
 
     let settled = false;
     let aborted = false;
@@ -1850,8 +1849,14 @@ export async function getWorktreeDiff(
           } else {
             const content = buf.toString('utf8');
             const lines = content.split(/\r?\n/);
+            // A trailing newline terminates the last line. It does not add another one.
+            if (lines.at(-1) === '') lines.pop();
             lineCount = lines.length;
-            patch += `\ndiff --git a/${rel} b/${rel}\nnew file mode 100644\n--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${lineCount} @@\n${lines.map((l) => `+${l}`).join('\n')}\n`;
+            patch += `\ndiff --git a/${rel} b/${rel}\nnew file mode 100644\n`;
+            if (lineCount > 0) {
+              patch += `--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${lineCount} @@\n${lines.map((l) => `+${l}`).join('\n')}\n`;
+              if (!content.endsWith('\n')) patch += '\\ No newline at end of file\n';
+            }
           }
         } else {
           patch += `\ndiff --git a/${rel} b/${rel}\nnew file (binary or >200KB)\n`;
@@ -1884,14 +1889,13 @@ export async function getWorktreeDiff(
       'HEAD',
       '--',
     ]);
-    const netTracked = new Set(
-      netHeadRes.stdout
-        .split('\0')
-        .map((s) => s.trim())
-        .filter(Boolean)
-    );
-    for (const u of untrackedPaths) netTracked.add(u);
-    netUncommittedFileCount = netTracked.size;
+    if (netHeadRes.exitCode === 0) {
+      const netTracked = new Set(netHeadRes.stdout.split('\0').filter(Boolean));
+      for (const u of untrackedPaths) netTracked.add(u);
+      netUncommittedFileCount = netTracked.size;
+    } else {
+      netUncommittedFileCount = uncommittedFileCount;
+    }
   } else if (hasUncommitted) {
     netUncommittedFileCount = uncommittedFileCount;
   }
@@ -3002,7 +3006,7 @@ function assertInteractiveWindowsDesktop(actionLabel: string): void {
   const desktop = getWindowsDesktopName();
   if (desktop && desktop.toLowerCase() !== 'default') {
     throw new Error(
-      `当前 4318 服务运行在后台隔离桌面（${desktop}，通常是由 AI 助手终端启动），无法直接向你的 Windows 桌面弹出「${actionLabel}」窗口。请双击项目目录中的「启动工作台.cmd」由你自己桌面接管启动 4318 服务，即可正常弹窗。`
+      `当前 ${PORT} 服务运行在后台隔离桌面（${desktop}，通常是由 AI 助手终端启动），无法直接向你的 Windows 桌面弹出「${actionLabel}」窗口。请在自己的桌面使用相同端口和数据目录运行「启动工作台.cmd」接管服务。`
     );
   }
 }
@@ -3205,11 +3209,11 @@ if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
       );
       let out = '';
       let err = '';
-      child.stdout.on('data', (d: Buffer) => {
-        out += d.toString('utf8');
+      child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+        out += chunk;
       });
-      child.stderr.on('data', (d: Buffer) => {
-        err += d.toString('utf8');
+      child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+        err += chunk;
       });
       child.on('error', (e) => reject(new Error(`无法打开系统目录选择器：${e.message}`)));
       child.on('close', (code) => {
@@ -3233,8 +3237,8 @@ if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
         { stdio: ['ignore', 'pipe', 'pipe'] }
       );
       let out = '';
-      child.stdout.on('data', (d: Buffer) => {
-        out += d.toString('utf8');
+      child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+        out += chunk;
       });
       child.on('close', (code) => {
         const picked = out.trim().replace(/\/+$/, '');
@@ -3253,8 +3257,8 @@ if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
       return new Promise((resolve) => {
         const child = spawn(bin, [...args], { stdio: ['ignore', 'pipe', 'pipe'] });
         let out = '';
-        child.stdout.on('data', (d: Buffer) => {
-          out += d.toString('utf8');
+        child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+          out += chunk;
         });
         child.on('close', (code) => {
           const picked = out.trim();

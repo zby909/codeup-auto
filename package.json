@@ -21,7 +21,8 @@
     "start": "node scripts/start.mjs --no-open",
     "start:open": "node scripts/start.mjs",
     "typecheck": "pnpm --filter server typecheck && pnpm --filter web typecheck",
-    "test": "node --test \"server/tests/*.test.mjs\"",
+    "test": "pnpm --filter server build && pnpm run test:compiled",
+    "test:compiled": "node --test \"server/tests/*.test.mjs\"",
     "pack:share": "node scripts/pack-share.mjs",
     "pack:release": "node scripts/pack-release.mjs",
     "pack:portable": "node scripts/pack-portable.mjs"

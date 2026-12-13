@@ -674,12 +674,19 @@ export function getLatestRunsByWorkitem(): Map<string, RunRecord> {
 }
 
 export function deleteRunRecord(id: string): void {
-  db.prepare(
-    'DELETE FROM dispatching_followups WHERE id IN (SELECT id FROM run_followup_queue WHERE run_id = ?)'
-  ).run(id);
-  db.prepare('DELETE FROM run_followup_queue WHERE run_id = ?').run(id);
-  db.prepare('DELETE FROM run_events WHERE run_id = ?').run(id);
-  db.prepare('DELETE FROM runs WHERE id = ?').run(id);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(
+      'DELETE FROM dispatching_followups WHERE id IN (SELECT id FROM run_followup_queue WHERE run_id = ?)'
+    ).run(id);
+    db.prepare('DELETE FROM run_followup_queue WHERE run_id = ?').run(id);
+    db.prepare('DELETE FROM run_events WHERE run_id = ?').run(id);
+    db.prepare('DELETE FROM runs WHERE id = ?').run(id);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 }
 
 export function recoverStaleRunningRuns(): number {
@@ -782,6 +789,22 @@ export function listRunEvents(runId: string): RunEventRecord[] {
     .all(runId) as unknown as RunEventRecord[];
 }
 
+export function countRunUserEvents(runId: string): number {
+  const row = db
+    .prepare("SELECT COUNT(*) AS count FROM run_events WHERE run_id = ? AND kind = 'user'")
+    .get(runId) as { count: number };
+  return row.count;
+}
+
+// Read newest-first so callers can stop as soon as their context is full. Tool output
+// and thinking traces can be much larger than the conversation itself.
+export function recentRunMessages(runId: string, usersOnly = false) {
+  const kinds = usersOnly ? "kind = 'user'" : "kind IN ('user', 'message')";
+  return db
+    .prepare(`SELECT kind, content, meta FROM run_events WHERE run_id = ? AND ${kinds} ORDER BY seq DESC`)
+    .iterate(runId) as unknown as Iterable<Pick<RunEventRecord, 'kind' | 'content' | 'meta'>>;
+}
+
 export interface RunEventsWindowMeta {
   total: number;
   loaded: number;
@@ -829,7 +852,7 @@ export function listRunEventsWindow(
         events: batch,
         meta: {
           total,
-          loaded: total,
+          loaded: batch.length,
           hasMore: false,
           omittedCount: 0,
           windowStartSeq: batch[0]?.seq ?? 1,

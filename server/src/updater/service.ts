@@ -165,6 +165,12 @@ export function isUpdateInProgress(): boolean {
   return BUSY_UPDATE_PHASES.has(updateJob.phase);
 }
 
+export function assertUpdateIdle(): void {
+  if (isUpdateInProgress()) {
+    throw Object.assign(new Error('平台正在执行在线更新，请等待更新重启完成后再操作'), { status: 409 });
+  }
+}
+
 export function setUpdaterRestartHandler(fn: () => void): void {
   restartHandler = fn;
 }
@@ -679,16 +685,15 @@ function runCommandStreaming(
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let tail = '';
-    const onData = (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
+    const onData = (text: string) => {
       tail = (tail + text).slice(-2000);
       for (const line of text.split(/\r?\n/)) {
         const clean = line.trim();
         if (clean) appendLog(clean);
       }
     };
-    child.stdout?.on('data', onData);
-    child.stderr?.on('data', onData);
+    child.stdout.setEncoding('utf8').on('data', onData);
+    child.stderr.setEncoding('utf8').on('data', onData);
 
     const timer = setTimeout(() => {
       try {
@@ -722,18 +727,20 @@ function runCommandStreaming(
   });
 }
 
-function hashServerRuntimeDeps(): string {
-  const hash = crypto.createHash('sha256');
-  const serverPkgPath = path.join(ROOT_DIR, 'server', 'package.json');
-  if (fs.existsSync(serverPkgPath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(serverPkgPath, 'utf8')) as Record<string, unknown>;
-      hash.update(JSON.stringify(parsed.dependencies || {}));
-    } catch {
-      hash.update('err');
-    }
+function serverRuntimeDeps(): { manifest: string; missing: boolean } {
+  const dir = path.join(ROOT_DIR, 'server');
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    const deps = pkg.dependencies || {};
+    return {
+      manifest: JSON.stringify(deps),
+      missing: Object.keys(deps).some((name) =>
+        !fs.existsSync(path.join(dir, 'node_modules', name, 'package.json'))
+      ),
+    };
+  } catch {
+    return { manifest: '', missing: true };
   }
-  return hash.digest('hex');
 }
 
 function resolveNpmExec(): { command: string; prefixArgs: string[]; shell: boolean } {
@@ -1078,7 +1085,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
     try {
       const hadPendingIncompleteUpdate = fs.existsSync(UPDATE_PENDING_FILE);
       const depsBefore = hashDependencyManifests();
-      const serverDepsBefore = hashServerRuntimeDeps();
+      const serverDepsBefore = serverRuntimeDeps();
       let prebuiltApplied = false;
 
       // Mark update transaction pending BEFORE modifying files so if install/build fails mid-way,
@@ -1127,7 +1134,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
       }
 
       const depsAfter = hashDependencyManifests();
-      const serverDepsAfter = hashServerRuntimeDeps();
+      const serverDepsAfter = serverRuntimeDeps();
       const isPortableRuntime =
         fs.existsSync(path.join(ROOT_DIR, '.runtime', 'node')) ||
         (prebuiltApplied && !fs.existsSync(path.join(ROOT_DIR, 'web', 'node_modules')));
@@ -1135,8 +1142,8 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
       if (prebuiltApplied && isPortableRuntime) {
         const needsServerRuntimeInstall =
           hadPendingIncompleteUpdate ||
-          serverDepsBefore !== serverDepsAfter ||
-          !fs.existsSync(path.join(ROOT_DIR, 'server', 'node_modules', 'express', 'package.json'));
+          serverDepsBefore.manifest !== serverDepsAfter.manifest ||
+          serverDepsAfter.missing;
         if (needsServerRuntimeInstall) {
           const npm = resolveNpmExec();
           setPhase(
@@ -1160,7 +1167,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
           hadPendingIncompleteUpdate ||
           depsBefore !== depsAfter ||
           !fs.existsSync(path.join(ROOT_DIR, 'node_modules')) ||
-          !fs.existsSync(path.join(ROOT_DIR, 'server', 'node_modules')) ||
+          serverDepsAfter.missing ||
           !fs.existsSync(path.join(ROOT_DIR, 'web', 'node_modules'));
 
         if (needsInstall) {
@@ -1219,15 +1226,19 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
       cachedCheck = null;
 
       if (process.env.CODEUP_MANAGED_BY_STARTER === '1' && restartHandler) {
-        if (getActiveRunIds().length > 0 || getPendingRunStartCount() > 0) {
+        const skipRestartIfBusy = () => {
+          if (!getActiveRunIds().length && !getPendingRunStartCount() && !getActiveWriteOperationCount()) {
+            return false;
+          }
           updateJob.needsManualRestart = true;
           setPhase(
             'completed',
-            '代码与产物已更新完成，但检测到仍有运行中的 AI 任务，为防中断已跳过自动重启，请待任务结束后手动重启服务。'
+            '代码与产物已更新完成，仍有 AI 任务或工作区写操作正在进行，已跳过自动重启。请在操作结束后手动重启服务。'
           );
           updateJob.finishedAt = Date.now();
-          return;
-        }
+          return true;
+        };
+        if (skipRestartIfBusy()) return;
         setPhase(
           'restarting',
           prebuiltApplied
@@ -1236,7 +1247,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
         );
         updateJob.finishedAt = Date.now();
         setTimeout(() => {
-          restartHandler?.();
+          if (!skipRestartIfBusy()) restartHandler?.();
         }, 650);
       } else {
         updateJob.needsManualRestart = true;

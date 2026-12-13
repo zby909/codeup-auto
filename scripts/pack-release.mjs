@@ -4,84 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stageProjectFiles, zipProject } from './package-files.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const RELEASE_DIR = path.join(ROOT_DIR, 'release');
-
-const INCLUDE_FILES = [
-  'package.json',
-  'pnpm-workspace.yaml',
-  'pnpm-lock.yaml',
-  'tsconfig.base.json',
-  '.gitignore',
-  '.gitattributes',
-  'README.md',
-  '启动工作台.cmd',
-  'start.command',
-  'scripts/start.mjs',
-  'scripts/pack-share.mjs',
-  'scripts/pack-release.mjs',
-  'scripts/pack-portable.mjs',
-  'server/package.json',
-  'server/tsconfig.json',
-  'web/package.json',
-  'web/tsconfig.json',
-  'web/vite.config.ts',
-  'web/index.html',
-];
-
-const INCLUDE_DIRS = [
-  'server/src',
-  'server/dist',
-  'server/tests',
-  'web/src',
-  'web/dist',
-  'web/public',
-];
-
-const FORBIDDEN_PATTERNS = [
-  /(^|[\\/])\.data([\\/]|$)/i,
-  /(^|[\\/])\.local([\\/]|$)/i,
-  /(^|[\\/])\.runtime([\\/]|$)/i,
-  /(^|[\\/])node_modules([\\/]|$)/i,
-  /(^|[\\/])\.env(\..+)?$/i,
-  /workbench\.db/i,
-  /云效token/i,
-];
-
-function copyDirFiltered(srcDir, destDir) {
-  if (!fs.existsSync(srcDir)) return 0;
-  fs.mkdirSync(destDir, { recursive: true });
-  let count = 0;
-  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
-    const srcPath = path.join(srcDir, entry.name);
-    const destPath = path.join(destDir, entry.name);
-    const relPath = path.relative(ROOT_DIR, srcPath);
-    if (FORBIDDEN_PATTERNS.some((re) => re.test(relPath))) continue;
-    if (entry.isDirectory()) {
-      count += copyDirFiltered(srcPath, destPath);
-    } else if (entry.isFile()) {
-      fs.copyFileSync(srcPath, destPath);
-      count++;
-    }
-  }
-  return count;
-}
-
-function listAllFiles(dir, base = dir) {
-  const out = [];
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      out.push(...listAllFiles(full, base));
-    } else {
-      out.push(path.relative(base, full));
-    }
-  }
-  return out;
-}
 
 function gitQuiet(args) {
   const res = spawnSync('git', args, {
@@ -124,30 +52,7 @@ function main() {
   fs.mkdirSync(stageDir, { recursive: true });
 
   try {
-    let copiedCount = 0;
-    for (const rel of INCLUDE_FILES) {
-      const src = path.join(ROOT_DIR, rel);
-      if (!fs.existsSync(src)) continue;
-      const dest = path.join(stageDir, rel);
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      if (rel.endsWith('.cmd') || rel.endsWith('.bat')) {
-        const raw = fs.readFileSync(src, 'utf8').replace(/\r?\n/g, '\r\n');
-        fs.writeFileSync(dest, raw, 'utf8');
-      } else if (rel.endsWith('.command') || rel.endsWith('.sh')) {
-        const raw = fs.readFileSync(src, 'utf8').replace(/\r\n/g, '\n');
-        fs.writeFileSync(dest, raw, 'utf8');
-        if (process.platform !== 'win32') {
-          fs.chmodSync(dest, 0o755);
-        }
-      } else {
-        fs.copyFileSync(src, dest);
-      }
-      copiedCount++;
-    }
-
-    for (const relDir of INCLUDE_DIRS) {
-      copiedCount += copyDirFiltered(path.join(ROOT_DIR, relDir), path.join(stageDir, relDir));
-    }
+    let copiedCount = stageProjectFiles(stageDir, { includeDist: true });
 
     const releaseMeta = {
       version,
@@ -167,32 +72,7 @@ function main() {
     );
     copiedCount++;
 
-    // Strict privacy check before zipping
-    const stagedFiles = listAllFiles(stageDir);
-    const leaked = stagedFiles.filter((f) => FORBIDDEN_PATTERNS.some((re) => re.test(f)));
-    if (leaked.length > 0) {
-      throw new Error(`隐私检查拦截：发现敏感文件 ${leaked.join(', ')}`);
-    }
-
-    if (process.platform === 'win32') {
-      const psCmd = `Compress-Archive -Path '${stageDir.replace(/'/g, "''")}' -DestinationPath '${zipPath.replace(/'/g, "''")}' -Force`;
-      const res = spawnSync(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', psCmd],
-        { encoding: 'utf8', windowsHide: true }
-      );
-      if (res.status !== 0) {
-        throw new Error(`打包失败：${res.stderr || res.stdout}`);
-      }
-    } else {
-      const res = spawnSync('zip', ['-rq', zipPath, 'codeup-auto'], {
-        cwd: tmpBase,
-        encoding: 'utf8',
-      });
-      if (res.status !== 0) {
-        throw new Error(`打包失败：${res.stderr || res.stdout}`);
-      }
-    }
+    zipProject(stageDir, zipPath);
 
     const zipBuf = fs.readFileSync(zipPath);
     const sha256 = crypto.createHash('sha256').update(zipBuf).digest('hex');

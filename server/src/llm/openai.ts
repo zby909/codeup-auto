@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { validateOptionalCliArg } from '../runners/context-sync.js';
-import { resolveCliSpawnSpec, shouldHideChildWindow } from '../runners/detect.js';
+import { killChildProcessTree, resolveCliSpawnSpec, shouldHideChildWindow, type CliSpawnSpec } from '../runners/detect.js';
 import { getRunnerModelsCatalog } from '../runners/models.js';
 import { resolveSystemProxyEnv } from '../runners/proxy.js';
 
@@ -115,6 +116,69 @@ function extractJsonObject(raw: string): Partial<DraftDeliveryOutput> | null {
   return null;
 }
 
+function runDraftCli(
+  runner: 'pi' | 'codex' | 'claude',
+  spec: CliSpawnSpec,
+  args: string[],
+  stdin?: string,
+  outputFile?: string
+): Promise<Partial<DraftDeliveryOutput> | null> {
+  return new Promise((resolve) => {
+    const child = spawn(spec.command, [...spec.prefixArgs, ...args], {
+      cwd: os.tmpdir(),
+      shell: false,
+      detached: process.platform !== 'win32',
+      windowsHide: shouldHideChildWindow(),
+      env: { ...process.env, ...resolveSystemProxyEnv() },
+      stdio: 'pipe',
+    });
+    child.stdin.on('error', () => {}); // A CLI can exit before it consumes the prompt.
+    child.stdin.end(stdin);
+    let out = '';
+    let err = '';
+    child.stdout.setEncoding('utf8').on('data', (text: string) => {
+      if (out.length < 64_000) out += text.slice(0, 64_000 - out.length);
+    });
+    child.stderr.setEncoding('utf8').on('data', (text: string) => {
+      if (err.length < 32_000) err += text.slice(0, 32_000 - err.length);
+    });
+
+    let settled = false;
+    const timer = setTimeout(() => {
+      settled = true;
+      console.warn(`[draft-delivery] ${runner} CLI timed out after 45s`);
+      killChildProcessTree(child);
+      resolve(null);
+    }, 45_000);
+    child.once('error', (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      console.warn(`[draft-delivery] ${runner} CLI spawn error:`, error.message);
+      resolve(null);
+    });
+    child.once('close', (code) => {
+      if (settled) return;
+      clearTimeout(timer);
+      if (code !== 0) {
+        console.warn(`[draft-delivery] ${runner} CLI exited ${code}: ${err.trim().slice(-200)}`);
+        resolve(null);
+        return;
+      }
+      if (outputFile) {
+        try {
+          out = fs.readFileSync(outputFile, 'utf8').trim() || out;
+        } catch {
+          // Older Codex versions may only write to stdout.
+        }
+      }
+      const parsed = extractJsonObject(out);
+      if (!parsed) console.warn(`[draft-delivery] ${runner} CLI output not valid JSON`);
+      resolve(parsed);
+    });
+  });
+}
+
 async function runPiDraftLlm(prompt: string): Promise<Partial<DraftDeliveryOutput> | null> {
   const spec = resolveCliSpawnSpec('pi');
   if (!spec || spec.shell) return null;
@@ -134,326 +198,70 @@ async function runPiDraftLlm(prompt: string): Promise<Partial<DraftDeliveryOutpu
     }
   }
 
-  const isWin = process.platform === 'win32';
-  const tmpFile = path.join(
-    os.tmpdir(),
-    `codeup-draft-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.txt`
-  );
-  fs.writeFileSync(tmpFile, prompt, 'utf8');
-
-  const args = ['--print', '--no-session', '--no-tools', '--no-mcp', '--thinking', 'low'];
-  if (fastModel) {
-    args.push('--model', fastModel);
+  const tmpFile = path.join(os.tmpdir(), `codeup-draft-${randomUUID()}.txt`);
+  try {
+    fs.writeFileSync(tmpFile, prompt, 'utf8');
+    const args = ['--print', '--no-session', '--no-tools', '--no-mcp', '--thinking', 'low'];
+    if (fastModel) args.push('--model', fastModel);
+    args.push('--', `@${tmpFile}`, '请严格按照附带文件内容只输出 JSON 对象。');
+    return await runDraftCli('pi', spec, args);
+  } finally {
+    safeRmSync(tmpFile);
   }
-  args.push('--', `@${tmpFile}`, '请严格按照附带文件内容只输出 JSON 对象。');
-
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (val: Partial<DraftDeliveryOutput> | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      safeRmSync(tmpFile);
-      resolve(val);
-    };
-    const child = spawn(spec.command, [...spec.prefixArgs, ...args], {
-      cwd: os.tmpdir(),
-      shell: false,
-      windowsHide: shouldHideChildWindow(),
-      env: { ...process.env, ...resolveSystemProxyEnv() },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let out = '';
-    let err = '';
-    child.stdout.on('data', (d: Buffer) => {
-      if (out.length < 64_000) out += d.toString('utf8');
-    });
-    child.stderr.on('data', (d: Buffer) => {
-      if (err.length < 32_000) err += d.toString('utf8');
-    });
-    const timer = setTimeout(() => {
-      console.warn('[draft-delivery] pi CLI timed out after 45s');
-      try {
-        if (isWin && child.pid) {
-          const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-            stdio: 'ignore',
-            windowsHide: true,
-          });
-          killer.on('error', () => {
-            // ignore
-          });
-        } else {
-          child.kill('SIGTERM');
-        }
-      } catch {
-        // ignore
-      }
-      finish(null);
-    }, 45_000);
-
-    child.on('close', (code) => {
-      if (code !== 0) {
-        console.warn(`[draft-delivery] pi CLI exited ${code}: ${err.trim().slice(0, 200)}`);
-        finish(null);
-        return;
-      }
-      const parsed = extractJsonObject(out);
-      if (!parsed) {
-        console.warn(`[draft-delivery] pi CLI output not valid JSON: ${out.trim().slice(0, 200)}`);
-      }
-      finish(parsed);
-    });
-    child.on('error', (spawnErr) => {
-      console.warn('[draft-delivery] pi CLI spawn error:', spawnErr.message);
-      finish(null);
-    });
-  });
 }
 
 async function runCodexDraftLlm(prompt: string): Promise<Partial<DraftDeliveryOutput> | null> {
   const spec = resolveCliSpawnSpec('codex');
   if (!spec || spec.shell) return null;
-  const isWin = process.platform === 'win32';
-  const tmpOut = path.join(
-    os.tmpdir(),
-    `codeup-codex-draft-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.txt`
-  );
-
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (val: Partial<DraftDeliveryOutput> | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      safeRmSync(tmpOut);
-      resolve(val);
-    };
-    const child = spawn(
-      spec.command,
-      [
-        ...spec.prefixArgs,
-        'exec',
-        '--ephemeral',
-        '--skip-git-repo-check',
-        '-s',
-        'read-only',
-        '-c',
-        'mcp_servers={}',
-        '-c',
-        'model_reasoning_effort="low"',
-        '-o',
-        tmpOut,
-        '-',
-      ],
-      {
-        cwd: os.tmpdir(),
-        shell: false,
-        windowsHide: shouldHideChildWindow(),
-        env: { ...process.env, ...resolveSystemProxyEnv() },
-        stdio: ['pipe', 'pipe', 'pipe'],
-      }
-    );
-    child.stdin.on('error', () => {
-      // ignore EPIPE
-    });
-    child.stdin.write(prompt, 'utf8');
-    child.stdin.end();
-    let out = '';
-    let err = '';
-    child.stdout.on('data', (d: Buffer) => {
-      if (out.length < 64_000) out += d.toString('utf8');
-    });
-    child.stderr.on('data', (d: Buffer) => {
-      if (err.length < 32_000) err += d.toString('utf8');
-    });
-
-    const timer = setTimeout(() => {
-      console.warn('[draft-delivery] codex CLI timed out after 45s');
-      try {
-        if (isWin && child.pid) {
-          const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-            stdio: 'ignore',
-            windowsHide: true,
-          });
-          killer.on('error', () => {
-            // ignore
-          });
-        } else {
-          child.kill('SIGTERM');
-        }
-      } catch {
-        // ignore
-      }
-      finish(null);
-    }, 45_000);
-
-    child.on('close', (code) => {
-      let finalText = out;
-      if (fs.existsSync(tmpOut)) {
-        try {
-          const fromFile = fs.readFileSync(tmpOut, 'utf8').trim();
-          if (fromFile) finalText = fromFile;
-        } catch {
-          // ignore
-        }
-      }
-      if (code !== 0) {
-        console.warn(`[draft-delivery] codex CLI exited ${code}: ${err.trim().slice(-200)}`);
-        finish(null);
-        return;
-      }
-      const parsed = extractJsonObject(finalText);
-      if (!parsed) {
-        console.warn(
-          `[draft-delivery] codex CLI output not valid JSON: ${finalText.trim().slice(0, 200)}`
-        );
-      }
-      finish(parsed);
-    });
-    child.on('error', (spawnErr) => {
-      console.warn('[draft-delivery] codex CLI spawn error:', spawnErr.message);
-      finish(null);
-    });
-  });
+  const tmpOut = path.join(os.tmpdir(), `codeup-codex-draft-${randomUUID()}.txt`);
+  try {
+    const args = [
+      'exec', '--ephemeral', '--skip-git-repo-check', '-s', 'read-only',
+      '-c', 'mcp_servers={}', '-c', 'model_reasoning_effort="low"', '-o', tmpOut, '-',
+    ];
+    return await runDraftCli('codex', spec, args, prompt, tmpOut);
+  } finally {
+    safeRmSync(tmpOut);
+  }
 }
 
 async function runClaudeDraftLlm(prompt: string): Promise<Partial<DraftDeliveryOutput> | null> {
   const spec = resolveCliSpawnSpec('claude');
   if (!spec || spec.shell) return null;
-  const isWin = process.platform === 'win32';
-
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (val: Partial<DraftDeliveryOutput> | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(val);
-    };
-    const child = spawn(
-      spec.command,
-      [
-        ...spec.prefixArgs,
-        '-p',
-        '--output-format',
-        'text',
-        '--permission-mode',
-        'plan',
-        '--no-session-persistence',
-        '--strict-mcp-config',
-        '--tools',
-        '',
-        '--disallowedTools',
-        'Bash,PowerShell,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch',
-      ],
-      {
-        cwd: os.tmpdir(),
-        shell: false,
-        windowsHide: shouldHideChildWindow(),
-        env: { ...process.env, ...resolveSystemProxyEnv() },
-        stdio: ['pipe', 'pipe', 'pipe'],
-      }
-    );
-    child.stdin.on('error', () => {
-      // ignore EPIPE
-    });
-    child.stdin.write(prompt, 'utf8');
-    child.stdin.end();
-    let out = '';
-    let err = '';
-    child.stdout.on('data', (d: Buffer) => {
-      if (out.length < 64_000) out += d.toString('utf8');
-    });
-    child.stderr.on('data', (d: Buffer) => {
-      if (err.length < 32_000) err += d.toString('utf8');
-    });
-
-    const timer = setTimeout(() => {
-      console.warn('[draft-delivery] claude CLI timed out after 45s');
-      try {
-        if (isWin && child.pid) {
-          const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-            stdio: 'ignore',
-            windowsHide: true,
-          });
-          killer.on('error', () => {
-            // ignore
-          });
-        } else {
-          child.kill('SIGTERM');
-        }
-      } catch {
-        // ignore
-      }
-      finish(null);
-    }, 45_000);
-
-    child.on('close', (code) => {
-      if (code !== 0) {
-        console.warn(`[draft-delivery] claude CLI exited ${code}: ${err.trim().slice(-200)}`);
-        finish(null);
-        return;
-      }
-      const parsed = extractJsonObject(out);
-      if (!parsed) {
-        console.warn(
-          `[draft-delivery] claude CLI output not valid JSON: ${out.trim().slice(0, 200)}`
-        );
-      }
-      finish(parsed);
-    });
-    child.on('error', (spawnErr) => {
-      console.warn('[draft-delivery] claude CLI spawn error:', spawnErr.message);
-      finish(null);
-    });
-  });
+  const args = [
+    '-p', '--output-format', 'text', '--permission-mode', 'plan',
+    '--no-session-persistence', '--strict-mcp-config', '--tools', '', '--disallowedTools',
+    'Bash,PowerShell,Edit,Write,MultiEdit,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch',
+  ];
+  return runDraftCli('claude', spec, args, prompt);
 }
 
 export async function generateDeliveryDraft(
   input: DraftDeliveryInput
 ): Promise<DraftDeliveryOutput> {
-  const target: DraftDeliveryTarget = input.target || 'all';
+  const target = input.target || 'all';
   const fallback = buildFallbackDraft(input, target);
   const prompt = buildDraftPrompt(input, target);
 
-  // 1. Prefer local AI CLI (no-tools fast ephemeral generation: Pi CLI -> Codex CLI -> Claude Code CLI)
-  const piParsed = await runPiDraftLlm(prompt);
-  if (hasTargetDraft(piParsed, target)) {
+  for (const [source, generate] of [
+    ['pi', runPiDraftLlm],
+    ['codex', runCodexDraftLlm],
+    ['claude', runClaudeDraftLlm],
+  ] as const) {
+    const parsed = await generate(prompt).catch((error) => {
+      console.warn(`[draft-delivery] ${source} failed:`, error instanceof Error ? error.message : error);
+      return null;
+    });
+    if (!hasTargetDraft(parsed, target)) continue;
     return {
-      commitMessage: piParsed.commitMessage || fallback.commitMessage,
-      mrTitle: piParsed.mrTitle || fallback.mrTitle,
-      commentBody: piParsed.commentBody || fallback.commentBody,
+      commitMessage: parsed.commitMessage || fallback.commitMessage,
+      mrTitle: parsed.mrTitle || fallback.mrTitle,
+      commentBody: parsed.commentBody || fallback.commentBody,
       usedLlm: true,
-      source: 'pi',
+      source,
       target,
     };
   }
-
-  const codexParsed = await runCodexDraftLlm(prompt);
-  if (hasTargetDraft(codexParsed, target)) {
-    return {
-      commitMessage: codexParsed.commitMessage || fallback.commitMessage,
-      mrTitle: codexParsed.mrTitle || fallback.mrTitle,
-      commentBody: codexParsed.commentBody || fallback.commentBody,
-      usedLlm: true,
-      source: 'codex',
-      target,
-    };
-  }
-
-  const claudeParsed = await runClaudeDraftLlm(prompt);
-  if (hasTargetDraft(claudeParsed, target)) {
-    return {
-      commitMessage: claudeParsed.commitMessage || fallback.commitMessage,
-      mrTitle: claudeParsed.mrTitle || fallback.mrTitle,
-      commentBody: claudeParsed.commentBody || fallback.commentBody,
-      usedLlm: true,
-      source: 'claude',
-      target,
-    };
-  }
-
-  // 2. Offline / no-CLI smart fallback template
   return fallback;
 }
 

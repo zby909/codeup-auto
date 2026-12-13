@@ -23,6 +23,8 @@ import { TaskDetailPane } from './components/TaskDetailPane';
 import { TaskSidebar } from './components/TaskSidebar';
 import { TopBar } from './components/TopBar';
 import { UpdateModal } from './components/UpdateModal';
+import { contiguousWindowEnd, mergeEventsBySeq } from './utils/runEvents';
+import { createPrefsWriter, mergePrefs, type PrefsPatch } from './utils/workitemPrefs';
 import { inspectPendingYunxiaoSync } from './utils/yunxiaoSync';
 import type {
   CliInfo,
@@ -295,6 +297,8 @@ export default function App() {
   const [runEvents, setRunEvents] = useState<RunEventRecord[]>([]);
   const runEventsRef = useRef<RunEventRecord[]>([]);
   const [runEventsMeta, setRunEventsMeta] = useState<RunEventsMeta | null>(null);
+  const runEventsMetaRef = useRef<RunEventsMeta | null>(null);
+  runEventsMetaRef.current = runEventsMeta;
   const [loadingOlderEvents, setLoadingOlderEvents] = useState(false);
   const [runQueue, setRunQueue] = useState<QueuedFollowupItem[]>([]);
   const runQueueRef = useRef<QueuedFollowupItem[]>([]);
@@ -386,8 +390,8 @@ export default function App() {
   const silentWorkitemsRefreshInFlightRef = useRef(false);
   const selectedWorkitemIdRef = useRef<string | null>(selectedWorkitemId);
   selectedWorkitemIdRef.current = selectedWorkitemId;
-  const notesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingNotesSaveRef = useRef<{ wid: string; val: string } | null>(null);
+  const [prefsWriter] = useState(() => createPrefsWriter(api.saveWorkitemPrefs));
+  const editsDuringLoadRef = useRef<{ id: string; patch: PrefsPatch } | null>(null);
   const notificationsEnabledRef = useRef(notificationsEnabled);
   const runStatusMapRef = useRef<Record<string, RunStatus>>({});
   const pendingRunSelectRef = useRef<{
@@ -507,34 +511,14 @@ export default function App() {
   selectRunHandlerRef.current = handleSelectRunFromDrawer;
 
   const persistPrefs = useCallback(
-    (workitemId: string, patch: Partial<WorkitemPrefs> & { updateLastUsed?: boolean }) => {
+    (workitemId: string, patch: PrefsPatch) => {
       if (!workitemId) return;
-      void api.saveWorkitemPrefs(workitemId, patch).catch(() => {});
+      if (editsDuringLoadRef.current?.id === workitemId) {
+        Object.assign(editsDuringLoadRef.current.patch, patch);
+      }
+      void prefsWriter.write(workitemId, patch).catch((error) => setBannerError(error.message));
       if (selectedWorkitemIdRef.current === workitemId) {
-        setWorkitemPrefs((prev) =>
-          prev
-            ? {
-                ...prev,
-                ...patch,
-              }
-            : ({
-                repo_id: patch.repo_id || '',
-                base_branch: patch.base_branch || '',
-                workspace_mode: patch.workspace_mode || 'worktree',
-                runner: patch.runner || '',
-                model: patch.model || '',
-                effort: patch.effort || '',
-                permission_mode: patch.permission_mode || '',
-                review_runner: patch.review_runner || '',
-                review_model: patch.review_model || '',
-                review_effort: patch.review_effort || '',
-                review_dialogue_mode: patch.review_dialogue_mode || '',
-                review_custom_prompt: patch.review_custom_prompt || '',
-                user_notes: patch.user_notes || '',
-                user_images: patch.user_images || [],
-                user_attachments: patch.user_attachments || [],
-              } as WorkitemPrefs)
-        );
+        setWorkitemPrefs((prev) => mergePrefs(prev, patch));
       }
       if (patch.repo_id !== undefined) {
         setWorkitems((prev) =>
@@ -560,7 +544,7 @@ export default function App() {
         );
       }
     },
-    []
+    [prefsWriter]
   );
 
   const loadBootstrap = useCallback(async () => {
@@ -770,13 +754,17 @@ export default function App() {
   const loadWorkitemDetail = useCallback(async (workitemId: string) => {
     if (!workitemId || selectedWorkitemIdRef.current !== workitemId) return;
     const seq = ++detailReqSeqRef.current;
+    const edits = { id: workitemId, patch: prefsWriter.unsaved(workitemId) };
+    editsDuringLoadRef.current = edits;
     setLoadingDetail(true);
     setBannerError('');
     try {
       const res = await api.getWorkitemDetail(workitemId);
       if (seq !== detailReqSeqRef.current || selectedWorkitemIdRef.current !== workitemId) return;
       setDetail(res.workitem);
-      setWorkitemPrefs(res.prefs || null);
+      // A response may predate edits that were saved while this request was in flight.
+      const prefs = Object.keys(edits.patch).length ? mergePrefs(res.prefs, edits.patch) : res.prefs;
+      setWorkitemPrefs(prefs);
       setTaskRuns(res.runs);
       setWorkitems((prev) =>
         prev.map((item) =>
@@ -802,7 +790,6 @@ export default function App() {
       );
 
       // Hydrate per-task cached preferences (repo, branch, engine, model, effort, permission, notes, images, attachments)
-      const prefs = res.prefs;
       const latestRun = res.runs[0];
       const curSettings = settingsRef.current;
       const curRepos = reposRef.current;
@@ -907,11 +894,12 @@ export default function App() {
       if (seq !== detailReqSeqRef.current || selectedWorkitemIdRef.current !== workitemId) return;
       setBannerError(e instanceof Error ? e.message : String(e));
     } finally {
+      if (editsDuringLoadRef.current === edits) editsDuringLoadRef.current = null;
       if (seq === detailReqSeqRef.current) {
         setLoadingDetail(false);
       }
     }
-  }, []);
+  }, [prefsWriter]);
 
   useEffect(() => {
     if (selectedWorkitemId) {
@@ -928,21 +916,6 @@ export default function App() {
   const resyncInFlightRef = useRef<Set<string>>(new Set());
   const resyncPendingRef = useRef<Set<string>>(new Set());
   const prevStreamingRunIdRef = useRef<string | null>(null);
-
-  const mergeEventsBySeq = useCallback(
-    (runId: string, base: RunEventRecord[], incoming: RunEventRecord[]): RunEventRecord[] => {
-      const bySeq = new Map<number, RunEventRecord>();
-      for (const ev of base) {
-        if (ev.run_id === runId) bySeq.set(ev.seq, ev);
-      }
-      for (const ev of incoming) {
-        if (!ev.run_id || ev.run_id === runId) bySeq.set(ev.seq, ev);
-      }
-      if (bySeq.size === 0) return [];
-      return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
-    },
-    []
-  );
 
   const syncRunSnapshotToLists = useCallback((updated: RunRecord) => {
     runStatusMapRef.current[updated.id] = updated.status;
@@ -1010,20 +983,10 @@ export default function App() {
         if (res.run.status !== 'running') {
           setStreamingDelta(null);
         }
-        const initialSameRunPrev = runEventsRef.current.filter((e) => e.run_id === reqRunId);
-        // Walk the contiguous prefix from initialSameRunPrev[0] so a live SSE event arriving
-        // ahead of a middle gap (e.g. local [1..100, 402]) never masks gap 101!
-        let prevContiguousEnd = 0;
-        if (initialSameRunPrev.length > 0) {
-          prevContiguousEnd = initialSameRunPrev[0].seq;
-          for (let i = 1; i < initialSameRunPrev.length; i++) {
-            if (initialSameRunPrev[i].seq === prevContiguousEnd + 1) {
-              prevContiguousEnd = initialSameRunPrev[i].seq;
-            } else {
-              break;
-            }
-          }
-        }
+        const prevContiguousEnd = contiguousWindowEnd(
+          runEventsRef.current,
+          runEventsMetaRef.current?.windowStartSeq ?? 0
+        );
 
         // If SSE reconnected after >1 window of events, catch up the middle gap via afterSeq
         const caughtUpEvents: RunEventRecord[] = [];
@@ -1034,7 +997,8 @@ export default function App() {
         ) {
           let cursor = prevContiguousEnd;
           for (let page = 0; page < 4 && cursor < res.eventsMeta.windowStartSeq - 1; page++) {
-            const deltaRes = await api.getRunEventsAfter(reqRunId, cursor, 500);
+            const remaining = res.eventsMeta.windowStartSeq - 1 - cursor;
+            const deltaRes = await api.getRunEventsAfter(reqRunId, cursor, Math.min(500, remaining));
             if (activeRunIdRef.current !== reqRunId) return;
             if (deltaRes.events.length === 0) break;
             for (const ev of deltaRes.events) {
@@ -1047,7 +1011,7 @@ export default function App() {
 
         // Read the LATEST ref & drain live SSE pending buffer AFTER all awaits so events arriving
         // mid-resync are never overwritten by a stale pre-await snapshot.
-        const latestSameRunPrev = runEventsRef.current.filter((e) => e.run_id === reqRunId);
+        const latestSameRunPrev = runEventsRef.current;
         const pending = opts?.drainPending ? opts.drainPending() : [];
         const incoming = [
           ...caughtUpEvents,
@@ -1127,12 +1091,13 @@ export default function App() {
         }
       }
     },
-    [applyServerQueue, mergeEventsBySeq, syncRunSnapshotToLists]
+    [applyServerQueue, syncRunSnapshotToLists]
   );
 
   // Effect 1: Load initial snapshot when activeRunId changes
   useEffect(() => {
     latestQueueSnapshotRef.current = null;
+    runEventsMetaRef.current = null;
     if (!activeRunId) {
       prevStreamingRunIdRef.current = null;
       setActiveRun(null);
@@ -1195,7 +1160,7 @@ export default function App() {
       if (cancelled || pendingEvents.length === 0) return;
       const batch = pendingEvents;
       pendingEvents = [];
-      const prev = runEventsRef.current.filter((e) => e.run_id === activeRunId);
+      const prev = runEventsRef.current;
       const merged = mergeEventsBySeq(activeRunId, prev, batch);
       const addedCount = Math.max(0, merged.length - prev.length);
       runEventsRef.current = merged;
@@ -1205,7 +1170,7 @@ export default function App() {
           prevMeta
             ? {
                 ...prevMeta,
-                total: Math.max(prevMeta.total + addedCount, merged.length),
+                total: Math.max(prevMeta.total, merged.at(-1)?.seq ?? 0, merged.length),
                 loaded: merged.length,
                 windowStartSeq: prevMeta.windowStartSeq || merged[0]?.seq || 0,
               }
@@ -1375,7 +1340,7 @@ export default function App() {
       if (deltaFlushTimer) clearTimeout(deltaFlushTimer);
       es.close();
     };
-  }, [activeRunId, isActiveRunStreaming, mergeEventsBySeq, resyncActiveRun]);
+  }, [activeRunId, isActiveRunStreaming, resyncActiveRun]);
 
   const handleSwitchYunxiaoProfile = async (profileId: string) => {
     setListError('');
@@ -1622,23 +1587,10 @@ export default function App() {
     ]);
   }, [refreshAllRuns, handleRefreshWorkitems, resyncActiveRun]);
 
-  const flushPendingNotesSave = useCallback(async () => {
-    if (notesTimerRef.current) {
-      clearTimeout(notesTimerRef.current);
-      notesTimerRef.current = null;
-    }
-    const pending = pendingNotesSaveRef.current;
-    if (!pending) return;
-    pendingNotesSaveRef.current = null;
-    if (selectedWorkitemIdRef.current === pending.wid) {
-      setWorkitemPrefs((prev) => (prev ? { ...prev, user_notes: pending.val } : prev));
-    }
-    await api.saveWorkitemPrefs(pending.wid, { user_notes: pending.val }).catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    void flushPendingNotesSave();
-  }, [workspaceTab, selectedWorkitemId, flushPendingNotesSave]);
+  const flushWorkitemPrefs = useCallback(() => {
+    const id = selectedWorkitemIdRef.current;
+    return id ? prefsWriter.flush(id) : Promise.resolve();
+  }, [prefsWriter]);
 
   const handleLaunchRun = async (mode: RunMode) => {
     if (!detail) return;
@@ -1652,7 +1604,7 @@ export default function App() {
     setLaunching(true);
     setBannerError('');
     try {
-      await flushPendingNotesSave();
+      await flushWorkitemPrefs();
       const { run } = await api.startRun({
         workitemId: launchWid,
         repoId: selectedRepoId,
@@ -1736,7 +1688,7 @@ export default function App() {
     }) => {
       const reqRunId = activeRunIdRef.current;
       if (!reqRunId) return;
-      await flushPendingNotesSave();
+      await flushWorkitemPrefs();
       const res = await api.continueRun(reqRunId, payload);
       syncRunSnapshotToLists(res.run);
       if (activeRunIdRef.current === reqRunId) {
@@ -1744,7 +1696,7 @@ export default function App() {
         if (Array.isArray(res.queue)) applyServerQueue(reqRunId, res.queue);
       }
     },
-    [flushPendingNotesSave, syncRunSnapshotToLists]
+    [flushWorkitemPrefs, syncRunSnapshotToLists]
   );
 
   const handleEnqueueFollowup = useCallback(
@@ -1759,7 +1711,7 @@ export default function App() {
     }) => {
       const reqRunId = activeRunIdRef.current;
       if (!reqRunId) return;
-      await flushPendingNotesSave();
+      await flushWorkitemPrefs();
       const res = await api.enqueueRunFollowup(reqRunId, payload);
       if (res.run) syncRunSnapshotToLists(res.run);
       if (activeRunIdRef.current === reqRunId) {
@@ -1767,7 +1719,7 @@ export default function App() {
         if (res.run) setActiveRun(res.run);
       }
     },
-    [applyServerQueue, flushPendingNotesSave, syncRunSnapshotToLists]
+    [applyServerQueue, flushWorkitemPrefs, syncRunSnapshotToLists]
   );
 
   const handleSteerRun = useCallback(
@@ -1782,7 +1734,7 @@ export default function App() {
     }) => {
       const reqRunId = activeRunIdRef.current;
       if (!reqRunId) return;
-      await flushPendingNotesSave();
+      await flushWorkitemPrefs();
       const res = await api.steerRun(reqRunId, payload);
       syncRunSnapshotToLists(res.run);
       if (activeRunIdRef.current === reqRunId) {
@@ -1790,7 +1742,7 @@ export default function App() {
         applyServerQueue(reqRunId, res.queue);
       }
     },
-    [applyServerQueue, flushPendingNotesSave, syncRunSnapshotToLists]
+    [applyServerQueue, flushWorkitemPrefs, syncRunSnapshotToLists]
   );
 
   const handleRunQueuedNow = useCallback(
@@ -1809,7 +1761,7 @@ export default function App() {
       setRunQueue((prev) => prev.filter((it) => it.id !== itemId));
 
       try {
-        await flushPendingNotesSave();
+        await flushWorkitemPrefs();
         const res = await api.runQueuedFollowupNow(reqRunId, itemId);
         hidden.delete(itemId);
         if (hidden.size === 0) optimisticHiddenQueueIdsRef.current.delete(reqRunId);
@@ -1845,7 +1797,7 @@ export default function App() {
         throw err;
       }
     },
-    [applyServerQueue, flushPendingNotesSave, resyncActiveRun, syncRunSnapshotToLists]
+    [applyServerQueue, flushWorkitemPrefs, resyncActiveRun, syncRunSnapshotToLists]
   );
 
   const handleRemoveQueuedItem = useCallback(
@@ -1924,14 +1876,14 @@ export default function App() {
   const handleResumeCrossReview = useCallback(async () => {
     const reqRunId = activeRunIdRef.current;
     if (!reqRunId) return;
-    await flushPendingNotesSave();
+    await flushWorkitemPrefs();
     const res = await api.resumeCrossReview(reqRunId);
     syncRunSnapshotToLists(res.run);
     if (activeRunIdRef.current === reqRunId) {
       setActiveRun(res.run);
       setServerCrossCheckpoint(null);
     }
-  }, [flushPendingNotesSave, syncRunSnapshotToLists]);
+  }, [flushWorkitemPrefs, syncRunSnapshotToLists]);
 
   const handleInterjectCrossReview = useCallback(
     async (payload: {
@@ -1960,23 +1912,9 @@ export default function App() {
   }, []);
 
   const handleUserNotesChange = useCallback(
-    (wid: string, val: string, immediate?: boolean) => {
+    (wid: string, val: string) => {
       setUserNotesMap((prev) => ({ ...prev, [wid]: val }));
-      if (notesTimerRef.current) {
-        clearTimeout(notesTimerRef.current);
-        notesTimerRef.current = null;
-      }
-      if (immediate) {
-        pendingNotesSaveRef.current = null;
-        persistPrefs(wid, { user_notes: val });
-      } else {
-        pendingNotesSaveRef.current = { wid, val };
-        notesTimerRef.current = setTimeout(() => {
-          notesTimerRef.current = null;
-          pendingNotesSaveRef.current = null;
-          persistPrefs(wid, { user_notes: val });
-        }, 400);
-      }
+      persistPrefs(wid, { user_notes: val });
     },
     [persistPrefs]
   );
@@ -2031,9 +1969,6 @@ export default function App() {
 
   const activeRunIdRef = useRef<string | null>(null);
   activeRunIdRef.current = activeRunId;
-  const runEventsMetaRef = useRef<RunEventsMeta | null>(null);
-  runEventsMetaRef.current = runEventsMeta;
-
   const handleLoadOlderEvents = useCallback(async (all = false) => {
     const reqRunId = activeRunIdRef.current;
     const meta = runEventsMetaRef.current;
@@ -2045,14 +1980,7 @@ export default function App() {
         all,
       });
       if (activeRunIdRef.current !== reqRunId) return;
-      const bySeq = new Map<number, RunEventRecord>();
-      for (const ev of runEventsRef.current) {
-        if (ev.run_id === reqRunId) bySeq.set(ev.seq, ev);
-      }
-      for (const ev of res.events) {
-        bySeq.set(ev.seq, ev);
-      }
-      const merged = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+      const merged = mergeEventsBySeq(reqRunId, runEventsRef.current, res.events);
       runEventsRef.current = merged;
       setRunEvents(merged);
       setRunEventsMeta((prevMeta) => ({
@@ -2136,7 +2064,7 @@ export default function App() {
     async (reviewMarkdown: string, customPrompt?: string) => {
       const curRunId = activeRunIdRef.current;
       if (!curRunId) return;
-      await flushPendingNotesSave();
+      await flushWorkitemPrefs();
       const trimmedCustom = (customPrompt || '').trim();
       const prompt = trimmedCustom
         ? [
@@ -2163,14 +2091,14 @@ export default function App() {
         setWorkspaceTab('stream');
       }
     },
-    [flushPendingNotesSave, syncRunSnapshotToLists]
+    [flushWorkitemPrefs, syncRunSnapshotToLists]
   );
 
   const handleSendCheckErrorToFix = useCallback(
     async (cmd: string, exitCode: number, output: string) => {
       const curRunId = activeRunIdRef.current;
       if (!curRunId) return;
-      await flushPendingNotesSave();
+      await flushWorkitemPrefs();
       const clipped = output.length > 12000 ? `${output.slice(0, 12000)}\n...(已截断，完整日志共 ${output.length} 字符)` : output;
       const prompt = [
         `本地校验命令 \`${cmd}\` 执行失败（退出码 ${exitCode}），请定位原因、修复代码并重新运行该校验命令直至通过：`,
@@ -2189,7 +2117,7 @@ export default function App() {
         setWorkspaceTab('stream');
       }
     },
-    [flushPendingNotesSave, syncRunSnapshotToLists]
+    [flushWorkitemPrefs, syncRunSnapshotToLists]
   );
 
   const handleDeleteRun = async (runId: string) => {
@@ -3146,7 +3074,7 @@ export default function App() {
                         reviewPromptPresets={settings?.review_prompt_presets}
                         onManageReviewPrompts={handleManageReviewPrompts}
                         onSaveReviewPrefs={persistPrefs}
-                        onBeforeCrossReview={flushPendingNotesSave}
+                        onBeforeCrossReview={flushWorkitemPrefs}
                         onResumeCrossReview={handleResumeCrossReview}
                         onRunUpdated={handleDiffRunUpdated}
                         onWorkitemUpdated={handleDiffWorkitemUpdated}

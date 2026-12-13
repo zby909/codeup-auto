@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
-const PORT = Number(process.env.PORT || 4318);
 const isWin = process.platform === 'win32';
 
 function printHeader() {
@@ -84,13 +83,8 @@ function sleepSync(ms) {
   Atomics.wait(view, 0, 0, ms);
 }
 
-function getHandoffMarkerPath(port) {
-  return path.join(ROOT_DIR, '.data', `.starter-handoff-${port}`);
-}
-
-function markStarterHandoff(port) {
+function markStarterHandoff(marker) {
   try {
-    const marker = getHandoffMarkerPath(port);
     fs.mkdirSync(path.dirname(marker), { recursive: true });
     fs.writeFileSync(marker, String(Date.now()), 'utf8');
   } catch {
@@ -98,9 +92,8 @@ function markStarterHandoff(port) {
   }
 }
 
-function wasRecentlyReplacedByStarter(port) {
+function wasRecentlyReplacedByStarter(marker) {
   try {
-    const marker = getHandoffMarkerPath(port);
     if (!fs.existsSync(marker)) return false;
     const ts = Number(fs.readFileSync(marker, 'utf8').trim());
     return Number.isFinite(ts) && Date.now() - ts >= 0 && Date.now() - ts < 5_000;
@@ -125,19 +118,7 @@ async function probeWorkbenchHealth(port) {
   }
 }
 
-function normalizePathForCompare(p) {
-  if (!p) return '';
-  let resolved = path.resolve(String(p));
-  const realpathFn = fs.realpathSync.native ?? fs.realpathSync;
-  try {
-    resolved = realpathFn(resolved);
-  } catch {
-    // ignore
-  }
-  return isWin ? resolved.toLowerCase() : resolved;
-}
-
-async function freeListeningPort(port) {
+async function freeListeningPort({ PORT: port, DATA_DIR, DB_PATH, normalizePathForCompare }, marker) {
   console.log(`[3/3] 检查端口 ${port} 占用状态...`);
   const pids = new Set();
 
@@ -181,6 +162,14 @@ async function freeListeningPort(port) {
     console.error(`       请设置独立端口 PORT=${port + 1} 与独立数据目录后启动。`);
     process.exit(1);
   }
+  if (
+    !health.dbPath ||
+    normalizePathForCompare(health.dbPath) !== normalizePathForCompare(DB_PATH) ||
+    (health.dataDir && normalizePathForCompare(health.dataDir) !== normalizePathForCompare(DATA_DIR))
+  ) {
+    console.error(`[错误] 端口 ${port} 上的工作台使用不同的数据库或数据目录，已取消覆盖重启。请设置独立端口 PORT=${port + 1}。`);
+    process.exit(1);
+  }
   if (Number(health.activeRunCount || 0) > 0 || health.updating === true) {
     const writeOpsNote =
       Number(health.activeWriteOps || 0) > 0 ? `，含 ${health.activeWriteOps} 项 Git/依赖写操作` : '';
@@ -197,7 +186,7 @@ async function freeListeningPort(port) {
     process.exit(1);
   }
 
-  markStarterHandoff(port);
+  markStarterHandoff(marker);
   const targetPids = [health.pid];
   for (const pid of targetPids) {
     console.log(`      发现空闲的旧工作台进程 PID=${pid}，正在停止...`);
@@ -229,35 +218,33 @@ async function main() {
 
   const serverEntry = path.join(ROOT_DIR, 'server', 'dist', 'index.js');
   const webEntry = path.join(ROOT_DIR, 'web', 'dist', 'index.html');
-  const serverExpressEntry = path.join(
-    ROOT_DIR,
-    'server',
-    'node_modules',
-    'express',
-    'package.json'
-  );
-  const hasPrebuiltRuntime =
-    fs.existsSync(serverEntry) &&
-    fs.existsSync(webEntry) &&
-    fs.existsSync(serverExpressEntry);
-
-  if (!hasPrebuiltRuntime) {
-    const rootNm = path.join(ROOT_DIR, 'node_modules');
-    const serverNm = path.join(ROOT_DIR, 'server', 'node_modules');
-    if (!fs.existsSync(rootNm) || !fs.existsSync(serverNm)) {
-      runPnpm(['install'], '[1/3] 首次启动：正在安装依赖');
-    }
-
-    if (!fs.existsSync(serverEntry) || !fs.existsSync(webEntry)) {
-      runPnpm(['build'], '[2/3] 未找到构建产物，正在构建前后端');
-    }
+  const needsBuild = !fs.existsSync(serverEntry) || !fs.existsSync(webEntry) ||
+    !fs.existsSync(path.join(ROOT_DIR, 'server', 'dist', 'config.js'));
+  const hasDependencies = (project, includeDev) => {
+    const dir = path.join(ROOT_DIR, project);
+    const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    const deps = includeDev ? { ...pkg.dependencies, ...pkg.devDependencies } : pkg.dependencies;
+    return Object.keys(deps).every((name) =>
+      fs.existsSync(path.join(dir, 'node_modules', name, 'package.json'))
+    );
+  };
+  if (!hasDependencies('server', needsBuild) || (needsBuild && !hasDependencies('web', true))) {
+    runPnpm(['install'], '[1/3] 正在补齐所需依赖');
+  }
+  if (needsBuild) {
+    runPnpm(['build'], '[2/3] 未找到构建产物，正在构建前后端');
   }
 
-  await freeListeningPort(PORT);
+  // Resolve relative data paths against the same cwd as the server child.
+  process.chdir(ROOT_DIR);
+  const config = await import('../server/dist/config.js');
+  const { PORT, DATA_DIR } = config;
+  const marker = path.join(DATA_DIR, `.starter-handoff-${PORT}`);
+  await freeListeningPort(config, marker);
   const noOpenFlag = process.argv.includes('--no-open');
 
   console.log('');
-  console.log(`[Codeup Auto] 正在启动本地服务，就绪后自动打开 http://127.0.0.1:${PORT}`);
+  console.log(`[Codeup Auto] 正在启动本地服务${noOpenFlag || process.env.OPEN_BROWSER === '0' ? '' : '，就绪后自动打开'} http://127.0.0.1:${PORT}`);
   console.log('[提示] 运行期间请勿关闭此窗口；按 Ctrl+C 可安全停止服务。');
   console.log('');
 
@@ -307,7 +294,7 @@ async function main() {
         return;
       }
 
-      if (userSignaled || (isWin && code === 1 && wasRecentlyReplacedByStarter(PORT))) {
+      if (userSignaled || (isWin && code === 1 && wasRecentlyReplacedByStarter(marker))) {
         // Terminated intentionally (Ctrl+C or explicitly replaced by a newer 启动工作台.cmd):
         // exit 0 so old cmd windows close cleanly instead of lingering on `pause`.
         process.exit(0);

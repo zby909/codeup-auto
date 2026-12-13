@@ -19,7 +19,7 @@
   </a>
   <img src="https://img.shields.io/badge/Engines-AGY%20%7C%20Codex%20%7C%20Claude%20Code%20%7C%20Pi-6366F1?style=flat-square" alt="Multi-Agent Engines" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-0F172A?style=flat-square" alt="Windows & macOS" />
-  <img src="https://img.shields.io/badge/Runtime-Zero--Node%20Portable%20%7C%20Node%2022%2B-10B981?style=flat-square" alt="Portable or Node 22+" />
+  <img src="https://img.shields.io/badge/Runtime-Zero--Node%20Portable%20%7C%20Node%2022.13.0%2B-10B981?style=flat-square" alt="Portable or Node 22.13.0+" />
   <img src="https://img.shields.io/badge/Privacy-100%25%20Local--First-059669?style=flat-square" alt="Local First" />
 </p>
 
@@ -134,8 +134,8 @@ flowchart LR
       <h3>🚀 零依赖便携版 & 一键在线秒更</h3>
       <ul>
         <li>GitHub Actions 自动产出 <strong>Windows / macOS (Apple Silicon & Intel) 免装 Node 便携包</strong>，解压双击即用。</li>
-        <li>工作台内置版本检测与<strong>一键在线更新并重启</strong>，仅拉取几百 KB 预编译包，严格保留 <code>.data/</code>、<code>.local/</code> 与 <code>.runtime/</code>。</li>
-        <li>内置存储管理面板、Windows 孙进程防黑框闪窗、POSIX 进程组级清理与 61 项自动化集成/安全单测。</li>
+        <li>工作台内置版本检测与<strong>一键在线更新并重启</strong>，优先使用预编译包，保留 <code>.data/</code>、<code>.local/</code> 与 <code>.runtime/</code>。</li>
+        <li>内置存储管理面板，支持隐藏 Windows 子进程窗口和清理 POSIX 进程组，提供自动化回归测试。</li>
       </ul>
     </td>
   </tr>
@@ -167,14 +167,19 @@ git clone https://github.com/zby909/codeup-auto.git
 cd codeup-auto
 
 # 首次安装依赖并构建
-pnpm setup
+pnpm run setup
 
 # 启动生产服务并自动打开浏览器（也可直接双击 启动工作台.cmd 或 start.command）
 pnpm start:open
 
 # 或开发模式热更新（前端 http://127.0.0.1:5178 + 后端 http://127.0.0.1:4318）
 pnpm dev
+
+# 回归测试（会先编译服务端）
+pnpm test
 ```
+
+多开开发实例时，请为每个实例单独设置后端端口 `PORT`、前端端口 `WEB_PORT` 和绝对路径 `CODEUP_DATA_DIR`。如果环境中已有 `CODEUP_DB_PATH`，也要为新实例指定独立数据库或取消该变量。前端会将 `/api` 转发到对应的后端端口。
 
 ### 安装 AI CLI（按需安装 1~2 款，装 2 款即可开启双 AI 互审）
 
@@ -225,7 +230,7 @@ npm install -g @mariozechner/pi-coding-agent
 - **干净分享给同事**：切勿手动压缩整个工作目录。推荐直接分享 [GitHub Releases 最新版](https://github.com/zby909/codeup-auto/releases/latest)，或使用内置脱敏打包命令（自动剔除 `.data/`、`.local/`、`node_modules/`、`.env*` 并执行隐私核验）：
 
 ```bash
-pnpm pack:share                              # 轻量源码分享包（约 480 KB）
+pnpm pack:share                              # 源码分享包，包含 README 配图
 pnpm pack:portable -- --target=win-x64       # 本地构建 Windows 免装 Node 便携包
 pnpm pack:portable -- --all                  # 构建 Windows + macOS 全平台便携包
 ```
@@ -234,9 +239,9 @@ pnpm pack:portable -- --all                  # 构建 Windows + macOS 全平台�
 
 | 层级 | 选型 |
 | :--- | :--- |
-| **后端运行时** | Node.js 22+（原生 `node:sqlite`）、Express 5、TypeScript、Server-Sent Events (SSE) |
+| **后端运行时** | Node.js 22.13.0+（原生 `node:sqlite`）、Express 5、TypeScript、Server-Sent Events (SSE) |
 | **前端工作台** | React 19、Vite 6、Tailwind CSS v4、Lucide Icons |
-| **质量与验证** | `node:test`（61 项集成/安全测试，覆盖真实临时 Git 仓库、Worktree、Hooks、多引擎协议与 SQLite 队列）、GitHub Actions 双版本 CI 与自动 Release |
+| **质量与验证** | `node:test`（覆盖真实临时 Git 仓库、Worktree、Hooks、多引擎协议、事件流与 SQLite 队列）、GitHub Actions 双版本 CI 与自动 Release |
 
 ---
 

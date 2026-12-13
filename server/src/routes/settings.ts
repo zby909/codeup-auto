@@ -26,6 +26,7 @@ import {
   removeStorageWorktree,
   StorageActionError,
 } from '../storage/service.js';
+import { assertUpdateIdle } from '../updater/service.js';
 import {
   clearYunxiaoCache,
   ensureDefaultYunxiaoProfile,
@@ -536,6 +537,7 @@ settingsRouter.get('/storage', async (_req, res, next) => {
 
 settingsRouter.post('/storage/cleanup', async (req, res, next) => {
   try {
+    assertUpdateIdle();
     const body = (req.body || {}) as Record<string, unknown>;
     const result = await cleanupStorage({
       worktrees: body.worktrees === true,
@@ -552,6 +554,7 @@ settingsRouter.post('/storage/cleanup', async (req, res, next) => {
 
 settingsRouter.post('/storage/worktree/remove', async (req, res, next) => {
   try {
+    assertUpdateIdle();
     const body = (req.body || {}) as Record<string, unknown>;
     const name = typeof body.name === 'string' ? body.name : '';
     if (!name.trim()) {

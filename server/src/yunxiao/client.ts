@@ -1140,14 +1140,6 @@ export async function saveWorkitemImagesWithTracking(
   return saveWorkitemImageRefsForRun(detail.id, collectWorkitemImageRefs(detail), runId, options);
 }
 
-export async function saveWorkitemImagesForRun(
-  detail: YunxiaoWorkitemDetail,
-  runId: string
-): Promise<string[]> {
-  const res = await saveWorkitemImagesWithTracking(detail, runId);
-  return res.paths;
-}
-
 export async function updateWorkitemStatus(workitemId: string, statusId: string): Promise<void> {
   const id = await getIdentity();
   if (id.mode === 'mock' || workitemId.startsWith('local-')) return;

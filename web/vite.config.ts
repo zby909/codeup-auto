@@ -32,10 +32,11 @@ export default defineConfig({
     },
   },
   server: {
-    port: 5178,
+    port: Number(process.env.WEB_PORT || 5178),
+    strictPort: true,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:4318',
+        target: `http://127.0.0.1:${Number(process.env.PORT || 4318)}`,
         changeOrigin: true,
       },
     },

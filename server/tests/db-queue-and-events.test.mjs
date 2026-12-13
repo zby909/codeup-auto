@@ -4,13 +4,14 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import express from 'express';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-db-test-'));
+delete process.env.CODEUP_DATA_DIR;
 process.env.CODEUP_DB_PATH = path.join(tmpDir, 'test-workbench.db');
 
 const config = await import('../dist/config.js');
 const db = await import('../dist/db/index.js');
-const storage = await import('../dist/storage/service.js');
 const contextSync = await import('../dist/runners/context-sync.js');
 const queueStore = await import('../dist/runners/queue-store.js');
 const { abortAndWaitRun, recreateRunWorktree, runQueuedFollowupNow, subscribeRunStream } = await import('../dist/runners/manager.js');
@@ -240,6 +241,11 @@ test('listRunEventsWindow keeps all key conversation/cross-review events and pag
 
   // Initial window (limit 100): must contain tail 551..650 PLUS earlier key events (1, 10, 150, 200, 220, 450, 480)
   const initial = db.listRunEventsWindow('evrun1', { limit: 100 });
+  assert.equal(db.countRunUserEvents('evrun1'), 3);
+  assert.deepEqual(Array.from(db.recentRunMessages('evrun1', true), (ev) => ev.content),
+    ['content-450', 'content-200', 'content-1']);
+  assert.deepEqual(Array.from(db.recentRunMessages('evrun1'), (ev) => ev.content),
+    ['content-480', 'content-450', 'content-220', 'content-200', 'content-10', 'content-1']);
   assert.equal(initial.meta.total, totalToCreate);
   assert.equal(initial.meta.hasMore, true);
   assert.equal(initial.meta.windowStartSeq, 551);
@@ -275,6 +281,7 @@ test('listRunEventsWindow keeps all key conversation/cross-review events and pag
   assert.equal(expandedAll.meta.hasMore, false);
   assert.equal(expandedAll.meta.omittedCount, 0);
   assert.equal(expandedAll.events.length, 550);
+  assert.equal(expandedAll.meta.loaded, expandedAll.events.length);
 
   // Edge case: beforeSeq === 1 should return empty list with hasMore=false
   const atBeginning = db.listRunEventsWindow('evrun1', { beforeSeq: 1, limit: 100 });
@@ -291,15 +298,28 @@ test('listRunEventsWindow keeps all key conversation/cross-review events and pag
 
 test('extractPiSessionRunId accurately extracts runId from multi-hyphen Pi session filenames', () => {
   assert.equal(
-    storage.extractPiSessionRunId('codeup-2972a7c1c50549f4-t3-1730000000.jsonl'),
+    contextSync.extractPiSessionRunId('codeup-2972a7c1c50549f4-t3-1730000000.jsonl'),
     '2972a7c1c50549f4'
   );
   assert.equal(
-    storage.extractPiSessionRunId('codeup-run_abc-123-t12-deadbeef.jsonl'),
+    contextSync.extractPiSessionRunId('codeup-run_abc-123-t12-deadbeef.jsonl'),
     'run_abc-123'
   );
-  assert.equal(storage.extractPiSessionRunId('codeup-simpleid.jsonl'), 'simpleid');
-  assert.equal(storage.extractPiSessionRunId('unrelated-session.jsonl'), null);
+  assert.equal(contextSync.extractPiSessionRunId('codeup-simpleid.jsonl'), 'simpleid');
+  assert.equal(contextSync.extractPiSessionRunId('unrelated-session.jsonl'), null);
+});
+
+test('deleting Pi sessions preserves another run sharing the same ID prefix', (t) => {
+  const current = path.join(config.PI_SESSIONS_DIR, '2026_codeup-run-t1-abc.jsonl');
+  const other = path.join(config.PI_SESSIONS_DIR, 'codeup-run-other-t1-abc.jsonl');
+  t.after(() => {
+    for (const file of [current, other]) fs.rmSync(file, { force: true });
+  });
+  fs.writeFileSync(current, '');
+  fs.writeFileSync(other, '');
+  contextSync.cleanupRunDiskAssets('run');
+  assert.equal(fs.existsSync(current), false);
+  assert.equal(fs.existsSync(other), true);
 });
 
 test('listUserEventMetaStrings returns only user event metas containing userImageFiles', () => {
@@ -736,6 +756,42 @@ test('computeYunxiaoWorkitemDelta accurately diffs snapshots and supports legacy
 
   db.deleteRunRecord('yxsync1');
   db.deleteRunRecord('yxlegacy1');
+});
+
+test('deleting a busy worktree preserves the run, queue and events even with force', async () => {
+  const { runsRouter } = await import('../dist/routes/runs.js');
+  const app = express();
+  app.use('/runs', runsRouter);
+  app.use((err, _req, res, _next) => res.status(err.status ?? 500).json({ error: err.message }));
+  const runId = 'delete-busy';
+  const worktree = path.join(config.WORKTREES_DIR, runId);
+  makeRun(runId);
+  db.updateRunRecord(runId, { worktree_path: worktree });
+  queueStore.enqueueQueuedFollowup(runId, { id: 'keep-me', message: '继续', createdAt: 1 });
+  db.appendRunEvent({ run_id: runId, kind: 'user', title: '', content: '保留', meta: '{}', created_at: 1 });
+  const release = runtimeState.acquireWorkspaceWriteLock(worktree, '验收校验命令');
+  const server = app.listen(0, '127.0.0.1');
+  try {
+    await new Promise((resolve, reject) => server.once('listening', resolve).once('error', reject));
+    const url = `http://127.0.0.1:${server.address().port}/runs/${runId}`;
+    for (const suffix of ['', '?force=1']) {
+      const response = await fetch(url + suffix, { method: 'DELETE' });
+      assert.equal(response.status, 409);
+      assert.match((await response.json()).error, /验收校验命令/);
+      assert.ok(db.getRunById(runId));
+      assert.equal(queueStore.getRunQueue(runId)[0].id, 'keep-me');
+      assert.equal(db.countRunUserEvents(runId), 1);
+    }
+    release();
+    const response = await fetch(url, { method: 'DELETE' });
+    assert.equal(response.status, 200);
+    assert.equal(db.getRunById(runId), undefined);
+    assert.deepEqual(queueStore.getRunQueue(runId), []);
+    assert.equal(db.countRunUserEvents(runId), 0);
+  } finally {
+    release();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test('getActiveWriteOperationCount tracks workspace write locks and repo merges accurately', () => {

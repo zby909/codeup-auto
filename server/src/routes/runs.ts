@@ -27,6 +27,7 @@ import {
 } from '../git/service.js';
 import { generateDeliveryDraft } from '../llm/openai.js';
 import { validateOptionalCliArg } from '../runners/context-sync.js';
+import { broadcastRunQueue } from '../runners/queue-store.js';
 import {
   acquireRunControlLock,
   acquireWorkspaceWriteLock,
@@ -59,7 +60,7 @@ import {
 } from '../runners/manager.js';
 import type { PermissionMode, RunMode, RunnerType, WorkspaceMode } from '../runners/types.js';
 import { tryBatchCleanupWorktree } from '../storage/service.js';
-import { isUpdateInProgress } from '../updater/service.js';
+import { assertUpdateIdle } from '../updater/service.js';
 import { createCodeupChangeRequest } from '../yunxiao/client.js';
 
 export const runsRouter = Router();
@@ -464,10 +465,7 @@ runsRouter.get('/:id/diff', async (req, res, next) => {
 
 runsRouter.post('/:id/isolate-deps', async (req, res, next) => {
   try {
-    if (isUpdateInProgress()) {
-      res.status(409).json({ error: '平台正在执行在线更新，请等待更新重启完成后再操作' });
-      return;
-    }
+    assertUpdateIdle();
     const run = getRunById(req.params.id);
     if (!run) {
       res.status(404).json({ error: '未找到执行记录' });
@@ -522,6 +520,7 @@ runsRouter.post('/:id/isolate-deps', async (req, res, next) => {
 
 runsRouter.post('/:id/check', async (req, res, next) => {
   try {
+    assertUpdateIdle();
     const run = getRunById(req.params.id);
     if (!run) {
       res.status(404).json({ error: '未找到执行记录' });
@@ -583,10 +582,7 @@ runsRouter.post('/:id/draft-delivery', async (req, res, next) => {
 
 runsRouter.post('/:id/commit-push', async (req, res, next) => {
   try {
-    if (isUpdateInProgress()) {
-      res.status(409).json({ error: '平台正在执行在线更新，请等待更新重启完成后再操作' });
-      return;
-    }
+    assertUpdateIdle();
     const run = getRunById(req.params.id);
     if (!run) {
       res.status(404).json({ error: '未找到执行记录' });
@@ -658,10 +654,7 @@ runsRouter.post('/:id/commit-push', async (req, res, next) => {
 
 runsRouter.post('/:id/merge-local', async (req, res, next) => {
   try {
-    if (isUpdateInProgress()) {
-      res.status(409).json({ error: '平台正在执行在线更新，请等待更新重启完成后再操作' });
-      return;
-    }
+    assertUpdateIdle();
     const run = getRunById(req.params.id);
     if (!run) {
       res.status(404).json({ error: '未找到执行记录' });
@@ -724,10 +717,7 @@ runsRouter.post('/:id/merge-local', async (req, res, next) => {
     const pushTarget = req.body?.pushTarget === true || req.body?.pushBase === true;
     const allowReleaseTarget = req.body?.allowReleaseTarget === true;
 
-    if (isUpdateInProgress()) {
-      res.status(409).json({ error: '平台正在执行在线更新，请等待更新重启完成后再操作' });
-      return;
-    }
+    assertUpdateIdle();
 
     const result = await mergeBranchesLocal({
       repoLocalPath: repo.local_path,
@@ -823,6 +813,7 @@ runsRouter.post('/:id/create-mr', async (req, res, next) => {
 
 runsRouter.post('/cleanup-completed', async (req, res, next) => {
   try {
+    assertUpdateIdle();
     const requestedIds = Array.isArray(req.body?.runIds)
       ? new Set(
           (req.body.runIds as unknown[]).filter(
@@ -842,6 +833,7 @@ runsRouter.post('/cleanup-completed', async (req, res, next) => {
       if (isRunActive(run.id) || run.status === 'running' || run.status === 'waiting_review') {
         continue;
       }
+      assertUpdateIdle();
       const resItem = await tryBatchCleanupWorktree({
         worktreePath: run.worktree_path,
         runId: run.id,
@@ -882,6 +874,7 @@ runsRouter.post('/:id/open', (req, res, next) => {
 
 runsRouter.post('/:id/revert-file', async (req, res, next) => {
   try {
+    assertUpdateIdle();
     const run = getRunById(req.params.id);
     if (!run) {
       res.status(404).json({ error: '未找到执行记录' });
@@ -1032,6 +1025,7 @@ runsRouter.post('/:id/review-diff/interject', async (req, res, next) => {
 
 runsRouter.post('/:id/cleanup', async (req, res, next) => {
   try {
+    assertUpdateIdle();
     const run = getRunById(req.params.id);
     if (!run) {
       res.status(404).json({ error: '未找到执行记录' });
@@ -1094,6 +1088,7 @@ runsRouter.post('/:id/recreate-worktree', async (req, res, next) => {
 
 runsRouter.delete('/:id', async (req, res, next) => {
   try {
+    assertUpdateIdle();
     const run = getRunById(req.params.id);
     if (run) {
       const forceDelete = req.query.force === '1';
@@ -1106,16 +1101,17 @@ runsRouter.delete('/:id', async (req, res, next) => {
           });
           return;
         }
+        assertUpdateIdle();
         const repo = getRepoById(run.repo_id);
         if (
           run.workspace_mode !== 'direct' &&
           run.worktree_path &&
           isManagedWorktreePath(run.worktree_path, repo?.local_path)
         ) {
-          let releaseWtLock: (() => void) | null = null;
+          // A conflicting write must reject deletion before any queue or run data is discarded.
+          const releaseWtLock = acquireWorkspaceWriteLock(run.worktree_path, '删除运行记录清理');
           let cleanRes: Awaited<ReturnType<typeof cleanupWorktree>> | null = null;
           try {
-            releaseWtLock = acquireWorkspaceWriteLock(run.worktree_path, '删除运行记录清理');
             const existingReg = getWorktreeRegistryEntry(run.worktree_path);
             const wtBaseName = path.basename(run.worktree_path);
             const isLegacyPreRegistryMatch =
@@ -1130,7 +1126,7 @@ runsRouter.delete('/:id', async (req, res, next) => {
           } catch {
             // Do not block deleting DB record when Windows holds a lock (e.g. VS Code open)
           } finally {
-            releaseWtLock?.();
+            releaseWtLock();
           }
           if (!forceDelete && cleanRes && !cleanRes.removed && cleanRes.reason === 'dirty') {
             res.status(409).json({
@@ -1140,10 +1136,13 @@ runsRouter.delete('/:id', async (req, res, next) => {
             });
             return;
           }
+        } else if (run.worktree_path && isRepoMergeActive(run.worktree_path)) {
+          res.status(409).json({ error: '工作目录仍在执行写操作，请等待完成后再删除运行记录' });
+          return;
         }
-        clearRunQueue(run.id);
-        cleanupRunDiskAssets(run.id);
         deleteRunRecord(run.id);
+        broadcastRunQueue(run.id, []);
+        cleanupRunDiskAssets(run.id);
       } finally {
         releaseControl();
       }

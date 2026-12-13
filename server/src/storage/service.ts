@@ -42,6 +42,7 @@ import {
   updateAndBroadcastRun,
 } from '../runners/manager.js';
 import { acquireWorkspaceWriteLock, getPendingRunStartCount } from '../runners/runtime-state.js';
+import { extractPiSessionRunId } from '../runners/context-sync.js';
 
 export interface StorageCategoryStats {
   bytes: number;
@@ -555,17 +556,6 @@ interface ScannedEntry {
   bytes: number;
   protected: boolean;
   runId?: string;
-}
-
-/**
- * Extracts the runId from a Pi session entry name such as
- * `codeup-<runId>-t1-<ts>.jsonl` or `codeup-<runId>` without greedily swallowing `-t1-...`.
- */
-export function extractPiSessionRunId(entryName: string): string | null {
-  const turnScoped = entryName.match(/codeup-([a-zA-Z0-9_-]+?)-t\d+(?:[-_.]|$)/);
-  if (turnScoped) return turnScoped[1];
-  const legacy = entryName.match(/codeup-([a-zA-Z0-9_-]+?)(?:\.[^.]+|$)/);
-  return legacy ? legacy[1] : null;
 }
 
 async function scanStorageInternals() {

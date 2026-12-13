@@ -41,7 +41,7 @@ interface TaskDetailPaneProps {
   hasPendingContextSync?: boolean;
   quickPromptPresets?: QuickPromptPreset[];
   onManageQuickPrompts?: () => void;
-  onUserNotesChange: (workitemId: string, v: string, immediate?: boolean) => void;
+  onUserNotesChange: (workitemId: string, v: string) => void;
   onAddUserImages: (workitemId: string, imgs: UploadedImage[]) => void;
   onRemoveUserImage: (workitemId: string, filename: string) => void;
   onAddUserAttachments: (workitemId: string, files: UploadedAttachment[]) => void;
@@ -707,7 +707,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
       if (pendingNotesRef.current) {
         const { wid, val } = pendingNotesRef.current;
         pendingNotesRef.current = null;
-        onUserNotesChangeRef.current(wid, val, true);
+        onUserNotesChangeRef.current(wid, val);
       }
     };
   }, [detail.id]);
@@ -747,7 +747,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
     }
     if (immediate) {
       pendingNotesRef.current = null;
-      onUserNotesChange(wid, val, true);
+      onUserNotesChange(wid, val);
     } else {
       pendingNotesRef.current = { wid, val };
       notesSyncTimerRef.current = setTimeout(() => {
@@ -755,8 +755,8 @@ export const TaskDetailPane = memo(function TaskDetailPane({
         if (pendingNotesRef.current?.wid === wid) {
           pendingNotesRef.current = null;
         }
-        onUserNotesChangeRef.current(wid, val, false);
-      }, 220);
+        onUserNotesChangeRef.current(wid, val);
+      }, 400);
     }
   };
 
@@ -1013,7 +1013,9 @@ export const TaskDetailPane = memo(function TaskDetailPane({
               setNotesDraft(val);
               flushNotes(val, false);
             }}
-            onBlur={() => flushNotes(notesDraft, true)}
+            onBlur={() => {
+              if (pendingNotesRef.current?.wid === detail.id) flushNotes(notesDraft, true);
+            }}
             rows={2}
             placeholder="补充修改约束或需求重点；可直接 Ctrl+V 粘贴截图..."
             className="w-full bg-[#FAFAFA] border border-[#E4E4E7] rounded-lg px-3 py-2 text-xs text-[#111113] placeholder:text-[#71717A] focus:outline-none focus:border-[#18181B] focus:bg-white resize-y transition leading-relaxed"
