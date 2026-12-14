@@ -7,6 +7,55 @@ import { api } from '../api';
 const REMARK_PLUGINS = [remarkGfm];
 const LOCAL_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
 
+/**
+ * CommonMark treats `\` before ASCII punctuation (e.g. `\.data`, `\.gemini`, `\_`, `\-`)
+ * as a backslash escape inside `[label](destination)`, silently corrupting Windows paths
+ * like `D:\app\.data\worktrees\foo.png` into `D:\app.data\worktrees\foo.png`.
+ * Convert backslashes to forward slashes inside Windows-path Markdown link destinations
+ * outside fenced code blocks and inline code spans before handing off to ReactMarkdown.
+ */
+export function normalizeWindowsMarkdownLinkPaths(markdown: string): string {
+  if (!markdown || !markdown.includes('\\')) return markdown;
+  const rewriteLine = (line: string): string => {
+    // Preserve inline code spans (`...`) verbatim
+    const parts = line.split(/(`+[^`]*`+)/g);
+    for (let i = 0; i < parts.length; i += 2) {
+      parts[i] = parts[i].replace(
+        /(\!?\[[^\]]*\]\()(<)?((?:file:\/\/\/?)?(?:[A-Za-z]:\\|\.\.?\\)[^)>\r\n]+)(>)?(\))/g,
+        (_m, prefix: string, lt: string | undefined, dest: string, gt: string | undefined, suffix: string) =>
+          `${prefix}${lt || ''}${dest.replace(/\\/g, '/')}${gt || ''}${suffix}`
+      );
+    }
+    return parts.join('');
+  };
+
+  const lines = markdown.split('\n');
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trimStart();
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      continue;
+    }
+    if (!inFence) {
+      lines[i] = rewriteLine(lines[i]);
+    }
+  }
+  return lines.join('\n');
+}
+
 function safeMarkdownUrlTransform(url: string): string {
   const trimmed = String(url || '').trim();
   if (!trimmed) return '';
@@ -300,6 +349,11 @@ export const MarkdownView = memo(function MarkdownView({
     };
   }, [runId, onPreviewImg, showFileErr]);
 
+  const normalizedContent = useMemo(
+    () => normalizeWindowsMarkdownLinkPaths(content),
+    [content]
+  );
+
   return (
     <div
       onClick={
@@ -322,7 +376,7 @@ export const MarkdownView = memo(function MarkdownView({
         urlTransform={safeMarkdownUrlTransform}
         components={components}
       >
-        {content}
+        {normalizedContent}
       </ReactMarkdown>
       {openFileErr && (
         <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1">

@@ -47,6 +47,7 @@ import {
   getRunQueue,
   hasActiveDirectRunOnRepo,
   interjectCrossReviewSession,
+  isNonGitRun,
   isRunActive,
   recordAndEmit,
   recreateRunWorktree,
@@ -64,6 +65,7 @@ import type { PermissionMode, RunMode, RunnerType, WorkspaceMode } from '../runn
 import { tryBatchCleanupWorktree } from '../storage/service.js';
 import { assertUpdateIdle } from '../updater/service.js';
 import { createCodeupChangeRequest } from '../yunxiao/client.js';
+import { isTestcaseWorkitemId } from '../yunxiao/testhub.js';
 
 export const runsRouter = Router();
 
@@ -164,8 +166,8 @@ runsRouter.post('/', async (req, res, next) => {
       res.status(400).json({ error: '缺少 workitemId' });
       return;
     }
-    if (!repoId) {
-      res.status(400).json({ error: '请先选择目标本地代码仓库' });
+    if (!repoId && !isTestcaseWorkitemId(workitemId)) {
+      res.status(400).json({ error: '请先选择目标本地项目或代码仓库' });
       return;
     }
 
@@ -458,6 +460,23 @@ runsRouter.get('/:id/diff', async (req, res, next) => {
     }
     const rawScope = typeof req.query.scope === 'string' ? req.query.scope.trim() : 'full';
     const scope = rawScope === 'uncommitted' ? 'uncommitted' : 'full';
+    const repo = run.repo_id ? getRepoById(run.repo_id) : undefined;
+    if (isNonGitRun(run, repo)) {
+      res.json({
+        diff: {
+          exists: Boolean(run.worktree_path && fs.existsSync(run.worktree_path)),
+          isNonGit: true,
+          branchName: '',
+          hasUncommitted: false,
+          commitCountAhead: 0,
+          scope,
+          files: [],
+          patch: '',
+          statusText: '',
+        },
+      });
+      return;
+    }
     const diff = await getWorktreeDiff(run.worktree_path, run.base_branch, { scope });
     res.json({ diff });
   } catch (err) {
@@ -566,7 +585,15 @@ runsRouter.post('/:id/draft-delivery', async (req, res, next) => {
     const rawTarget = typeof req.body?.target === 'string' ? req.body.target.trim() : 'all';
     const target =
       rawTarget === 'commit' || rawTarget === 'comment' ? rawTarget : 'all';
-    const diff = await getWorktreeDiff(run.worktree_path, run.base_branch);
+    const repo = run.repo_id ? getRepoById(run.repo_id) : undefined;
+    const nonGit = isNonGitRun(run, repo);
+    if (nonGit && target !== 'comment') {
+      res.status(400).json({ error: '当前会话运行在非 Git 目录，不支持生成 Git Commit 草稿' });
+      return;
+    }
+    const diff = nonGit
+      ? { patch: '', files: [] }
+      : await getWorktreeDiff(run.worktree_path, run.base_branch);
     const draft = await generateDeliveryDraft({
       workitemSerial: run.workitem_serial,
       workitemSubject: run.workitem_subject,
@@ -594,6 +621,11 @@ runsRouter.post('/:id/commit-push', async (req, res, next) => {
       res.status(400).json({ error: 'AI 正在运行中，请等待本轮完成或先中止后再提交/推送' });
       return;
     }
+    const repo = run.repo_id ? getRepoById(run.repo_id) : undefined;
+    if (isNonGitRun(run, repo)) {
+      res.status(400).json({ error: '当前会话运行在非 Git 目录或独立测试工作区，不支持 Git 提交与推送' });
+      return;
+    }
     if (run.workspace_mode === 'direct') {
       const busyDirect = hasActiveDirectRunOnRepo(run.repo_id, run.id);
       if (busyDirect) {
@@ -617,7 +649,6 @@ runsRouter.post('/:id/commit-push', async (req, res, next) => {
       return;
     }
 
-    const repo = getRepoById(run.repo_id);
     const releaseCommitLock = acquireWorkspaceWriteLock(run.worktree_path, '提交与推送');
     let result;
     try {
@@ -667,8 +698,10 @@ runsRouter.post('/:id/merge-local', async (req, res, next) => {
       return;
     }
     const repo = getRepoById(run.repo_id);
-    if (!repo) {
-      res.status(404).json({ error: '未找到关联本地仓库' });
+    if (!repo || isNonGitRun(run, repo)) {
+      res.status(400).json({
+        error: !repo ? '未找到关联本地仓库' : '当前会话运行在非 Git 目录或独立测试工作区，不支持本地分支合并',
+      });
       return;
     }
     const busyDirect = hasActiveDirectRunOnRepo(repo.id);
@@ -767,6 +800,10 @@ runsRouter.post('/:id/create-mr', async (req, res, next) => {
       return;
     }
     const repo = getRepoById(run.repo_id);
+    if (isNonGitRun(run, repo)) {
+      res.status(400).json({ error: '当前会话运行在非 Git 目录或独立测试工作区，不支持创建 MR' });
+      return;
+    }
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
     const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
     const sourceBranch =
@@ -951,6 +988,11 @@ runsRouter.post('/:id/revert-file', async (req, res, next) => {
       res.status(400).json({ error: 'AI 正在运行中，请等待完成或中止后再撤销文件' });
       return;
     }
+    const revertRepo = run.repo_id ? getRepoById(run.repo_id) : undefined;
+    if (isNonGitRun(run, revertRepo)) {
+      res.status(400).json({ error: '当前会话运行在非 Git 目录，不支持 Git 单文件撤销' });
+      return;
+    }
     if (run.workspace_mode === 'direct') {
       const busyDirect = hasActiveDirectRunOnRepo(run.repo_id, run.id);
       if (busyDirect) {
@@ -1008,6 +1050,11 @@ runsRouter.post('/:id/review-diff', async (req, res, next) => {
       res.status(404).json({ error: '未找到执行记录' });
       return;
     }
+    const reviewRepo = run.repo_id ? getRepoById(run.repo_id) : undefined;
+    if (isNonGitRun(run, reviewRepo)) {
+      res.status(400).json({ error: '当前会话运行在非 Git 目录或独立测试工作区，无 Git Diff 可供双 AI 互审' });
+      return;
+    }
     const rawReviewRunner = typeof req.body?.runner === 'string' ? req.body.runner.trim() : '';
     const reviewerRunner = (
       ['agy', 'codex', 'claude', 'pi'].includes(rawReviewRunner)
@@ -1057,6 +1104,11 @@ runsRouter.post('/:id/review-diff/resume', async (req, res, next) => {
     const run = getRunById(req.params.id);
     if (!run) {
       res.status(404).json({ error: '未找到执行记录' });
+      return;
+    }
+    const resumeRepo = run.repo_id ? getRepoById(run.repo_id) : undefined;
+    if (isNonGitRun(run, resumeRepo)) {
+      res.status(400).json({ error: '当前会话运行在非 Git 目录或独立测试工作区，无 Git Diff 可供双 AI 互审' });
       return;
     }
     const result = await resumeCrossReviewSession(run.id);

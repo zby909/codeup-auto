@@ -3,6 +3,7 @@ import {
   Bot,
   Check,
   ExternalLink,
+  FlaskConical,
   Loader2,
   Plus,
   Sparkles,
@@ -21,39 +22,44 @@ import { clearRunComposerDraft, RunStreamPane } from './components/RunStreamPane
 import { SettingsModal } from './components/SettingsModal';
 import { TaskDetailPane } from './components/TaskDetailPane';
 import { TaskSidebar } from './components/TaskSidebar';
+import { TesthubSidebar, type SidebarMode } from './components/TesthubSidebar';
 import { TopBar } from './components/TopBar';
 import { UpdateModal } from './components/UpdateModal';
 import { contiguousWindowEnd, mergeEventsBySeq } from './utils/runEvents';
 import { createPrefsWriter, mergePrefs, type PrefsPatch } from './utils/workitemPrefs';
 import { inspectPendingYunxiaoSync } from './utils/yunxiaoSync';
-import type {
-  CliInfo,
-  CrossReviewCheckpoint,
-  PermissionMode,
-  QueuedFollowupItem,
-  RepoRecord,
-  RunEventRecord,
-  RunEventsMeta,
-  RunMode,
-  RunnerModelsCatalog,
-  RunnerType,
-  RunRecord,
-  RunStatus,
-  SafeSettings,
-  SafeYunxiaoProfile,
-  StreamDeltaState,
-  ThemeMode,
-  UpdateCheckResult,
-  UpdateJobState,
-  UploadedAttachment,
-  UploadedImage,
-  WorkitemDetail,
-  WorkitemPrefs,
-  WorkitemSummary,
-  WorkspaceMode,
-  YunxiaoIdentity,
-  YunxiaoProject,
-  YunxiaoSprint,
+import {
+  SCRATCH_REPO_ID,
+  type CliInfo,
+  type CrossReviewCheckpoint,
+  type PermissionMode,
+  type QueuedFollowupItem,
+  type RepoRecord,
+  type RunEventRecord,
+  type RunEventsMeta,
+  type RunMode,
+  type RunnerModelsCatalog,
+  type RunnerType,
+  type RunRecord,
+  type RunStatus,
+  type SafeSettings,
+  type SafeYunxiaoProfile,
+  type StreamDeltaState,
+  type ThemeMode,
+  type UpdateCheckResult,
+  type UpdateJobState,
+  type UploadedAttachment,
+  type UploadedImage,
+  type WorkitemDetail,
+  type WorkitemPrefs,
+  type WorkitemSummary,
+  type WorkspaceMode,
+  type YunxiaoIdentity,
+  type YunxiaoProject,
+  type YunxiaoSprint,
+  type YunxiaoTestDirectory,
+  type YunxiaoTestRepo,
+  type YunxiaoTestcaseSummary,
 } from './types';
 
 function readStoredBool(key: string, fallback: boolean): boolean {
@@ -100,6 +106,185 @@ export default function App() {
   const [workitems, setWorkitems] = useState<WorkitemSummary[]>([]);
   const [loadingList, setLoadingList] = useState(false);
   const [listError, setListError] = useState('');
+
+  // Left sidebar mode: Yunxiao Projex workitems vs Yunxiao Testhub testcases (v1 read-only)
+  const [sidebarMode, setSidebarMode] = useState<SidebarMode>(() =>
+    readStoredStr('codeup_sidebarMode', 'projex') === 'testhub' ? 'testhub' : 'projex'
+  );
+  const sidebarModeRef = useRef<SidebarMode>(sidebarMode);
+  sidebarModeRef.current = sidebarMode;
+  useEffect(() => {
+    try {
+      localStorage.setItem('codeup_sidebarMode', sidebarMode);
+    } catch {
+      // ignore
+    }
+  }, [sidebarMode]);
+
+  // Testhub state
+  const [testRepos, setTestRepos] = useState<YunxiaoTestRepo[]>([]);
+  const [selectedTestRepoId, setSelectedTestRepoId] = useState(() =>
+    readStoredStr('codeup_testRepoId', '')
+  );
+  const [testDirectories, setTestDirectories] = useState<YunxiaoTestDirectory[]>([]);
+  const [selectedTestDirId, setSelectedTestDirId] = useState('');
+  const [testcases, setTestcases] = useState<YunxiaoTestcaseSummary[]>([]);
+  const [testcasesTotal, setTestcasesTotal] = useState(0);
+  const [testcasesPage, setTestcasesPage] = useState(1);
+  const [testcaseKeyword, setTestcaseKeyword] = useState('');
+  const [debouncedTestcaseKeyword, setDebouncedTestcaseKeyword] = useState('');
+  const [testcaseOnlyMine, setTestcaseOnlyMine] = useState(() =>
+    readStoredBool('codeup_testcaseOnlyMine', false)
+  );
+  const [loadingTestRepos, setLoadingTestRepos] = useState(false);
+  const [loadingTestcases, setLoadingTestcases] = useState(false);
+  const [testhubError, setTesthubError] = useState('');
+  const [testhubReloadTick, setTesthubReloadTick] = useState(0);
+  const testhubSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const testhubReposSeqRef = useRef(0);
+  const testhubDirSeqRef = useRef(0);
+  const testhubSearchSeqRef = useRef(0);
+  const TESTHUB_PER_PAGE = 50;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('codeup_testRepoId', selectedTestRepoId);
+    } catch {
+      // ignore
+    }
+  }, [selectedTestRepoId]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('codeup_testcaseOnlyMine', String(testcaseOnlyMine));
+    } catch {
+      // ignore
+    }
+  }, [testcaseOnlyMine]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedTestcaseKeyword(testcaseKeyword.trim());
+    }, 280);
+    return () => window.clearTimeout(timer);
+  }, [testcaseKeyword]);
+
+  useEffect(() => {
+    if (sidebarMode !== 'testhub') return;
+    const onFocusSearch = () => {
+      window.setTimeout(() => {
+        testhubSearchInputRef.current?.focus();
+        testhubSearchInputRef.current?.select();
+      }, 30);
+    };
+    window.addEventListener('codeup:focus-search', onFocusSearch);
+    return () => window.removeEventListener('codeup:focus-search', onFocusSearch);
+  }, [sidebarMode]);
+
+  useEffect(() => {
+    if (sidebarMode !== 'testhub') return;
+    const seq = ++testhubReposSeqRef.current;
+    setLoadingTestRepos(true);
+    setTesthubError('');
+    void api
+      .listTestRepos()
+      .then((res) => {
+        if (seq !== testhubReposSeqRef.current) return;
+        const list = res.repos || [];
+        setTestRepos(list);
+        setSelectedTestRepoId((prev) => {
+          if (prev && list.some((r) => r.id === prev)) return prev;
+          return list[0]?.id || '';
+        });
+      })
+      .catch((e) => {
+        if (seq !== testhubReposSeqRef.current) return;
+        setTesthubError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => {
+        if (seq === testhubReposSeqRef.current) setLoadingTestRepos(false);
+      });
+  }, [sidebarMode, testhubReloadTick]);
+
+  useEffect(() => {
+    if (sidebarMode !== 'testhub' || !selectedTestRepoId) {
+      if (!selectedTestRepoId) setTestDirectories([]);
+      return;
+    }
+    const seq = ++testhubDirSeqRef.current;
+    void api
+      .listTestDirectories(selectedTestRepoId)
+      .then((res) => {
+        if (seq !== testhubDirSeqRef.current) return;
+        setTestDirectories(res.directories || []);
+      })
+      .catch(() => {
+        if (seq !== testhubDirSeqRef.current) return;
+        setTestDirectories([]);
+      });
+  }, [sidebarMode, selectedTestRepoId, testhubReloadTick]);
+
+  useEffect(() => {
+    if (sidebarMode !== 'testhub' || !selectedTestRepoId) {
+      if (!selectedTestRepoId) {
+        setTestcases([]);
+        setTestcasesTotal(0);
+      }
+      return;
+    }
+    const seq = ++testhubSearchSeqRef.current;
+    setLoadingTestcases(true);
+    setTesthubError('');
+    void api
+      .searchTestcases(selectedTestRepoId, {
+        directoryId: selectedTestDirId || undefined,
+        keyword: debouncedTestcaseKeyword || undefined,
+        onlyMine: testcaseOnlyMine,
+        page: testcasesPage,
+        perPage: TESTHUB_PER_PAGE,
+      })
+      .then((res) => {
+        if (seq !== testhubSearchSeqRef.current) return;
+        setTestcases(res.items || []);
+        setTestcasesTotal(res.total || 0);
+      })
+      .catch((e) => {
+        if (seq !== testhubSearchSeqRef.current) return;
+        setTesthubError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => {
+        if (seq === testhubSearchSeqRef.current) setLoadingTestcases(false);
+      });
+  }, [
+    sidebarMode,
+    selectedTestRepoId,
+    selectedTestDirId,
+    debouncedTestcaseKeyword,
+    testcaseOnlyMine,
+    testcasesPage,
+    testhubReloadTick,
+  ]);
+
+  const handleSelectTestRepo = useCallback((nextRepoId: string) => {
+    setSelectedTestRepoId(nextRepoId);
+    setSelectedTestDirId('');
+    setTestcasesPage(1);
+  }, []);
+
+  const handleSelectTestDir = useCallback((dirId: string) => {
+    setSelectedTestDirId(dirId);
+    setTestcasesPage(1);
+  }, []);
+
+  const handleTestcaseKeywordChange = useCallback((kw: string) => {
+    setTestcaseKeyword(kw);
+    setTestcasesPage(1);
+  }, []);
+
+  const handleTestcaseOnlyMineChange = useCallback((v: boolean) => {
+    setTestcaseOnlyMine(v);
+    setTestcasesPage(1);
+  }, []);
 
   // Theme mode (light / dark / system) persisted in localStorage
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
@@ -435,6 +620,14 @@ export default function App() {
           return { ...item, latestRun: latest };
         })
       );
+      setTestcases((prev) =>
+        prev.map((item) => {
+          const latest = latestByWorkitem.get(item.workitemId);
+          if (!latest) return item;
+          if (item.latestRun && item.latestRun.updated_at > latest.updated_at) return item;
+          return { ...item, latestRun: latest };
+        })
+      );
       if (selectedWorkitemIdRef.current) {
         const byId = new Map(runsRes.runs.map((r) => [r.id, r]));
         setTaskRuns((prev) =>
@@ -494,14 +687,24 @@ export default function App() {
   const handleSelectRunFromDrawer = useCallback(
     (run: RunRecord, tab: 'stream' | 'diff') => {
       setRunsDrawerOpen(false);
+      const isTc = run.workitem_id.startsWith('tc:');
+      if (isTc) {
+        setSidebarMode('testhub');
+      } else {
+        setSidebarMode('projex');
+      }
+      const effectiveTab: 'stream' | 'diff' =
+        tab === 'diff' && isTc && (!run.repo_id || run.repo_id === SCRATCH_REPO_ID)
+          ? 'stream'
+          : tab;
       if (selectedWorkitemId === run.workitem_id) {
         setActiveRunId(run.id);
-        setWorkspaceTab(tab);
+        setWorkspaceTab(effectiveTab);
       } else {
         pendingRunSelectRef.current = {
           workitemId: run.workitem_id,
           runId: run.id,
-          tab,
+          tab: effectiveTab,
         };
         setSelectedWorkitemId(run.workitem_id);
       }
@@ -603,6 +806,7 @@ export default function App() {
       if (reposRes.repos.length > 0) {
         const preferredRepo = settingsRes.settings.last_used_repo_id;
         setSelectedRepoId((prev) => {
+          if (prev === SCRATCH_REPO_ID) return prev;
           if (prev && reposRes.repos.some((r) => r.id === prev)) return prev;
           if (preferredRepo && reposRes.repos.some((r) => r.id === preferredRepo)) {
             return preferredRepo;
@@ -610,7 +814,7 @@ export default function App() {
           return reposRes.repos[0].id;
         });
       } else {
-        setSelectedRepoId('');
+        setSelectedRepoId((prev) => (prev === SCRATCH_REPO_ID ? prev : ''));
       }
 
       const idRes = await api.getIdentity();
@@ -645,7 +849,7 @@ export default function App() {
         lastWorkitemsSyncAtRef.current = Date.now();
         setWorkitems(wiRes.items);
         setSelectedWorkitemId((prev) => {
-          if (prev && wiRes.items.some((i) => i.id === prev)) return prev;
+          if (prev && (prev.startsWith('tc:') || wiRes.items.some((i) => i.id === prev))) return prev;
           const firstMine = wiRes.items.find((i) => i.isMine && !i.statusName.includes('关闭'));
           return firstMine?.id || wiRes.items[0]?.id || null;
         });
@@ -657,8 +861,13 @@ export default function App() {
         lastWorkitemsSyncAtRef.current = Date.now();
         setWorkitems(wiRes.items);
         setSelectedWorkitemId((prev) =>
-          prev && wiRes.items.some((i) => i.id === prev) ? prev : wiRes.items[0]?.id || null
+          prev && (prev.startsWith('tc:') || wiRes.items.some((i) => i.id === prev))
+            ? prev
+            : wiRes.items[0]?.id || null
         );
+      }
+      if (sidebarModeRef.current === 'testhub') {
+        setTesthubReloadTick((n) => n + 1);
       }
     } catch (e) {
       setListError(e instanceof Error ? e.message : String(e));
@@ -707,6 +916,11 @@ export default function App() {
             item.id === updated.workitem_id ? { ...item, latestRun: updated } : item
           )
         );
+        setTestcases((prev) =>
+          prev.map((item) =>
+            item.workitemId === updated.workitem_id ? { ...item, latestRun: updated } : item
+          )
+        );
         setTaskRuns((prev) =>
           prev.map((r) => (r.id === updated.id ? updated : r))
         );
@@ -737,9 +951,13 @@ export default function App() {
           const notif = new Notification(title, { body });
           notif.onclick = () => {
             window.focus();
+            const isTcOrNonGit =
+              updated.workitem_id.startsWith('tc:') || !updated.branch_name;
             selectRunHandlerRef.current(
               updated,
-              updated.status === 'waiting_review' && updated.mode === 'execute' ? 'diff' : 'stream'
+              !isTcOrNonGit && updated.status === 'waiting_review' && updated.mode === 'execute'
+                ? 'diff'
+                : 'stream'
             );
             notif.close();
           };
@@ -794,28 +1012,43 @@ export default function App() {
       const latestRun = res.runs[0];
       const curSettings = settingsRef.current;
       const curRepos = reposRef.current;
+      const isTestcase = Boolean(res.workitem.isTestcase);
 
-      const resolvedRepoId =
-        (prefs?.repo_id && curRepos.some((r) => r.id === prefs.repo_id) ? prefs.repo_id : '') ||
-        (latestRun?.repo_id && curRepos.some((r) => r.id === latestRun.repo_id)
-          ? latestRun.repo_id
-          : '') ||
-        (curSettings?.last_used_repo_id &&
-        curRepos.some((r) => r.id === curSettings.last_used_repo_id)
-          ? curSettings.last_used_repo_id
-          : '') ||
-        curRepos[0]?.id ||
-        '';
+      const isValidRepoChoice = (id?: string) => {
+        if (!id) return false;
+        if (id === SCRATCH_REPO_ID) return isTestcase;
+        return curRepos.some((r) => r.id === id);
+      };
+
+      const resolvedRepoId = isTestcase
+        ? (isValidRepoChoice(prefs?.repo_id) ? prefs!.repo_id : '') ||
+          (isValidRepoChoice(latestRun?.repo_id) ? latestRun!.repo_id : '') ||
+          SCRATCH_REPO_ID
+        : (isValidRepoChoice(prefs?.repo_id) ? prefs!.repo_id : '') ||
+          (isValidRepoChoice(latestRun?.repo_id) ? latestRun!.repo_id : '') ||
+          (isValidRepoChoice(curSettings?.last_used_repo_id)
+            ? curSettings!.last_used_repo_id
+            : '') ||
+          curRepos[0]?.id ||
+          '';
       setSelectedRepoId(resolvedRepoId);
 
-      const resolvedRepoObj = curRepos.find((r) => r.id === resolvedRepoId);
+      const resolvedRepoObj =
+        resolvedRepoId === SCRATCH_REPO_ID
+          ? undefined
+          : curRepos.find((r) => r.id === resolvedRepoId);
+      const resolvedIsNonGit =
+        resolvedRepoId === SCRATCH_REPO_ID || resolvedRepoObj?.is_git === false;
       setBaseBranchOverride(
-        prefs?.base_branch || latestRun?.base_branch || resolvedRepoObj?.base_branch || 'develop'
+        resolvedIsNonGit
+          ? ''
+          : prefs?.base_branch || latestRun?.base_branch || resolvedRepoObj?.base_branch || 'develop'
       );
-      // Default safely to 'worktree' unless this specific task cached or ran in 'direct' mode
-      const resolvedWsMode: WorkspaceMode =
-        prefs?.workspace_mode === 'direct' ||
-        (!prefs?.workspace_mode && latestRun?.workspace_mode === 'direct')
+      // Default safely to 'worktree' for Git repos, always 'direct' for scratch/non-Git directories
+      const resolvedWsMode: WorkspaceMode = resolvedIsNonGit
+        ? 'direct'
+        : prefs?.workspace_mode === 'direct' ||
+            (!prefs?.workspace_mode && latestRun?.workspace_mode === 'direct')
           ? 'direct'
           : 'worktree';
       setSelectedWorkspaceMode(resolvedWsMode);
@@ -929,6 +1162,21 @@ export default function App() {
     setWorkitems((prev) =>
       prev.map((item) => {
         if (item.id !== updated.workitem_id) return item;
+        if (
+          item.latestRun &&
+          item.latestRun.id !== updated.id &&
+          (updated.updated_at < item.latestRun.updated_at ||
+            (updated.updated_at === item.latestRun.updated_at &&
+              updated.created_at <= item.latestRun.created_at))
+        ) {
+          return item;
+        }
+        return { ...item, latestRun: updated };
+      })
+    );
+    setTestcases((prev) =>
+      prev.map((item) => {
+        if (item.workitemId !== updated.workitem_id) return item;
         if (
           item.latestRun &&
           item.latestRun.id !== updated.id &&
@@ -1353,6 +1601,14 @@ export default function App() {
       setActiveRunId(null);
       setProjectId('');
       setSprintId('');
+      setTestRepos([]);
+      setSelectedTestRepoId('');
+      setTestDirectories([]);
+      setSelectedTestDirId('');
+      setTestcases([]);
+      setTestcasesTotal(0);
+      setTestcasesPage(1);
+      setTesthubError('');
       await loadBootstrap();
     } catch (e) {
       setListError(e instanceof Error ? e.message : String(e));
@@ -1456,8 +1712,19 @@ export default function App() {
     }
   };
 
+  const handleRefreshTesthub = useCallback(() => {
+    setTesthubReloadTick((n) => n + 1);
+    const curWid = selectedWorkitemIdRef.current;
+    if (curWid && curWid.startsWith('tc:')) {
+      void loadWorkitemDetail(curWid);
+    }
+  }, [loadWorkitemDetail]);
+
   const handleRefreshWorkitems = useCallback(
     async (reloadDetail = true) => {
+      if (sidebarModeRef.current === 'testhub') {
+        setTesthubReloadTick((n) => n + 1);
+      }
       const seq = ++listReqSeqRef.current;
       setLoadingList(true);
       setListError('');
@@ -1596,11 +1863,16 @@ export default function App() {
   const handleLaunchRun = async (mode: RunMode) => {
     if (!detail) return;
     if (selectedWorkitemId && detail.id !== selectedWorkitemId) return;
-    if (!selectedRepoId) {
+    const isScratch = Boolean(
+      detail.isTestcase && (!selectedRepoId || selectedRepoId === SCRATCH_REPO_ID)
+    );
+    if (!isScratch && !selectedRepoId) {
       setSettingsTab('repos');
       setSettingsOpen(true);
       return;
     }
+    const targetRepoObj = isScratch ? undefined : repos.find((r) => r.id === selectedRepoId);
+    const isNonGit = isScratch || targetRepoObj?.is_git === false;
     const launchWid = detail.id;
     setLaunching(true);
     setBannerError('');
@@ -1608,20 +1880,25 @@ export default function App() {
       await flushWorkitemPrefs();
       const { run } = await api.startRun({
         workitemId: launchWid,
-        repoId: selectedRepoId,
+        repoId: isScratch ? '' : selectedRepoId,
         runner: selectedRunner,
         model: selectedModel || undefined,
         effort: selectedEffort || undefined,
         permissionMode: selectedPermission,
-        workspaceMode: selectedWorkspaceMode,
+        workspaceMode: isNonGit ? 'direct' : selectedWorkspaceMode,
         mode,
-        baseBranch: baseBranchOverride,
+        baseBranch: isNonGit ? '' : baseBranchOverride,
         userNotes: userNotesMap[launchWid] || '',
         userImageFiles: (userImagesMap[launchWid] || []).map((i) => i.filename),
         userAttachmentFiles: (userAttachmentsMap[launchWid] || []).map((a) => a.filename),
       });
       setAllRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
       runStatusMapRef.current[run.id] = run.status;
+      setTestcases((prev) =>
+        prev.map((item) =>
+          item.workitemId === launchWid ? { ...item, latestRun: run } : item
+        )
+      );
       if (selectedWorkitemIdRef.current === launchWid) {
         setTaskRuns((prev) => [run, ...prev]);
         setActiveRunId(run.id);
@@ -2124,9 +2401,11 @@ export default function App() {
   const handleDeleteRun = async (runId: string) => {
     const targetRun = taskRuns.find((r) => r.id === runId) || allRuns.find((r) => r.id === runId);
     const confirmMsg =
-      targetRun?.workspace_mode === 'direct'
-        ? '确认删除该次运行记录吗？\n\n主目录直连模式：仅删除运行记录，绝不会删除你的本地代码目录与文件。'
-        : '确认删除该次运行记录并清理其临时 Worktree 目录吗？\n\n若该 Worktree 仍有未提交改动，系统会再次提醒确认；绝不会影响你的主代码仓库。';
+      targetRun?.repo_id === SCRATCH_REPO_ID
+        ? '确认删除该次测试用例运行记录并清理其独立临时测试目录吗？'
+        : targetRun?.workspace_mode === 'direct'
+          ? '确认删除该次运行记录吗？\n\n直连模式：仅删除运行记录，绝不会删除你的本地代码目录与文件。'
+          : '确认删除该次运行记录并清理其临时 Worktree 目录吗？\n\n若该 Worktree 仍有未提交改动，系统会再次提醒确认；绝不会影响你的主代码仓库。';
     const ok = await confirmDialog({
       title: '删除运行记录',
       message: confirmMsg,
@@ -2141,6 +2420,9 @@ export default function App() {
       const curWid = selectedWorkitemIdRef.current;
       if (curWid) {
         await loadWorkitemDetail(curWid);
+      }
+      if (curWid?.startsWith('tc:') || sidebarModeRef.current === 'testhub') {
+        setTesthubReloadTick((n) => n + 1);
       }
       await handleRefreshWorkitems(false);
     };
@@ -2348,6 +2630,19 @@ export default function App() {
     activeRun && activeRun.mode === 'execute' && activeRun.status === 'waiting_review'
   );
   const isStep3Delivered = Boolean(activeRun && activeRun.status === 'completed');
+  const showStep3Tab = Boolean(
+    !detail?.isTestcase ||
+      (activeRun &&
+        activeRun.repo_id &&
+        activeRun.repo_id !== SCRATCH_REPO_ID &&
+        activeRepo?.is_git !== false)
+  );
+
+  useEffect(() => {
+    if (!showStep3Tab && workspaceTab === 'diff') {
+      setWorkspaceTab(activeRun ? 'stream' : 'context');
+    }
+  }, [showStep3Tab, workspaceTab, activeRun]);
 
   const handleGoToContext = useCallback(() => {
     setWorkspaceTab('context');
@@ -2586,51 +2881,105 @@ export default function App() {
       )}
 
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        <TaskSidebar
-          items={workitems}
-          repos={repos}
-          selectedId={selectedWorkitemId}
-          width={sidebarWidth}
-          collapsed={sidebarCollapsed}
-          isResizing={isResizingSidebar}
-          loading={loadingList}
-          search={search}
-          onlyMine={onlyMine}
-          hideClosed={hideClosed}
-          categoryFilter={categoryFilter}
-          statusFilters={statusFilters}
-          onSearchChange={setSearch}
-          onOnlyMineChange={setOnlyMine}
-          onHideClosedChange={setHideClosed}
-          onCategoryChange={setCategoryFilter}
-          onStatusFiltersChange={setStatusFilters}
-          onSelect={setSelectedWorkitemId}
-          onToggleCollapse={handleToggleSidebar}
-          onStartResize={handleStartSidebarResize}
-          onResetWidth={handleResetSidebarWidth}
-        />
+        {sidebarMode === 'testhub' ? (
+          <TesthubSidebar
+            width={sidebarWidth}
+            collapsed={sidebarCollapsed}
+            onToggleCollapse={handleToggleSidebar}
+            onResizeStart={handleStartSidebarResize}
+            sidebarMode={sidebarMode}
+            onSidebarModeChange={setSidebarMode}
+            testRepos={testRepos}
+            selectedTestRepoId={selectedTestRepoId}
+            onSelectTestRepo={handleSelectTestRepo}
+            directories={testDirectories}
+            selectedDirectoryId={selectedTestDirId}
+            onSelectDirectory={handleSelectTestDir}
+            items={testcases}
+            total={testcasesTotal}
+            page={testcasesPage}
+            perPage={TESTHUB_PER_PAGE}
+            loading={loadingTestcases}
+            loadingRepos={loadingTestRepos}
+            error={testhubError}
+            keyword={testcaseKeyword}
+            onKeywordChange={handleTestcaseKeywordChange}
+            onlyMine={testcaseOnlyMine}
+            onOnlyMineChange={handleTestcaseOnlyMineChange}
+            onPageChange={setTestcasesPage}
+            onRefresh={handleRefreshTesthub}
+            selectedWorkitemId={selectedWorkitemId || ''}
+            onSelectTestcase={(item) => setSelectedWorkitemId(item.workitemId)}
+            searchInputRef={testhubSearchInputRef}
+          />
+        ) : (
+          <TaskSidebar
+            items={workitems}
+            repos={repos}
+            selectedId={selectedWorkitemId}
+            width={sidebarWidth}
+            collapsed={sidebarCollapsed}
+            isResizing={isResizingSidebar}
+            loading={loadingList}
+            search={search}
+            onlyMine={onlyMine}
+            hideClosed={hideClosed}
+            categoryFilter={categoryFilter}
+            statusFilters={statusFilters}
+            sidebarMode={sidebarMode}
+            onSidebarModeChange={setSidebarMode}
+            onSearchChange={setSearch}
+            onOnlyMineChange={setOnlyMine}
+            onHideClosedChange={setHideClosed}
+            onCategoryChange={setCategoryFilter}
+            onStatusFiltersChange={setStatusFilters}
+            onSelect={setSelectedWorkitemId}
+            onToggleCollapse={handleToggleSidebar}
+            onStartResize={handleStartSidebarResize}
+            onResetWidth={handleResetSidebarWidth}
+          />
+        )}
 
         {/* Crisp Minimalist Workspace */}
         <main className="relative flex-1 flex flex-col min-w-0 min-h-0 bg-white overflow-hidden">
           {loadingDetail && !detail ? (
             <div className="flex-1 flex items-center justify-center gap-2 text-xs text-[#71717A] bg-[#FAFAFA]">
               <Loader2 className="w-4 h-4 animate-spin text-[#2563EB]" />
-              <span>正在加载工作项详情、评论与缓存配置...</span>
+              <span>
+                {selectedWorkitemId?.startsWith('tc:')
+                  ? '正在加载测试用例详情与步骤...'
+                  : '正在加载工作项详情、评论与缓存配置...'}
+              </span>
             </div>
           ) : !detail ? (
             <div className="relative flex-1 flex flex-col items-center justify-center text-[#71717A] gap-3 p-10 text-center bg-[#FAFAFA]">
               <div className="w-11 h-11 rounded-xl bg-white border border-[#E4E4E7] flex items-center justify-center shadow-xs">
-                <Bot className="w-5 h-5 text-[#52525B]" />
+                {sidebarMode === 'testhub' ? (
+                  <FlaskConical className="w-5 h-5 text-[#52525B]" />
+                ) : (
+                  <Bot className="w-5 h-5 text-[#52525B]" />
+                )}
               </div>
               <div className="text-[16px] font-semibold text-[#111113] tracking-[-0.02em]">
-                从左侧选择一条研发任务开始
+                {sidebarMode === 'testhub'
+                  ? '从左侧选择一条测试用例开始 AI 实测'
+                  : '从左侧选择一条研发任务开始'}
               </div>
               <div className="text-xs max-w-md text-[#71717A] leading-relaxed">
-                工作台会为你自动创建基于{' '}
-                <code className="px-1.5 py-0.5 rounded bg-white border border-[#E4E4E7] text-[#111113] font-mono text-[11px]">
-                  develop
-                </code>{' '}
-                的隔离 Git Worktree，并自动记住每条任务选择的仓库、引擎、最高思考档位与互审配置。
+                {sidebarMode === 'testhub' ? (
+                  <>
+                    支持直接读取云效用例库的前置条件、测试步骤与预期结果；默认在免绑仓库的独立测试工作区运行
+                    AI（只读不回写云效），也可按需绑定本地项目目录。
+                  </>
+                ) : (
+                  <>
+                    工作台会为你自动创建基于{' '}
+                    <code className="px-1.5 py-0.5 rounded bg-white border border-[#E4E4E7] text-[#111113] font-mono text-[11px]">
+                      develop
+                    </code>{' '}
+                    的隔离 Git Worktree，并自动记住每条任务选择的仓库、引擎、最高思考档位与互审配置。
+                  </>
+                )}
               </div>
             </div>
           ) : (
@@ -2701,7 +3050,7 @@ export default function App() {
                           rel="noreferrer"
                           className="group inline-flex items-center gap-1 text-[11.5px] text-[#52525B] hover:text-[#2563EB] transition font-medium"
                         >
-                          <span>云效原单</span>
+                          <span>{detail.isTestcase ? '云效用例库' : '云效原单'}</span>
                           <ExternalLink className="w-3 h-3 opacity-70" />
                         </a>
                       </>
@@ -2722,7 +3071,17 @@ export default function App() {
                       </button>
                     )}
 
-                    {!detail.isLocal && detail.workflowStatuses.length > 0 && (
+                    {detail.isTestcase && (
+                      <span
+                        className="inline-flex h-7 items-center gap-1 px-2.5 rounded-md border border-[#E4E4E7] bg-[#FAFAFA] text-[11px] font-medium text-[#52525B]"
+                        title="当前版本对云效用例库保持只读，不会修改或回写用例"
+                      >
+                        <FlaskConical className="w-3 h-3 text-[#71717A]" />
+                        <span>只读用例</span>
+                      </span>
+                    )}
+
+                    {!detail.isLocal && !detail.isTestcase && detail.workflowStatuses.length > 0 && (
                       <select
                         value={detail.statusId}
                         onChange={(e) => void handleStatusChange(e.target.value)}
@@ -2771,7 +3130,7 @@ export default function App() {
                       ) : (
                         <span className="font-mono text-[10.5px] text-[#71717A]">01</span>
                       )}
-                      <span>需求与补充</span>
+                      <span>{detail.isTestcase ? '用例与补充' : '需求与补充'}</span>
                       {currentSupplementsCount > 0 && (
                         <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#52525B] text-[10px] font-mono tabular-nums">
                           +{currentSupplementsCount}
@@ -2799,7 +3158,7 @@ export default function App() {
                       ) : (
                         <span className="font-mono text-[10.5px] text-[#71717A]">02</span>
                       )}
-                      <span>AI 规划与编码</span>
+                      <span>{detail.isTestcase ? 'AI 测试与对话' : 'AI 规划与编码'}</span>
                       {isStep2Running ? (
                         <span className="text-[10.5px] font-medium text-[#2563EB]">运行中</span>
                       ) : (
@@ -2812,32 +3171,34 @@ export default function App() {
                     </button>
 
                     {/* Step 03 */}
-                    <button
-                      type="button"
-                      onClick={() => setWorkspaceTab('diff')}
-                      className={`relative inline-flex items-center gap-1.5 pt-1 pb-2.5 text-xs border-b-2 -mb-px transition-colors cursor-pointer whitespace-nowrap ${
-                        workspaceTab === 'diff'
-                          ? 'border-[#18181B] text-[#111113] font-semibold'
-                          : 'border-transparent text-[#71717A] hover:text-[#111113] font-medium'
-                      }`}
-                    >
-                      {isStep3Delivered && workspaceTab !== 'diff' ? (
-                        <Check className="w-3 h-3 text-emerald-600" />
-                      ) : (
-                        <span className="font-mono text-[10.5px] text-[#71717A]">03</span>
-                      )}
-                      <span>审阅与交付</span>
-                      {isStep3Ready && (
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-medium">
-                          待验收
-                        </span>
-                      )}
-                      {isStep3Delivered && (
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-medium">
-                          已交付
-                        </span>
-                      )}
-                    </button>
+                    {showStep3Tab && (
+                      <button
+                        type="button"
+                        onClick={() => setWorkspaceTab('diff')}
+                        className={`relative inline-flex items-center gap-1.5 pt-1 pb-2.5 text-xs border-b-2 -mb-px transition-colors cursor-pointer whitespace-nowrap ${
+                          workspaceTab === 'diff'
+                            ? 'border-[#18181B] text-[#111113] font-semibold'
+                            : 'border-transparent text-[#71717A] hover:text-[#111113] font-medium'
+                        }`}
+                      >
+                        {isStep3Delivered && workspaceTab !== 'diff' ? (
+                          <Check className="w-3 h-3 text-emerald-600" />
+                        ) : (
+                          <span className="font-mono text-[10.5px] text-[#71717A]">03</span>
+                        )}
+                        <span>审阅与交付</span>
+                        {isStep3Ready && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-medium">
+                            待验收
+                          </span>
+                        )}
+                        {isStep3Delivered && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-medium">
+                            已交付
+                          </span>
+                        )}
+                      </button>
+                    )}
                   </nav>
 
                   {taskRuns.length > 0 && (
@@ -2849,7 +3210,10 @@ export default function App() {
                         title="切换历史运行记录"
                       >
                         {taskRuns.map((r) => {
-                          const runRepoName = repos.find((repo) => repo.id === r.repo_id)?.name;
+                          const runRepoName =
+                            r.repo_id === SCRATCH_REPO_ID
+                              ? '独立测试工作区'
+                              : repos.find((repo) => repo.id === r.repo_id)?.name;
                           return (
                             <option key={r.id} value={r.id}>
                               {runRepoName ? `${runRepoName} · ` : ''}
@@ -2890,6 +3254,7 @@ export default function App() {
                   repos,
                   selectedRepoId,
                   selectedRepoObj,
+                  isTestcase: Boolean(detail.isTestcase),
                   selectedWorkspaceMode,
                   baseBranchOverride,
                   clis,
@@ -2908,13 +3273,19 @@ export default function App() {
                     Boolean(selectedWorkitemId && detail.id !== selectedWorkitemId),
                   onChangeRepo: (nextRepoId) => {
                     setSelectedRepoId(nextRepoId);
-                    const rObj = repos.find((r) => r.id === nextRepoId);
-                    const nextBase = rObj?.base_branch || 'develop';
+                    const isScratchNext = nextRepoId === SCRATCH_REPO_ID;
+                    const rObj = isScratchNext ? undefined : repos.find((r) => r.id === nextRepoId);
+                    const nextIsNonGit = isScratchNext || rObj?.is_git === false;
+                    const nextBase = nextIsNonGit ? '' : rObj?.base_branch || 'develop';
                     setBaseBranchOverride(nextBase);
+                    if (nextIsNonGit) {
+                      setSelectedWorkspaceMode('direct');
+                    }
                     persistPrefs(detail.id, {
                       repo_id: nextRepoId,
                       base_branch: nextBase,
-                      updateLastUsed: true,
+                      ...(nextIsNonGit ? { workspace_mode: 'direct' as const } : {}),
+                      updateLastUsed: !isScratchNext,
                     });
                   },
                   onChangeWorkspaceMode: (nextMode) => {

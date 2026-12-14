@@ -6,6 +6,21 @@ import path from 'node:path';
 import { parseYunxiaoRichText } from '../dist/yunxiao/richtext.js';
 import { normalizeWorkitemSummary } from '../dist/yunxiao/client.js';
 import {
+  buildTestcaseSearchConditions,
+  buildTestcaseWorkitemId,
+  isTestcaseWorkitemId,
+  parseTesthubSteps,
+  parseTestcaseWorkitemId,
+  testcaseDetailToWorkitemDetail,
+} from '../dist/yunxiao/testhub.js';
+import {
+  inspectGitRepo,
+  parseLocalFileHref,
+  resolveAllowedRunLocalFile,
+} from '../dist/git/service.js';
+import { isNonGitRun } from '../dist/runners/manager.js';
+import { SCRATCH_REPO_ID } from '../dist/runners/runtime-state.js';
+import {
   buildCoderContextBriefPrompt,
   buildCoderFixFromReviewPrompt,
   buildCoderResumeFixPrompt,
@@ -1141,4 +1156,206 @@ test('normalizeWorkitemSummary marks isMine when currentUserId matches assignee,
   assert.equal(customRes.isMine, true);
   assert.deepEqual(customRes.verifierIds, ['u-qa']);
   assert.equal(customRes.verifierName, '测试C');
+});
+
+test('buildCodexExecArgs includes --skip-git-repo-check for non-Git directories and scratch sandboxes', () => {
+  const base = { worktreePath: '/tmp/non-git', lastMsgFile: '/tmp/out.txt' };
+  const initArgs = buildCodexExecArgs({ ...base, mode: 'execute', permissionMode: 'workspace' });
+  const resumeArgs = buildCodexExecArgs({
+    ...base,
+    mode: 'execute',
+    permissionMode: 'workspace',
+    resumeSessionId: 'sid-non-git',
+  });
+  assert.ok(initArgs.includes('--skip-git-repo-check'));
+  assert.ok(resumeArgs.includes('--skip-git-repo-check'));
+});
+
+test('inspectGitRepo accepts non-Git folders and isNonGitRun distinguishes Git vs non-Git runs', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-nongit-test-'));
+  try {
+    const res = await inspectGitRepo(tmpDir);
+    assert.equal(res.valid, true);
+    assert.equal(res.isGitRepo, false);
+    assert.equal(path.resolve(res.topLevelPath || ''), path.resolve(tmpDir));
+
+    assert.equal(
+      isNonGitRun({ repo_id: SCRATCH_REPO_ID, workspace_mode: 'direct', branch_name: '' }),
+      true
+    );
+    assert.equal(
+      isNonGitRun(
+        { repo_id: 'repo-1', workspace_mode: 'direct', branch_name: '' },
+        { is_git: false }
+      ),
+      true
+    );
+    assert.equal(
+      isNonGitRun(
+        { repo_id: 'repo-2', workspace_mode: 'worktree', branch_name: 'ai/fgwh-1' },
+        { is_git: true }
+      ),
+      false
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Testhub ID helpers, search conditions, step parser, and QA prompt builder', () => {
+  const wid = buildTestcaseWorkitemId('repo_abc', 'tc_123');
+  assert.equal(wid, 'tc:repo_abc:tc_123');
+  assert.equal(isTestcaseWorkitemId(wid), true);
+  assert.deepEqual(parseTestcaseWorkitemId(wid), { testRepoId: 'repo_abc', testcaseId: 'tc_123' });
+  assert.equal(parseTestcaseWorkitemId('wi-normal-1'), null);
+  assert.equal(parseTestcaseWorkitemId('tc:onlyone'), null);
+
+  // Plain Chinese keyword must NOT emit serialNumber CONTAINS (Yunxiao rejects it with HTTP 400)
+  const plainCond = JSON.parse(buildTestcaseSearchConditions('合并保存') || '{}');
+  assert.equal(plainCond.conditionGroups.length, 1);
+  assert.equal(plainCond.conditionGroups[0][0].fieldIdentifier, 'subject');
+
+  // Exact serial code like JSTC-4230 searches both subject and serialNumber (OR groups)
+  const codeCond = JSON.parse(buildTestcaseSearchConditions('JSTC-4230', 'u-1') || '{}');
+  assert.equal(codeCond.conditionGroups.length, 2);
+  assert.equal(
+    codeCond.conditionGroups.some((g) => g.some((c) => c.fieldIdentifier === 'serialNumber')),
+    true
+  );
+  assert.equal(
+    codeCond.conditionGroups.every((g) => g.some((c) => c.fieldIdentifier === 'assignedTo')),
+    true
+  );
+
+  // TEXT steps (plain & RICHTEXT) and STEP table steps
+  const textSteps = parseTesthubSteps(
+    {
+      contentType: 'TEXT',
+      stepContent: '<p>1. 点击打开抽屉</p>',
+      stepContentFormat: 'RICHTEXT',
+      expectedResult: '<p>2. 正常展示详情</p>',
+      expectedResultFormat: 'RICHTEXT',
+    },
+    wid
+  );
+  assert.equal(textSteps.stepsMode, 'TEXT');
+  assert.ok(textSteps.stepContentMarkdown.includes('点击打开抽屉'));
+  assert.ok(textSteps.expectedResultMarkdown.includes('正常展示详情'));
+
+  const tableSteps = parseTesthubSteps(
+    {
+      contentType: 'STEP',
+      content: [
+        { step: '输入账号密码', expected: '登录成功' },
+        { step: '刷新页面', expected: '保持登录态' },
+      ],
+    },
+    wid
+  );
+  assert.equal(tableSteps.stepsMode, 'STEP');
+  assert.equal(tableSteps.steps.length, 2);
+  assert.equal(tableSteps.steps[1].expected, '保持登录态');
+
+  const wiDetail = testcaseDetailToWorkitemDetail({
+    id: 'tc_123',
+    workitemId: wid,
+    testRepoId: 'repo_abc',
+    customCode: 'JSTC-4230',
+    subject: '【details&reply合并保存】提示文案正确',
+    priority: 'P2',
+    caseType: '功能测试',
+    assignedToId: 'u-1',
+    assignedToName: '测试A',
+    directoryId: 'dir-1',
+    directoryName: '用户端通用功能',
+    labels: [],
+    isMine: true,
+    createdAt: '',
+    updatedAt: '',
+    preConditionMarkdown: '已登录测试环境',
+    stepsMode: 'TEXT',
+    stepContentMarkdown: '修改字段后点击保存',
+    expectedResultMarkdown: '顶部出现合并保存提示',
+    steps: [],
+    images: [],
+    descriptionMarkdown: '### 前置条件\n已登录测试环境\n\n### 测试步骤\n修改字段后点击保存\n\n### 预期结果\n顶部出现合并保存提示',
+    webUrl: 'https://devops.aliyun.com/testhub/repo/repo_abc',
+  });
+  const prompt = buildInitialPrompt({
+    workitem: wiDetail,
+    repo: null,
+    mode: 'execute',
+    isNonGit: true,
+    userNotes: '优先用 9222 调试端口',
+    imagePaths: [],
+    attachments: [],
+  });
+  assert.ok(prompt.includes('# 云效测试用例 [JSTC-4230]'));
+  assert.ok(prompt.includes('AI 用例实测（EXECUTE）'));
+  assert.ok(prompt.includes('前置条件'));
+  assert.ok(prompt.includes('优先用 9222 调试端口'));
+  assert.ok(prompt.includes('独立测试工作区'));
+  assert.ok(!prompt.includes('git commit'), 'testcase scratch prompt must not instruct git commit');
+});
+
+test('parseLocalFileHref and resolveAllowedRunLocalFile handle Windows/MSYS2/tmp screenshot paths safely', () => {
+  const tmpWorktree = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-localimg-wt-'));
+  const tmpSub = path.join(tmpWorktree, '.data', 'shots');
+  fs.mkdirSync(tmpSub, { recursive: true });
+  const shotFile = path.join(tmpSub, 'v2-dark-top.png');
+  fs.writeFileSync(shotFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+  const tmpSysShotName = `codeup-test-shot-${Date.now()}.png`;
+  const tmpSysShot = path.join(os.tmpdir(), tmpSysShotName);
+  fs.writeFileSync(tmpSysShot, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+  try {
+    // 1. Forward-slash absolute path inside worktree (post-Markdown normalization)
+    const forwardHref = shotFile.replace(/\\/g, '/');
+    const r1 = resolveAllowedRunLocalFile({
+      runId: 'run-img-test',
+      worktreePath: tmpWorktree,
+      rawHref: forwardHref,
+      kind: 'image',
+    });
+    assert.equal(r1.ok, true);
+    if (r1.ok) assert.equal(r1.file.mimeType, 'image/png');
+
+    // 2. Relative path inside worktree
+    const r2 = resolveAllowedRunLocalFile({
+      runId: 'run-img-test',
+      worktreePath: tmpWorktree,
+      rawHref: '.data/shots/v2-dark-top.png',
+      kind: 'image',
+    });
+    assert.equal(r2.ok, true);
+
+    // 3. /tmp/<file> resolution on Windows (maps to os.tmpdir()) & POSIX
+    const r3 = resolveAllowedRunLocalFile({
+      runId: 'run-img-test',
+      worktreePath: tmpWorktree,
+      rawHref: `/tmp/${tmpSysShotName}`,
+      kind: 'image',
+    });
+    assert.equal(r3.ok, true);
+
+    // 4. MSYS2 drive prefix parsing on Windows
+    if (process.platform === 'win32') {
+      const msys = parseLocalFileHref('/d/code/app/.data/v2-dark-top.png');
+      assert.equal(msys?.filePath, 'D:/code/app/.data/v2-dark-top.png');
+    }
+
+    // 5. Rejects non-image extensions
+    const rBadExt = resolveAllowedRunLocalFile({
+      runId: 'run-img-test',
+      worktreePath: tmpWorktree,
+      rawHref: 'secret.txt',
+      kind: 'image',
+    });
+    assert.equal(rBadExt.ok, false);
+    if (!rBadExt.ok) assert.equal(rBadExt.status, 400);
+  } finally {
+    fs.rmSync(tmpWorktree, { recursive: true, force: true });
+    fs.rmSync(tmpSysShot, { force: true });
+  }
 });

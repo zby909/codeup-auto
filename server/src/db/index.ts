@@ -154,6 +154,9 @@ if (!repoCols.has('protected_branches')) {
 if (!repoCols.has('release_branches')) {
   db.exec(`ALTER TABLE repos ADD COLUMN release_branches TEXT NOT NULL DEFAULT '';`);
 }
+if (!repoCols.has('is_git')) {
+  db.exec(`ALTER TABLE repos ADD COLUMN is_git INTEGER NOT NULL DEFAULT 1;`);
+}
 
 // Safe schema migration for telemetry, permission & workspace_mode columns on existing DBs
 const runCols = new Set(
@@ -297,6 +300,7 @@ export interface RepoRecord {
   id: string;
   name: string;
   local_path: string;
+  is_git: boolean;
   base_branch: string;
   branch_prefix: string;
   check_command: string;
@@ -308,39 +312,54 @@ export interface RepoRecord {
   created_at: number;
 }
 
+function normalizeRepoRow(row: Record<string, unknown>): RepoRecord {
+  return {
+    ...(row as unknown as RepoRecord),
+    is_git: Number(row.is_git ?? 1) !== 0,
+  };
+}
+
 export function listRepos(): RepoRecord[] {
-  return db
-    .prepare('SELECT * FROM repos ORDER BY created_at DESC')
-    .all() as unknown as RepoRecord[];
+  return (db.prepare('SELECT * FROM repos ORDER BY created_at DESC').all() as Array<
+    Record<string, unknown>
+  >).map(normalizeRepoRow);
 }
 
 export function getRepoById(id: string): RepoRecord | undefined {
-  return db.prepare('SELECT * FROM repos WHERE id = ?').get(id) as unknown as
-    | RepoRecord
+  const row = db.prepare('SELECT * FROM repos WHERE id = ?').get(id) as
+    | Record<string, unknown>
     | undefined;
+  return row ? normalizeRepoRow(row) : undefined;
 }
 
-export function upsertRepo(repo: RepoRecord): RepoRecord {
-  const depsMode: WorktreeDepsMode =
-    repo.worktree_deps_mode === 'install' ||
-    repo.worktree_deps_mode === 'link' ||
-    repo.worktree_deps_mode === 'none'
+export function upsertRepo(repo: Omit<RepoRecord, 'is_git'> & { is_git?: boolean }): RepoRecord {
+  const isGit = repo.is_git !== false;
+  const depsMode: WorktreeDepsMode = !isGit
+    ? 'none'
+    : repo.worktree_deps_mode === 'install' ||
+        repo.worktree_deps_mode === 'link' ||
+        repo.worktree_deps_mode === 'none'
       ? repo.worktree_deps_mode
       : 'auto';
-  const protectedBranches = (repo.protected_branches || '').trim();
-  const releaseBranches = (repo.release_branches || '').trim();
+  const protectedBranches = isGit ? (repo.protected_branches || '').trim() : '';
+  const releaseBranches = isGit ? (repo.release_branches || '').trim() : '';
   const nextRepo: RepoRecord = {
     ...repo,
+    is_git: isGit,
+    base_branch: isGit ? repo.base_branch : '',
+    branch_prefix: isGit ? repo.branch_prefix : '',
+    codeup_repo_id: isGit ? repo.codeup_repo_id : '',
     worktree_deps_mode: depsMode,
     protected_branches: protectedBranches,
     release_branches: releaseBranches,
   };
   db.prepare(`
-    INSERT INTO repos (id, name, local_path, base_branch, branch_prefix, check_command, codeup_repo_id, extra_rules, worktree_deps_mode, protected_branches, release_branches, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO repos (id, name, local_path, is_git, base_branch, branch_prefix, check_command, codeup_repo_id, extra_rules, worktree_deps_mode, protected_branches, release_branches, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name,
       local_path = excluded.local_path,
+      is_git = excluded.is_git,
       base_branch = excluded.base_branch,
       branch_prefix = excluded.branch_prefix,
       check_command = excluded.check_command,
@@ -353,6 +372,7 @@ export function upsertRepo(repo: RepoRecord): RepoRecord {
     nextRepo.id,
     nextRepo.name,
     nextRepo.local_path,
+    isGit ? 1 : 0,
     nextRepo.base_branch,
     nextRepo.branch_prefix,
     nextRepo.check_command,

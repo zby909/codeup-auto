@@ -76,6 +76,7 @@ function formatGitFailureOutput(res: GitCommandResult, maxChars = 1800): string 
 
 export interface RepoInspection {
   valid: boolean;
+  isGitRepo?: boolean;
   error?: string;
   topLevelPath?: string;
   currentBranch?: string;
@@ -87,11 +88,22 @@ export interface RepoInspection {
 
 export async function inspectGitRepo(localPath: string): Promise<RepoInspection> {
   if (!localPath || !fs.existsSync(localPath)) {
-    return { valid: false, error: '路径不存在' };
+    return { valid: false, isGitRepo: false, error: '路径不存在' };
+  }
+  try {
+    if (!fs.statSync(localPath).isDirectory()) {
+      return { valid: false, isGitRepo: false, error: '所选路径不是文件夹目录' };
+    }
+  } catch {
+    return { valid: false, isGitRepo: false, error: '无法访问该本地目录' };
   }
   const top = await runGit(localPath, ['rev-parse', '--is-inside-work-tree']);
   if (top.exitCode !== 0 || top.stdout.trim() !== 'true') {
-    return { valid: false, error: '该目录不是有效的 Git 仓库' };
+    return {
+      valid: true,
+      isGitRepo: false,
+      topLevelPath: path.resolve(localPath),
+    };
   }
 
   const [topDirRes, branchRes, listRes, remoteRes, statusRes] = await Promise.all([
@@ -114,6 +126,7 @@ export async function inspectGitRepo(localPath: string): Promise<RepoInspection>
 
   return {
     valid: true,
+    isGitRepo: true,
     topLevelPath: topDirRes.exitCode === 0 ? path.resolve(topDirRes.stdout.trim()) : path.resolve(localPath),
     currentBranch: branchRes.stdout.trim(),
     branches,
@@ -135,6 +148,7 @@ export interface RepoBranchItem {
 }
 
 export interface RepoBranchListResult {
+  isGitRepo?: boolean;
   currentBranch: string;
   baseBranch: string;
   branches: RepoBranchItem[];
@@ -1642,6 +1656,7 @@ export type WorktreeDiffScope = 'full' | 'uncommitted';
 
 export interface WorktreeDiffResult {
   exists: boolean;
+  isNonGit?: boolean;
   branchName: string;
   hasUncommitted: boolean;
   uncommittedFileCount?: number;
@@ -3237,6 +3252,13 @@ export function parseLocalFileHref(raw: string): ParsedLocalFileHref | null {
   if (/^\/+[A-Za-z]:[\\/]/.test(s)) {
     s = s.replace(/^\/+/, '');
   }
+  // Git Bash / MSYS2 drive prefix on Windows: `/d/code/foo.png` -> `D:\code\foo.png`
+  if (process.platform === 'win32') {
+    const msysDrive = s.match(/^\/([A-Za-z])\/(.+)$/);
+    if (msysDrive) {
+      s = `${msysDrive[1].toUpperCase()}:/${msysDrive[2]}`;
+    }
+  }
 
   // Strip trailing :line or :line:col while preserving Windows drive letter (e.g. D:)
   const lineColMatch = s.match(/^(.*?):(\d+)(?::(\d+))?$/);
@@ -3289,18 +3311,38 @@ export function resolveAllowedRunLocalFile(opts: {
 
   const runAssetsDir = path.join(RUN_ASSETS_DIR, opts.runId);
   const homeDir = os.homedir();
-  const baseRoots = [
-    opts.worktreePath || '',
-    opts.repoLocalPath || '',
-    runAssetsDir,
-    UPLOADS_DIR,
-    os.tmpdir(),
-  ].filter((p) => Boolean(p && fs.existsSync(p)));
+  const baseRoots = Array.from(
+    new Set(
+      [
+        opts.worktreePath || '',
+        opts.repoLocalPath || '',
+        runAssetsDir,
+        UPLOADS_DIR,
+        os.tmpdir(),
+        process.env.TEMP || '',
+        process.env.TMP || '',
+      ].filter((p) => Boolean(p && fs.existsSync(p)))
+    )
+  );
+
+  const winTmpImageRoots: string[] = [];
+  if (opts.kind === 'image' && process.platform === 'win32') {
+    const driveRoots = new Set<string>(['C:\\']);
+    for (const r of baseRoots) {
+      const m = r.match(/^([A-Za-z]:)[\\/]/);
+      if (m) driveRoots.add(`${m[1].toUpperCase()}\\`);
+    }
+    for (const drv of driveRoots) {
+      const tmpDir = path.join(drv, 'tmp');
+      if (fs.existsSync(tmpDir)) winTmpImageRoots.push(tmpDir);
+    }
+  }
 
   const allowedRoots =
     opts.kind === 'image'
       ? [
           ...baseRoots,
+          ...winTmpImageRoots,
           path.join(homeDir, '.gemini'),
           path.join(homeDir, '.codex'),
           path.join(homeDir, '.claude'),
@@ -3312,8 +3354,22 @@ export function resolveAllowedRunLocalFile(opts: {
   const isAbs = isWinAbs || path.isAbsolute(parsed.filePath);
 
   const candidates: string[] = [];
+  if (process.platform === 'win32' && /^\/tmp\/(.+)$/i.test(parsed.filePath)) {
+    const relTmp = parsed.filePath.replace(/^\/tmp\//i, '');
+    candidates.push(path.resolve(os.tmpdir(), relTmp));
+    for (const tmpRoot of winTmpImageRoots) {
+      candidates.push(path.resolve(tmpRoot, relTmp));
+    }
+  }
   if (isAbs) {
     candidates.push(path.resolve(parsed.filePath));
+    // On Windows, a leading `/` like `/v2-dark-top.png` may actually be relative to worktree/repo root
+    if (process.platform === 'win32' && !isWinAbs && /^\/[^/]/.test(parsed.filePath)) {
+      const stripped = parsed.filePath.replace(/^\/+/, '');
+      for (const root of baseRoots) {
+        candidates.push(path.resolve(root, stripped));
+      }
+    }
   } else {
     for (const root of baseRoots) {
       candidates.push(path.resolve(root, parsed.filePath));

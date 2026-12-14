@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { confirmDialog } from './ConfirmDialogHost';
-import type { RepoRecord, RunRecord, RunStatus } from '../types';
+import { SCRATCH_REPO_ID, type RepoRecord, type RunRecord, type RunStatus } from '../types';
 
 interface RunsDrawerProps {
   open: boolean;
@@ -379,7 +379,15 @@ export function RunsDrawer({
           ) : (
             filtered.map((run) => {
               const st = statusMeta(run.status);
-              const repoName = repoNameMap.get(run.repo_id) || '未知仓库';
+              const isScratch = run.repo_id === SCRATCH_REPO_ID;
+              const repoObj = repos.find((r) => r.id === run.repo_id);
+              const isNonGit =
+                isScratch ||
+                Boolean(repoObj && repoObj.is_git === false) ||
+                (run.workspace_mode === 'direct' && !run.branch_name);
+              const repoName = isScratch
+                ? '独立测试工作区'
+                : repoNameMap.get(run.repo_id) || '未知目录';
               const isCurrent = run.id === activeRunId;
               const isBusy = busyId === run.id;
 
@@ -413,11 +421,19 @@ export function RunsDrawer({
                         <span className="text-[10.5px] text-[#71717A] font-mono">
                           {run.mode === 'plan' ? 'Plan' : 'Execute'}
                         </span>
-                        {run.workspace_mode === 'direct' && (
+                        {isScratch ? (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-700 font-medium">
+                            独立测试沙盒
+                          </span>
+                        ) : isNonGit ? (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-700 font-medium">
+                            非 Git 目录
+                          </span>
+                        ) : run.workspace_mode === 'direct' ? (
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-medium">
                             主目录直连
                           </span>
-                        )}
+                        ) : null}
                       </div>
 
                       <div

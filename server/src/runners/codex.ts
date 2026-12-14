@@ -23,7 +23,7 @@ export function buildCodexExecArgs(opts: {
   const sandboxMode = isReadOnly ? 'read-only' : 'workspace-write';
 
   if (opts.resumeSessionId) {
-    args.push('resume', '--json', '-o', opts.lastMsgFile);
+    args.push('resume', '--json', '--skip-git-repo-check', '-o', opts.lastMsgFile);
     if (isFullBypass) {
       args.push('--dangerously-bypass-approvals-and-sandbox');
     } else {
@@ -43,7 +43,7 @@ export function buildCodexExecArgs(opts: {
     return args;
   }
 
-  args.push('--json', '-C', opts.worktreePath, '-o', opts.lastMsgFile);
+  args.push('--json', '--skip-git-repo-check', '-C', opts.worktreePath, '-o', opts.lastMsgFile);
   if (isFullBypass) {
     args.push('--dangerously-bypass-approvals-and-sandbox');
   } else if (isReadOnly) {

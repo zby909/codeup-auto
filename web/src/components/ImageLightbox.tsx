@@ -22,6 +22,7 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [loadErrorDetail, setLoadErrorDetail] = useState('');
 
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const scaleRef = useRef(1);
@@ -42,8 +43,35 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
     setOffset({ x: 0, y: 0 });
     setDragging(false);
     setLoadFailed(false);
+    setLoadErrorDetail('');
     dragStateRef.current = null;
   }, [src]);
+
+  useEffect(() => {
+    if (!loadFailed || !src || !src.startsWith('/api/')) return;
+    let cancelled = false;
+    void fetch(src)
+      .then(async (res) => {
+        if (cancelled || res.ok) return;
+        const text = await res.text();
+        try {
+          const parsed = JSON.parse(text) as { error?: string };
+          if (parsed?.error) {
+            setLoadErrorDetail(parsed.error);
+            return;
+          }
+        } catch {
+          // ignore
+        }
+        setLoadErrorDetail(`HTTP ${res.status}`);
+      })
+      .catch(() => {
+        // ignore
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadFailed, src]);
 
   const applyScale = useCallback((computeNext: (prev: number) => number) => {
     setScale((prev) => {
@@ -105,6 +133,15 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
   if (!src || typeof document === 'undefined') return null;
 
   const pct = Math.round(scale * 100);
+  const requestedLocalPath = (() => {
+    if (!src.startsWith('/api/')) return '';
+    try {
+      const url = new URL(src, window.location.origin);
+      return url.searchParams.get('path') || '';
+    } catch {
+      return '';
+    }
+  })();
 
   return createPortal(
     <div
@@ -145,8 +182,14 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
           </div>
           <div className="text-sm font-medium">图片无法加载</div>
           <div className="text-xs text-zinc-400 leading-relaxed">
-            该本地截图文件可能已被系统临时目录或 Worktree 清理，或不在当前任务允许读取的目录范围内。
+            {loadErrorDetail ||
+              '该本地截图文件可能已被系统临时目录或 Worktree 清理，或不在当前任务允许读取的目录范围内。'}
           </div>
+          {requestedLocalPath && (
+            <div className="text-[11px] font-mono text-zinc-500 break-all bg-black/30 border border-white/10 rounded-lg px-2.5 py-1.5 text-left">
+              {requestedLocalPath}
+            </div>
+          )}
         </div>
       ) : (
         <img

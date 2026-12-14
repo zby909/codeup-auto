@@ -5,6 +5,8 @@ import {
   CheckCircle2,
   ChevronDown,
   ClipboardList,
+  FlaskConical,
+  Layers,
   Loader2,
   PanelLeftClose,
   PanelLeftOpen,
@@ -14,8 +16,11 @@ import {
   X,
 } from 'lucide-react';
 import type { RepoRecord, RunRecord, WorkitemSummary } from '../types';
+import type { SidebarMode } from './TesthubSidebar';
 
 interface TaskSidebarProps {
+  sidebarMode?: SidebarMode;
+  onSidebarModeChange?: (mode: SidebarMode) => void;
   items: WorkitemSummary[];
   repos: RepoRecord[];
   selectedId: string | null;
@@ -110,6 +115,8 @@ function renderRunBadge(run: RunRecord | null | undefined) {
 }
 
 export const TaskSidebar = memo(function TaskSidebar({
+  sidebarMode = 'projex',
+  onSidebarModeChange,
   items,
   repos,
   selectedId,
@@ -277,6 +284,44 @@ export const TaskSidebar = memo(function TaskSidebar({
     >
       {/* Crisp Minimal Filter Zone */}
       <div className="p-2.5 pb-2 border-b border-[#E4E4E7] space-y-2 shrink-0">
+        {onSidebarModeChange && (
+          <div className="flex items-center gap-1.5">
+            <div className="flex-1 inline-flex items-center rounded-md border border-[#E4E4E7] bg-[#F4F4F5] p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => onSidebarModeChange('projex')}
+                className={`flex-1 inline-flex items-center justify-center gap-1 py-1 rounded-[4px] transition cursor-pointer ${
+                  sidebarMode === 'projex'
+                    ? 'bg-white text-[#111113] font-semibold shadow-xs'
+                    : 'text-[#52525B] hover:text-[#111113]'
+                }`}
+              >
+                <Layers className="w-3 h-3" />
+                <span>研发工作项</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onSidebarModeChange('testhub')}
+                className={`flex-1 inline-flex items-center justify-center gap-1 py-1 rounded-[4px] transition cursor-pointer ${
+                  sidebarMode === 'testhub'
+                    ? 'bg-white text-[#111113] font-semibold shadow-xs'
+                    : 'text-[#52525B] hover:text-[#111113]'
+                }`}
+              >
+                <FlaskConical className="w-3 h-3" />
+                <span>测试用例库</span>
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={onToggleCollapse}
+              className="h-7 w-7 inline-flex items-center justify-center rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition shrink-0 cursor-pointer"
+              title="收起左侧任务栏 (Ctrl+B)"
+            >
+              <PanelLeftClose className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
         <div className="flex items-center gap-1.5">
           <div className="relative flex-1 min-w-0">
             <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -303,14 +348,16 @@ export const TaskSidebar = memo(function TaskSidebar({
               </button>
             )}
           </div>
-          <button
-            type="button"
-            onClick={onToggleCollapse}
-            className="h-7.5 w-7.5 inline-flex items-center justify-center rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition shrink-0 cursor-pointer"
-            title="收起左侧任务栏 (Ctrl+B)"
-          >
-            <PanelLeftClose className="w-3.5 h-3.5" />
-          </button>
+          {!onSidebarModeChange && (
+            <button
+              type="button"
+              onClick={onToggleCollapse}
+              className="h-7.5 w-7.5 inline-flex items-center justify-center rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition shrink-0 cursor-pointer"
+              title="收起左侧任务栏 (Ctrl+B)"
+            >
+              <PanelLeftClose className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
 
         <div className="flex items-center justify-between gap-1.5 flex-wrap">

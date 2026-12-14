@@ -51,13 +51,14 @@ import {
   type DeliveryDraftCacheEntry,
 } from './diff/deliveryHelpers';
 import { DiffViewerSection } from './diff/DiffViewerSection';
-import type {
-  CliInfo,
-  CrossReviewCheckpoint,
-  CrossReviewScope,
-  OpenWorktreeTarget,
-  QuickPromptPreset,
-  RepoBranchItem,
+import {
+  SCRATCH_REPO_ID,
+  type CliInfo,
+  type CrossReviewCheckpoint,
+  type CrossReviewScope,
+  type OpenWorktreeTarget,
+  type QuickPromptPreset,
+  type RepoBranchItem,
   RepoRecord,
   RunEventRecord,
   RunnerModelsCatalog,
@@ -283,7 +284,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
   useEffect(() => {
     const targetRepoId = repo?.id || run?.repo_id || '';
-    if (!targetRepoId) {
+    if (!targetRepoId || targetRepoId === SCRATCH_REPO_ID || repo?.is_git === false) {
       loadedBranchesRepoIdRef.current = '';
       setRepoBranches([]);
       setRecentMergeTargets([]);
@@ -1250,6 +1251,101 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     diff?.uncommittedFileCount ?? (diff?.hasUncommitted ? diff.files.length : 0);
   const reviewScopeFileCount =
     reviewScope === 'uncommitted' ? effectiveUncommittedCount : diff?.files.length ?? 0;
+
+  const isNonGitRunView =
+    Boolean(diff?.isNonGit) ||
+    run.repo_id === SCRATCH_REPO_ID ||
+    Boolean(repo && repo.is_git === false) ||
+    (run.workspace_mode === 'direct' && !run.branch_name);
+
+  if (isNonGitRunView) {
+    const isScratch = run.repo_id === SCRATCH_REPO_ID;
+    return (
+      <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-[#FAFAFA]">
+        <div className="px-6 py-1.5 border-b border-[#E4E4E7] bg-white flex items-center justify-between gap-3 flex-wrap shrink-0 text-[11px]">
+          <div className="flex items-center gap-2 text-[#71717A]">
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#111113] font-medium">
+              <FolderGit2 className="w-3 h-3 text-[#52525B]" />
+              <span>{isScratch ? '独立测试工作区' : repo?.name || '普通本地目录'}</span>
+            </span>
+            <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 font-medium">
+              {isScratch ? '独立测试沙盒（无 Git）' : '非 Git 普通目录'}
+            </span>
+          </div>
+          {run.worktree_path && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={openingTarget !== null}
+                onClick={() => void handleOpenExternal('vscode')}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
+              >
+                <Code2 className="w-3 h-3" />
+                <span>VS Code</span>
+              </button>
+              <button
+                type="button"
+                disabled={openingTarget !== null}
+                onClick={() => void handleOpenExternal('explorer')}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
+              >
+                <FolderOpen className="w-3 h-3" />
+                <span>打开目录</span>
+              </button>
+              <button
+                type="button"
+                disabled={openingTarget !== null}
+                onClick={() => void handleOpenExternal('terminal')}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
+              >
+                <TerminalSquare className="w-3 h-3" />
+                <span>终端</span>
+              </button>
+            </div>
+          )}
+        </div>
+        <div className="flex-1 overflow-y-auto p-6">
+          <div className="max-w-2xl mx-auto rounded-xl border border-[#E4E4E7] bg-white p-6 space-y-4">
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-[#111113]">
+                {isScratch ? '独立测试工作区（免 Git 交付）' : '非 Git 普通目录（免 Git 交付）'}
+              </h3>
+              <p className="text-xs text-[#52525B] leading-relaxed">
+                {isScratch
+                  ? '该测试用例会话运行在独立的测试沙盒目录中，不涉及代码分支、Git Diff 或提交合并。AI 生成的测试报告与截图可直接在「AI 对话」页查看，或点击上方按钮打开本地目录查看文件。'
+                  : '当前目录不是 Git 仓库，因此无需代码 Diff 对比、提交推送或分支合并。你可以直接打开目录查看产出文件，或回到 AI 对话继续交互。'}
+              </p>
+              {run.worktree_path && (
+                <div className="pt-1 text-[11px] font-mono text-[#71717A] break-all">
+                  工作目录：{run.worktree_path}
+                </div>
+              )}
+            </div>
+            <div className="flex items-center gap-2 flex-wrap pt-1">
+              <button
+                type="button"
+                onClick={onGoToStream}
+                className="btn-primary h-8 px-3.5 text-xs"
+              >
+                <span>返回 AI 对话查看结果</span>
+              </button>
+              {run.worktree_path && (
+                <button
+                  type="button"
+                  disabled={openingTarget !== null}
+                  onClick={() => void handleOpenExternal('explorer')}
+                  className="btn-secondary h-8 px-3 text-xs"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>打开工作目录</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-[#FAFAFA]">

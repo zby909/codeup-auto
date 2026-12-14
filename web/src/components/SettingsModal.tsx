@@ -374,13 +374,15 @@ export function SettingsModal({
     setInspection(res);
     if (res.valid) {
       if (!repoName.trim()) {
-        const folder = targetPath.trim().split(/[\\/]/).filter(Boolean).pop() || '项目仓库';
+        const folder = targetPath.trim().split(/[\\/]/).filter(Boolean).pop() || '本地项目';
         setRepoName(folder);
       }
-      if (res.hasDevelop) {
-        setBaseBranch('develop');
-      } else if (res.currentBranch) {
-        setBaseBranch(res.currentBranch);
+      if (res.isGitRepo !== false) {
+        if (res.hasDevelop) {
+          setBaseBranch('develop');
+        } else if (res.currentBranch) {
+          setBaseBranch(res.currentBranch);
+        }
       }
     }
   };
@@ -436,7 +438,7 @@ export function SettingsModal({
       });
       resetRepoForm();
       await onSaved();
-      setMsg({ type: 'ok', text: '本地代码仓库已保存' });
+      setMsg({ type: 'ok', text: '本地项目/目录已保存' });
     } catch (e) {
       setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -843,7 +845,7 @@ export function SettingsModal({
               }`}
             >
               <FolderGit2 className="w-3.5 h-3.5" />
-              <span>本地代码仓库 ({repos.length})</span>
+              <span>本地项目 ({repos.length})</span>
             </button>
             <button
               type="button"
@@ -907,25 +909,30 @@ export function SettingsModal({
             </div>
           )}
 
-          {tab === 'repos' && (
+          {tab === 'repos' && (() => {
+            const editingRepoObj = editingRepoId ? repos.find((r) => r.id === editingRepoId) : undefined;
+            const formIsNonGit = inspection
+              ? inspection.valid && inspection.isGitRepo === false
+              : Boolean(editingRepoObj && editingRepoObj.is_git === false);
+            return (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
               {/* Saved repos */}
               <div className="lg:col-span-5 space-y-2.5">
                 <div className="flex items-center justify-between text-xs font-semibold text-[#52525B]">
-                  <span>已绑定的本地仓库</span>
+                  <span>已绑定的本地项目 / 目录</span>
                   {editingRepoId && (
                     <button
                       type="button"
                       onClick={resetRepoForm}
                       className="text-[#0757F3] hover:text-[#052563] hover:underline text-[11px] font-medium cursor-pointer"
                     >
-                      + 新增仓库
+                      + 新增目录
                     </button>
                   )}
                 </div>
                 {repos.length === 0 ? (
                   <div className="rounded-2xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-5 text-xs text-[#71717A] leading-relaxed">
-                    还没有绑定本地 Git 仓库。请在右侧填入你项目 A 的本地代码路径（如前端仓、后端仓，支持添加多个）。
+                    还没有绑定本地项目目录。请在右侧填入 Git 代码仓或普通本地目录（如文档、测试脚本目录，支持添加多个）。
                   </div>
                 ) : (
                   <div className="space-y-2">
@@ -939,18 +946,25 @@ export function SettingsModal({
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => loadRepoToForm(r)}
-                            className="text-xs font-semibold text-[#171717] hover:text-[#0757F3] truncate cursor-pointer transition"
-                          >
-                            {r.name}
-                          </button>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => loadRepoToForm(r)}
+                              className="text-xs font-semibold text-[#171717] hover:text-[#0757F3] truncate cursor-pointer transition"
+                            >
+                              {r.name}
+                            </button>
+                            {r.is_git === false && (
+                              <span className="px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-700 text-[10px] font-medium shrink-0">
+                                非 Git 目录
+                              </span>
+                            )}
+                          </div>
                           <button
                             type="button"
                             onClick={() => void handleDeleteRepo(r.id)}
                             className="p-1 text-[#94A3B8] hover:text-rose-600 cursor-pointer transition"
-                            title="移除仓库"
+                            title="移除配置"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -958,28 +972,36 @@ export function SettingsModal({
                         <div className="text-[11px] font-mono text-[#71717A] truncate" title={r.local_path}>
                           {r.local_path}
                         </div>
-                        <div className="text-[11px] text-[#71717A] flex items-center gap-1.5 flex-wrap">
-                          <span>
-                            基准分支：<span className="text-[#052563] font-mono font-medium">{r.base_branch}</span> · 前缀：
-                            <span className="font-mono">{r.branch_prefix}</span>
-                          </span>
-                          <span className="text-[#D4D4D8]">·</span>
-                          <span>
-                            依赖：
-                            {r.worktree_deps_mode === 'install'
-                              ? '独立安装'
-                              : r.worktree_deps_mode === 'link'
-                                ? '联接主仓库'
-                                : r.worktree_deps_mode === 'none'
-                                  ? '手动处理'
-                                  : '智能隔离'}
-                          </span>
-                        </div>
-                        {(r.protected_branches?.trim() || r.release_branches?.trim()) && (
-                          <div className="text-[10.5px] text-[#71717A] font-mono truncate">
-                            护栏：{r.protected_branches?.trim() || DEFAULT_PROTECTED_BRANCH_SPEC}
-                            {' · '}发布：{r.release_branches?.trim() || DEFAULT_RELEASE_BRANCH_SPEC}
+                        {r.is_git === false ? (
+                          <div className="text-[11px] text-[#71717A]">
+                            普通本地目录 · 直连运行，跳过分支与 Worktree
                           </div>
+                        ) : (
+                          <>
+                            <div className="text-[11px] text-[#71717A] flex items-center gap-1.5 flex-wrap">
+                              <span>
+                                基准分支：<span className="text-[#052563] font-mono font-medium">{r.base_branch}</span> · 前缀：
+                                <span className="font-mono">{r.branch_prefix}</span>
+                              </span>
+                              <span className="text-[#D4D4D8]">·</span>
+                              <span>
+                                依赖：
+                                {r.worktree_deps_mode === 'install'
+                                  ? '独立安装'
+                                  : r.worktree_deps_mode === 'link'
+                                    ? '联接主仓库'
+                                    : r.worktree_deps_mode === 'none'
+                                      ? '手动处理'
+                                      : '智能隔离'}
+                              </span>
+                            </div>
+                            {(r.protected_branches?.trim() || r.release_branches?.trim()) && (
+                              <div className="text-[10.5px] text-[#71717A] font-mono truncate">
+                                护栏：{r.protected_branches?.trim() || DEFAULT_PROTECTED_BRANCH_SPEC}
+                                {' · '}发布：{r.release_branches?.trim() || DEFAULT_RELEASE_BRANCH_SPEC}
+                              </div>
+                            )}
+                          </>
                         )}
                       </div>
                     ))}
@@ -991,19 +1013,22 @@ export function SettingsModal({
               <div className="lg:col-span-7 rounded-2xl border border-[#E5E7EB] bg-[#F8FAFC] p-5 space-y-3.5">
                 <div className="text-xs font-semibold text-[#171717] flex items-center gap-1.5">
                   <Plus className="w-3.5 h-3.5 text-[#0757F3]" />
-                  <span>{editingRepoId ? '编辑本地仓库' : '添加本地 Git 仓库'}</span>
+                  <span>{editingRepoId ? '编辑本地项目 / 目录' : '添加本地项目或目录'}</span>
                 </div>
 
                 <div>
                   <label className="block text-[11px] font-medium text-[#52525B] mb-1">
-                    本地仓库绝对路径（含 .git 目录）
+                    本地目录绝对路径（支持 Git 仓库或普通非 Git 目录）
                   </label>
                   <div className="flex gap-2">
                     <input
                       type="text"
                       value={repoPath}
-                      onChange={(e) => setRepoPath(e.target.value)}
-                      placeholder="例如：D:\work\my-project 或 ~/code/my-project"
+                      onChange={(e) => {
+                        setRepoPath(e.target.value);
+                        setInspection(null);
+                      }}
+                      placeholder="例如：D:\work\my-project 或 D:\qa\test-workspace"
                       className={`${INPUT_CLS} flex-1 font-mono`}
                     />
                     <button
@@ -1022,59 +1047,69 @@ export function SettingsModal({
                       onClick={() => void handleInspectPath()}
                       className="btn-jdix-secondary px-3 py-1.5 text-xs shrink-0"
                     >
-                      {inspecting ? '检测中...' : '检测仓库'}
+                      {inspecting ? '检测中...' : '检测目录'}
                     </button>
                   </div>
                   {inspection && (
                     <div
                       className={`mt-1.5 text-[11px] ${
-                        inspection.valid ? 'text-emerald-700' : 'text-rose-600'
+                        !inspection.valid
+                          ? 'text-rose-600'
+                          : inspection.isGitRepo === false
+                            ? 'text-sky-700'
+                            : 'text-emerald-700'
                       }`}
                     >
-                      {inspection.valid
-                        ? `有效仓库 · 当前分支: ${inspection.currentBranch} · ${
-                            inspection.hasDevelop ? '已检测到 develop 分支' : '未检测到 develop，请确认基准分支'
-                          }`
-                        : inspection.error}
+                      {!inspection.valid
+                        ? inspection.error
+                        : inspection.isGitRepo === false
+                          ? '已识别为普通本地目录（非 Git 仓库）· AI 将直接在此目录运行，自动跳过分支与 Worktree'
+                          : `有效 Git 仓库 · 当前分支: ${inspection.currentBranch} · ${
+                              inspection.hasDevelop ? '已检测到 develop 分支' : '未检测到 develop，请确认基准分支'
+                            }`}
                     </div>
                   )}
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
+                <div className={formIsNonGit ? 'grid grid-cols-1 gap-3' : 'grid grid-cols-2 gap-3'}>
                   <div>
                     <label className="block text-[11px] font-medium text-[#52525B] mb-1">显示名称</label>
                     <input
                       type="text"
                       value={repoName}
                       onChange={(e) => setRepoName(e.target.value)}
-                      placeholder="如：前端仓 / 后端仓"
+                      placeholder={formIsNonGit ? '如：测试工作目录 / 需求文档库' : '如：前端仓 / 后端仓'}
                       className={INPUT_CLS}
                     />
                   </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
-                      基准开发分支（默认 develop）
-                    </label>
-                    <input
-                      type="text"
-                      value={baseBranch}
-                      onChange={(e) => setBaseBranch(e.target.value)}
-                      className={`${INPUT_CLS} font-mono`}
-                    />
-                  </div>
+                  {!formIsNonGit && (
+                    <div>
+                      <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                        基准开发分支（默认 develop）
+                      </label>
+                      <input
+                        type="text"
+                        value={baseBranch}
+                        onChange={(e) => setBaseBranch(e.target.value)}
+                        className={`${INPUT_CLS} font-mono`}
+                      />
+                    </div>
+                  )}
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">AI 分支前缀</label>
-                    <input
-                      type="text"
-                      value={branchPrefix}
-                      onChange={(e) => setBranchPrefix(e.target.value)}
-                      placeholder="ai/"
-                      className={`${INPUT_CLS} font-mono`}
-                    />
-                  </div>
+                <div className={formIsNonGit ? 'grid grid-cols-1 gap-3' : 'grid grid-cols-2 gap-3'}>
+                  {!formIsNonGit && (
+                    <div>
+                      <label className="block text-[11px] font-medium text-[#52525B] mb-1">AI 分支前缀</label>
+                      <input
+                        type="text"
+                        value={branchPrefix}
+                        onChange={(e) => setBranchPrefix(e.target.value)}
+                        placeholder="ai/"
+                        className={`${INPUT_CLS} font-mono`}
+                      />
+                    </div>
+                  )}
                   <div>
                     <label className="block text-[11px] font-medium text-[#52525B] mb-1">
                       校验命令（可选，验收时一键跑）
@@ -1083,94 +1118,104 @@ export function SettingsModal({
                       type="text"
                       value={checkCommand}
                       onChange={(e) => setCheckCommand(e.target.value)}
-                      placeholder="如：pnpm typecheck && pnpm build"
+                      placeholder={formIsNonGit ? '如：pytest 或 node verify.mjs（可留空）' : '如：pnpm typecheck && pnpm build'}
                       className={`${INPUT_CLS} font-mono`}
                     />
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
-                      受保护主干分支（禁止 AI 修改与合并）
-                    </label>
-                    <input
-                      type="text"
-                      value={protectedBranches}
-                      onChange={(e) => setProtectedBranches(e.target.value)}
-                      placeholder={`留空默认：${DEFAULT_PROTECTED_BRANCH_SPEC}`}
-                      className={`${INPUT_CLS} font-mono`}
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
-                      发布分支规则（合并前二次确认）
-                    </label>
-                    <input
-                      type="text"
-                      value={releaseBranches}
-                      onChange={(e) => setReleaseBranches(e.target.value)}
-                      placeholder={`留空默认：${DEFAULT_RELEASE_BRANCH_SPEC}`}
-                      className={`${INPUT_CLS} font-mono`}
-                    />
-                  </div>
-                </div>
-                <p className="-mt-2 text-[10.5px] text-[#71717A] leading-relaxed">
-                  支持逗号分隔与 <code className="font-mono">*</code> 通配符（如 <code className="font-mono">prod/*, pre/*</code>）；留空走默认护栏，填 <code className="font-mono">none</code> 可针对该仓库单独关闭。
-                </p>
+                {!formIsNonGit && (
+                  <>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                          受保护主干分支（禁止 AI 修改与合并）
+                        </label>
+                        <input
+                          type="text"
+                          value={protectedBranches}
+                          onChange={(e) => setProtectedBranches(e.target.value)}
+                          placeholder={`留空默认：${DEFAULT_PROTECTED_BRANCH_SPEC}`}
+                          className={`${INPUT_CLS} font-mono`}
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                          发布分支规则（合并前二次确认）
+                        </label>
+                        <input
+                          type="text"
+                          value={releaseBranches}
+                          onChange={(e) => setReleaseBranches(e.target.value)}
+                          placeholder={`留空默认：${DEFAULT_RELEASE_BRANCH_SPEC}`}
+                          className={`${INPUT_CLS} font-mono`}
+                        />
+                      </div>
+                    </div>
+                    <p className="-mt-2 text-[10.5px] text-[#71717A] leading-relaxed">
+                      支持逗号分隔与 <code className="font-mono">*</code> 通配符（如 <code className="font-mono">prod/*, pre/*</code>）；留空走默认护栏，填 <code className="font-mono">none</code> 可针对该仓库单独关闭。
+                    </p>
+
+                    <div>
+                      <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                        Worktree 依赖处理方式（node_modules）
+                      </label>
+                      <select
+                        value={worktreeDepsMode}
+                        onChange={(e) => setWorktreeDepsMode(e.target.value as WorktreeDepsMode)}
+                        className={`${INPUT_CLS} cursor-pointer`}
+                      >
+                        <option value="auto">
+                          智能隔离（推荐 · Vite / 微前端 / pnpm Monorepo 自动独立安装，其余秒级联接）
+                        </option>
+                        <option value="install">
+                          强制独立安装（不联接主仓库，建 Worktree 后自动离线优先安装依赖）
+                        </option>
+                        <option value="link">
+                          秒级联接主仓库 node_modules（0 秒就绪，不适合同时跑 Vite / 微前端 dev server）
+                        </option>
+                        <option value="none">
+                          不处理（不建联接也不自动安装，保持纯净目录）
+                        </option>
+                      </select>
+                      <p className="mt-1 text-[10.5px] text-[#71717A] leading-relaxed">
+                        Vite / Module Federation 若共用目录联接会触发 Vite 路径安全拦截（404）或 .vite 缓存冲突；选「智能隔离」或「强制独立安装」将走本地硬链接缓存快速独立安装，互不干扰。
+                      </p>
+                    </div>
+                  </>
+                )}
 
                 <div>
                   <label className="block text-[11px] font-medium text-[#52525B] mb-1">
-                    Worktree 依赖处理方式（node_modules）
-                  </label>
-                  <select
-                    value={worktreeDepsMode}
-                    onChange={(e) => setWorktreeDepsMode(e.target.value as WorktreeDepsMode)}
-                    className={`${INPUT_CLS} cursor-pointer`}
-                  >
-                    <option value="auto">
-                      智能隔离（推荐 · Vite / 微前端 / pnpm Monorepo 自动独立安装，其余秒级联接）
-                    </option>
-                    <option value="install">
-                      强制独立安装（不联接主仓库，建 Worktree 后自动离线优先安装依赖）
-                    </option>
-                    <option value="link">
-                      秒级联接主仓库 node_modules（0 秒就绪，不适合同时跑 Vite / 微前端 dev server）
-                    </option>
-                    <option value="none">
-                      不处理（不建联接也不自动安装，保持纯净目录）
-                    </option>
-                  </select>
-                  <p className="mt-1 text-[10.5px] text-[#71717A] leading-relaxed">
-                    Vite / Module Federation 若共用目录联接会触发 Vite 路径安全拦截（404）或 .vite 缓存冲突；选「智能隔离」或「强制独立安装」将走本地硬链接缓存快速独立安装，互不干扰。
-                  </p>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-medium text-[#52525B] mb-1">
-                    仓库编码规范/上下文提示（可选，每次都会发给 AI）
+                    {formIsNonGit ? '目录说明 / 上下文提示（可选，每次都会发给 AI）' : '仓库编码规范/上下文提示（可选，每次都会发给 AI）'}
                   </label>
                   <textarea
                     value={extraRules}
                     onChange={(e) => setExtraRules(e.target.value)}
                     rows={2}
-                    placeholder="例如：本项目使用 Vue3 + Element Plus + TypeScript，接口请求统一放在 src/api/..."
+                    placeholder={
+                      formIsNonGit
+                        ? '例如：测试环境地址、常用账号说明、脚本约定等...'
+                        : '例如：本项目使用 Vue3 + Element Plus + TypeScript，接口请求统一放在 src/api/...'
+                    }
                     className={INPUT_CLS}
                   />
                 </div>
 
-                <div>
-                  <label className="block text-[11px] font-medium text-[#52525B] mb-1">
-                    Codeup 仓库 ID 或路径（可选，仅在需要 API 建 MR 时填写）
-                  </label>
-                  <input
-                    type="text"
-                    value={codeupRepoId}
-                    onChange={(e) => setCodeupRepoId(e.target.value)}
-                    placeholder="留空即可，平时可用本地 Git 推送与合并"
-                    className={`${INPUT_CLS} font-mono`}
-                  />
-                </div>
+                {!formIsNonGit && (
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#52525B] mb-1">
+                      Codeup 仓库 ID 或路径（可选，仅在需要 API 建 MR 时填写）
+                    </label>
+                    <input
+                      type="text"
+                      value={codeupRepoId}
+                      onChange={(e) => setCodeupRepoId(e.target.value)}
+                      placeholder="留空即可，平时可用本地 Git 推送与合并"
+                      className={`${INPUT_CLS} font-mono`}
+                    />
+                  </div>
+                )}
 
                 <div className="flex justify-end gap-2 pt-1">
                   {editingRepoId && (
@@ -1188,12 +1233,13 @@ export function SettingsModal({
                     onClick={() => void handleSaveRepo()}
                     className="btn-jdix-primary px-4 py-1.5 text-xs"
                   >
-                    {saving ? '保存中...' : editingRepoId ? '更新仓库' : '保存仓库'}
+                    {saving ? '保存中...' : editingRepoId ? '更新配置' : formIsNonGit ? '保存目录' : '保存仓库'}
                   </button>
                 </div>
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {tab === 'yunxiao' && (
             <div className="space-y-4">

@@ -44,9 +44,10 @@ export function buildAttachmentsBlock(
 
 export function buildInitialPrompt(params: {
   workitem: YunxiaoWorkitemDetail;
-  repo: RepoRecord;
+  repo: RepoRecord | null;
   mode: RunMode;
   workspaceMode?: WorkspaceMode;
+  isNonGit?: boolean;
   baseBranch?: string;
   userNotes: string;
   imagePaths: string[];
@@ -58,12 +59,68 @@ export function buildInitialPrompt(params: {
     repo,
     mode,
     workspaceMode = 'worktree',
+    isNonGit = !repo || repo.is_git === false,
     baseBranch,
     userNotes,
     imagePaths,
     userImageCount = 0,
     attachments = [],
   } = params;
+
+  const yunxiaoImageCount = Math.max(0, imagePaths.length - userImageCount);
+  const imageNote =
+    imagePaths.length > 0
+      ? `\n## 附带截图（共 ${imagePaths.length} 张${
+          userImageCount > 0
+            ? `，其中 ${yunxiaoImageCount} 张来自云效，${userImageCount} 张由人工额外补充`
+            : ''
+        }）\n已随本次请求附带截图，请结合图片中的界面、报错或标注信息进行分析（人工补充的截图优先级最高）。\n`
+      : '';
+
+  const repoRulesBlock = repo?.extra_rules.trim()
+    ? `\n## 项目 / 目录专属规范与约束\n${repo.extra_rules.trim()}\n`
+    : '';
+
+  const userNotesBlock = userNotes.trim()
+    ? `\n## 人工补充说明（最高优先级）\n${userNotes.trim()}\n`
+    : '';
+
+  const attachmentsBlock = buildAttachmentsBlock(
+    attachments,
+    workitem.isTestcase ? '测试补充附件文档（最高优先级）' : '开发者上传的需求附件文档（最高优先级）'
+  );
+
+  if (workitem.isTestcase) {
+    const labelsText = (workitem.testcaseLabels || []).map((l) => l.name).join('、');
+    const tcModeInstructions =
+      mode === 'plan'
+        ? `## 当前执行模式：只读用例分析（PLAN）
+请保持只读（不要修改任何文件或执行写入类命令），分析该测试用例的前置条件、操作步骤、预期结果与关键检查点，并指出实测前需要准备的数据、环境或潜在边界风险。`
+        : `## 当前执行模式：AI 用例实测（EXECUTE）
+- 请按「前置条件 → 测试步骤 → 预期结果」逐步执行实际验证（优先使用已配置的浏览器调试端口 / Chrome DevTools MCP 或 Apifox CLI 等工具进行真实操作与校验）。
+- 关键界面状态与失败现场截图请保存在当前工作目录中，并在回复里给出截图路径以便直接点击预览。
+- 除非人工明确要求，否则不要修改业务源码或执行任何 Git 提交/推送。
+- 完成后用中文输出清晰结论（**通过 / 失败 / 阻塞**）、逐步核对结果与截图证据；若失败，附简明复现路径与实际现象。`;
+
+    const workspaceLine = repo
+      ? isNonGit
+        ? `${repo.name}（普通本地目录，非 Git 仓库）`
+        : `${repo.name}（代码仓库${baseBranch || repo.base_branch ? `，基于分支 \`${baseBranch || repo.base_branch}\`` : ''}）`
+      : '独立测试工作区（未绑定代码仓库，可直接存放测试截图与日志）';
+
+    return `# 云效测试用例 [${workitem.serialNumber}]
+
+- **用例标题**：${workitem.subject}
+- **用例类型**：${workitem.testcaseType || workitem.workitemTypeName} | **优先级**：${workitem.priority}${labelsText ? ` | **标签**：${labelsText}` : ''}
+- **所属目录**：${workitem.testRepoName ? `${workitem.testRepoName} / ` : ''}${workitem.directoryName || '全部用例'} | **负责人**：${workitem.assignedToName}
+- **执行工作区**：${workspaceLine}
+
+## 用例内容
+${workitem.descriptionMarkdown || '（用例正文为空，请重点结合标题与人工补充说明执行验证）'}
+${imageNote}${repoRulesBlock}${userNotesBlock}${attachmentsBlock}
+${tcModeInstructions}
+`;
+  }
 
   const commentsBlock =
     workitem.comments.length > 0
@@ -79,35 +136,21 @@ export function buildInitialPrompt(params: {
     mode === 'plan'
       ? `## 当前执行模式：只读规划（PLAN）
 请保持只读（不要修改代码文件或执行写入类命令），阅读相关代码并结合上下文，用中文输出清晰、有针对性的技术分析与修改方案。`
-      : `## 当前执行模式：编码执行（EXECUTE）
+      : isNonGit
+        ? `## 当前执行模式：目录执行（EXECUTE）
+- 当前工作目录为普通本地目录（非 Git 仓库），可直接读取、分析或处理目录内文件，无需执行任何 Git 分支/提交操作。
+${repo?.check_command ? `- 完成后可运行校验命令确认：\`${repo.check_command}\`` : ''}
+- 完成后用中文简明总结你的处理与验证情况。`
+        : `## 当前执行模式：编码执行（EXECUTE）
 ${
   workspaceMode === 'direct'
     ? '- 当前直接运行在本地主代码目录及当前分支上，请勿执行 `git reset --hard`、`git clean -fd` 或删除未入 Git 的 `.env` 等本地文件。'
     : '- 当前运行在隔离的 Git Worktree 分支上，可直接修改代码并运行验证。'
 }
 - 请勿执行 \`git push\` 或切换/合并主分支（交付动作由人工审阅后触发）。
-${repo.check_command ? `- 修改完成后可运行校验命令确认：\`${repo.check_command}\`` : '- 修改完成后请按需通过项目 lint / typecheck / build / test 验证改动。'}
+${repo?.check_command ? `- 修改完成后可运行校验命令确认：\`${repo.check_command}\`` : '- 修改完成后请按需通过项目 lint / typecheck / build / test 验证改动。'}
 - 完成后用中文简明总结你的改动与验证情况。`;
 
-  const yunxiaoImageCount = Math.max(0, imagePaths.length - userImageCount);
-  const imageNote =
-    imagePaths.length > 0
-      ? `\n## 附带截图（共 ${imagePaths.length} 张${
-          userImageCount > 0
-            ? `，其中 ${yunxiaoImageCount} 张来自云效原单，${userImageCount} 张由开发者在人工补充说明中额外粘贴`
-            : ''
-        }）\n已随本次请求附带截图，请结合图片中的界面、报错或标注信息进行分析（开发者人工补充的截图优先级最高）。\n`
-      : '';
-
-  const repoRulesBlock = repo.extra_rules.trim()
-    ? `\n## 仓库特定规范与约束\n${repo.extra_rules.trim()}\n`
-    : '';
-
-  const userNotesBlock = userNotes.trim()
-    ? `\n## 开发者人工补充说明（最高优先级）\n${userNotes.trim()}\n`
-    : '';
-
-  const attachmentsBlock = buildAttachmentsBlock(attachments);
   const nonImageYunxiaoAttachments = (workitem.attachments || []).filter((att) => {
     const ext = (att.suffix || att.name.split('.').pop() || '').replace(/^\./, '').toLowerCase();
     return !['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'].includes(ext);
@@ -125,6 +168,12 @@ ${repo.check_command ? `- 修改完成后可运行校验命令确认：\`${repo.
           .join('\n')}\n`
       : '';
 
+  const targetRepoText = repo
+    ? isNonGit
+      ? `${repo.name}（普通本地目录，非 Git 仓库）`
+      : `${repo.name}（基于分支 \`${baseBranch || repo.base_branch}\`）`
+    : '独立本地目录';
+
   return `# 云效研发任务 [${workitem.serialNumber}]
 
 - **标题**：${workitem.subject}
@@ -132,7 +181,7 @@ ${repo.check_command ? `- 修改完成后可运行校验命令确认：\`${repo.
 - **当前状态**：${workitem.statusName}
 - **优先级**：${workitem.priority}${workitem.seriousLevel ? ` | **严重程度**：${workitem.seriousLevel}` : ''}
 - **创建人**：${workitem.creatorName} | **负责人**：${workitem.assignedToName}
-- **目标仓库**：${repo.name}（基于分支 \`${baseBranch || repo.base_branch}\`）
+- **目标项目**：${targetRepoText}
 
 ## 需求 / 缺陷描述
 ${workitem.descriptionMarkdown || '（正文为空，请重点关注标题、评论、需求附件与附带截图）'}
@@ -156,6 +205,8 @@ export interface YunxiaoDeltaPromptExtras {
 
 export interface FollowupContextExtras {
   workspaceMode?: WorkspaceMode;
+  isNonGit?: boolean;
+  isTestcase?: boolean;
   updatedUserNotes?: string | null;
   newUserImagesCount?: number;
   steeredFromAbort?: boolean;
@@ -188,6 +239,8 @@ export function buildFollowupPrompt(
   const sections: string[] = [];
   const {
     workspaceMode = 'worktree',
+    isNonGit = false,
+    isTestcase = false,
     updatedUserNotes,
     newUserImagesCount = 0,
     steeredFromAbort = false,
@@ -340,9 +393,13 @@ export function buildFollowupPrompt(
 
   const modeReminder =
     mode === 'execute'
-      ? workspaceMode === 'direct'
-        ? '（安全边界：当前直接在主代码目录执行，请勿执行 `git reset --hard`、`git clean -fd`、`git push` 或切换/合并主分支，也不要删除本地未跟踪文件。）'
-        : '（安全边界：请勿执行 `git push` 或切换/合并主分支。）'
+      ? isTestcase
+        ? '（安全边界：当前为测试用例验证会话，除非人工明确要求，否则不要修改业务源码或执行任何 Git 提交/推送；关键验证截图请保存在当前工作目录中。）'
+        : isNonGit
+          ? '（当前工作目录为普通本地目录，非 Git 仓库，无需执行任何 Git 分支/提交操作。）'
+          : workspaceMode === 'direct'
+            ? '（安全边界：当前直接在主代码目录执行，请勿执行 `git reset --hard`、`git clean -fd`、`git push` 或切换/合并主分支，也不要删除本地未跟踪文件。）'
+            : '（安全边界：请勿执行 `git push` 或切换/合并主分支。）'
       : '（当前为只读规划模式，请勿修改代码文件。）';
 
   sections.push(modeReminder);

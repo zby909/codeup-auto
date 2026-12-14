@@ -145,7 +145,9 @@ export interface SafeSettings {
 
 export interface RepoInspection {
   valid: boolean;
+  isGitRepo?: boolean;
   error?: string;
+  topLevelPath?: string;
   currentBranch?: string;
   branches?: string[];
   remoteUrl?: string;
@@ -165,6 +167,7 @@ export interface RepoBranchItem {
 }
 
 export interface RepoBranchListResult {
+  isGitRepo?: boolean;
   currentBranch: string;
   baseBranch: string;
   branches: RepoBranchItem[];
@@ -173,10 +176,13 @@ export interface RepoBranchListResult {
 
 export type WorktreeDepsMode = 'auto' | 'install' | 'link' | 'none';
 
+export const SCRATCH_REPO_ID = '__testcase_scratch__';
+
 export interface RepoRecord {
   id: string;
   name: string;
   local_path: string;
+  is_git?: boolean;
   base_branch: string;
   branch_prefix: string;
   check_command: string;
@@ -486,6 +492,54 @@ export interface YunxiaoAttachmentItem {
   createdAt?: number;
 }
 
+export interface YunxiaoTestRepo {
+  id: string;
+  name: string;
+  description: string;
+  scope: string;
+  createdAt: number;
+}
+
+export interface YunxiaoTestDirectory {
+  id: string;
+  name: string;
+  parentId: string | null;
+}
+
+export interface YunxiaoTestcaseLabel {
+  id: string;
+  name: string;
+  color?: string;
+}
+
+export interface YunxiaoTestcaseStep {
+  index: number;
+  step: string;
+  expected: string;
+}
+
+export interface YunxiaoTestcaseSummary {
+  id: string;
+  workitemId: string;
+  testRepoId: string;
+  customCode: string;
+  subject: string;
+  directoryId: string;
+  directoryName: string;
+  assignedToId?: string;
+  assignedToName: string;
+  priority: string;
+  caseType: string;
+  labels: YunxiaoTestcaseLabel[];
+  createdAt: number;
+  updatedAt: number;
+  isMine: boolean;
+  webUrl?: string;
+  latestRun?: RunRecord | null;
+  cachedRepoId?: string;
+  hasCachedContext?: boolean;
+}
+
 export interface WorkitemDetail extends WorkitemSummary {
   descriptionMarkdown: string;
   descriptionHtml?: string;
@@ -493,6 +547,18 @@ export interface WorkitemDetail extends WorkitemSummary {
   comments: YunxiaoComment[];
   attachments: YunxiaoAttachmentItem[];
   workflowStatuses: YunxiaoWorkflowStatus[];
+  isTestcase?: boolean;
+  testRepoId?: string;
+  testRepoName?: string;
+  directoryId?: string;
+  directoryName?: string;
+  testcaseType?: string;
+  testcaseLabels?: YunxiaoTestcaseLabel[];
+  preConditionMarkdown?: string;
+  stepsMode?: 'TEXT' | 'STEP';
+  stepContentMarkdown?: string;
+  expectedResultMarkdown?: string;
+  testcaseSteps?: YunxiaoTestcaseStep[];
 }
 
 export interface DiffFileItem {
@@ -505,6 +571,7 @@ export interface DiffFileItem {
 
 export interface WorktreeDiffResult {
   exists: boolean;
+  isNonGit?: boolean;
   branchName: string;
   hasUncommitted: boolean;
   uncommittedFileCount?: number;

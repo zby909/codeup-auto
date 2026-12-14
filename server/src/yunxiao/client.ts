@@ -295,7 +295,7 @@ export function parseYunxiaoUrl(url: string): {
   return result;
 }
 
-async function yunxiaoFetch<T>(
+export async function yunxiaoFetch<T>(
   method: string,
   apiPath: string,
   body?: unknown,

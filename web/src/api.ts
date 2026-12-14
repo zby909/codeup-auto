@@ -34,6 +34,9 @@ import type {
   YunxiaoIdentity,
   YunxiaoProject,
   YunxiaoSprint,
+  YunxiaoTestDirectory,
+  YunxiaoTestRepo,
+  YunxiaoTestcaseSummary,
 } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -130,6 +133,37 @@ export const api = {
       `/api/yunxiao/workitems?${q.toString()}`
     );
   },
+  listTestRepos: () =>
+    request<{ repos: YunxiaoTestRepo[]; mode: 'live' | 'mock' }>('/api/yunxiao/testhub/repos'),
+  listTestDirectories: (repoId: string) =>
+    request<{ directories: YunxiaoTestDirectory[]; mode: 'live' | 'mock' }>(
+      `/api/yunxiao/testhub/repos/${encodeURIComponent(repoId)}/directories`
+    ),
+  searchTestcases: (
+    repoId: string,
+    opts?: {
+      directoryId?: string;
+      keyword?: string;
+      onlyMine?: boolean;
+      page?: number;
+      perPage?: number;
+    }
+  ) => {
+    const q = new URLSearchParams();
+    if (opts?.directoryId) q.set('directoryId', opts.directoryId);
+    if (opts?.keyword?.trim()) q.set('keyword', opts.keyword.trim());
+    if (opts?.onlyMine) q.set('onlyMine', '1');
+    if (opts?.page) q.set('page', String(opts.page));
+    if (opts?.perPage) q.set('perPage', String(opts.perPage));
+    const qs = q.toString();
+    return request<{
+      items: YunxiaoTestcaseSummary[];
+      total: number;
+      page: number;
+      perPage: number;
+      mode: 'live' | 'mock';
+    }>(`/api/yunxiao/testhub/repos/${encodeURIComponent(repoId)}/testcases${qs ? `?${qs}` : ''}`);
+  },
   getWorkitemDetail: (workitemId: string) =>
     request<{ workitem: WorkitemDetail; runs: RunRecord[]; prefs: WorkitemPrefs | null }>(
       `/api/yunxiao/workitems/${encodeURIComponent(workitemId)}`
@@ -217,7 +251,7 @@ export const api = {
     ),
   startRun: (payload: {
     workitemId: string;
-    repoId: string;
+    repoId?: string;
     runner: RunnerType;
     model?: string;
     effort?: string;

@@ -28,22 +28,23 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { ImageLightbox } from './ImageLightbox';
-import type {
-  CliInfo,
-  CrossReviewCheckpoint,
-  OpenWorktreeTarget,
-  PermissionMode,
-  QueuedFollowupItem,
-  RepoRecord,
-  RunEventRecord,
-  RunEventsMeta,
-  RunMode,
-  RunnerModelsCatalog,
-  RunnerType,
-  RunRecord,
-  StreamDeltaState,
-  UploadedImage,
-  WorkitemDetail,
+import {
+  SCRATCH_REPO_ID,
+  type CliInfo,
+  type CrossReviewCheckpoint,
+  type OpenWorktreeTarget,
+  type PermissionMode,
+  type QueuedFollowupItem,
+  type RepoRecord,
+  type RunEventRecord,
+  type RunEventsMeta,
+  type RunMode,
+  type RunnerModelsCatalog,
+  type RunnerType,
+  type RunRecord,
+  type StreamDeltaState,
+  type UploadedImage,
+  type WorkitemDetail,
 } from '../types';
 import { MarkdownView } from './MarkdownView';
 import { PermissionSelect } from './PermissionSelect';
@@ -559,29 +560,41 @@ const RunComposer = memo(function RunComposer({
   return (
     <div className="bg-[#FAFAFA] px-6 pb-3.5 pt-2 shrink-0">
       <div className="w-full space-y-2">
-        {!isRunning && run.mode === 'plan' && run.status === 'waiting_review' && run.worktree_path && (
-          <div className="flex items-center justify-between gap-3 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-2.5">
-            <div className="text-xs text-[#111113]">
-              {run.workspace_mode === 'direct'
-                ? '方案已生成！认可上方方案即可一键切换为「编码执行」在主目录当前分支直接写代码。'
-                : '方案已生成！认可上方方案即可一键切换为「编码执行」在当前隔离分支直接写代码。'}
+        {!isRunning && run.mode === 'plan' && run.status === 'waiting_review' && run.worktree_path && (() => {
+          const isTestcaseRun = run.workitem_id.startsWith('tc:');
+          const isNonGitExec =
+            run.repo_id === SCRATCH_REPO_ID ||
+            (run.workspace_mode === 'direct' && !run.branch_name);
+          return (
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-2.5">
+              <div className="text-xs text-[#111113]">
+                {isTestcaseRun
+                  ? '用例分析已完成！点击即可切换为「AI 实测」按前置条件与步骤执行验证并截图留证。'
+                  : isNonGitExec
+                    ? '方案已生成！认可上方方案即可一键切换为「目录执行」继续处理当前本地目录。'
+                    : run.workspace_mode === 'direct'
+                      ? '方案已生成！认可上方方案即可一键切换为「编码执行」在主目录当前分支直接写代码。'
+                      : '方案已生成！认可上方方案即可一键切换为「编码执行」在当前隔离分支直接写代码。'}
+              </div>
+              <button
+                type="button"
+                disabled={Boolean(sending)}
+                onClick={() =>
+                  void handleSendFollowup(
+                    isTestcaseRun
+                      ? '分析确认，请按上述前置条件、测试步骤和预期结果执行真实测试并截图留证，最后给出通过/失败结论。'
+                      : '方案确认，请严格按照上方规划直接完成代码修改并执行必要校验。',
+                    'execute'
+                  )
+                }
+                className="btn-primary px-3.5 py-1.5 text-xs shrink-0"
+              >
+                <Play className="w-3.5 h-3.5 fill-current" />
+                <span>{isTestcaseRun ? '开始 AI 实测' : isNonGitExec ? '确认方案 → 开始执行' : '确认方案 → 开始编码'}</span>
+              </button>
             </div>
-            <button
-              type="button"
-              disabled={Boolean(sending)}
-              onClick={() =>
-                void handleSendFollowup(
-                  '方案确认，请严格按照上方规划直接完成代码修改并执行必要校验。',
-                  'execute'
-                )
-              }
-              className="btn-primary px-3.5 py-1.5 text-xs shrink-0"
-            >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              <span>确认方案 → 开始编码</span>
-            </button>
-          </div>
-        )}
+          );
+        })()}
 
         {!isRunning &&
           !run.worktree_path &&
@@ -1572,11 +1585,13 @@ export const RunStreamPane = memo(function RunStreamPane({
         <div className="flex items-center gap-1.5 text-[#71717A] min-w-0 overflow-hidden">
           {/* Active Local Repository */}
           {(() => {
-            const repoDisplayName =
-              repo?.name ||
-              (run.workspace_mode === 'direct' && run.worktree_path
-                ? run.worktree_path.split(/[\\/]/).filter(Boolean).pop() || ''
-                : '');
+            const isScratch = run.repo_id === SCRATCH_REPO_ID;
+            const repoDisplayName = isScratch
+              ? '独立测试工作区'
+              : repo?.name ||
+                (run.workspace_mode === 'direct' && run.worktree_path
+                  ? run.worktree_path.split(/[\\/]/).filter(Boolean).pop() || ''
+                  : '');
             if (!repoDisplayName) return null;
             return (
               <>
@@ -1592,20 +1607,39 @@ export const RunStreamPane = memo(function RunStreamPane({
             );
           })()}
 
-          {/* Branch */}
-          <span
-            className={`inline-flex items-center gap-1 font-mono shrink-0 ${
-              run.workspace_mode === 'direct' ? 'text-amber-700 font-medium' : 'text-[#3F3F46]'
-            }`}
-            title={run.worktree_path || ''}
-          >
-            <GitBranch className="w-3 h-3 shrink-0 opacity-75" />
-            <span className="truncate max-w-[155px] 2xl:max-w-[220px]">
-              {run.workspace_mode === 'direct'
-                ? `主目录 · ${run.branch_name || '当前分支'}`
-                : run.branch_name || '准备分支...'}
-            </span>
-          </span>
+          {/* Branch / Non-Git Workspace Badge */}
+          {(() => {
+            const isScratch = run.repo_id === SCRATCH_REPO_ID;
+            const isNonGit =
+              isScratch ||
+              Boolean(repo && repo.is_git === false) ||
+              (run.workspace_mode === 'direct' && !run.branch_name);
+            if (isNonGit) {
+              return (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 font-medium shrink-0"
+                  title={run.worktree_path || ''}
+                >
+                  <span>{isScratch ? '独立测试沙盒' : '非 Git 目录'}</span>
+                </span>
+              );
+            }
+            return (
+              <span
+                className={`inline-flex items-center gap-1 font-mono shrink-0 ${
+                  run.workspace_mode === 'direct' ? 'text-amber-700 font-medium' : 'text-[#3F3F46]'
+                }`}
+                title={run.worktree_path || ''}
+              >
+                <GitBranch className="w-3 h-3 shrink-0 opacity-75" />
+                <span className="truncate max-w-[155px] 2xl:max-w-[220px]">
+                  {run.workspace_mode === 'direct'
+                    ? `主目录 · ${run.branch_name || '当前分支'}`
+                    : run.branch_name || '准备分支...'}
+                </span>
+              </span>
+            );
+          })()}
 
           {/* Live Running Engine/Model (only shown while actively executing; idle config lives solely in the bottom composer) */}
           {isRunning && (
@@ -1742,16 +1776,20 @@ export const RunStreamPane = memo(function RunStreamPane({
               <span>中止</span>
             </button>
           )}
-          {!isRunning && run.mode === 'execute' && (
-            <button
-              type="button"
-              onClick={onGoToDiff}
-              className="group ml-1 btn-secondary px-2.5 py-1 text-[11px]"
-            >
-              <span>去审阅 Diff</span>
-              <ArrowRight className="w-3 h-3 text-[#71717A] transition-transform duration-150 group-hover:translate-x-0.5" />
-            </button>
-          )}
+          {!isRunning &&
+            run.mode === 'execute' &&
+            run.repo_id !== SCRATCH_REPO_ID &&
+            repo?.is_git !== false &&
+            !(run.workspace_mode === 'direct' && !run.branch_name) && (
+              <button
+                type="button"
+                onClick={onGoToDiff}
+                className="group ml-1 btn-secondary px-2.5 py-1 text-[11px]"
+              >
+                <span>去审阅 Diff</span>
+                <ArrowRight className="w-3 h-3 text-[#71717A] transition-transform duration-150 group-hover:translate-x-0.5" />
+              </button>
+            )}
         </div>
       </div>
 

@@ -97,4 +97,73 @@ export interface YunxiaoWorkitemDetail extends YunxiaoWorkitemSummary {
   comments: YunxiaoComment[];
   attachments: YunxiaoAttachment[];
   workflowStatuses: YunxiaoWorkflowStatus[];
+  // Optional structured fields populated when this item originates from Testhub
+  isTestcase?: boolean;
+  testRepoId?: string;
+  testRepoName?: string;
+  directoryId?: string;
+  directoryName?: string;
+  testcaseType?: string;
+  testcaseLabels?: Array<{ id: string; name: string; color?: string }>;
+  preConditionMarkdown?: string;
+  stepsMode?: 'TEXT' | 'STEP';
+  stepContentMarkdown?: string;
+  expectedResultMarkdown?: string;
+  testcaseSteps?: YunxiaoTestcaseStep[];
+}
+
+export interface YunxiaoTestRepo {
+  id: string;
+  name: string;
+  description: string;
+  scope: string;
+  createdAt: number;
+}
+
+export interface YunxiaoTestDirectory {
+  id: string;
+  name: string;
+  parentId: string | null;
+}
+
+export interface YunxiaoTestcaseLabel {
+  id: string;
+  name: string;
+  color?: string;
+}
+
+export interface YunxiaoTestcaseStep {
+  index: number;
+  step: string;
+  expected: string;
+}
+
+export interface YunxiaoTestcaseSummary {
+  id: string;
+  workitemId: string; // "tc:<testRepoId>:<testcaseId>"
+  testRepoId: string;
+  customCode: string;
+  subject: string;
+  directoryId: string;
+  directoryName: string;
+  assignedToId?: string;
+  assignedToName: string;
+  priority: string;
+  caseType: string;
+  labels: YunxiaoTestcaseLabel[];
+  createdAt: number;
+  updatedAt: number;
+  isMine: boolean;
+  webUrl?: string;
+}
+
+export interface YunxiaoTestcaseDetail extends YunxiaoTestcaseSummary {
+  testRepoName?: string;
+  preConditionMarkdown: string;
+  stepsMode: 'TEXT' | 'STEP';
+  stepContentMarkdown: string;
+  expectedResultMarkdown: string;
+  steps: YunxiaoTestcaseStep[];
+  images: YunxiaoImageRef[];
+  descriptionMarkdown: string;
 }

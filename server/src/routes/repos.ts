@@ -86,22 +86,7 @@ reposRouter.post('/', async (req, res, next) => {
     };
 
     if (!name || !localPath) {
-      res.status(400).json({ error: '仓库名称和本地路径不能为空' });
-      return;
-    }
-    if (!isSafeBranchName(baseBranch)) {
-      res.status(400).json({ error: `基准分支名称无效：${baseBranch}` });
-      return;
-    }
-    const cleanPrefix = branchPrefix.replace(/\/+$/, '');
-    if (!cleanPrefix || !isSafeBranchName(cleanPrefix)) {
-      res.status(400).json({ error: `分支前缀名称无效：${branchPrefix}` });
-      return;
-    }
-    if (isProtectedBranch(baseBranch, branchRules)) {
-      res.status(400).json({
-        error: `基准分支 (${baseBranch}) 命中了当前仓库的受保护/发布分支规则，请改用其他开发分支或先调整下方分支保护规则`,
-      });
+      res.status(400).json({ error: '项目名称和本地目录路径不能为空' });
       return;
     }
 
@@ -109,6 +94,25 @@ reposRouter.post('/', async (req, res, next) => {
     if (!inspection.valid) {
       res.status(400).json({ error: `本地路径校验失败：${inspection.error}` });
       return;
+    }
+    const isGitRepo = inspection.isGitRepo !== false;
+
+    if (isGitRepo) {
+      if (!isSafeBranchName(baseBranch)) {
+        res.status(400).json({ error: `基准分支名称无效：${baseBranch}` });
+        return;
+      }
+      const cleanPrefix = branchPrefix.replace(/\/+$/, '');
+      if (!cleanPrefix || !isSafeBranchName(cleanPrefix)) {
+        res.status(400).json({ error: `分支前缀名称无效：${branchPrefix}` });
+        return;
+      }
+      if (isProtectedBranch(baseBranch, branchRules)) {
+        res.status(400).json({
+          error: `基准分支 (${baseBranch}) 命中了当前仓库的受保护/发布分支规则，请改用其他开发分支或先调整下方分支保护规则`,
+        });
+        return;
+      }
     }
 
     const existingId = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : '';
@@ -121,7 +125,7 @@ reposRouter.post('/', async (req, res, next) => {
       countRunsByRepoId(existing.id) > 0
     ) {
       res.status(409).json({
-        error: '该仓库已有历史运行记录，不允许原地更改本地目录路径，以免历史任务合并到错误仓库；请新增独立仓库配置',
+        error: '该项目已有历史运行记录，不允许原地更改本地目录路径，以免历史任务关联到错误目录；请新增独立项目配置',
       });
       return;
     }
@@ -130,29 +134,31 @@ reposRouter.post('/', async (req, res, next) => {
     );
     if (duplicate) {
       res.status(409).json({
-        error: `该本地仓库目录（或其子目录）已被「${duplicate.name}」登记，请直接复用或编辑已有仓库配置，避免重复绑定同一主目录`,
+        error: `该本地目录（或其子目录）已被「${duplicate.name}」登记，请直接复用或编辑已有项目配置，避免重复绑定同一目录`,
       });
       return;
     }
-    const worktreeDepsMode: WorktreeDepsMode =
-      rawDepsMode === 'auto' ||
-      rawDepsMode === 'install' ||
-      rawDepsMode === 'link' ||
-      rawDepsMode === 'none'
+    const worktreeDepsMode: WorktreeDepsMode = !isGitRepo
+      ? 'none'
+      : rawDepsMode === 'auto' ||
+          rawDepsMode === 'install' ||
+          rawDepsMode === 'link' ||
+          rawDepsMode === 'none'
         ? rawDepsMode
         : existing?.worktree_deps_mode || 'auto';
     const repo = upsertRepo({
       id: existing?.id || crypto.randomUUID().replace(/-/g, '').slice(0, 12),
       name,
       local_path: canonicalLocalPath,
-      base_branch: baseBranch,
-      branch_prefix: branchPrefix,
+      is_git: isGitRepo,
+      base_branch: isGitRepo ? baseBranch : '',
+      branch_prefix: isGitRepo ? branchPrefix : '',
       check_command: checkCommand,
-      codeup_repo_id: codeupRepoId,
+      codeup_repo_id: isGitRepo ? codeupRepoId : '',
       extra_rules: extraRules,
       worktree_deps_mode: worktreeDepsMode,
-      protected_branches: protectedBranches,
-      release_branches: releaseBranches,
+      protected_branches: isGitRepo ? protectedBranches : '',
+      release_branches: isGitRepo ? releaseBranches : '',
       created_at: existing?.created_at || Date.now(),
     });
 
@@ -166,7 +172,16 @@ reposRouter.get('/:id/branches', async (req, res, next) => {
   try {
     const repo = getRepoById(req.params.id);
     if (!repo) {
-      res.status(404).json({ error: '未找到关联本地仓库' });
+      res.status(404).json({ error: '未找到关联本地项目/仓库' });
+      return;
+    }
+    if (!repo.is_git) {
+      res.json({
+        isGitRepo: false,
+        currentBranch: '',
+        baseBranch: '',
+        branches: [],
+      });
       return;
     }
     const refreshRemote = req.query.refresh === '1';
@@ -175,7 +190,7 @@ reposRouter.get('/:id/branches', async (req, res, next) => {
       refreshRemote,
       branchRules: repo,
     });
-    res.json(result);
+    res.json({ isGitRepo: true, ...result });
   } catch (err) {
     next(err);
   }

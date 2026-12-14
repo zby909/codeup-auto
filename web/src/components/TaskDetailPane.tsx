@@ -452,6 +452,114 @@ const DescriptionSection = memo(function DescriptionSection({
   detail: WorkitemDetail;
   onPreviewImg: (url: string) => void;
 }) {
+  if (detail.isTestcase) {
+    const labels = detail.testcaseLabels || [];
+    const steps = detail.testcaseSteps || [];
+    return (
+      <section className="rounded-xl border border-[#E4E4E7] bg-white p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2 flex-wrap border-b border-[#F0F0F2] pb-2.5">
+          <div className="flex items-center gap-2">
+            <h3 className="text-[13.5px] font-semibold text-[#111113] tracking-[-0.01em]">
+              测试用例详情
+            </h3>
+            <span className="px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-700 text-[10.5px] font-medium">
+              只读
+            </span>
+          </div>
+          <div className="flex items-center gap-x-3 gap-y-1.5 flex-wrap text-xs text-[#71717A]">
+            {detail.directoryName && <span>目录：{detail.directoryName}</span>}
+            {detail.testcaseType && <span>类型：{detail.testcaseType}</span>}
+            {detail.priority && detail.priority !== '-' && <span>优先级：{detail.priority}</span>}
+            <span>负责人：{detail.assignedToName || '-'}</span>
+            {labels.length > 0 && (
+              <span className="inline-flex items-center gap-1">
+                {labels.map((lbl) => (
+                  <span
+                    key={lbl.id || lbl.name}
+                    className="px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#3F3F46] text-[10.5px] font-medium"
+                  >
+                    {lbl.name}
+                  </span>
+                ))}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* 前置条件 */}
+        <div className="space-y-1.5">
+          <div className="text-xs font-semibold text-[#3F3F46]">前置条件</div>
+          <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 py-2.5 text-xs text-[#27272A] leading-relaxed">
+            {detail.preConditionMarkdown?.trim() ? (
+              <MarkdownView content={detail.preConditionMarkdown} onPreviewImg={onPreviewImg} />
+            ) : (
+              <span className="text-[#71717A] italic">（无前置条件）</span>
+            )}
+          </div>
+        </div>
+
+        {/* 测试步骤与预期结果 */}
+        {detail.stepsMode === 'STEP' && steps.length > 0 ? (
+          <div className="space-y-1.5">
+            <div className="text-xs font-semibold text-[#3F3F46]">测试步骤与预期结果</div>
+            <div className="rounded-lg border border-[#E4E4E7] overflow-hidden">
+              <table className="w-full text-xs border-collapse">
+                <thead>
+                  <tr className="bg-[#FAFAFA] border-b border-[#E4E4E7] text-left text-[11px] font-semibold text-[#52525B]">
+                    <th className="w-10 px-3 py-2 text-center">#</th>
+                    <th className="w-1/2 px-3 py-2 border-l border-[#E4E4E7]">操作步骤</th>
+                    <th className="w-1/2 px-3 py-2 border-l border-[#E4E4E7]">预期结果</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#F0F0F2]">
+                  {steps.map((s) => (
+                    <tr key={s.index} className="align-top">
+                      <td className="px-3 py-2.5 text-center font-mono text-[#71717A]">
+                        {s.index}
+                      </td>
+                      <td className="px-3 py-2.5 border-l border-[#F0F0F2]">
+                        <MarkdownView content={s.step || '（无）'} onPreviewImg={onPreviewImg} />
+                      </td>
+                      <td className="px-3 py-2.5 border-l border-[#F0F0F2]">
+                        <MarkdownView content={s.expected || '（无）'} onPreviewImg={onPreviewImg} />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <div className="text-xs font-semibold text-[#3F3F46]">测试步骤</div>
+              <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 py-2.5 text-xs text-[#27272A] leading-relaxed min-h-[84px]">
+                {detail.stepContentMarkdown?.trim() ? (
+                  <MarkdownView content={detail.stepContentMarkdown} onPreviewImg={onPreviewImg} />
+                ) : (
+                  <span className="text-[#71717A] italic">（未填写测试步骤）</span>
+                )}
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <div className="text-xs font-semibold text-[#3F3F46]">预期结果</div>
+              <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 py-2.5 text-xs text-[#27272A] leading-relaxed min-h-[84px]">
+                {detail.expectedResultMarkdown?.trim() ? (
+                  <MarkdownView
+                    content={detail.expectedResultMarkdown}
+                    onPreviewImg={onPreviewImg}
+                  />
+                ) : (
+                  <span className="text-[#71717A] italic">（未填写预期结果）</span>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+    );
+  }
+
   return (
     <section className="rounded-xl border border-[#E4E4E7] bg-white p-5 space-y-3.5">
       <div className="flex items-center justify-between gap-2 flex-wrap border-b border-[#F0F0F2] pb-2.5">
@@ -1124,15 +1232,17 @@ export const TaskDetailPane = memo(function TaskDetailPane({
           onCaptureVideoFrame={(img) => onAddUserImages(detail.id, [img])}
         />
 
-        {/* Comments */}
-        <CommentsSection
-          key={detail.id}
-          workitemId={detail.id}
-          comments={detail.comments}
-          isLocal={detail.isLocal}
-          onPreviewImg={setPreviewImg}
-          onPostComment={onPostComment}
-        />
+        {/* Comments (Projex & local tasks only; Testhub v1 is read-only) */}
+        {!detail.isTestcase && (
+          <CommentsSection
+            key={detail.id}
+            workitemId={detail.id}
+            comments={detail.comments}
+            isLocal={detail.isLocal}
+            onPreviewImg={setPreviewImg}
+            onPostComment={onPostComment}
+          />
+        )}
 
         {/* Extracted Document Preview Modal (portaled to body to escape scroll/transform ancestors) */}
         {previewDoc &&

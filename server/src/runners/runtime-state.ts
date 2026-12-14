@@ -1,7 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { RUN_ASSETS_DIR } from '../config.js';
 import { getRepoById, getRunById, type RunRecord } from '../db/index.js';
 import type { RunningHandle } from './types.js';
+
+export const SCRATCH_REPO_ID = '__testcase_scratch__';
 
 export interface WorkspaceWriteLockEntry {
   ownerLabel: string;
@@ -31,19 +34,26 @@ export function normalizePhysicalRepoKey(localPath: string): string {
   } catch {
     // keep logical resolved path if directory doesn't exist yet
   }
-  let cur = resolved;
-  for (let i = 0; i < 64; i++) {
-    try {
-      if (fs.existsSync(path.join(cur, '.git'))) {
-        resolved = cur;
+  const normRunAssets = path.resolve(RUN_ASSETS_DIR);
+  const resolvedCmp = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  const assetsCmp = process.platform === 'win32' ? normRunAssets.toLowerCase() : normRunAssets;
+  const insideRunAssets =
+    resolvedCmp === assetsCmp || resolvedCmp.startsWith(`${assetsCmp}${path.sep}`);
+  if (!insideRunAssets) {
+    let cur = resolved;
+    for (let i = 0; i < 64; i++) {
+      try {
+        if (fs.existsSync(path.join(cur, '.git'))) {
+          resolved = cur;
+          break;
+        }
+      } catch {
         break;
       }
-    } catch {
-      break;
+      const parent = path.dirname(cur);
+      if (!parent || parent === cur) break;
+      cur = parent;
     }
-    const parent = path.dirname(cur);
-    if (!parent || parent === cur) break;
-    cur = parent;
   }
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
@@ -214,6 +224,7 @@ export function hasActiveDirectRunOnRepo(
   repoId: string,
   excludeRunId?: string
 ): RunRecord | undefined {
+  if (!repoId || repoId === SCRATCH_REPO_ID) return undefined;
   const repo = getRepoById(repoId);
   const physKey = repo?.local_path ? normalizePhysicalRepoKey(repo.local_path) : '';
   const pendingSerial = pendingDirectRepos.get(repoId) || (physKey ? pendingDirectRepos.get(physKey) : undefined);

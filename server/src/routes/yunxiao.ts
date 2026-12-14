@@ -25,6 +25,15 @@ import {
   resolveYunxiaoAuth,
   updateWorkitemStatus,
 } from '../yunxiao/client.js';
+import {
+  getTestcaseDetail,
+  isTestcaseWorkitemId,
+  listTestDirectories,
+  listTestRepos,
+  parseTestcaseWorkitemId,
+  searchTestcases,
+  testcaseDetailToWorkitemDetail,
+} from '../yunxiao/testhub.js';
 
 export const yunxiaoRouter = Router();
 
@@ -105,9 +114,80 @@ function parseValidUploadList<T extends { filename?: string }>(rawJson: string):
   }
 }
 
+yunxiaoRouter.get('/testhub/repos', async (_req, res, next) => {
+  try {
+    const result = await listTestRepos();
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+yunxiaoRouter.get('/testhub/repos/:repoId/directories', async (req, res, next) => {
+  try {
+    const result = await listTestDirectories(req.params.repoId);
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+yunxiaoRouter.get('/testhub/repos/:repoId/testcases', async (req, res, next) => {
+  try {
+    const directoryId =
+      typeof req.query.directoryId === 'string' ? req.query.directoryId.trim() : undefined;
+    const keyword =
+      typeof req.query.keyword === 'string' ? req.query.keyword.trim() : undefined;
+    const onlyMine = req.query.onlyMine === '1' || req.query.onlyMine === 'true';
+    const page = Number(req.query.page) || 1;
+    const perPage = Number(req.query.perPage) || 50;
+
+    const result = await searchTestcases(req.params.repoId, {
+      directoryId,
+      keyword,
+      onlyMine,
+      page,
+      perPage,
+    });
+    const latestRunByWorkitem = getLatestRunsByWorkitem();
+    const allPrefs = listAllWorkitemPrefs();
+    const prefsByWorkitem = new Map(allPrefs.map((p) => [p.workitem_id, p]));
+
+    const items = result.items.map((item) => {
+      const p = prefsByWorkitem.get(item.workitemId);
+      return {
+        ...item,
+        latestRun: latestRunByWorkitem.get(item.workitemId) || null,
+        cachedRepoId: p?.repo_id || '',
+        hasCachedContext: Boolean(
+          p &&
+            (p.user_notes.trim() ||
+              (p.user_images && p.user_images !== '[]') ||
+              (p.user_attachments && p.user_attachments !== '[]'))
+        ),
+      };
+    });
+
+    res.json({
+      items,
+      total: result.total,
+      page: result.page,
+      perPage: result.perPage,
+      mode: result.mode,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 yunxiaoRouter.get('/workitems/:workitemId', async (req, res, next) => {
   try {
-    const detail = await getWorkitemDetail(req.params.workitemId);
+    const tcRef = parseTestcaseWorkitemId(req.params.workitemId);
+    const detail = tcRef
+      ? testcaseDetailToWorkitemDetail(
+          await getTestcaseDetail(tcRef.testRepoId, tcRef.testcaseId)
+        )
+      : await getWorkitemDetail(req.params.workitemId);
     const runs = listRuns(req.params.workitemId);
     const rawPrefs = getWorkitemPrefs(req.params.workitemId);
     const prefs = rawPrefs
@@ -175,7 +255,13 @@ yunxiaoRouter.put('/workitems/:workitemId/prefs', (req, res) => {
 
   if (body.updateLastUsed === true) {
     const lastPatch: Record<string, string> = {};
-    if (typeof body.repo_id === 'string' && body.repo_id) lastPatch.last_used_repo_id = body.repo_id;
+    if (
+      typeof body.repo_id === 'string' &&
+      body.repo_id &&
+      body.repo_id !== '__testcase_scratch__'
+    ) {
+      lastPatch.last_used_repo_id = body.repo_id;
+    }
     if (typeof body.runner === 'string' && body.runner) lastPatch.last_used_runner = body.runner;
     if (typeof body.model === 'string') lastPatch.last_used_model = body.model;
     if (typeof body.effort === 'string') lastPatch.last_used_effort = body.effort;
@@ -293,6 +379,10 @@ yunxiaoRouter.get('/workitems/:workitemId/files/:fileId', async (req, res, next)
 
 yunxiaoRouter.put('/workitems/:workitemId/status', async (req, res, next) => {
   try {
+    if (isTestcaseWorkitemId(req.params.workitemId)) {
+      res.status(400).json({ error: '第一版测试用例库为只读模式，暂不支持修改云效用例状态' });
+      return;
+    }
     const statusId = typeof req.body?.statusId === 'string' ? req.body.statusId.trim() : '';
     if (!statusId) {
       res.status(400).json({ error: '缺少目标 statusId' });
@@ -307,6 +397,10 @@ yunxiaoRouter.put('/workitems/:workitemId/status', async (req, res, next) => {
 
 yunxiaoRouter.post('/workitems/:workitemId/comments', async (req, res, next) => {
   try {
+    if (isTestcaseWorkitemId(req.params.workitemId)) {
+      res.status(400).json({ error: '第一版测试用例库为只读模式，暂不支持向云效用例发送评论' });
+      return;
+    }
     const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
     if (!content) {
       res.status(400).json({ error: '评论内容不能为空' });

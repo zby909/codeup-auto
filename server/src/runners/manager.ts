@@ -28,6 +28,12 @@ import {
   saveWorkitemImageRefsForRun,
   saveWorkitemImagesWithTracking,
 } from '../yunxiao/client.js';
+import {
+  getTestcaseDetail,
+  isTestcaseWorkitemId,
+  parseTestcaseWorkitemId,
+  testcaseDetailToWorkitemDetail,
+} from '../yunxiao/testhub.js';
 import type { YunxiaoWorkitemDetail } from '../yunxiao/types.js';
 import {
   buildExtraEnv,
@@ -82,6 +88,7 @@ import {
   normalizePhysicalRepoKey,
   pendingDirectRepos,
   pendingRunStarts,
+  SCRATCH_REPO_ID,
   sleepMs,
   steeredAbortHandles,
   steeringRuns,
@@ -193,6 +200,25 @@ async function waitForExit(done: Promise<unknown>, timeoutMs: number): Promise<v
   }
 }
 
+export function isNonGitRun(
+  run: Pick<RunRecord, 'repo_id' | 'workspace_mode' | 'branch_name'>,
+  repo?: Pick<ReturnType<typeof getRepoById> & object, 'is_git'> | null
+): boolean {
+  if (!run.repo_id || run.repo_id === SCRATCH_REPO_ID) return true;
+  if (repo && repo.is_git === false) return true;
+  if (run.workspace_mode === 'direct' && !run.branch_name) return true;
+  return false;
+}
+
+async function resolveTaskWorkitemDetail(workitemId: string): Promise<YunxiaoWorkitemDetail> {
+  const tcRef = parseTestcaseWorkitemId(workitemId);
+  if (tcRef) {
+    const tc = await getTestcaseDetail(tcRef.testRepoId, tcRef.testcaseId);
+    return testcaseDetailToWorkitemDetail(tc);
+  }
+  return getWorkitemDetail(workitemId);
+}
+
 async function fetchLatestYunxiaoWorkitemQuiet(
   workitemId: string,
   timeoutMs = 6_000
@@ -203,7 +229,7 @@ async function fetchLatestYunxiaoWorkitemQuiet(
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
-      getWorkitemDetail(workitemId).catch(() => null),
+      resolveTaskWorkitemDetail(workitemId).catch(() => null),
       new Promise<null>((resolve) => {
         timer = setTimeout(() => resolve(null), timeoutMs);
       }),
@@ -215,7 +241,7 @@ async function fetchLatestYunxiaoWorkitemQuiet(
 
 export async function startNewTaskRun(input: {
   workitemId: string;
-  repoId: string;
+  repoId?: string;
   runner: RunnerType;
   model?: string;
   effort?: string;
@@ -237,12 +263,16 @@ export async function startNewTaskRun(input: {
   const startToken = crypto.randomUUID();
   pendingRunStarts.add(startToken);
 
-  const workspaceMode: WorkspaceMode = input.workspaceMode === 'direct' ? 'direct' : 'worktree';
-  let repo!: NonNullable<ReturnType<typeof getRepoById>>;
+  const isTestcase = isTestcaseWorkitemId(input.workitemId);
+  const rawRepoId = (input.repoId || '').trim();
+  const isScratchTestcase = isTestcase && (!rawRepoId || rawRepoId === SCRATCH_REPO_ID);
+  let workspaceMode: WorkspaceMode = input.workspaceMode === 'direct' ? 'direct' : 'worktree';
+  let repo: NonNullable<ReturnType<typeof getRepoById>> | null = null;
+  let isNonGit = isScratchTestcase;
   let repoPhysKey = '';
   let acquiredDirectLock = false;
   let initialRun!: RunRecord;
-  let workitem!: Awaited<ReturnType<typeof getWorkitemDetail>>;
+  let workitem!: YunxiaoWorkitemDetail;
   let runId = '';
   let model = '';
   let provider: string | undefined;
@@ -253,29 +283,43 @@ export async function startNewTaskRun(input: {
   let pending!: PendingRunGuard;
 
   try {
-    const foundRepo = getRepoById(input.repoId);
-    if (!foundRepo) {
-      throw new Error('所选本地代码仓库不存在，请先在设置中配置仓库');
+    if (!isScratchTestcase) {
+      const foundRepo = rawRepoId ? getRepoById(rawRepoId) : undefined;
+      if (!foundRepo) {
+        throw new Error('所选本地项目/代码仓库不存在，请先在设置中添加目录');
+      }
+      repo = foundRepo;
+      isNonGit = repo.is_git === false;
+      if (isNonGit) {
+        workspaceMode = 'direct';
+      }
+      repoPhysKey = normalizePhysicalRepoKey(repo.local_path);
+      repoCommonDir = isNonGit ? '' : await getRepoIdentityFingerprint(repo.local_path);
+    } else {
+      workspaceMode = 'direct';
     }
-    repo = foundRepo;
-    repoPhysKey = normalizePhysicalRepoKey(repo.local_path);
-    repoCommonDir = await getRepoIdentityFingerprint(repo.local_path);
+
     const settings = getSettings();
     permissionMode = input.permissionMode || settings.default_permission_mode || 'workspace';
     const requireWritable = input.mode === 'execute' && permissionMode !== 'readonly';
 
-    if (workspaceMode === 'direct') {
+    if (repo && workspaceMode === 'direct') {
+      if (isNonGit) {
+        if (!fs.existsSync(repo.local_path) || !fs.statSync(repo.local_path).isDirectory()) {
+          throw new Error(`本地目录不存在或无法访问：${repo.local_path}`);
+        }
+      }
       const busyDirect = hasActiveDirectRunOnRepo(repo.id);
       if (busyDirect) {
         throw new Error(
-          `仓库 "${repo.name}" 当前已有主目录直连任务 [${busyDirect.workitem_serial}] 正在运行，请等待其完成/中止，或切换为「隔离 Worktree」并行执行。`
+          `项目 "${repo.name}" 当前已有直连任务 [${busyDirect.workitem_serial}] 正在运行，请等待其完成/中止${isNonGit ? '' : '，或切换为「隔离 Worktree」并行执行'}。`
         );
       }
       const writeLockOwner = getWorkspaceWriteLockOwner(repo.local_path);
       if (writeLockOwner) {
         throw Object.assign(
           new Error(
-            `仓库 "${repo.name}" 当前正在执行「${writeLockOwner}」，请等待完成后再启动主目录直连任务。`
+            `项目 "${repo.name}" 当前正在执行「${writeLockOwner}」，请等待完成后再启动直连任务。`
           ),
           { status: 409 }
         );
@@ -283,14 +327,16 @@ export async function startNewTaskRun(input: {
       // Synchronously reserve physical-path direct-repo lock before async awaits to prevent TOCTOU concurrency
       pendingDirectRepos.set(repoPhysKey || repo.id, input.workitemId || '初始化中');
       acquiredDirectLock = true;
-      // Fail fast if user is on a protected branch or detached HEAD and requested writable execute mode,
-      // and capture the confirmed branch so a mid-init branch switch cannot silently rebind it.
-      const precheck = await prepareDirectWorkspace(repo, input.mode, input.baseBranch, requireWritable);
-      initialDirectBranch = precheck.branchName;
+      if (!isNonGit) {
+        // Fail fast if user is on a protected branch or detached HEAD and requested writable execute mode,
+        // and capture the confirmed branch so a mid-init branch switch cannot silently rebind it.
+        const precheck = await prepareDirectWorkspace(repo, input.mode, input.baseBranch, requireWritable);
+        initialDirectBranch = precheck.branchName;
+      }
     }
 
-    workitem = await getWorkitemDetail(input.workitemId);
-    if (acquiredDirectLock) {
+    workitem = await resolveTaskWorkitemDetail(input.workitemId);
+    if (acquiredDirectLock && repo) {
       pendingDirectRepos.set(repoPhysKey || repo.id, workitem.serialNumber || workitem.id);
     }
     runId = crypto.randomUUID().replace(/-/g, '').slice(0, 16);
@@ -298,11 +344,12 @@ export async function startNewTaskRun(input: {
     model = resolvedModel.model;
     provider = resolvedModel.provider;
     effort = (input.effort || '').trim();
-    const baseBranch = (input.baseBranch || repo.base_branch || 'develop').trim();
+    const effectiveRepoId = repo ? repo.id : SCRATCH_REPO_ID;
+    const baseBranch = isNonGit ? '' : (input.baseBranch || repo?.base_branch || 'develop').trim();
     const now = Date.now();
 
     upsertWorkitemPrefs(workitem.id, {
-      repo_id: repo.id,
+      repo_id: effectiveRepoId,
       base_branch: baseBranch,
       workspace_mode: workspaceMode,
       runner: input.runner,
@@ -312,7 +359,7 @@ export async function startNewTaskRun(input: {
       user_notes: input.userNotes ?? '',
     });
     saveSettings({
-      last_used_repo_id: repo.id,
+      ...(repo ? { last_used_repo_id: repo.id } : {}),
       last_used_runner: input.runner,
       last_used_model: model,
       last_used_effort: effort,
@@ -325,7 +372,7 @@ export async function startNewTaskRun(input: {
       workitem_serial: workitem.serialNumber,
       workitem_subject: workitem.subject,
       workitem_type: workitem.workitemTypeName,
-      repo_id: repo.id,
+      repo_id: effectiveRepoId,
       runner: input.runner,
       model,
       effort,
@@ -356,7 +403,7 @@ export async function startNewTaskRun(input: {
     pending = createPendingHandle(runId);
   } finally {
     pendingRunStarts.delete(startToken);
-    if (acquiredDirectLock) {
+    if (acquiredDirectLock && repo) {
       pendingDirectRepos.delete(repoPhysKey || repo.id);
     }
   }
@@ -366,7 +413,35 @@ export async function startNewTaskRun(input: {
       let targetDir = '';
       let boundBranch = '';
       const requireWritable = input.mode === 'execute' && permissionMode !== 'readonly';
-      if (workspaceMode === 'direct') {
+      if (isScratchTestcase) {
+        const scratchDir = path.join(RUN_ASSETS_DIR, runId, 'workspace');
+        fs.mkdirSync(scratchDir, { recursive: true });
+        targetDir = scratchDir;
+        boundBranch = '';
+        updateAndBroadcastRun(runId, {
+          branch_name: '',
+          base_branch: '',
+          worktree_path: scratchDir,
+        });
+        recordAndEmit(runId, {
+          kind: 'system',
+          title: '独立测试工作区已就绪',
+          content: `工作目录: ${scratchDir}\n模式: 免绑代码仓库的独立测试沙盒，AI 可调用浏览器调试端口 / Apifox CLI 等工具验证用例，并将测试截图保存在此目录中。`,
+        });
+      } else if (repo && isNonGit) {
+        targetDir = repo.local_path;
+        boundBranch = '';
+        updateAndBroadcastRun(runId, {
+          branch_name: '',
+          base_branch: '',
+          worktree_path: repo.local_path,
+        });
+        recordAndEmit(runId, {
+          kind: 'system',
+          title: '普通本地目录已就绪',
+          content: `目录: ${repo.name} (${repo.local_path})\n模式: 非 Git 普通目录直连运行，跳过所有 Git 分支/Worktree 操作（删除/清理记录绝不会删除此目录）。`,
+        });
+      } else if (repo && workspaceMode === 'direct') {
         const direct = await prepareDirectWorkspace(
           repo,
           input.mode,
@@ -402,7 +477,7 @@ export async function startNewTaskRun(input: {
           title: '主目录当前分支直连已就绪',
           content: `仓库: ${repo.name} (${direct.worktreePath})\n当前分支: ${direct.branchName}${direct.isDirty ? '（注意：工作区已有未提交改动）' : ''}\n模式: 直接在本地主目录运行，保留所有未入 Git 的 .env 与本地忽略文件（删除/清理记录绝不会删除此目录）。`,
         });
-      } else {
+      } else if (repo) {
         recordAndEmit(runId, {
           kind: 'system',
           title: '准备隔离开发环境',
@@ -499,6 +574,7 @@ export async function startNewTaskRun(input: {
         repo,
         mode: input.mode,
         workspaceMode,
+        isNonGit,
         baseBranch: initialRun.base_branch,
         userNotes: input.userNotes || '',
         imagePaths,
@@ -521,7 +597,13 @@ export async function startNewTaskRun(input: {
 
       recordAndEmit(runId, {
         kind: 'user',
-        title: input.mode === 'plan' ? '下发只读规划任务' : '下发编码执行任务',
+        title: workitem.isTestcase
+          ? input.mode === 'plan'
+            ? '下发用例只读分析'
+            : '下发 AI 用例实测任务'
+          : input.mode === 'plan'
+            ? '下发只读规划任务'
+            : '下发编码执行任务',
         content: userSummaryLines.join(''),
         meta: validUserImageFiles.length > 0 ? { userImageFiles: validUserImageFiles } : undefined,
       });
@@ -607,16 +689,22 @@ async function validateContinuePreconditions(
       { status: 409 }
     );
   }
-  if (existing.workspace_mode === 'direct') {
+  const runRepo = existing.repo_id && existing.repo_id !== SCRATCH_REPO_ID ? getRepoById(existing.repo_id) : undefined;
+  const nonGit = isNonGitRun(existing, runRepo);
+  if (existing.workspace_mode === 'direct' && existing.repo_id !== SCRATCH_REPO_ID) {
     const busyDirect = hasActiveDirectRunOnRepo(existing.repo_id, existing.id);
     if (busyDirect) {
       throw new Error(
-        `同一仓库已有另一个主目录直连任务 [${busyDirect.workitem_serial}] 正在运行，请等待其结束后再继续。`
+        `同一项目已有另一个直连任务 [${busyDirect.workitem_serial}] 正在运行，请等待其结束后再继续。`
       );
     }
-    if (isRepoMergeActive(existing.worktree_path, excludeRunForLock)) {
+    if (!nonGit && isRepoMergeActive(existing.worktree_path, excludeRunForLock)) {
       throw new Error('主仓库当前正在执行本地分支合并，请等待合并完成后再继续任务。');
     }
+  }
+
+  if (nonGit) {
+    return {};
   }
 
   const branchCheck = await assertWorktreeBranchMatch(
@@ -625,7 +713,7 @@ async function validateContinuePreconditions(
     {
       requireWritable,
       actionLabel: nextMode === 'execute' ? '编码执行' : '写入操作',
-      branchRules: getRepoById(existing.repo_id),
+      branchRules: runRepo,
     }
   );
   return { branchMismatchWarning: branchCheck.branchMismatchWarning };
@@ -806,6 +894,12 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
     });
 
     let turn: Promise<void>;
+    const existingRepoForContinue =
+      existing.repo_id && existing.repo_id !== SCRATCH_REPO_ID
+        ? getRepoById(existing.repo_id)
+        : undefined;
+    const isNonGitContinue = isNonGitRun(existing, existingRepoForContinue);
+    const isTestcaseContinue = isTestcaseWorkitemId(existing.workitem_id);
     if (needsHandoff) {
       const capturedExisting = existing;
       const capturedPending = pending;
@@ -816,7 +910,11 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             capturedExisting.workitem_id.startsWith('mock-')
               ? getWorkitemDetail(capturedExisting.workitem_id).catch(() => null)
               : fetchLatestYunxiaoWorkitemQuiet(capturedExisting.workitem_id),
-            getWorktreeDiff(capturedExisting.worktree_path, capturedExisting.base_branch).catch(() => null),
+            isNonGitContinue
+              ? Promise.resolve(null)
+              : getWorktreeDiff(capturedExisting.worktree_path, capturedExisting.base_branch).catch(
+                  () => null
+                ),
           ]);
           if (capturedPending.isAborted()) {
             capturedPending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
@@ -914,6 +1012,8 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
 
           const prompt = buildFollowupPrompt(input.message, nextMode, allAttachments, {
             workspaceMode: capturedExisting.workspace_mode,
+            isNonGit: isNonGitContinue,
+            isTestcase: isTestcaseContinue,
             steeredFromAbort: input.steeredFromAbort,
             handoff: {
               isEngineSwitch: switchingRunner,
@@ -1111,6 +1211,8 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
           const allAttachments = [...deltaAttachments, ...composerAttachments];
           const prompt = buildFollowupPrompt(input.message, nextMode, allAttachments, {
             workspaceMode: capturedExisting.workspace_mode,
+            isNonGit: isNonGitContinue,
+            isTestcase: isTestcaseContinue,
             updatedUserNotes: delta.notesChanged ? delta.latestNotes : undefined,
             newUserImagesCount: deltaImagePaths.length,
             steeredFromAbort: input.steeredFromAbort,
@@ -1634,10 +1736,15 @@ export async function recreateRunWorktree(runId: string): Promise<{
       });
     }
     const repo = getRepoById(existing.repo_id);
-    if (!repo || !fs.existsSync(repo.local_path)) {
-      throw Object.assign(new Error('关联本地仓库不存在或目录已移除，请先检查仓库配置'), {
-        status: 400,
-      });
+    if (!repo || !repo.is_git || !fs.existsSync(repo.local_path)) {
+      throw Object.assign(
+        new Error(
+          repo && !repo.is_git
+            ? '非 Git 普通目录不支持创建隔离 Worktree'
+            : '关联本地仓库不存在或目录已移除，请先检查仓库配置'
+        ),
+        { status: 400 }
+      );
     }
 
     if (existing.worktree_path) {
