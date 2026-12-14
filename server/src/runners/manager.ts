@@ -1480,13 +1480,23 @@ async function executeTurn(opts: {
         error_message: result.error || `退出码 ${result.exitCode}`,
       });
     } else {
+      const doneRun = getRunById(opts.runId);
+      const doneRepo = doneRun?.repo_id ? getRepoById(doneRun.repo_id) : undefined;
+      const isDoneTestcase = Boolean(doneRun && isTestcaseWorkitemId(doneRun.workitem_id));
+      const isDoneNonGit = Boolean(doneRun && isNonGitRun(doneRun, doneRepo));
       recordAndEmit(opts.runId, {
         kind: 'done',
         title: opts.mode === 'plan' ? '本轮分析已结束' : '本轮执行已结束',
         content:
           opts.mode === 'plan'
-            ? '可继续追问细化方案，或确认后切换为「编码执行」。'
-            : '可继续追问调整，或前往「审阅与交付」查看代码改动与验证。',
+            ? isDoneTestcase
+              ? '可继续追问细化测试思路，或确认后切换为「开始 AI 测试」。'
+              : '可继续追问细化方案，或确认后切换为「编码执行」。'
+            : isDoneTestcase
+              ? '可继续追问补充测试场景，或点击上方截图链接查看实测现场。'
+              : isDoneNonGit
+                ? '可继续追问调整，或打开工作目录查看最新产物。'
+                : '可继续追问调整，或前往「审阅与交付」查看代码改动与验证。',
       });
       updateAndBroadcastRun(opts.runId, {
         status: 'waiting_review',

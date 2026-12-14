@@ -943,7 +943,9 @@ runsRouter.get('/:id/local-image', (req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     res.setHeader('Cache-Control', 'private, max-age=60');
-    res.sendFile(resolved.file.filePath);
+    // Paths under `.data/worktrees`, `.data/run-assets`, `.gemini`, etc. contain dot-prefixed segments;
+    // security checks were already enforced by `resolveAllowedRunLocalFile`, so allow dotfiles here.
+    res.sendFile(resolved.file.filePath, { dotfiles: 'allow' });
   } catch (err) {
     next(err);
   }

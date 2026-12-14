@@ -1181,8 +1181,12 @@ const RunComposer = memo(function RunComposer({
                     className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-medium text-[#52525B] focus:outline-none cursor-pointer transition"
                     title="本轮/下轮追问模式"
                   >
-                    <option value="plan">只读规划</option>
-                    <option value="execute">编码执行</option>
+                    <option value="plan">
+                      {run.workitem_id.startsWith('tc:') ? '只读分析' : '只读规划'}
+                    </option>
+                    <option value="execute">
+                      {run.workitem_id.startsWith('tc:') ? 'AI 实测' : '编码执行'}
+                    </option>
                   </select>
                 </>
               )}
@@ -1553,7 +1557,9 @@ export const RunStreamPane = memo(function RunStreamPane({
     typeof usage.input_tokens === 'number' ||
     typeof usage.output_tokens === 'number' ||
     typeof usage.thinking_tokens === 'number';
-  const canPostYunxiao = Boolean(workitem && !workitem.isLocal && onPostPlanToYunxiao);
+  const canPostYunxiao = Boolean(
+    workitem && !workitem.isLocal && !workitem.isTestcase && onPostPlanToYunxiao
+  );
 
   const handleOpenExternal = async (target: OpenWorktreeTarget) => {
     if (!run.worktree_path) return;

@@ -906,3 +906,41 @@ test('recreateRunWorktree rebuilds a clean worktree on latest base branch while 
     db.deleteRepo('repo-1');
   }
 });
+
+test('GET /api/runs/:id/local-image serves PNG screenshots under dotfile directories like .data/run-assets', async () => {
+  const { runsRouter } = await import('../dist/routes/runs.js');
+  const runId = 'dotimg1';
+  const dotWorkspace = path.join(tmpDir, '.data', 'run-assets', runId, 'workspace');
+  fs.mkdirSync(dotWorkspace, { recursive: true });
+  const shotPath = path.join(dotWorkspace, 'JSTC-3099-03a-keyword-entered.png');
+  const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  fs.writeFileSync(shotPath, pngHeader);
+
+  makeRun(runId);
+  db.updateRunRecord(runId, {
+    repo_id: runtimeState.SCRATCH_REPO_ID,
+    workspace_mode: 'direct',
+    branch_name: '',
+    worktree_path: dotWorkspace,
+  });
+
+  const app = express();
+  app.use('/api/runs', runsRouter);
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  try {
+    const { port } = server.address();
+    const url = `http://127.0.0.1:${port}/api/runs/${runId}/local-image?path=${encodeURIComponent(
+      shotPath.replace(/\\/g, '/')
+    )}`;
+    const res = await fetch(url);
+    assert.equal(res.status, 200, 'Express sendFile must allow dot-prefixed segments like .data');
+    assert.equal(res.headers.get('content-type'), 'image/png');
+    const body = Buffer.from(await res.arrayBuffer());
+    assert.deepEqual(body, pngHeader);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    db.deleteRunRecord(runId);
+  }
+});
