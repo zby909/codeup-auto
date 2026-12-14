@@ -9,6 +9,7 @@ import {
   buildTestcaseSearchConditions,
   buildTestcaseWebUrl,
   buildTestcaseWorkitemId,
+  getTestcaseDetail,
   isTestcaseWorkitemId,
   parseTesthubSteps,
   parseTestcaseWorkitemId,
@@ -1172,13 +1173,27 @@ test('buildCodexExecArgs includes --skip-git-repo-check for non-Git directories 
   assert.ok(resumeArgs.includes('--skip-git-repo-check'));
 });
 
-test('inspectGitRepo accepts non-Git folders and isNonGitRun distinguishes Git vs non-Git runs', async () => {
+test('inspectGitRepo accepts non-Git folders, rejects corrupted .git folders, and isNonGitRun distinguishes Git vs non-Git runs', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-nongit-test-'));
+  const brokenGitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-brokengit-test-'));
   try {
     const res = await inspectGitRepo(tmpDir);
     assert.equal(res.valid, true);
     assert.equal(res.isGitRepo, false);
     assert.equal(path.resolve(res.topLevelPath || ''), path.resolve(tmpDir));
+
+    // A folder containing a broken `.git` pointer must NOT be silently misclassified as a non-Git folder!
+    fs.writeFileSync(path.join(brokenGitDir, '.git'), 'gitdir: /nonexistent/invalid/gitdir\n', 'utf8');
+    const brokenRes = await inspectGitRepo(brokenGitDir);
+    assert.equal(brokenRes.valid, false);
+    assert.equal(brokenRes.isGitRepo, false);
+    assert.match(brokenRes.error || '', /\.git|探测失败/);
+
+    // Missing mock testcase ID must throw 404 rather than silently falling back to MOCK_TESTCASES[0]
+    await assert.rejects(
+      () => getTestcaseDetail('mock-repo-1', 'nonexistent-tc-id'),
+      (err) => err && err.status === 404
+    );
 
     assert.equal(
       isNonGitRun({ repo_id: SCRATCH_REPO_ID, workspace_mode: 'direct', branch_name: '' }),
@@ -1200,6 +1215,7 @@ test('inspectGitRepo accepts non-Git folders and isNonGitRun distinguishes Git v
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(brokenGitDir, { recursive: true, force: true });
   }
 });
 

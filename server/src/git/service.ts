@@ -86,6 +86,17 @@ export interface RepoInspection {
   isDirty?: boolean;
 }
 
+function hasAncestorDotGit(dirPath: string): boolean {
+  let curr = path.resolve(dirPath);
+  for (let i = 0; i < 64; i++) {
+    if (fs.existsSync(path.join(curr, '.git'))) return true;
+    const parent = path.dirname(curr);
+    if (!parent || parent === curr) break;
+    curr = parent;
+  }
+  return false;
+}
+
 export async function inspectGitRepo(localPath: string): Promise<RepoInspection> {
   if (!localPath || !fs.existsSync(localPath)) {
     return { valid: false, isGitRepo: false, error: '路径不存在' };
@@ -99,10 +110,41 @@ export async function inspectGitRepo(localPath: string): Promise<RepoInspection>
   }
   const top = await runGit(localPath, ['rev-parse', '--is-inside-work-tree']);
   if (top.exitCode !== 0 || top.stdout.trim() !== 'true') {
+    const errText = `${top.stderr}\n${top.stdout}`.trim();
+    const isGenuineNonGit =
+      /not a git repository/i.test(errText) && !hasAncestorDotGit(localPath);
+    if (isGenuineNonGit) {
+      return {
+        valid: true,
+        isGitRepo: false,
+        topLevelPath: path.resolve(localPath),
+      };
+    }
+    if (/dubious ownership/i.test(errText)) {
+      return {
+        valid: false,
+        isGitRepo: false,
+        error: `Git 拒绝访问该仓库（safe.directory 所有权校验未通过），请先执行 git config --global --add safe.directory "${path.resolve(localPath)}"`,
+      };
+    }
+    if (/ENOENT|not recognized|command not found/i.test(errText)) {
+      return {
+        valid: false,
+        isGitRepo: false,
+        error: '无法调用本机 git 命令，请确认已安装 Git 并加入系统 PATH',
+      };
+    }
+    if (hasAncestorDotGit(localPath)) {
+      return {
+        valid: false,
+        isGitRepo: false,
+        error: `检测到 .git 目录，但 Git 仓库探测失败：${errText.slice(0, 200) || '请检查仓库状态'}`,
+      };
+    }
     return {
-      valid: true,
+      valid: false,
       isGitRepo: false,
-      topLevelPath: path.resolve(localPath),
+      error: `目录 Git 状态探测异常：${errText.slice(0, 200) || `exitCode=${top.exitCode}`}`,
     };
   }
 
@@ -514,11 +556,36 @@ export function isLinkedWorktreeDir(dirPath: string): boolean {
 export async function assertWorktreeBranchMatch(
   worktreePath: string,
   expectedBranch: string,
-  opts: { requireWritable: boolean; actionLabel: string; branchRules?: BranchProtectionRules }
+  opts: {
+    requireWritable: boolean;
+    actionLabel: string;
+    branchRules?: BranchProtectionRules;
+    expectedRepoIdentity?: string;
+  }
 ): Promise<{ currentBranch: string; branchMismatchWarning?: string }> {
   const insp = await inspectGitRepo(worktreePath);
   if (!insp.valid) {
     throw new Error(`工作目录仓库不可用：${insp.error}`);
+  }
+  if (!insp.isGitRepo) {
+    throw new Error(`硬护栏拦截：工作目录已不是有效的 Git 仓库，禁止${opts.actionLabel}！`);
+  }
+  if (opts.requireWritable && opts.expectedRepoIdentity) {
+    const [actualIdentity, actualCommonDir] = await Promise.all([
+      getRepoIdentityFingerprint(worktreePath),
+      getGitCommonDir(worktreePath),
+    ]);
+    const matches =
+      actualIdentity === opts.expectedRepoIdentity ||
+      (actualCommonDir !== '' && actualCommonDir === opts.expectedRepoIdentity);
+    if (!actualIdentity || !matches) {
+      throw Object.assign(
+        new Error(
+          `硬护栏拦截：当前工作目录对应的 Git 仓库身份指纹与任务记录不一致（可能原目录已被替换为其他仓库），已阻止${opts.actionLabel}！`
+        ),
+        { status: 409 }
+      );
+    }
   }
   const currentBranch = (insp.currentBranch || '').trim();
   const normalizedExpected = normalizeBranchName(expectedBranch);
@@ -2468,9 +2535,9 @@ async function mergeBranchesLocalImpl(
       : await runGit(repoLocalPath, ['rev-parse', '--verify', `refs/remotes/origin/${sourceBranch}`]);
   const mergeSourceRef =
     hasLocalSource.exitCode === 0
-      ? sourceBranch
+      ? `refs/heads/${sourceBranch}`
       : hasRemoteSource && hasRemoteSource.exitCode === 0
-        ? `origin/${sourceBranch}`
+        ? `refs/remotes/origin/${sourceBranch}`
         : '';
   if (!mergeSourceRef) {
     throw new Error(`未找到源分支 "${sourceBranch}"（本地与 origin 均不存在）`);
@@ -2484,7 +2551,7 @@ async function mergeBranchesLocalImpl(
     if (!prevBranch || prevBranch === 'HEAD' || prevBranch === targetBranch) {
       return undefined;
     }
-    const backRes = await runGit(repoLocalPath, ['checkout', prevBranch]);
+    const backRes = await runGit(repoLocalPath, ['checkout', '--no-overwrite-ignore', prevBranch]);
     if (backRes.exitCode === 0) {
       return prevBranch;
     }
@@ -2509,7 +2576,7 @@ async function mergeBranchesLocalImpl(
   ]);
 
   if (hasLocalTarget.exitCode === 0) {
-    const coRes = await runGit(repoLocalPath, ['checkout', targetBranch]);
+    const coRes = await runGit(repoLocalPath, ['checkout', '--no-overwrite-ignore', targetBranch]);
     if (coRes.exitCode !== 0) {
       throw new Error(`切换到目标分支 ${targetBranch} 失败：${coRes.stderr || coRes.stdout}`);
     }
@@ -2517,7 +2584,7 @@ async function mergeBranchesLocalImpl(
 
     // Fast-forward local target with origin/<targetBranch> if available so push won't reject
     if (hasRemoteTarget.exitCode === 0) {
-      const ffRes = await runGit(repoLocalPath, ['merge', '--ff-only', `origin/${targetBranch}`]);
+      const ffRes = await runGit(repoLocalPath, ['merge', '--ff-only', `refs/remotes/origin/${targetBranch}`]);
       if (ffRes.exitCode !== 0) {
         await restorePrevBranchIfNeeded();
         throw new Error(
@@ -2532,10 +2599,11 @@ async function mergeBranchesLocalImpl(
   } else if (hasRemoteTarget.exitCode === 0) {
     const coRes = await runGit(repoLocalPath, [
       'checkout',
+      '--no-overwrite-ignore',
       '-b',
       targetBranch,
       '--track',
-      `origin/${targetBranch}`,
+      `refs/remotes/origin/${targetBranch}`,
     ]);
     if (coRes.exitCode !== 0) {
       throw new Error(`检出远程分支 origin/${targetBranch} 失败：${coRes.stderr || coRes.stdout}`);
@@ -2548,7 +2616,7 @@ async function mergeBranchesLocalImpl(
   const receiptKey = `${repoLockKey}|${sourceBranch}|${targetBranch}`;
   const [sourceShaRes, targetShaBeforeRes] = await Promise.all([
     runGit(repoLocalPath, ['rev-parse', '--verify', `${mergeSourceRef}^{commit}`]),
-    runGit(repoLocalPath, ['rev-parse', '--verify', `${targetBranch}^{commit}`]),
+    runGit(repoLocalPath, ['rev-parse', '--verify', `refs/heads/${targetBranch}^{commit}`]),
   ]);
   const currentSourceSha = sourceShaRes.exitCode === 0 ? sourceShaRes.stdout.trim() : '';
   const currentTargetSha = targetShaBeforeRes.exitCode === 0 ? targetShaBeforeRes.stdout.trim() : '';
@@ -2678,7 +2746,7 @@ async function mergeBranchesLocalImpl(
           }
           const rebasedShaRes = await runGit(
             repoLocalPath,
-            ['rev-parse', '--verify', `${sourceBranch}^{commit}`],
+            ['rev-parse', '--verify', `refs/heads/${sourceBranch}^{commit}`],
             8_000
           );
           const rebasedSha = rebasedShaRes.exitCode === 0 ? rebasedShaRes.stdout.trim() : '';
@@ -2776,10 +2844,10 @@ function normalizeSafeWorktreeRelPath(
   worktreePath: string,
   relFilePath: string
 ): { cleanRel: string; resolvedTarget: string } {
-  const cleanRel = relFilePath.replace(/\\/g, '/').trim().replace(/^\.\//, '');
+  const cleanRel = relFilePath.replace(/\\/g, '/').replace(/^\.\//, '');
   const segments = cleanRel.split('/').filter((s) => s.length > 0);
   if (
-    !cleanRel ||
+    !cleanRel.trim() ||
     cleanRel.startsWith('/') ||
     /^[a-zA-Z]:/.test(cleanRel) ||
     segments.length === 0 ||

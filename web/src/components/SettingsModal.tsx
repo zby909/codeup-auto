@@ -67,7 +67,7 @@ interface SettingsModalProps {
   onOpenHelp: (section?: HelpGuideSection) => void;
   onOpenUpdateModal: () => void;
   onClose: () => void;
-  onSaved: () => Promise<void>;
+  onSaved: (opts?: { resetYunxiaoContext?: boolean }) => Promise<void>;
   onModelsCatalogUpdated?: (catalog: RunnerModelsCatalog) => void;
   onStorageCleaned?: () => Promise<void>;
 }
@@ -510,7 +510,7 @@ export function SettingsModal({
         activate,
       });
       resetProfileForm();
-      await onSaved();
+      await onSaved({ resetYunxiaoContext: activate });
       setMsg({
         type: 'ok',
         text: activate ? '云效主体已保存并切换生效' : '云效主体配置已保存',
@@ -527,7 +527,7 @@ export function SettingsModal({
     setMsg(null);
     try {
       await api.activateYunxiaoProfile(id);
-      await onSaved();
+      await onSaved({ resetYunxiaoContext: true });
       setMsg({ type: 'ok', text: '已切换云效主体并刷新项目与任务列表' });
     } catch (e) {
       setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
@@ -550,7 +550,7 @@ export function SettingsModal({
     try {
       await api.deleteYunxiaoProfile(p.id);
       if (editingProfileId === p.id) resetProfileForm();
-      await onSaved();
+      await onSaved({ resetYunxiaoContext: p.is_active });
       setMsg({ type: 'ok', text: `已删除云效主体「${p.name}」` });
     } catch (e) {
       setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
@@ -562,7 +562,7 @@ export function SettingsModal({
     setMsg(null);
     try {
       await api.saveSettings({ yunxiao_use_mock: nextMock });
-      await onSaved();
+      await onSaved({ resetYunxiaoContext: true });
       setMsg({
         type: 'ok',
         text: nextMock ? '已切换为离线演示模式' : '已关闭离线演示模式，恢复连接真实云效',

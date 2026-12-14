@@ -652,6 +652,12 @@ runsRouter.post('/:id/commit-push', async (req, res, next) => {
     const releaseCommitLock = acquireWorkspaceWriteLock(run.worktree_path, '提交与推送');
     let result;
     try {
+      await assertWorktreeBranchMatch(run.worktree_path, run.branch_name, {
+        requireWritable: true,
+        actionLabel: push ? '提交与推送' : '本地提交',
+        branchRules: repo,
+        expectedRepoIdentity: run.repo_common_dir || undefined,
+      });
       result = await commitAndPushWorktree(
         run.worktree_path,
         run.branch_name,
@@ -1010,9 +1016,9 @@ runsRouter.post('/:id/revert-file', async (req, res, next) => {
         return;
       }
     }
-    const filePath = typeof req.body?.filePath === 'string' ? req.body.filePath.trim() : '';
-    const oldPath = typeof req.body?.oldPath === 'string' ? req.body.oldPath.trim() : '';
-    if (!filePath) {
+    const filePath = typeof req.body?.filePath === 'string' ? req.body.filePath : '';
+    const oldPath = typeof req.body?.oldPath === 'string' ? req.body.oldPath : '';
+    if (!filePath.trim()) {
       res.status(400).json({ error: '缺少 filePath' });
       return;
     }
@@ -1024,9 +1030,14 @@ runsRouter.post('/:id/revert-file', async (req, res, next) => {
           requireWritable: true,
           actionLabel: '单文件撤销',
           branchRules: getRepoById(run.repo_id),
+          expectedRepoIdentity: run.repo_common_dir || undefined,
         });
       } catch (err) {
-        res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+        const status =
+          typeof (err as { status?: unknown })?.status === 'number'
+            ? (err as { status: number }).status
+            : 400;
+        res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
         return;
       }
       result = await revertWorktreeFile(run.worktree_path, filePath, oldPath || undefined);

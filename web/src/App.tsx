@@ -104,8 +104,15 @@ export default function App() {
   const [sprintId, setSprintId] = useState('');
 
   const [workitems, setWorkitems] = useState<WorkitemSummary[]>([]);
+  const workitemsRef = useRef<WorkitemSummary[]>(workitems);
+  workitemsRef.current = workitems;
   const [loadingList, setLoadingList] = useState(false);
   const [listError, setListError] = useState('');
+  const [detailLoadError, setDetailLoadError] = useState('');
+  const lastSelectedByModeRef = useRef<{ projex: string | null; testhub: string | null }>({
+    projex: null,
+    testhub: null,
+  });
 
   // Left sidebar mode: Yunxiao Projex workitems vs Yunxiao Testhub testcases (v1 read-only)
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>(() =>
@@ -848,11 +855,15 @@ export default function App() {
         if (seq !== listReqSeqRef.current) return;
         lastWorkitemsSyncAtRef.current = Date.now();
         setWorkitems(wiRes.items);
-        setSelectedWorkitemId((prev) => {
-          if (prev && (prev.startsWith('tc:') || wiRes.items.some((i) => i.id === prev))) return prev;
-          const firstMine = wiRes.items.find((i) => i.isMine && !i.statusName.includes('关闭'));
-          return firstMine?.id || wiRes.items[0]?.id || null;
-        });
+        if (sidebarModeRef.current === 'projex') {
+          setSelectedWorkitemId((prev) => {
+            if (prev && wiRes.items.some((i) => i.id === prev)) return prev;
+            const firstMine = wiRes.items.find((i) => i.isMine && !i.statusName.includes('关闭'));
+            return firstMine?.id || wiRes.items[0]?.id || null;
+          });
+        } else {
+          setSelectedWorkitemId((prev) => (prev && prev.startsWith('tc:') ? prev : null));
+        }
       } else {
         setSprints([]);
         setSprintId('');
@@ -860,11 +871,13 @@ export default function App() {
         if (seq !== listReqSeqRef.current) return;
         lastWorkitemsSyncAtRef.current = Date.now();
         setWorkitems(wiRes.items);
-        setSelectedWorkitemId((prev) =>
-          prev && (prev.startsWith('tc:') || wiRes.items.some((i) => i.id === prev))
-            ? prev
-            : wiRes.items[0]?.id || null
-        );
+        if (sidebarModeRef.current === 'projex') {
+          setSelectedWorkitemId((prev) =>
+            prev && wiRes.items.some((i) => i.id === prev) ? prev : wiRes.items[0]?.id || null
+          );
+        } else {
+          setSelectedWorkitemId((prev) => (prev && prev.startsWith('tc:') ? prev : null));
+        }
       }
       if (sidebarModeRef.current === 'testhub') {
         setTesthubReloadTick((n) => n + 1);
@@ -976,9 +989,11 @@ export default function App() {
     editsDuringLoadRef.current = edits;
     setLoadingDetail(true);
     setBannerError('');
+    setDetailLoadError('');
     try {
       const res = await api.getWorkitemDetail(workitemId);
       if (seq !== detailReqSeqRef.current || selectedWorkitemIdRef.current !== workitemId) return;
+      setDetailLoadError('');
       setDetail(res.workitem);
       // A response may predate edits that were saved while this request was in flight.
       const prefs = Object.keys(edits.patch).length ? mergePrefs(res.prefs, edits.patch) : res.prefs;
@@ -1126,7 +1141,9 @@ export default function App() {
       }
     } catch (e) {
       if (seq !== detailReqSeqRef.current || selectedWorkitemIdRef.current !== workitemId) return;
-      setBannerError(e instanceof Error ? e.message : String(e));
+      const errMsg = e instanceof Error ? e.message : String(e);
+      setDetailLoadError(errMsg);
+      setBannerError(errMsg);
     } finally {
       if (editsDuringLoadRef.current === edits) editsDuringLoadRef.current = null;
       if (seq === detailReqSeqRef.current) {
@@ -1137,15 +1154,37 @@ export default function App() {
 
   useEffect(() => {
     if (selectedWorkitemId) {
+      const targetBucket: SidebarMode = selectedWorkitemId.startsWith('tc:') ? 'testhub' : 'projex';
+      lastSelectedByModeRef.current[targetBucket] = selectedWorkitemId;
       void loadWorkitemDetail(selectedWorkitemId);
     } else {
       detailReqSeqRef.current++;
       setDetail(null);
+      setDetailLoadError('');
       setWorkitemPrefs(null);
       setTaskRuns([]);
       setActiveRunId(null);
     }
   }, [selectedWorkitemId, loadWorkitemDetail]);
+
+  const handleSwitchSidebarMode = useCallback((nextMode: SidebarMode) => {
+    if (nextMode === sidebarModeRef.current) return;
+    const curId = selectedWorkitemIdRef.current;
+    if (curId) {
+      lastSelectedByModeRef.current[curId.startsWith('tc:') ? 'testhub' : 'projex'] = curId;
+    }
+    setSidebarMode(nextMode);
+    const saved = lastSelectedByModeRef.current[nextMode];
+    if (saved) {
+      setSelectedWorkitemId(saved);
+    } else if (nextMode === 'projex') {
+      const list = workitemsRef.current;
+      const firstMine = list.find((i) => i.isMine && !i.statusName.includes('关闭'));
+      setSelectedWorkitemId(firstMine?.id || list[0]?.id || null);
+    } else {
+      setSelectedWorkitemId(null);
+    }
+  }, []);
 
   const resyncInFlightRef = useRef<Set<string>>(new Set());
   const resyncPendingRef = useRef<Set<string>>(new Set());
@@ -1591,24 +1630,42 @@ export default function App() {
     };
   }, [activeRunId, isActiveRunStreaming, resyncActiveRun]);
 
+  const resetYunxiaoWorkspaceContext = useCallback(() => {
+    lastSelectedByModeRef.current = { projex: null, testhub: null };
+    setSelectedWorkitemId(null);
+    setDetail(null);
+    setDetailLoadError('');
+    setActiveRunId(null);
+    setActiveRun(null);
+    setTaskRuns([]);
+    setProjectId('');
+    setSprintId('');
+    setTestRepos([]);
+    setSelectedTestRepoId('');
+    setTestDirectories([]);
+    setSelectedTestDirId('');
+    setTestcases([]);
+    setTestcasesTotal(0);
+    setTestcasesPage(1);
+    setTesthubError('');
+  }, []);
+
+  const handleSettingsSaved = useCallback(
+    async (opts?: { resetYunxiaoContext?: boolean }) => {
+      if (opts?.resetYunxiaoContext) {
+        resetYunxiaoWorkspaceContext();
+      }
+      await loadBootstrap();
+    },
+    [resetYunxiaoWorkspaceContext, loadBootstrap]
+  );
+
   const handleSwitchYunxiaoProfile = async (profileId: string) => {
     setListError('');
     setLoadingList(true);
     try {
       await api.activateYunxiaoProfile(profileId);
-      setSelectedWorkitemId(null);
-      setDetail(null);
-      setActiveRunId(null);
-      setProjectId('');
-      setSprintId('');
-      setTestRepos([]);
-      setSelectedTestRepoId('');
-      setTestDirectories([]);
-      setSelectedTestDirId('');
-      setTestcases([]);
-      setTestcasesTotal(0);
-      setTestcasesPage(1);
-      setTesthubError('');
+      resetYunxiaoWorkspaceContext();
       await loadBootstrap();
     } catch (e) {
       setListError(e instanceof Error ? e.message : String(e));
@@ -1619,6 +1676,7 @@ export default function App() {
 
   const handleChangeProject = async (nextProjId: string) => {
     const seq = ++listReqSeqRef.current;
+    setSidebarMode('projex');
     setProjectId(nextProjId);
     setLoadingList(true);
     setListError('');
@@ -1648,6 +1706,7 @@ export default function App() {
 
   const handleChangeSprint = async (nextSprintId: string) => {
     const seq = ++listReqSeqRef.current;
+    setSidebarMode('projex');
     setSprintId(nextSprintId);
     setLoadingList(true);
     setListError('');
@@ -1686,6 +1745,7 @@ export default function App() {
     if (!nextProj) {
       throw new Error('未能确定目标云效项目 ID，请粘贴含 /projex/project/ 的完整链接');
     }
+    setSidebarMode('projex');
     const switchedProj = Boolean(parsed.projectId && parsed.projectId !== projectId);
     const seq = ++listReqSeqRef.current;
     setProjectId(nextProj);
@@ -2640,19 +2700,26 @@ export default function App() {
     activeRun && activeRun.mode === 'execute' && activeRun.status === 'waiting_review'
   );
   const isStep3Delivered = Boolean(activeRun && activeRun.status === 'completed');
+  const effectiveActiveRun =
+    activeRun || (activeRunId ? taskRuns.find((r) => r.id === activeRunId) || null : null);
+  const effectiveActiveRepo = effectiveActiveRun?.repo_id
+    ? repos.find((r) => r.id === effectiveActiveRun.repo_id)
+    : activeRepo;
   const showStep3Tab = Boolean(
     !detail?.isTestcase ||
-      (activeRun &&
-        activeRun.repo_id &&
-        activeRun.repo_id !== SCRATCH_REPO_ID &&
-        activeRepo?.is_git !== false)
+      (effectiveActiveRun &&
+        effectiveActiveRun.repo_id &&
+        effectiveActiveRun.repo_id !== SCRATCH_REPO_ID &&
+        effectiveActiveRepo?.is_git !== false)
   );
 
   useEffect(() => {
-    if (!showStep3Tab && workspaceTab === 'diff') {
-      setWorkspaceTab(activeRun ? 'stream' : 'context');
+    const detailMatchesSelection = !selectedWorkitemId || detail?.id === selectedWorkitemId;
+    const runResolved = !activeRunId || Boolean(effectiveActiveRun);
+    if (!loadingDetail && detailMatchesSelection && runResolved && !showStep3Tab && workspaceTab === 'diff') {
+      setWorkspaceTab(effectiveActiveRun ? 'stream' : 'context');
     }
-  }, [showStep3Tab, workspaceTab, activeRun]);
+  }, [loadingDetail, selectedWorkitemId, detail?.id, activeRunId, effectiveActiveRun, showStep3Tab, workspaceTab]);
 
   const handleGoToContext = useCallback(() => {
     setWorkspaceTab('context');
@@ -2898,7 +2965,7 @@ export default function App() {
             onToggleCollapse={handleToggleSidebar}
             onResizeStart={handleStartSidebarResize}
             sidebarMode={sidebarMode}
-            onSidebarModeChange={setSidebarMode}
+            onSidebarModeChange={handleSwitchSidebarMode}
             testRepos={testRepos}
             selectedTestRepoId={selectedTestRepoId}
             onSelectTestRepo={handleSelectTestRepo}
@@ -2937,7 +3004,7 @@ export default function App() {
             categoryFilter={categoryFilter}
             statusFilters={statusFilters}
             sidebarMode={sidebarMode}
-            onSidebarModeChange={setSidebarMode}
+            onSidebarModeChange={handleSwitchSidebarMode}
             onSearchChange={setSearch}
             onOnlyMineChange={setOnlyMine}
             onHideClosedChange={setHideClosed}
@@ -2952,15 +3019,36 @@ export default function App() {
 
         {/* Crisp Minimalist Workspace */}
         <main className="relative flex-1 flex flex-col min-w-0 min-h-0 bg-white overflow-hidden">
-          {loadingDetail && !detail ? (
-            <div className="flex-1 flex items-center justify-center gap-2 text-xs text-[#71717A] bg-[#FAFAFA]">
-              <Loader2 className="w-4 h-4 animate-spin text-[#2563EB]" />
-              <span>
-                {selectedWorkitemId?.startsWith('tc:')
-                  ? '正在加载测试用例详情与步骤...'
-                  : '正在加载工作项详情、评论与缓存配置...'}
-              </span>
-            </div>
+          {selectedWorkitemId && detail?.id !== selectedWorkitemId ? (
+            loadingDetail ? (
+              <div className="flex-1 flex items-center justify-center gap-2 text-xs text-[#71717A] bg-[#FAFAFA]">
+                <Loader2 className="w-4 h-4 animate-spin text-[#2563EB]" />
+                <span>
+                  {selectedWorkitemId.startsWith('tc:')
+                    ? '正在加载测试用例详情与步骤...'
+                    : '正在加载工作项详情、评论与缓存配置...'}
+                </span>
+              </div>
+            ) : detailLoadError ? (
+              <div className="flex-1 flex flex-col items-center justify-center gap-3 p-10 text-center bg-[#FAFAFA]">
+                <div className="text-sm font-semibold text-[#111113]">加载详情失败</div>
+                <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3.5 py-2 max-w-md break-words">
+                  {detailLoadError}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadWorkitemDetail(selectedWorkitemId)}
+                  className="btn-secondary h-8 px-3.5 text-xs"
+                >
+                  重试加载
+                </button>
+              </div>
+            ) : (
+              <div className="flex-1 flex items-center justify-center gap-2 text-xs text-[#71717A] bg-[#FAFAFA]">
+                <Loader2 className="w-4 h-4 animate-spin text-[#2563EB]" />
+                <span>正在准备任务详情...</span>
+              </div>
+            )
           ) : !detail ? (
             <div className="relative flex-1 flex flex-col items-center justify-center text-[#71717A] gap-3 p-10 text-center bg-[#FAFAFA]">
               <div className="w-11 h-11 rounded-xl bg-white border border-[#E4E4E7] flex items-center justify-center shadow-xs">
@@ -3282,19 +3370,29 @@ export default function App() {
                     loadingDetail ||
                     Boolean(selectedWorkitemId && detail.id !== selectedWorkitemId),
                   onChangeRepo: (nextRepoId) => {
+                    const prevWasNonGit =
+                      !selectedRepoId ||
+                      selectedRepoId === SCRATCH_REPO_ID ||
+                      selectedRepoObj?.is_git === false;
                     setSelectedRepoId(nextRepoId);
                     const isScratchNext = nextRepoId === SCRATCH_REPO_ID;
                     const rObj = isScratchNext ? undefined : repos.find((r) => r.id === nextRepoId);
                     const nextIsNonGit = isScratchNext || rObj?.is_git === false;
                     const nextBase = nextIsNonGit ? '' : rObj?.base_branch || 'develop';
                     setBaseBranchOverride(nextBase);
+                    const nextWsModePatch: { workspace_mode?: WorkspaceMode } = {};
                     if (nextIsNonGit) {
                       setSelectedWorkspaceMode('direct');
+                      nextWsModePatch.workspace_mode = 'direct';
+                    } else if (prevWasNonGit) {
+                      // Switching from scratch / non-Git folder back to a Git repo restores safe worktree isolation
+                      setSelectedWorkspaceMode('worktree');
+                      nextWsModePatch.workspace_mode = 'worktree';
                     }
                     persistPrefs(detail.id, {
                       repo_id: nextRepoId,
                       base_branch: nextBase,
-                      ...(nextIsNonGit ? { workspace_mode: 'direct' as const } : {}),
+                      ...nextWsModePatch,
                       updateLastUsed: !isScratchNext,
                     });
                   },
@@ -3508,7 +3606,7 @@ export default function App() {
           onOpenHelp={handleOpenHelp}
           onOpenUpdateModal={onTopBarOpenUpdateModal}
           onClose={handleCloseSettings}
-          onSaved={loadBootstrap}
+          onSaved={handleSettingsSaved}
           onModelsCatalogUpdated={setModelsCatalog}
           onStorageCleaned={handleStorageCleaned}
         />

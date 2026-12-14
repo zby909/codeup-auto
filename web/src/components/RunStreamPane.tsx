@@ -187,6 +187,13 @@ const RunComposer = memo(function RunComposer({
   const [isResizingInput, setIsResizingInput] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   // Isolate unsent follow-up drafts per run.id across run switches AND tab/component unmounts
   useEffect(() => {
@@ -493,8 +500,28 @@ const RunComposer = memo(function RunComposer({
     try {
       const removed = await onRemoveQueued(item.id);
       if (!removed) return;
-      if (activeDraftRunIdRef.current !== reqRunId) {
-        // Run switched while waiting: do not overwrite the new run's composer draft
+      if (!isMountedRef.current || activeDraftRunIdRef.current !== reqRunId) {
+        // Run switched or composer unmounted while awaiting deletion: preserve removed item in original run's draft
+        const existingDraft = composerDraftsByRun.get(reqRunId) || { text: '', images: [] };
+        const mergedText = existingDraft.text.trim()
+          ? `${removed.message}\n${existingDraft.text}`
+          : removed.message;
+        const seen = new Set(existingDraft.images.map((x) => x.filename));
+        const restoredImgs: UploadedImage[] = [];
+        for (const fn of removed.userImageFiles || []) {
+          if (!fn || seen.has(fn)) continue;
+          seen.add(fn);
+          restoredImgs.push({
+            filename: fn,
+            name: fn,
+            size: 0,
+            url: `/api/uploads/${encodeURIComponent(fn)}`,
+          });
+        }
+        saveComposerDraft(reqRunId, {
+          text: mergedText,
+          images: [...restoredImgs, ...existingDraft.images],
+        });
         return;
       }
       setFollowup((prev) => (prev.trim() ? `${removed.message}\n${prev}` : removed.message));

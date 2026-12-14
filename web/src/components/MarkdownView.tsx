@@ -361,7 +361,7 @@ export const MarkdownView = memo(function MarkdownView({
           ? (e) => {
               const target = e.target as HTMLElement;
               if (target.tagName === 'IMG') {
-                const src = (target as HTMLImageElement).src;
+                const src = target.getAttribute('src') || (target as HTMLImageElement).src;
                 if (src) onPreviewImg(src);
               }
             }

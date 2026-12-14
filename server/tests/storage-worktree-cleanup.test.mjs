@@ -248,6 +248,85 @@ test('getStorageOverview classifies worktreeItems and removeStorageWorktree enfo
   assert.equal(rmLegacy.name, legacyName);
   assert.equal(fs.existsSync(legacyPath), false);
   assert.equal(db.getRunById(legacyRunId)?.worktree_path, '');
+
+  // Completed scratch testcase run assets must remain protected during cleanupStorage({ runAssets: true }),
+  // and deleting a Pi session file must clear the DB run's stale session_id.
+  const scratchRunId = 'scratch-keep-1';
+  const scratchAssetsDir = path.join(config.RUN_ASSETS_DIR, scratchRunId, 'workspace');
+  fs.mkdirSync(scratchAssetsDir, { recursive: true });
+  const shotFile = path.join(scratchAssetsDir, 'evidence.png');
+  fs.writeFileSync(shotFile, Buffer.alloc(1024, 1));
+
+  const piRunId = 'piclean1';
+  fs.mkdirSync(config.PI_SESSIONS_DIR, { recursive: true });
+  const piSessionFile = path.join(config.PI_SESSIONS_DIR, `2026-12-14_codeup-${piRunId}-t1.jsonl`);
+  fs.writeFileSync(piSessionFile, '{"type":"session"}\n', 'utf8');
+
+  const now = Date.now();
+  db.createRunRecord({
+    id: scratchRunId,
+    workitem_id: 'tc:repo1:tc1',
+    workitem_serial: 'JSTC-999',
+    workitem_subject: 'Scratch testcase',
+    workitem_type: '功能测试',
+    repo_id: '__testcase_scratch__',
+    runner: 'pi',
+    model: '',
+    effort: '',
+    actual_model: '',
+    actual_effort: '',
+    last_usage: '{}',
+    permission_mode: 'workspace',
+    workspace_mode: 'direct',
+    mode: 'execute',
+    status: 'completed',
+    branch_name: '',
+    base_branch: '',
+    worktree_path: scratchAssetsDir,
+    session_id: '',
+    user_notes: '',
+    summary: '',
+    error_message: '',
+    mr_url: '',
+    created_at: now - 10_000,
+    updated_at: now - 5_000,
+  });
+  db.createRunRecord({
+    id: piRunId,
+    workitem_id: 'wi-pi-1',
+    workitem_serial: 'FGWH-999',
+    workitem_subject: 'Pi completed task',
+    workitem_type: '需求',
+    repo_id: 'repo-1',
+    runner: 'pi',
+    model: '',
+    effort: '',
+    actual_model: '',
+    actual_effort: '',
+    last_usage: '{}',
+    permission_mode: 'workspace',
+    workspace_mode: 'direct',
+    mode: 'execute',
+    status: 'completed',
+    branch_name: 'feat/x',
+    base_branch: 'develop',
+    worktree_path: '',
+    session_id: `${piRunId}-1`,
+    user_notes: '',
+    summary: '',
+    error_message: '',
+    mr_url: '',
+    created_at: now - 10_000,
+    updated_at: now - 5_000,
+  });
+
+  const cleanOther = await storage.cleanupStorage({ runAssets: true, piSessions: true });
+  assert.equal(fs.existsSync(shotFile), true, 'completed scratch testcase workspace MUST NOT be deleted by runAssets GC');
+  assert.equal(cleanOther.removedPiSessions, 1);
+  assert.equal(fs.existsSync(piSessionFile), false);
+  assert.equal(db.getRunById(piRunId)?.session_id, '', 'deleting Pi session file must clear stale session_id in DB');
+  db.deleteRunRecord(scratchRunId);
+  db.deleteRunRecord(piRunId);
   const branchVerify = git(mainRepo, ['rev-parse', '--verify', `refs/heads/${legacyBranch}`]);
   assert.ok(branchVerify.length >= 7, 'git branch must be preserved after manual worktree deletion');
 

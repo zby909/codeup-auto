@@ -493,14 +493,16 @@ export function RunsDrawer({
 
                       {run.worktree_path && (
                         <>
-                          <button
-                            type="button"
-                            onClick={() => onSelectRun(run, 'diff')}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11px] font-medium text-[#52525B] hover:text-[#111113] cursor-pointer transition"
-                          >
-                            <FileDiff className="w-3 h-3 text-[#71717A]" />
-                            <span>Diff</span>
-                          </button>
+                          {!isNonGit && (
+                            <button
+                              type="button"
+                              onClick={() => onSelectRun(run, 'diff')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11px] font-medium text-[#52525B] hover:text-[#111113] cursor-pointer transition"
+                            >
+                              <FileDiff className="w-3 h-3 text-[#71717A]" />
+                              <span>Diff</span>
+                            </button>
+                          )}
 
                           <button
                             type="button"

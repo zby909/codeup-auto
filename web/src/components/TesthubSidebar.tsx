@@ -1,4 +1,4 @@
-import { useMemo, useState, type RefObject } from 'react';
+import { useEffect, useMemo, useState, type RefObject } from 'react';
 import {
   CheckCircle2,
   ChevronDown,
@@ -162,6 +162,11 @@ export function TesthubSidebar({
   const [dirFilter, setDirFilter] = useState('');
   const [expandedDirIds, setExpandedDirIds] = useState<Set<string>>(() => new Set());
 
+  useEffect(() => {
+    setDirFilter('');
+    setExpandedDirIds(new Set());
+  }, [selectedTestRepoId]);
+
   const dirTree = useMemo(() => buildDirTree(directories), [directories]);
   const rootDirId = dirTree[0]?.id || '';
   const selectedDirName = useMemo(() => {
@@ -170,6 +175,7 @@ export function TesthubSidebar({
   }, [directories, selectedDirectoryId]);
 
   const filteredFlatDirs = useMemo(() => {
+    if (directories.length <= 12) return null;
     const q = dirFilter.trim().toLowerCase();
     if (!q) return null;
     return directories.filter((d) => d.name.toLowerCase().includes(q)).slice(0, 60);

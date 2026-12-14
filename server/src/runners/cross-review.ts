@@ -487,6 +487,7 @@ async function launchCrossReviewLoop(
         requireWritable: true,
         actionLabel: '双 AI 自动修复写入',
         branchRules: getRepoById(existing.repo_id),
+        expectedRepoIdentity: existing.repo_common_dir || undefined,
       });
     }
 
@@ -1568,6 +1569,7 @@ async function launchCrossReviewLoop(
             requireWritable: true,
             actionLabel: `第 ${pass} 轮 Coder 自动修复写入`,
             branchRules: getRepoById(existing.repo_id),
+            expectedRepoIdentity: existing.repo_common_dir || undefined,
           });
 
           const latestRunForCoder = getRunById(existing.id) || existing;

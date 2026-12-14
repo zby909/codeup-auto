@@ -159,6 +159,7 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
   let stderrText = '';
   let aborted = false;
   let terminalError = '';
+  let transientError = '';
 
   const handleJsonLine = (line: string) => {
     const trimmed = line.trim();
@@ -249,6 +250,8 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
     }
 
     if (type === 'turn.completed') {
+      // Transient `error` events (e.g. auto-retried network hiccups) are cleared once the turn succeeds.
+      transientError = '';
       const usage =
         obj.usage && typeof obj.usage === 'object' && !Array.isArray(obj.usage)
           ? (obj.usage as Record<string, unknown>)
@@ -277,10 +280,15 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
       return;
     }
 
-    if (type === 'error' || type === 'turn.failed') {
+    if (type === 'turn.failed') {
       const msg =
         String(obj.message || (obj.error as { message?: string } | undefined)?.message || JSON.stringify(obj));
       terminalError = msg;
+      params.onEvent({ kind: 'error', title: 'Codex 错误', content: msg });
+    } else if (type === 'error') {
+      const msg =
+        String(obj.message || (obj.error as { message?: string } | undefined)?.message || JSON.stringify(obj));
+      transientError = msg;
       params.onEvent({ kind: 'error', title: 'Codex 错误', content: msg });
     }
   };
@@ -363,14 +371,19 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
           summary: lastSummary,
           error:
             terminalError ||
+            transientError ||
             stderrText.trim().slice(0, 1200) ||
             '向 Codex CLI 标准输入投递任务指令失败（子进程提前关闭管道）',
         });
-      } else if (terminalError || exitCode !== 0) {
+      } else if (terminalError || transientError || exitCode !== 0) {
         resolve({
           exitCode: exitCode || 1,
           summary: lastSummary,
-          error: terminalError || stderrText.trim().slice(0, 1200) || `Codex 退出码 ${exitCode}`,
+          error:
+            terminalError ||
+            transientError ||
+            stderrText.trim().slice(0, 1200) ||
+            `Codex 退出码 ${exitCode}`,
         });
       } else {
         resolve({ exitCode: 0, summary: lastSummary });

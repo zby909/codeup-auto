@@ -20,6 +20,7 @@ import {
   listAllWorkitemPrefs,
   listRepos,
   listUserEventMetaStrings,
+  updateRunRecord,
   vacuumDatabase,
   type RunRecord,
 } from '../db/index.js';
@@ -41,7 +42,11 @@ import {
   isRunActive,
   updateAndBroadcastRun,
 } from '../runners/manager.js';
-import { acquireWorkspaceWriteLock, getPendingRunStartCount } from '../runners/runtime-state.js';
+import {
+  acquireWorkspaceWriteLock,
+  getPendingRunStartCount,
+  SCRATCH_REPO_ID,
+} from '../runners/runtime-state.js';
 import { extractPiSessionRunId } from '../runners/context-sync.js';
 
 export interface StorageCategoryStats {
@@ -399,6 +404,13 @@ function isRunProtected(run: RunRecord, activeSet: Set<string>): boolean {
   if (hasProtectedCrossCheckpoint(run)) return true;
   if (hasStoredRunFollowups(run.id)) return true;
   return false;
+}
+
+function isRunAssetProtected(run: RunRecord, activeSet: Set<string>): boolean {
+  // Independent testcase scratch workspaces live inside `run-assets/<runId>/workspace`;
+  // protect them (and their screenshots) until the user explicitly deletes the run record.
+  if (run.repo_id === SCRATCH_REPO_ID) return true;
+  return isRunProtected(run, activeSet);
 }
 
 export type BatchCleanupWorktreeReason =
@@ -815,7 +827,7 @@ async function scanStorageInternals() {
       const run = runById.get(ent.name);
       let isProtected = false;
       if (run) {
-        isProtected = isRunProtected(run, activeSet);
+        isProtected = isRunAssetProtected(run, activeSet);
       } else {
         try {
           const st = await fs.promises.lstat(fullPath);
@@ -975,12 +987,13 @@ export async function cleanupStorage(
     }
   }
 
-  const isRunStillProtectedNow = (rid?: string): boolean => {
+  const isRunStillProtectedNow = (rid?: string, forRunAssets = false): boolean => {
     if (!rid) return false;
     if (isRunActive(rid)) return true;
     const latest = getRunById(rid);
     if (!latest) return false;
-    return isRunProtected(latest, new Set(getActiveRunIds()));
+    const activeSet = new Set(getActiveRunIds());
+    return forRunAssets ? isRunAssetProtected(latest, activeSet) : isRunProtected(latest, activeSet);
   };
 
   if (options.piSessions) {
@@ -990,6 +1003,12 @@ export async function cleanupStorage(
       try {
         fs.rmSync(item.fullPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 });
         removedPiSessions++;
+        if (item.runId) {
+          const latest = getRunById(item.runId);
+          if (latest && latest.runner === 'pi' && latest.session_id) {
+            updateRunRecord(latest.id, { session_id: '' });
+          }
+        }
       } catch {
         warnings.push(`跳过占用中的 Pi 会话文件：${item.name}`);
       }
@@ -1016,7 +1035,7 @@ export async function cleanupStorage(
   if (options.runAssets) {
     for (const item of scanned.runAssets) {
       if (item.protected) continue;
-      if (isRunStillProtectedNow(item.runId)) continue;
+      if (isRunStillProtectedNow(item.runId, true)) continue;
       try {
         fs.rmSync(item.fullPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 });
         removedRunAssets++;

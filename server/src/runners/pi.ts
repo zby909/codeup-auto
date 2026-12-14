@@ -85,6 +85,13 @@ function findPiSessionTranscriptFile(sessionId: string, sessionsDir: string): st
   }
 }
 
+export function hasPiSessionTranscriptFile(
+  sessionId: string,
+  sessionsDir = PI_SESSIONS_DIR
+): boolean {
+  return Boolean(findPiSessionTranscriptFile(sessionId, sessionsDir));
+}
+
 /**
  * Replays recorded `toolsAdded`/`toolsRemoved` entries on the active branch of a Pi CLI
  * session transcript. Pi CLI restores its last recorded tool loadout when resuming a

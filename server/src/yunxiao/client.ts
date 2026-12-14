@@ -956,6 +956,11 @@ export async function getWorkitemFileMeta(
     };
   }
 
+  // Testhub testcases use synthetic `tc:<testRepoId>:<testcaseId>` IDs internally,
+  // while Yunxiao's Projex workitem file API expects the native `testcaseId` (workitem identifier).
+  const tcIdMatch = workitemId.match(/^tc:[^:]+:(.+)$/);
+  const nativeWorkitemId = tcIdMatch?.[1]?.trim() || workitemId;
+
   const { data } = await yunxiaoFetch<{
     name?: string;
     fileName?: string;
@@ -964,7 +969,7 @@ export async function getWorkitemFileMeta(
     url?: string;
   }>(
     'GET',
-    `/oapi/v1/projex/organizations/${encodeURIComponent(id.orgId)}/workitems/${encodeURIComponent(workitemId)}/files/${encodeURIComponent(fileId)}`,
+    `/oapi/v1/projex/organizations/${encodeURIComponent(id.orgId)}/workitems/${encodeURIComponent(nativeWorkitemId)}/files/${encodeURIComponent(fileId)}`,
     undefined,
     { token: auth.token, domain: auth.domain }
   );

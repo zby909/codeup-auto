@@ -5,7 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { ROOT_DIR } from '../config.js';
-import { resolveCliSpawnSpec, shouldHideChildWindow } from '../runners/detect.js';
+import {
+  killChildProcessTree,
+  resolveCliSpawnSpec,
+  shouldHideChildWindow,
+} from '../runners/detect.js';
 import {
   getActiveRunIds,
   getActiveWriteOperationCount,
@@ -705,14 +709,19 @@ function runCommandStreaming(
   options: { cwd: string; shell?: boolean; env?: NodeJS.ProcessEnv; timeoutMs?: number }
 ): Promise<void> {
   return new Promise((resolve, reject) => {
+    const isWin = process.platform === 'win32';
     const child = spawn(command, args, {
       cwd: options.cwd,
       shell: Boolean(options.shell),
+      detached: !isWin,
       windowsHide: shouldHideChildWindow(),
       env: options.env || process.env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let tail = '';
+    let settled = false;
+    let timedOut = false;
+    let forceRejectTimer: NodeJS.Timeout | null = null;
     const onData = (text: string) => {
       tail = (tail + text).slice(-2000);
       for (const line of text.split(/\r?\n/)) {
@@ -723,33 +732,35 @@ function runCommandStreaming(
     child.stdout.setEncoding('utf8').on('data', onData);
     child.stderr.setEncoding('utf8').on('data', onData);
 
+    const timeoutMsg = `命令超时（${Math.round((options.timeoutMs || 180_000) / 1000)}s）：${command} ${args.join(' ')}`;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (forceRejectTimer) clearTimeout(forceRejectTimer);
+      if (err) reject(err);
+      else resolve();
+    };
+
     const timer = setTimeout(() => {
-      try {
-        if (process.platform === 'win32' && child.pid) {
-          const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-            stdio: 'ignore',
-            windowsHide: true,
-          });
-          killer.on('error', () => {});
-        } else {
-          child.kill('SIGTERM');
-        }
-      } catch {
-        // ignore
-      }
-      reject(new Error(`命令超时（${Math.round((options.timeoutMs || 180_000) / 1000)}s）：${command} ${args.join(' ')}`));
+      timedOut = true;
+      killChildProcessTree(child);
+      // Wait briefly for child process tree to exit before releasing the update lock
+      forceRejectTimer = setTimeout(() => finish(new Error(timeoutMsg)), 3_000);
     }, options.timeoutMs || 180_000);
 
     child.on('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
+      finish(err);
     });
     child.on('close', (code) => {
-      clearTimeout(timer);
-      if (code === 0) {
-        resolve();
+      if (timedOut) {
+        finish(new Error(timeoutMsg));
+      } else if (code === 0) {
+        finish();
       } else {
-        reject(new Error(`命令退出码 ${code}：${tail.split(/\r?\n/).filter(Boolean).slice(-3).join(' | ')}`));
+        finish(
+          new Error(`命令退出码 ${code}：${tail.split(/\r?\n/).filter(Boolean).slice(-3).join(' | ')}`)
+        );
       }
     });
   });

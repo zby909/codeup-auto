@@ -455,12 +455,21 @@ export async function getTestcaseDetail(
   testcaseId: string
 ): Promise<YunxiaoTestcaseDetail> {
   const id = await getIdentity();
-  if (id.mode === 'mock' || testRepoId.startsWith('mock-')) {
-    const found = MOCK_TESTCASES.find((t) => t.id === testcaseId) || MOCK_TESTCASES[0];
+  if (testRepoId.startsWith('mock-')) {
+    const found = MOCK_TESTCASES.find((t) => t.id === testcaseId);
+    if (!found) {
+      throw Object.assign(new Error(`未找到演示测试用例：${testcaseId}`), { status: 404 });
+    }
     return {
       ...found,
       descriptionMarkdown: buildTestcaseDescriptionMarkdown(found),
     };
+  }
+  if (id.mode === 'mock') {
+    throw Object.assign(
+      new Error('当前处于离线演示模式或未配置云效 Token，无法读取真实云效测试用例'),
+      { status: 400 }
+    );
   }
 
   const { data } = await yunxiaoFetch<Record<string, unknown>>(

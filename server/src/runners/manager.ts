@@ -20,8 +20,10 @@ import {
   deleteWorktreeRegistryEntry,
   getRepoIdentityFingerprint,
   getWorktreeDiff,
+  inspectGitRepo,
   prepareDirectWorkspace,
 } from '../git/service.js';
+import { hasPiSessionTranscriptFile } from './pi.js';
 import { isUpdateInProgress } from '../updater/service.js';
 import {
   getWorkitemDetail,
@@ -307,6 +309,14 @@ export async function startNewTaskRun(input: {
       if (isNonGit) {
         if (!fs.existsSync(repo.local_path) || !fs.statSync(repo.local_path).isDirectory()) {
           throw new Error(`本地目录不存在或无法访问：${repo.local_path}`);
+        }
+        if (requireWritable) {
+          const liveInsp = await inspectGitRepo(repo.local_path);
+          if (liveInsp.isGitRepo) {
+            throw new Error(
+              `检测到目录 "${repo.name}" 已初始化为 Git 仓库，为确保分支保护与 Worktree 隔离生效，请先在「设置 → 本地项目」中重新检测并保存该目录。`
+            );
+          }
         }
       }
       const busyDirect = hasActiveDirectRunOnRepo(repo.id);
@@ -714,6 +724,7 @@ async function validateContinuePreconditions(
       requireWritable,
       actionLabel: nextMode === 'execute' ? '编码执行' : '写入操作',
       branchRules: runRepo,
+      expectedRepoIdentity: existing.repo_common_dir || undefined,
     }
   );
   return { branchMismatchWarning: branchCheck.branchMismatchWarning };
@@ -793,7 +804,12 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
 
     const latestPrefs = getWorkitemPrefs(existing.workitem_id);
     const delta = computeWorkitemContextDelta(existing, latestPrefs);
-    const needsHandoff = switchingRunner || !existing.session_id;
+    const piSessionMissing =
+      !switchingRunner &&
+      nextRunner === 'pi' &&
+      Boolean(existing.session_id) &&
+      !hasPiSessionTranscriptFile(existing.session_id);
+    const needsHandoff = switchingRunner || !existing.session_id || piSessionMissing;
     const prevSyncedImages = parseUploadFilenames(existing.synced_user_images);
     const prevSyncedAttachments = parseUploadFilenames(existing.synced_user_attachments);
 
@@ -806,7 +822,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       permission_mode: nextPerm,
       actual_model: model || (switchingRunner ? '' : existing.actual_model),
       actual_effort: nextEffort || (switchingRunner ? '' : existing.actual_effort),
-      ...(switchingRunner ? { session_id: '' } : {}),
+      ...(switchingRunner || piSessionMissing ? { session_id: '' } : {}),
       user_notes: delta.latestNotes,
       cross_state: '',
       status: 'running',
@@ -1360,6 +1376,7 @@ async function executeTurn(opts: {
         requireWritable: true,
         actionLabel: '启动编码 CLI',
         branchRules: runRecForGuard ? getRepoById(runRecForGuard.repo_id) : undefined,
+        expectedRepoIdentity: runRecForGuard?.repo_common_dir || undefined,
       });
     } catch (err: unknown) {
       releaseWriteLock?.();

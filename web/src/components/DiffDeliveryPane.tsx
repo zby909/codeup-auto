@@ -521,6 +521,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     let latestVerdict: 'PASS' | 'NEEDS_FIX' | null = null;
     let latestRound = 0;
     let latestStagnated = false;
+    let latestStaleVerdict = false;
     let latestReviewScope: CrossReviewScope = 'full';
 
     for (let i = 0; i < events.length; i++) {
@@ -546,6 +547,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           latestVerdict = m.verdict;
         }
         latestStagnated = m.stagnated === true;
+        latestStaleVerdict = m.staleVerdict === true;
       }
     }
 
@@ -565,6 +567,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       latestVerdict,
       latestRound,
       latestStagnated,
+      latestStaleVerdict,
       latestReviewScope,
     };
   }, [events]);
@@ -1981,13 +1984,22 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                             (第 {crossSummary.latestRound} 轮)
                           </span>
                         )}
-                        {crossSummary.latestVerdict === 'PASS' && (
+                        {crossSummary.latestVerdict === 'PASS' && !crossSummary.latestStaleVerdict && (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10.5px] font-semibold">
                             <CheckCircle2 className="w-3 h-3" />
                             <span>PASS · 可提交</span>
                           </span>
                         )}
-                        {crossSummary.latestVerdict === 'NEEDS_FIX' && (
+                        {crossSummary.latestStaleVerdict && (
+                          <span
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10.5px] font-semibold"
+                            title="Reviewer 审查期间代码又发生了新改动，结论仅针对旧快照，请重新复核"
+                          >
+                            <AlertTriangle className="w-3 h-3" />
+                            <span>结论已过期 · 需复核</span>
+                          </span>
+                        )}
+                        {crossSummary.latestVerdict === 'NEEDS_FIX' && !crossSummary.latestStaleVerdict && (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10.5px] font-semibold">
                             <AlertTriangle className="w-3 h-3" />
                             <span>
@@ -2669,7 +2681,8 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
               )}
             </section>
 
-            {/* Yunxiao Comment & Status Writeback */}
+            {/* Yunxiao Comment & Status Writeback (hidden for read-only Testhub testcases) */}
+            {!workitem.isTestcase && (
             <section className="rounded-xl border border-[#E4E4E7] bg-white p-5 space-y-3.5">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-[13.5px] font-semibold text-[#111113] tracking-[-0.01em]">
@@ -2802,6 +2815,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 </div>
               )}
             </section>
+            )}
           </div>
         </div>
       </div>
