@@ -137,7 +137,11 @@ export function parseTesthubSteps(
   const contentType = String(obj.contentType || 'TEXT').toUpperCase();
   const images: YunxiaoImageRef[] = [];
 
-  if (contentType === 'STEP' && Array.isArray(obj.content)) {
+  const isTableLike =
+    Array.isArray(obj.content) &&
+    (contentType === 'TABLE' || contentType === 'STEP' || obj.content.length > 0);
+
+  if (isTableLike && Array.isArray(obj.content)) {
     const steps: YunxiaoTestcaseStep[] = [];
     let idx = 0;
     for (const row of obj.content) {
@@ -159,13 +163,15 @@ export function parseTesthubSteps(
         steps.push({ index: idx, step: stepRes.markdown, expected: expRes.markdown });
       }
     }
-    return {
-      stepsMode: 'STEP',
-      stepContentMarkdown: steps.map((s) => `${s.index}. ${s.step}`).join('\n'),
-      expectedResultMarkdown: steps.map((s) => `${s.index}. ${s.expected}`).join('\n'),
-      steps,
-      images,
-    };
+    if (steps.length > 0 || (!obj.stepContent && !obj.expectedResult)) {
+      return {
+        stepsMode: 'STEP',
+        stepContentMarkdown: steps.map((s) => `${s.index}. ${s.step}`).join('\n'),
+        expectedResultMarkdown: steps.map((s) => `${s.index}. ${s.expected}`).join('\n'),
+        steps,
+        images,
+      };
+    }
   }
 
   const stepRes = parseRichOrPlain(obj.stepContent, obj.stepContentFormat, workitemId);

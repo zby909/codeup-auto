@@ -1244,17 +1244,30 @@ test('Testhub ID helpers, search conditions, step parser, and QA prompt builder'
 
   const tableSteps = parseTesthubSteps(
     {
-      contentType: 'STEP',
+      contentType: 'TABLE',
       content: [
         { step: '输入账号密码', expected: '登录成功' },
         { step: '刷新页面', expected: '保持登录态' },
+        { step: '', expected: '' },
       ],
+      stepContent: null,
+      expectedResult: null,
     },
     wid
   );
   assert.equal(tableSteps.stepsMode, 'STEP');
   assert.equal(tableSteps.steps.length, 2);
   assert.equal(tableSteps.steps[1].expected, '保持登录态');
+
+  const legacyStepMode = parseTesthubSteps(
+    {
+      contentType: 'STEP',
+      content: [{ step: '点击提交', expected: '提交成功' }],
+    },
+    wid
+  );
+  assert.equal(legacyStepMode.stepsMode, 'STEP');
+  assert.equal(legacyStepMode.steps.length, 1);
 
   const wiDetail = testcaseDetailToWorkitemDetail({
     id: 'tc_123',
