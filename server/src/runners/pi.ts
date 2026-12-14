@@ -1,9 +1,303 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { PI_SESSIONS_DIR, RUN_ASSETS_DIR } from '../config.js';
 import { killChildProcessTree, resolveCliSpawnSpec, shouldHideChildWindow } from './detect.js';
 import type { RunnerExecutionParams, RunningHandle } from './types.js';
+
+const PI_DEFAULT_TOOL_NAMES = ['read', 'bash', 'edit', 'write'] as const;
+const PI_BUILTIN_TOOL_NAMES = new Set([
+  'read',
+  'bash',
+  'powershell',
+  'edit',
+  'write',
+  'grep',
+  'find',
+  'ls',
+]);
+
+function isExactToolName(name: string): boolean {
+  return Boolean(name) && !name.includes('*') && !name.includes(',') && !/\s/.test(name);
+}
+
+/**
+ * Mirrors Pi CLI's SettingsManager `resolveDefaultTools()` so resuming a previously
+ * read-only session re-enables the user's actual configured default tools (e.g.
+ * `read, bash, edit, write` or custom `powershell` overrides in `~/.pi/agent/settings.json`).
+ */
+export function resolvePiDefaultTools(piAgentDir?: string): string[] {
+  const agentDir =
+    piAgentDir ||
+    (process.env.PI_CODING_AGENT_DIR || '').trim() ||
+    path.join(os.homedir(), '.pi', 'agent');
+  const settingsPath = path.join(agentDir, 'settings.json');
+  if (!fs.existsSync(settingsPath)) return [...PI_DEFAULT_TOOL_NAMES];
+  try {
+    const raw = fs.readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw) as { defaultTools?: unknown };
+    if (!Array.isArray(parsed?.defaultTools)) return [...PI_DEFAULT_TOOL_NAMES];
+    const entries = parsed.defaultTools
+      .filter((x): x is string => typeof x === 'string')
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const isMod = (s: string) => s.startsWith('+') || s.startsWith('-');
+    const plain = entries.filter((s) => !isMod(s));
+    const tools = plain.length > 0 || entries.length === 0 ? [...plain] : [...PI_DEFAULT_TOOL_NAMES];
+    for (const entry of entries) {
+      if (!isMod(entry)) continue;
+      const name = entry.slice(1).trim();
+      if (!name) continue;
+      const idx = tools.indexOf(name);
+      if (entry.startsWith('+') && idx === -1) tools.push(name);
+      else if (entry.startsWith('-') && idx !== -1) tools.splice(idx, 1);
+    }
+    return Array.from(new Set(tools.filter(isExactToolName)));
+  } catch {
+    return [...PI_DEFAULT_TOOL_NAMES];
+  }
+}
+
+function findPiSessionTranscriptFile(sessionId: string, sessionsDir: string): string | null {
+  if (!sessionId || !sessionsDir || !fs.existsSync(sessionsDir)) return null;
+  try {
+    const suffix = `_${sessionId}.jsonl`;
+    const exact = `${sessionId}.jsonl`;
+    let bestPath: string | null = null;
+    let bestMtime = -1;
+    for (const file of fs.readdirSync(sessionsDir)) {
+      if (file !== exact && !file.endsWith(suffix)) continue;
+      const full = path.join(sessionsDir, file);
+      try {
+        const st = fs.statSync(full);
+        if (st.isFile() && st.mtimeMs >= bestMtime) {
+          bestMtime = st.mtimeMs;
+          bestPath = full;
+        }
+      } catch {
+        // ignore unreadable entry
+      }
+    }
+    return bestPath;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Replays recorded `toolsAdded`/`toolsRemoved` entries on the active branch of a Pi CLI
+ * session transcript. Pi CLI restores its last recorded tool loadout when resuming a
+ * session without `--tools`, which leaves built-in coding tools (`bash`/`edit`/`write`)
+ * locked out if an earlier turn ran in `plan` or `readonly` mode.
+ */
+export function inspectPiSessionTranscriptTools(
+  sessionId: string,
+  sessionsDir = PI_SESSIONS_DIR
+): { hasRecordedLoadout: boolean; activeTools: string[]; removedTools: string[] } {
+  const empty = { hasRecordedLoadout: false, activeTools: [], removedTools: [] };
+  const filePath = findPiSessionTranscriptFile(sessionId, sessionsDir);
+  if (!filePath) return empty;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    const entries: Array<Record<string, unknown>> = [];
+    const byId = new Map<string, Record<string, unknown>>();
+    let leafId: string | null = null;
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      const rec = parsed as Record<string, unknown>;
+      if (rec.type === 'session') continue;
+      entries.push(rec);
+      if (typeof rec.id === 'string' && rec.id) {
+        byId.set(rec.id, rec);
+        leafId = rec.id;
+      }
+    }
+
+    // Walk active branch (leaf -> root) when id/parentId chain exists, else use file order
+    let branch: Array<Record<string, unknown>> = entries;
+    if (leafId && byId.size > 0) {
+      const walked: Array<Record<string, unknown>> = [];
+      const visited = new Set<string>();
+      let curId: string | null = leafId;
+      while (curId && !visited.has(curId)) {
+        visited.add(curId);
+        const node = byId.get(curId);
+        if (!node) break;
+        walked.push(node);
+        curId = typeof node.parentId === 'string' && node.parentId ? node.parentId : null;
+      }
+      if (walked.length > 0) {
+        branch = walked.reverse();
+      }
+    }
+
+    let hasRecordedLoadout = false;
+    const activeSet = new Set<string>();
+    const removedSet = new Set<string>();
+    const extractToolName = (item: unknown): string => {
+      if (typeof item === 'string') return item.trim();
+      if (item && typeof item === 'object' && typeof (item as { name?: unknown }).name === 'string') {
+        return ((item as { name: string }).name || '').trim();
+      }
+      return '';
+    };
+
+    for (const rec of branch) {
+      if (rec.type !== 'message') continue;
+      const msg = rec.message;
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) continue;
+      const m = msg as Record<string, unknown>;
+      if (m.role !== 'system') continue;
+      const added = Array.isArray(m.toolsAdded) ? m.toolsAdded : null;
+      const removed = Array.isArray(m.toolsRemoved) ? m.toolsRemoved : null;
+      if (!added && !removed) continue;
+      hasRecordedLoadout = true;
+      if (added) {
+        for (const item of added) {
+          const name = extractToolName(item);
+          if (!name) continue;
+          activeSet.add(name);
+          removedSet.delete(name);
+        }
+      }
+      if (removed) {
+        for (const item of removed) {
+          const name = extractToolName(item);
+          if (!name) continue;
+          activeSet.delete(name);
+          removedSet.add(name);
+        }
+      }
+    }
+
+    return {
+      hasRecordedLoadout,
+      activeTools: Array.from(activeSet),
+      removedTools: Array.from(removedSet),
+    };
+  } catch {
+    return empty;
+  }
+}
+
+/**
+ * Computes `+tool` CLI modifiers needed when resuming a Pi session in writable `execute`
+ * mode after an earlier `plan`/`readonly` turn restricted its persisted tool loadout.
+ * Returns `[]` for fresh sessions, older Pi versions without recorded loadouts, or sessions
+ * that already have full default tools active.
+ */
+export function computePiResumeToolModifiers(opts: {
+  resumeSessionId?: string;
+  isReadOnly: boolean;
+  sessionsDir?: string;
+  piAgentDir?: string;
+}): string[] {
+  if (opts.isReadOnly || !opts.resumeSessionId) return [];
+  const state = inspectPiSessionTranscriptTools(
+    opts.resumeSessionId,
+    opts.sessionsDir ?? PI_SESSIONS_DIR
+  );
+  if (!state.hasRecordedLoadout) return [];
+
+  const activeSet = new Set(state.activeTools);
+  const defaultTools = resolvePiDefaultTools(opts.piAgentDir);
+  const modifiers: string[] = [];
+  const seen = new Set<string>();
+
+  for (const tool of defaultTools) {
+    if (!activeSet.has(tool) && isExactToolName(tool) && !seen.has(tool)) {
+      seen.add(tool);
+      modifiers.push(`+${tool}`);
+    }
+  }
+  // If an intermediate readonly turn (`--no-mcp`) removed previously active MCP/extension
+  // tools from this session, re-add them too so resuming writable mode restores full parity.
+  for (const tool of state.removedTools) {
+    if (
+      !PI_BUILTIN_TOOL_NAMES.has(tool) &&
+      !activeSet.has(tool) &&
+      isExactToolName(tool) &&
+      !seen.has(tool)
+    ) {
+      seen.add(tool);
+      modifiers.push(`+${tool}`);
+    }
+  }
+  return modifiers;
+}
+
+export function buildPiExecArgs(opts: {
+  sessionId: string;
+  sessionDir?: string;
+  mode: RunnerExecutionParams['mode'];
+  permissionMode?: RunnerExecutionParams['permissionMode'];
+  model?: string;
+  provider?: string;
+  effort?: string;
+  resumeSessionId?: string;
+  promptFile: string;
+  imagePaths?: string[];
+  piAgentDir?: string;
+}): { args: string[]; unlockedTools: string[] } {
+  const sessionDir = opts.sessionDir ?? PI_SESSIONS_DIR;
+  const args: string[] = [
+    '--mode',
+    'json',
+    '--print',
+    '--session-dir',
+    sessionDir,
+    '--session-id',
+    opts.sessionId,
+  ];
+
+  // If model already uses "provider/model" syntax (e.g. "q2-gpt/Flux"), pass --model directly.
+  // Never pass --provider without --model, as Pi CLI rejects standalone --provider.
+  if (opts.model) {
+    if (opts.provider && !opts.model.includes('/')) {
+      args.push('--provider', opts.provider);
+    }
+    args.push('--model', opts.model);
+  }
+
+  if (opts.effort) {
+    args.push('--thinking', opts.effort);
+  }
+
+  const isReadOnly = opts.mode !== 'execute' || opts.permissionMode === 'readonly';
+  let unlockedTools: string[] = [];
+  if (isReadOnly) {
+    args.push('--tools', 'read,grep,find,ls', '--no-mcp');
+  } else {
+    const modifiers = computePiResumeToolModifiers({
+      resumeSessionId: opts.resumeSessionId,
+      isReadOnly: false,
+      sessionsDir: sessionDir,
+      piAgentDir: opts.piAgentDir,
+    });
+    if (modifiers.length > 0) {
+      args.push('--tools', modifiers.join(','));
+      unlockedTools = modifiers.map((m) => m.slice(1));
+    }
+  }
+
+  args.push('--');
+  args.push(`@${opts.promptFile}`);
+  for (const img of opts.imagePaths || []) {
+    args.push(`@${img}`);
+  }
+  args.push('请完整阅读附带的任务文件与图片并按要求执行。');
+
+  return { args, unlockedTools };
+}
 
 export function extractPiMessageEndError(msg: Record<string, unknown>): {
   isError: boolean;
@@ -46,39 +340,18 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   const sessionId =
     params.resumeSessionId || `codeup-${params.runId}-t${params.turnIndex}-${startedAt.toString(36)}`;
 
-  const args: string[] = [
-    '--mode',
-    'json',
-    '--print',
-    '--session-dir',
-    PI_SESSIONS_DIR,
-    '--session-id',
+  const { args, unlockedTools } = buildPiExecArgs({
     sessionId,
-  ];
-
-  // If model already uses "provider/model" syntax (e.g. "q2-gpt/Flux"), pass --model directly.
-  // Never pass --provider without --model, as Pi CLI rejects standalone --provider.
-  if (params.model) {
-    if (params.provider && !params.model.includes('/')) {
-      args.push('--provider', params.provider);
-    }
-    args.push('--model', params.model);
-  }
-
-  if (params.effort) {
-    args.push('--thinking', params.effort);
-  }
-
-  if (params.mode !== 'execute' || params.permissionMode === 'readonly') {
-    args.push('--tools', 'read,grep,find,ls', '--no-mcp');
-  }
-
-  args.push('--');
-  args.push(`@${promptFile}`);
-  for (const img of params.imagePaths) {
-    args.push(`@${img}`);
-  }
-  args.push('请完整阅读附带的任务文件与图片并按要求执行。');
+    sessionDir: PI_SESSIONS_DIR,
+    mode: params.mode,
+    permissionMode: params.permissionMode,
+    model: params.model,
+    provider: params.provider,
+    effort: params.effort,
+    resumeSessionId: params.resumeSessionId,
+    promptFile,
+    imagePaths: params.imagePaths,
+  });
 
   const spec = resolveCliSpawnSpec('pi');
   if (!spec || spec.shell) {
@@ -119,7 +392,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   params.onEvent({
     kind: 'system',
     title: 'Pi CLI 已启动',
-    content: `Session: ${sessionId} | Mode: ${params.mode} | Model: ${params.model || '默认'}${params.effort ? ` | Thinking: ${params.effort}` : ''}`,
+    content: `Session: ${sessionId} | Mode: ${params.mode} | Model: ${params.model || '默认'}${params.effort ? ` | Thinking: ${params.effort}` : ''}${unlockedTools.length > 0 ? ` | 已恢复执行工具: ${unlockedTools.slice(0, 6).join(', ')}${unlockedTools.length > 6 ? ` 等 ${unlockedTools.length} 项` : ''}` : ''}`,
   });
 
   let buffer = '';

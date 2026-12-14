@@ -16,7 +16,13 @@ import { AGY_READONLY_MUTATING_CMD_REGEX, buildAgyPlanSettings } from '../dist/r
 import { buildClaudeExecArgs, extractClaudeResultError } from '../dist/runners/claude.js';
 import { buildCodexExecArgs } from '../dist/runners/codex.js';
 import { resolvePiConfigDefaultModel } from '../dist/runners/models.js';
-import { extractPiMessageEndError } from '../dist/runners/pi.js';
+import {
+  buildPiExecArgs,
+  computePiResumeToolModifiers,
+  extractPiMessageEndError,
+  inspectPiSessionTranscriptTools,
+  resolvePiDefaultTools,
+} from '../dist/runners/pi.js';
 import { extractAttachmentFile } from '../dist/uploads/extract.js';
 import { buildFollowupPrompt, buildInitialPrompt } from '../dist/runners/prompt.js';
 import { resolveCliSpawnSpec, shouldHideChildWindow } from '../dist/runners/detect.js';
@@ -901,5 +907,190 @@ test('buildClaudeExecArgs honors plan readonly, workspace acceptEdits, full bypa
     }
   } finally {
     fs.rmSync(assetsDir, { recursive: true, force: true });
+  }
+});
+
+test('buildPiExecArgs unlocks coding & MCP tools when resuming a Pi session after plan/readonly turns', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-pi-tools-'));
+  const sessionsDir = path.join(tmpDir, 'sessions');
+  const piAgentDir = path.join(tmpDir, 'pi-agent');
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  fs.mkdirSync(piAgentDir, { recursive: true });
+
+  const writeSession = (sid, entries) => {
+    const file = path.join(sessionsDir, `2026-12-14T08-00-00-000Z_${sid}.jsonl`);
+    const lines = [
+      JSON.stringify({ type: 'session', version: 3, id: sid, cwd: 'D:\\repo' }),
+      ...entries.map((e) => JSON.stringify(e)),
+    ];
+    fs.writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+  };
+
+  try {
+    // 1. Fresh plan turn locks to read-only tools + disables MCP
+    const freshPlan = buildPiExecArgs({
+      sessionId: 'codeup-r1-t1-aaa',
+      sessionDir: sessionsDir,
+      mode: 'plan',
+      permissionMode: 'workspace',
+      promptFile: 'prompt.md',
+      piAgentDir,
+    });
+    assert.equal(freshPlan.args[freshPlan.args.indexOf('--tools') + 1], 'read,grep,find,ls');
+    assert.ok(freshPlan.args.includes('--no-mcp'));
+    assert.deepEqual(freshPlan.unlockedTools, []);
+
+    // 2. Fresh execute turn omits --tools and --no-mcp
+    const freshExec = buildPiExecArgs({
+      sessionId: 'codeup-r2-t1-bbb',
+      sessionDir: sessionsDir,
+      mode: 'execute',
+      permissionMode: 'workspace',
+      promptFile: 'prompt.md',
+      piAgentDir,
+    });
+    assert.equal(freshExec.args.includes('--tools'), false);
+    assert.equal(freshExec.args.includes('--no-mcp'), false);
+
+    // 3. Plan -> Execute resume unlocks bash, edit, write via +modifiers without filtering MCP
+    const sidPlanToExec = 'codeup-r3-t1-ccc';
+    writeSession(sidPlanToExec, [
+      {
+        type: 'message',
+        id: 'm1',
+        parentId: null,
+        message: {
+          role: 'system',
+          content: '',
+          toolsAdded: [{ name: 'read' }, { name: 'grep' }, { name: 'find' }, { name: 'ls' }],
+        },
+      },
+      { type: 'message', id: 'm2', parentId: 'm1', message: { role: 'user', content: 'plan' } },
+    ]);
+    const resumedAfterPlan = buildPiExecArgs({
+      sessionId: sidPlanToExec,
+      resumeSessionId: sidPlanToExec,
+      sessionDir: sessionsDir,
+      mode: 'execute',
+      permissionMode: 'workspace',
+      promptFile: 'prompt.md',
+      piAgentDir,
+    });
+    assert.equal(
+      resumedAfterPlan.args[resumedAfterPlan.args.indexOf('--tools') + 1],
+      '+bash,+edit,+write'
+    );
+    assert.equal(resumedAfterPlan.args.includes('--no-mcp'), false);
+    assert.deepEqual(resumedAfterPlan.unlockedTools, ['bash', 'edit', 'write']);
+
+    // 4. Execute -> Readonly -> Execute restores both coding tools AND previously-removed MCP tools
+    const sidExecRoExec = 'codeup-r4-t1-ddd';
+    writeSession(sidExecRoExec, [
+      {
+        type: 'message',
+        id: 'n1',
+        parentId: null,
+        message: {
+          role: 'system',
+          content: '',
+          toolsAdded: [
+            { name: 'read' },
+            { name: 'bash' },
+            { name: 'edit' },
+            { name: 'write' },
+            { name: 'mcp__chrome-devtools__navigate_page' },
+          ],
+        },
+      },
+      {
+        type: 'message',
+        id: 'n2',
+        parentId: 'n1',
+        message: {
+          role: 'system',
+          content: '',
+          toolsAdded: [{ name: 'grep' }, { name: 'find' }, { name: 'ls' }],
+          toolsRemoved: [
+            { name: 'bash' },
+            { name: 'edit' },
+            { name: 'write' },
+            { name: 'mcp__chrome-devtools__navigate_page' },
+          ],
+        },
+      },
+    ]);
+    const resumedAfterRo = buildPiExecArgs({
+      sessionId: sidExecRoExec,
+      resumeSessionId: sidExecRoExec,
+      sessionDir: sessionsDir,
+      mode: 'execute',
+      permissionMode: 'workspace',
+      promptFile: 'prompt.md',
+      piAgentDir,
+    });
+    assert.equal(
+      resumedAfterRo.args[resumedAfterRo.args.indexOf('--tools') + 1],
+      '+bash,+edit,+write,+mcp__chrome-devtools__navigate_page'
+    );
+
+    // 5. Execute -> Execute (already has default tools) emits NO --tools flag
+    const sidAlreadyFull = 'codeup-r5-t1-eee';
+    writeSession(sidAlreadyFull, [
+      {
+        type: 'message',
+        id: 'k1',
+        parentId: null,
+        message: {
+          role: 'system',
+          content: '',
+          toolsAdded: [{ name: 'read' }, { name: 'bash' }, { name: 'edit' }, { name: 'write' }],
+        },
+      },
+    ]);
+    const resumedFull = buildPiExecArgs({
+      sessionId: sidAlreadyFull,
+      resumeSessionId: sidAlreadyFull,
+      sessionDir: sessionsDir,
+      mode: 'execute',
+      permissionMode: 'workspace',
+      promptFile: 'prompt.md',
+      piAgentDir,
+    });
+    assert.equal(resumedFull.args.includes('--tools'), false);
+
+    // 6. Legacy Pi session without toolsAdded/toolsRemoved emits NO --tools flag (backward compat)
+    const sidLegacy = 'codeup-r6-t1-fff';
+    writeSession(sidLegacy, [
+      { type: 'message', id: 'l1', parentId: null, message: { role: 'system', content: 'legacy' } },
+    ]);
+    assert.deepEqual(
+      computePiResumeToolModifiers({
+        resumeSessionId: sidLegacy,
+        isReadOnly: false,
+        sessionsDir,
+        piAgentDir,
+      }),
+      []
+    );
+    assert.equal(inspectPiSessionTranscriptTools(sidLegacy, sessionsDir).hasRecordedLoadout, false);
+
+    // 7. Honors user's custom defaultTools in ~/.pi/agent/settings.json (e.g. PowerShell on Windows)
+    fs.writeFileSync(
+      path.join(piAgentDir, 'settings.json'),
+      JSON.stringify({ defaultTools: ['+powershell', '-bash'] }),
+      'utf8'
+    );
+    assert.deepEqual(resolvePiDefaultTools(piAgentDir), ['read', 'edit', 'write', 'powershell']);
+    assert.deepEqual(
+      computePiResumeToolModifiers({
+        resumeSessionId: sidPlanToExec,
+        isReadOnly: false,
+        sessionsDir,
+        piAgentDir,
+      }),
+      ['+edit', '+write', '+powershell']
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
