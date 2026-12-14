@@ -284,14 +284,36 @@ export function parseYunxiaoUrl(url: string): {
   projectId?: string;
   sprintId?: string;
   workitemId?: string;
+  testRepoId?: string;
+  testDirectoryId?: string;
+  testcaseId?: string;
 } {
-  const result: { projectId?: string; sprintId?: string; workitemId?: string } = {};
+  const result: {
+    projectId?: string;
+    sprintId?: string;
+    workitemId?: string;
+    testRepoId?: string;
+    testDirectoryId?: string;
+    testcaseId?: string;
+  } = {};
   const projMatch = url.match(/\/projex\/project\/([a-zA-Z0-9]+)/);
   if (projMatch) result.projectId = projMatch[1];
   const sprintMatch = url.match(/\/sprint\/([a-zA-Z0-9]+)/);
   if (sprintMatch) result.sprintId = sprintMatch[1];
   const wiMatch = url.match(/\/workitem\/([a-zA-Z0-9]+)/);
   if (wiMatch) result.workitemId = wiMatch[1];
+
+  const testRepoMatch = url.match(/\/testhub\/repo\/([a-zA-Z0-9]+)/);
+  if (testRepoMatch) {
+    result.testRepoId = testRepoMatch[1];
+    const dirMatch = url.match(/[?&#]selectedTreeIdentifier=([a-zA-Z0-9]+)/);
+    if (dirMatch) result.testDirectoryId = dirMatch[1];
+    const tcMatch = url.match(/[?&#]openWorkitemIdentifier=([a-zA-Z0-9]+)/);
+    if (tcMatch) {
+      result.testcaseId = tcMatch[1];
+      result.workitemId = `tc:${testRepoMatch[1]}:${tcMatch[1]}`;
+    }
+  }
   return result;
 }
 

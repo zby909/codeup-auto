@@ -14,6 +14,25 @@ import type {
 const TESTCASE_WORKITEM_PREFIX = 'tc:';
 const TESTCASE_CODE_RE = /^[A-Za-z][A-Za-z0-9_]*-\d+$/;
 
+export function buildTestcaseWebUrl(
+  testRepoId: string,
+  testcaseId?: string,
+  directoryId?: string
+): string {
+  if (!testRepoId || testRepoId.startsWith('mock-')) {
+    return 'https://devops.aliyun.com/testhub/repo';
+  }
+  const base = `https://devops.aliyun.com/testhub/repo/${encodeURIComponent(testRepoId)}/case`;
+  const hashParts: string[] = [];
+  if (directoryId) {
+    hashParts.push(`selectedTreeIdentifier=${encodeURIComponent(directoryId)}`);
+  }
+  if (testcaseId) {
+    hashParts.push(`openWorkitemIdentifier=${encodeURIComponent(testcaseId)}`);
+  }
+  return hashParts.length > 0 ? `${base}#${hashParts.join('&')}` : base;
+}
+
 export function buildTestcaseWorkitemId(testRepoId: string, testcaseId: string): string {
   return `${TESTCASE_WORKITEM_PREFIX}${testRepoId}:${testcaseId}`;
 }
@@ -289,13 +308,14 @@ function normalizeTestcaseSummary(
   const caseType =
     extractTestcaseCustomField(customFieldValues, 'tc.type', /^类型$|用例类型|type/i) || '测试用例';
 
+  const directoryId = directory?.id ? String(directory.id) : '';
   return {
     id: idStr,
     workitemId: buildTestcaseWorkitemId(testRepoId, idStr),
     testRepoId,
     customCode: String(raw.customCode || raw.serialNumber || idStr.slice(0, 8)),
     subject: String(raw.subject || '(无标题)'),
-    directoryId: directory?.id ? String(directory.id) : '',
+    directoryId,
     directoryName: directory?.name ? String(directory.name) : '',
     assignedToId,
     assignedToName: String(assignedTo?.name || '未分配'),
@@ -305,7 +325,7 @@ function normalizeTestcaseSummary(
     createdAt: Number(raw.gmtCreate || 0),
     updatedAt: Number(raw.gmtModified || raw.gmtCreate || 0),
     isMine: Boolean(currentUserId) && assignedToId === currentUserId,
-    webUrl: 'https://devops.aliyun.com/testhub/repo',
+    webUrl: buildTestcaseWebUrl(testRepoId, idStr, directoryId),
   };
 }
 

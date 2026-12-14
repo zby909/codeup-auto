@@ -4,9 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseYunxiaoRichText } from '../dist/yunxiao/richtext.js';
-import { normalizeWorkitemSummary } from '../dist/yunxiao/client.js';
+import { normalizeWorkitemSummary, parseYunxiaoUrl } from '../dist/yunxiao/client.js';
 import {
   buildTestcaseSearchConditions,
+  buildTestcaseWebUrl,
   buildTestcaseWorkitemId,
   isTestcaseWorkitemId,
   parseTesthubSteps,
@@ -1209,6 +1210,19 @@ test('Testhub ID helpers, search conditions, step parser, and QA prompt builder'
   assert.deepEqual(parseTestcaseWorkitemId(wid), { testRepoId: 'repo_abc', testcaseId: 'tc_123' });
   assert.equal(parseTestcaseWorkitemId('wi-normal-1'), null);
   assert.equal(parseTestcaseWorkitemId('tc:onlyone'), null);
+
+  // Deep link round-trip between buildTestcaseWebUrl and parseYunxiaoUrl
+  const deepUrl = buildTestcaseWebUrl('957cf48bd7b454dff160ec76c1', '57c3c904bf359a60b9d9831d44', 'c13828cca268c62f1258b49d9c');
+  assert.equal(
+    deepUrl,
+    'https://devops.aliyun.com/testhub/repo/957cf48bd7b454dff160ec76c1/case#selectedTreeIdentifier=c13828cca268c62f1258b49d9c&openWorkitemIdentifier=57c3c904bf359a60b9d9831d44'
+  );
+  assert.deepEqual(parseYunxiaoUrl(deepUrl), {
+    testRepoId: '957cf48bd7b454dff160ec76c1',
+    testDirectoryId: 'c13828cca268c62f1258b49d9c',
+    testcaseId: '57c3c904bf359a60b9d9831d44',
+    workitemId: 'tc:957cf48bd7b454dff160ec76c1:57c3c904bf359a60b9d9831d44',
+  });
 
   // Plain Chinese keyword must NOT emit serialNumber CONTAINS (Yunxiao rejects it with HTTP 400)
   const plainCond = JSON.parse(buildTestcaseSearchConditions('合并保存') || '{}');

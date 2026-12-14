@@ -1672,6 +1672,16 @@ export default function App() {
 
   const handleParseUrl = async (url: string) => {
     const parsed = await api.parseYunxiaoUrl(url, true);
+    if (parsed.testRepoId) {
+      setSidebarMode('testhub');
+      setSelectedTestRepoId(parsed.testRepoId);
+      setSelectedTestDirId(parsed.testDirectoryId || '');
+      setTestcasesPage(1);
+      if (parsed.workitemId) {
+        setSelectedWorkitemId(parsed.workitemId);
+      }
+      return;
+    }
     const nextProj = parsed.projectId || projectId;
     if (!nextProj) {
       throw new Error('未能确定目标云效项目 ID，请粘贴含 /projex/project/ 的完整链接');

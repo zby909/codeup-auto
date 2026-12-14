@@ -507,11 +507,11 @@ settingsRouter.get('/models', async (req, res, next) => {
 settingsRouter.post('/parse-url', (req, res) => {
   const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
   const parsed = parseYunxiaoUrl(url);
-  if (!parsed.projectId && !parsed.sprintId) {
-    res.status(400).json({ error: '未能从链接中识别云效 projectId 或 sprintId，请粘贴迭代页面完整 URL' });
+  if (!parsed.projectId && !parsed.sprintId && !parsed.testRepoId) {
+    res.status(400).json({ error: '未能从链接中识别云效项目、迭代或测试用例库 ID，请粘贴完整 URL' });
     return;
   }
-  if (req.body?.save === true) {
+  if (req.body?.save === true && (parsed.projectId || parsed.sprintId)) {
     const patch: Record<string, string> = {};
     if (parsed.projectId) patch.yunxiao_project_id = parsed.projectId;
     if (parsed.sprintId) patch.yunxiao_sprint_id = parsed.sprintId;

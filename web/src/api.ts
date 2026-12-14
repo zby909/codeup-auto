@@ -112,10 +112,14 @@ export const api = {
   getModelsCatalog: (force = false) =>
     request<RunnerModelsCatalog>(`/api/settings/models${force ? '?force=1' : ''}`),
   parseYunxiaoUrl: (url: string, save = true) =>
-    request<{ projectId?: string; sprintId?: string; workitemId?: string }>(
-      '/api/settings/parse-url',
-      { method: 'POST', body: JSON.stringify({ url, save }) }
-    ),
+    request<{
+      projectId?: string;
+      sprintId?: string;
+      workitemId?: string;
+      testRepoId?: string;
+      testDirectoryId?: string;
+      testcaseId?: string;
+    }>('/api/settings/parse-url', { method: 'POST', body: JSON.stringify({ url, save }) }),
 
   getIdentity: (force = false) =>
     request<YunxiaoIdentity>(`/api/yunxiao/identity${force ? '?force=1' : ''}`),
