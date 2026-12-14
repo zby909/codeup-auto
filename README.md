@@ -21,6 +21,9 @@
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-0F172A?style=flat-square" alt="Windows & macOS" />
   <img src="https://img.shields.io/badge/Runtime-Zero--Node%20Portable%20%7C%20Node%2022.13.0%2B-10B981?style=flat-square" alt="Portable or Node 22.13.0+" />
   <img src="https://img.shields.io/badge/Privacy-100%25%20Local--First-059669?style=flat-square" alt="Local First" />
+  <a href="./LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-475569?style=flat-square" alt="MIT License" />
+  </a>
 </p>
 
 <p>
@@ -56,13 +59,13 @@
 
 <img src="./docs/assets/preview-01-context.png" alt="01 需求与补充：任务筛选、人工补充要求快捷指令与云效上下文" width="100%" />
 
-### `02` AI 规划与编码 — 多引擎流式编排与双 AI 互审实时对话
-统一调度 `AGY / Codex / Claude Code / Pi`（自动识别模型、思考强度、权限档位与本机 Skills / Plugins / MCP）；支持先只读 `Plan` 出方案再一键切 `Execute` 写代码、运行中排队追问 / `Ctrl+Enter` 立即打断插队、跨引擎热切换自动交接上下文，并可直接在对话流中观摩双 AI 互审全过程。
+### `02` AI 规划与编码 — 多引擎流式编排、双 AI 互审与本地截图直览
+统一调度 `AGY / Codex / Claude Code / Pi`（自动探测本机可用模型、默认模型、思考强度、权限档位与全局 Skills / Plugins / MCP）；支持先只读 `Plan` 出方案再一键切 `Execute` 写代码、运行中排队追问 / `Ctrl+Enter` 立即打断插队、跨引擎热切换自动交接上下文，并支持直接在 AI 回复中**点击本地实机核验截图弹出可缩放灯箱预览**、**点击本地代码文件链接（含 `#L行号`）直跳 VS Code**。
 
 <img src="./docs/assets/preview-02-coding.png" alt="02 AI 规划与编码：工具执行流、双 AI 互审结论与悬浮追问框" width="100%" />
 
 ### `03` 审阅与交付 — Diff 审阅、双 AI 交叉验证与线性 Git 交付
-内置单文件 Diff 审阅与安全回滚、自定义校验命令一键验收；支持自由配对 Reviewer 与 Coder 开启自动闭环修复直到 `PASS`；交付区自带主干硬护栏、发布分支二次确认、独占 Worktree 分支合并前自动 Rebase（保持 Fast-Forward 零多余 `merge commit`）、AI 生成 Commit/评论草稿与云效一键回写。
+内置单文件 Diff 审阅与安全回滚、自定义校验命令一键验收；支持自由配对 Reviewer 与 Coder 开启自动闭环修复直到 `PASS`（互审快捷指令同样支持自定义增删改与排序）；交付区自带仓库级可配置分支护栏、发布分支二次确认、独占 Worktree 分支合并前自动 Rebase（保持 Fast-Forward 零多余 `merge commit`）、AI 生成 Commit/评论草稿（支持 Pi / Codex / Claude Code 自动回退）与云效一键回写。
 
 <img src="./docs/assets/preview-03-delivery.png" alt="03 审阅与交付：语法高亮 Diff、双 AI 实时交叉验证与分支护栏" width="100%" />
 
@@ -89,8 +92,8 @@ flowchart LR
     <td width="50%" valign="top">
       <h3>🤖 多引擎统一编排 & 热切换</h3>
       <ul>
-        <li>原生集成 <strong>Antigravity (<code>agy</code>)</strong>、<strong>Codex CLI (<code>codex</code>)</strong>、<strong>Claude Code (<code>claude</code>)</strong>、<strong>Pi CLI (<code>pi</code>)</strong>，自动扫描本机已装 Skills / Plugins / MCP。</li>
-        <li>支持 <strong>只读 Plan → 一键 Execute</strong>，运行中不锁输入框，支持 <code>Enter</code> 排队与 <code>Ctrl+Enter</code> 立即打断执行。</li>
+        <li>原生集成 <strong>Antigravity (<code>agy</code>)</strong>、<strong>Codex CLI (<code>codex</code>)</strong>、<strong>Claude Code (<code>claude</code>)</strong>、<strong>Pi CLI (<code>pi</code>)</strong>，自动扫描本机模型目录、真实默认模型与全局 Skills / Plugins / MCP（绝不改动本机 CLI 配置；默认引擎未装时自动回退首个可用引擎）。</li>
+        <li>支持 <strong>只读 Plan → 一键 Execute</strong>，运行中不锁输入框，支持 <code>Enter</code> 排队与 <code>Ctrl+Enter</code> 立即打断执行；AI 回复里的<strong>本地验证截图可直接点开灯箱缩放预览</strong>，代码文件链接直跳 VS Code 对应行。</li>
         <li>对话中途切换不同引擎自动触发<strong>上下文无损交接</strong>（12,000 字内联 + 超长回复自动落盘 <code>.md</code> 供新引擎读取）。</li>
       </ul>
     </td>
@@ -108,7 +111,7 @@ flowchart LR
       <h3>🔁 双 AI 实时交叉验证</h3>
       <ul>
         <li>自由指定另一款引擎作为 <strong>Reviewer</strong>，与 <strong>Coder</strong> 自动来回审查修复（支持单轮 / 固定轮 / 循环直至 <code>PASS</code>）。</li>
-        <li>支持<strong>全量分支</strong>或<strong>仅未提交改动</strong>审查范围，内置轻量防过度防御护栏（与快捷开关）。</li>
+        <li>支持<strong>全量分支</strong>或<strong>仅未提交改动</strong>审查范围，内置轻量防过度防御护栏，并提供<strong>可自定义增删与排序</strong>的互审快捷指令。</li>
         <li>互审期间支持随时<strong>人工插话裁决</strong>（下一棒注入 / 立即打断当前棒），异常中断可一键<strong>断点续跑</strong>。</li>
       </ul>
     </td>
@@ -127,7 +130,7 @@ flowchart LR
       <ul>
         <li>支持多公司主体 Token 切换、按负责人/验证人/参与者检索、状态多选与<strong>切回窗口自动静默刷新</strong>。</li>
         <li>自动代理下载原单图片与附件，支持视频附件<strong>暂停截帧</strong>一键喂给 AI，拖入 HTML/MHTML 原型或需求文档自动清洗表格。</li>
-        <li>独立 AI 生成 Commit 与云效评论草稿，内置<strong>防重复发表评论</strong>保护与一键状态流转。</li>
+        <li>独立 AI 生成 Commit 与云效评论草稿（按本机已装 Pi / Codex / Claude Code 自动回退），内置<strong>防重复发表评论</strong>保护与一键状态流转。</li>
       </ul>
     </td>
     <td width="50%" valign="top">
@@ -202,9 +205,9 @@ npm install -g @mariozechner/pi-coding-agent
 
 打开 `http://127.0.0.1:4318` 后，页面顶部会展示 **「首次使用 3 步就绪」** 引导条（未配置云效时可直接体验内置演示数据或新建「本地任务」）：
 
-1. **配置云效个人访问令牌**：前往 [云效个人访问令牌](https://account-devops.aliyun.com/settings/personalAccessToken) 新建 Token，在工作台 **「设置 → 云效连接」** 添加 1 个或多个公司主体并点击「测试连接」。
-2. **绑定本地代码仓库**：在 **「设置 → 本地代码仓库」** 选取本地 Git 仓库，按需配置默认基准分支、依赖隔离策略（`auto / install / link / none`）与验收命令（如 `pnpm typecheck && pnpm build`）。
-3. **确认 AI 引擎**：在 **「设置 → AI 引擎」** 确认已探测到的 `AGY / Codex / Claude Code / Pi` 版本、默认模型与思考强度即可开始使用。
+1. **配置云效个人访问令牌**：前往 [云效个人访问令牌](https://account-devops.aliyun.com/settings/personalAccessToken) 新建 Token，在工作台 **「设置 → 云效连接」** 添加 1 个或多个公司主体并点击「测试连接」（也支持通过环境变量 `YUNXIAO_TOKEN` 注入默认令牌）。
+2. **绑定本地代码仓库**：在 **「设置 → 本地代码仓库」** 选取本地 Git 仓库，按需配置默认基准分支、受保护主干/发布分支护栏规则、依赖隔离策略（`auto / install / link / none`）与验收命令（如 `pnpm typecheck && pnpm build`）。
+3. **确认 AI 引擎与快捷指令**：在 **「设置 → AI 引擎」** 确认已探测到的 `AGY / Codex / Claude Code / Pi` 版本，从本机自动拉取的模型列表下拉选择默认模型（也支持自定义模型 ID 兜底），并可按个人习惯管理「01 需求补充」与「03 互审 / 修复」两套快捷指令。
 
 <details>
 <summary><strong>点击展开：云效个人访问令牌最小权限清单（仅 2 项需读写，其余全只读）</strong></summary>
