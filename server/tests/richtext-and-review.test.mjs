@@ -312,11 +312,21 @@ test('uncommitted reviewScope omits heavy legacy requirements and supports Coder
     autoFix: true,
     reviewScope: 'full',
     coderBrief: '整体实现采用组合式 Hooks 拆分',
+    workitemSubject: '云效最新标题',
     workitemDescription: 'FULL_PRD_CONTENT_KEPT',
+    workitemComments: [{ authorName: '测试同学', content: '补充：空数据时展示占位文案' }],
+    workitemNonImageAttachments: [{ name: 'repro.mp4', size: 2_097_152 }],
     userNotes: 'FULL_USER_NOTES_KEPT',
+    imageCount: 3,
+    yunxiaoImageCount: 2,
   });
+  assert.ok(pFull.includes('云效最新标题'));
   assert.ok(pFull.includes('整体实现采用组合式 Hooks 拆分'));
   assert.ok(pFull.includes('FULL_PRD_CONTENT_KEPT'));
+  assert.ok(pFull.includes('云效原单评论区补充信息（共 1 条）'));
+  assert.ok(pFull.includes('空数据时展示占位文案'));
+  assert.ok(pFull.includes('repro.mp4 (2.0 MB)'));
+  assert.ok(pFull.includes('其中 2 张来自云效原单，1 张由开发者额外补充'));
   assert.ok(pFull.includes('FULL_USER_NOTES_KEPT'));
 
   // 5. Coder fix & Reviewer re-verify prompts preserve incremental guardrails without rigid boilerplate

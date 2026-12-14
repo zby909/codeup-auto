@@ -191,11 +191,15 @@ export function buildCrossReviewPrompt(input: {
   reviewScope?: ReviewScope;
   coderBrief?: string;
   incrementalContext?: IncrementalReviewContext;
+  workitemSubject?: string;
   workitemDescription?: string;
+  workitemComments?: Array<{ authorName: string; createdAt?: number; content: string }>;
+  workitemNonImageAttachments?: Array<{ name: string; size?: number }>;
   repoExtraRules?: string;
   userNotes?: string;
   attachments?: PromptAttachment[];
   imageCount?: number;
+  yunxiaoImageCount?: number;
   userInterjections?: CrossUserInterjection[];
   newUserInterjections?: CrossUserInterjection[];
   interruptedByUser?: boolean;
@@ -234,6 +238,32 @@ export function buildCrossReviewPrompt(input: {
   const descSection = descText
     ? `\n## 原始需求 / 缺陷描述\n${descText.slice(0, 6000)}${descText.length > 6000 ? '\n...(其余内容已截断)' : ''}\n`
     : '';
+  const commentsList = isUncommittedScope
+    ? []
+    : (input.workitemComments || []).filter((c) => c.content.trim());
+  const commentsSection =
+    commentsList.length > 0
+      ? `\n## 云效原单评论区补充信息（共 ${commentsList.length} 条）\n${commentsList
+          .slice(-20)
+          .map((c, idx) => {
+            const dt = c.createdAt ? new Date(c.createdAt).toLocaleString('zh-CN') : '';
+            return `${idx + 1}. **${c.authorName || '成员'}**${dt ? ` (${dt})` : ''}：\n${c.content.trim().slice(0, 1200)}`;
+          })
+          .join('\n\n')}\n`
+      : '';
+  const nonImgAtts = isUncommittedScope ? [] : input.workitemNonImageAttachments || [];
+  const yunxiaoAttSection =
+    nonImgAtts.length > 0
+      ? `\n## 云效原单非图片附件（如视频/压缩包等，AI 无法直接播放，请结合开发者补充说明与截图判断）\n${nonImgAtts
+          .map((att) => {
+            const sizeText =
+              typeof att.size === 'number' && att.size > 0
+                ? ` (${att.size >= 1024 * 1024 ? `${(att.size / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(att.size / 1024))} KB`})`
+                : '';
+            return `- ${att.name}${sizeText}`;
+          })
+          .join('\n')}\n`
+      : '';
   const rulesText = (input.repoExtraRules || '').trim();
   const rulesSection = rulesText
     ? `\n## 仓库特定规范与约束\n${rulesText}\n`
@@ -244,10 +274,20 @@ export function buildCrossReviewPrompt(input: {
         input.attachments || [],
         '任务关联的需求附件文档（只读参考）'
       );
+  const totalImgCount = !isUncommittedScope && input.imageCount ? input.imageCount : 0;
+  const yxImgCount = Math.min(totalImgCount, Math.max(0, input.yunxiaoImageCount || 0));
+  const userImgCount = Math.max(0, totalImgCount - yxImgCount);
   const imageSection =
-    !isUncommittedScope && input.imageCount && input.imageCount > 0
-      ? `\n（本次审查已附带 ${input.imageCount} 张任务/补充截图，请结合界面或标注信息核查。）\n`
+    totalImgCount > 0
+      ? `\n（本次审查已附带 ${totalImgCount} 张截图${
+          yxImgCount > 0 && userImgCount > 0
+            ? `，其中 ${yxImgCount} 张来自云效原单，${userImgCount} 张由开发者额外补充`
+            : yxImgCount > 0
+              ? '（来自云效原单）'
+              : '（由开发者额外补充）'
+        }，请结合界面、报错或标注信息核查。）\n`
       : '';
+  const effectiveSubject = (input.workitemSubject || run.workitem_subject || '').trim();
   const scopeMetaLine = isUncommittedScope
     ? `- **审查范围**：仅当前未提交改动（基线 \`${diff.baseHeadOid ? diff.baseHeadOid.slice(0, 8) : 'HEAD'}\`）`
     : `- **审查范围**：全量需求审查（分支 \`${run.branch_name}\` 相对 \`${run.base_branch}\`）`;
@@ -261,11 +301,11 @@ export function buildCrossReviewPrompt(input: {
 
 请你作为资深研发 Reviewer，以**严格只读模式**审阅以下任务的代码改动（**严禁修改任何文件**）：
 
-- **关联任务**：[${run.workitem_serial}] (${run.workitem_type}) ${run.workitem_subject}
+- **关联任务**：[${run.workitem_serial}] (${run.workitem_type}) ${effectiveSubject}
 - **开发分支**：\`${run.branch_name}\` → \`${run.base_branch}\`
 ${scopeMetaLine}
 - **编码引擎 (Coder)**：${run.runner.toUpperCase()} (${run.actual_model || run.model || '默认'})
-${interjectionSection}${focusSection}${scopeSection}${coderContextSection}${userNotesSection}${descSection}${rulesSection}${attSection}${imageSection}
+${interjectionSection}${focusSection}${scopeSection}${coderContextSection}${userNotesSection}${descSection}${commentsSection}${yunxiaoAttSection}${rulesSection}${attSection}${imageSection}
 ## 变更文件清单（共 ${diff.files.length} 个）
 ${formatFilesSummary(diff)}
 

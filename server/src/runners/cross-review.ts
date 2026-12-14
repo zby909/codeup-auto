@@ -23,7 +23,7 @@ import {
   type WorktreeDiffResult,
 } from '../git/service.js';
 import { isUpdateInProgress } from '../updater/service.js';
-import { getWorkitemDetail } from '../yunxiao/client.js';
+import { getWorkitemDetail, saveWorkitemImagesWithTracking } from '../yunxiao/client.js';
 import {
   buildExtraEnv,
   computeWorkitemContextDelta,
@@ -912,7 +912,15 @@ async function launchCrossReviewLoop(
       const reviewAttachmentFilenames = isUncommittedScope
         ? []
         : parseUploadFilenames(reviewPrefs?.user_attachments);
-      const reviewImagePaths =
+      const yunxiaoReviewImagePaths =
+        !isUncommittedScope && workitem
+          ? (
+              await saveWorkitemImagesWithTracking(workitem, existing.id, {
+                prefix: `xr-yx-${crossSessionId.slice(-4)}`,
+              }).catch(() => ({ paths: [] as string[] }))
+            ).paths
+          : [];
+      const userReviewImagePaths =
         reviewImageFilenames.length > 0
           ? copyUserImagesForRun(
               reviewImageFilenames,
@@ -920,6 +928,18 @@ async function launchCrossReviewLoop(
               `xr-img-${crossSessionId.slice(-4)}`
             )
           : [];
+      const reviewImagePaths = [...yunxiaoReviewImagePaths, ...userReviewImagePaths];
+      const reviewNonImageYunxiaoAttachments = isUncommittedScope
+        ? []
+        : (workitem?.attachments || []).filter((att) => {
+            const ext = (att.suffix || att.name.split('.').pop() || '')
+              .replace(/^\./, '')
+              .toLowerCase();
+            return !['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'].includes(ext);
+          });
+      const reviewComments = isUncommittedScope
+        ? []
+        : (workitem?.comments || []).filter((c) => c.content.trim());
       const reviewAttachments =
         reviewAttachmentFilenames.length > 0
           ? copyUserAttachmentsForRun(
@@ -1065,10 +1085,17 @@ async function launchCrossReviewLoop(
           const syncedContextParts = [
             coderBrief ? '主 AI 上下文参考' : '',
             workitem?.descriptionMarkdown?.trim() ? '原单需求描述' : '',
+            reviewComments.length > 0 ? `云效评论 (${reviewComments.length} 条)` : '',
+            yunxiaoReviewImagePaths.length > 0
+              ? `原单截图 (${yunxiaoReviewImagePaths.length} 张)`
+              : '',
+            reviewNonImageYunxiaoAttachments.length > 0
+              ? `原单附件 (${reviewNonImageYunxiaoAttachments.length} 份)`
+              : '',
             repo?.extra_rules?.trim() ? '仓库规范' : '',
             reviewUserNotes ? `人工补充要求 (${reviewUserNotes.length} 字)` : '',
             reviewAttachments.length > 0 ? `${reviewAttachments.length} 份需求附件` : '',
-            reviewImagePaths.length > 0 ? `${reviewImagePaths.length} 张补充截图` : '',
+            userReviewImagePaths.length > 0 ? `${userReviewImagePaths.length} 张补充截图` : '',
           ].filter(Boolean);
 
           if (syncedContextParts.length > 0) {
@@ -1207,11 +1234,15 @@ async function launchCrossReviewLoop(
                     reviewScope,
                     coderBrief,
                     incrementalContext: checkpoint.incrementalContext,
+                    workitemSubject: workitem?.subject || existing.workitem_subject,
                     workitemDescription: workitem?.descriptionMarkdown || '',
+                    workitemComments: reviewComments,
+                    workitemNonImageAttachments: reviewNonImageYunxiaoAttachments,
                     repoExtraRules: repo?.extra_rules || '',
                     userNotes: reviewUserNotes,
                     attachments: reviewAttachments,
                     imageCount: reviewImagePaths.length,
+                    yunxiaoImageCount: yunxiaoReviewImagePaths.length,
                     userInterjections,
                     newUserInterjections: freshForReviewer,
                     interruptedByUser: reviewerReinterjected,
