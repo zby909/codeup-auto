@@ -318,6 +318,7 @@ export const TaskSidebar = memo(function TaskSidebar({
             <button
               type="button"
               onClick={() => onOnlyMineChange(!onlyMine)}
+              title="仅显示我是负责人、参与者或验证者的工作项"
               className={`inline-flex h-6 items-center gap-1 px-2 rounded-md text-[11px] font-medium transition cursor-pointer ${
                 onlyMine
                   ? 'bg-[#F4F4F5] text-[#111113] border border-[#D4D4D8]'

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseYunxiaoRichText } from '../dist/yunxiao/richtext.js';
+import { normalizeWorkitemSummary } from '../dist/yunxiao/client.js';
 import {
   buildCoderContextBriefPrompt,
   buildCoderFixFromReviewPrompt,
@@ -1093,4 +1094,51 @@ test('buildPiExecArgs unlocks coding & MCP tools when resuming a Pi session afte
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('normalizeWorkitemSummary marks isMine when currentUserId matches assignee, participant, or verifier', () => {
+  const baseRaw = {
+    id: 'wi-1',
+    serialNumber: 'FGWH-100',
+    subject: '验证者测试单',
+    assignedTo: { id: 'u-dev', name: '开发A' },
+    participants: [{ id: 'u-pm', name: '产品B' }],
+    status: { id: 's-1', name: '处理中' },
+  };
+
+  assert.equal(normalizeWorkitemSummary(baseRaw, 'u-qa').isMine, false);
+  assert.equal(normalizeWorkitemSummary(baseRaw, 'u-dev').isMine, true);
+  assert.equal(normalizeWorkitemSummary(baseRaw, 'u-pm').isMine, true);
+
+  // Standard Bug verifier object & array
+  assert.equal(
+    normalizeWorkitemSummary({ ...baseRaw, verifier: { id: 'u-qa', name: '测试C' } }, 'u-qa').isMine,
+    true
+  );
+  assert.equal(
+    normalizeWorkitemSummary(
+      { ...baseRaw, verifier: [{ id: 'u-other', name: '测试D' }, { id: 'u-qa', name: '测试C' }] },
+      'u-qa'
+    ).isMine,
+    true
+  );
+
+  // Custom field verifier ("任务验证者")
+  const customRes = normalizeWorkitemSummary(
+    {
+      ...baseRaw,
+      customFieldValues: [
+        {
+          fieldId: 'custom_verifier',
+          fieldName: '任务验证者',
+          fieldFormat: 'multiUser',
+          values: [{ identifier: 'u-qa', displayValue: '测试C' }],
+        },
+      ],
+    },
+    'u-qa'
+  );
+  assert.equal(customRes.isMine, true);
+  assert.deepEqual(customRes.verifierIds, ['u-qa']);
+  assert.equal(customRes.verifierName, '测试C');
 });

@@ -781,6 +781,7 @@ export default function App() {
                 verifierName: res.workitem.verifierName,
                 participantIds: res.workitem.participantIds,
                 participantNames: res.workitem.participantNames,
+                isMine: res.workitem.isMine,
                 priority: res.workitem.priority,
                 seriousLevel: res.workitem.seriousLevel,
                 updatedAt: res.workitem.updatedAt,

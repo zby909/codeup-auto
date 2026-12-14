@@ -489,7 +489,8 @@ function extractVerifiers(
   const idSet = new Set<string>();
   const nameSet = new Set<string>();
   const addUser = (id?: unknown, name?: unknown) => {
-    const cleanId = typeof id === 'string' ? id.trim() : '';
+    const cleanId =
+      typeof id === 'string' || typeof id === 'number' ? String(id).trim() : '';
     const cleanName = typeof name === 'string' ? name.trim() : '';
     if (cleanId) idSet.add(cleanId);
     if (cleanName) nameSet.add(cleanName);
@@ -500,13 +501,25 @@ function extractVerifiers(
   if (Array.isArray(rawVerifier)) {
     for (const v of rawVerifier) {
       if (v && typeof v === 'object') {
-        const obj = v as { id?: unknown; name?: unknown; displayValue?: unknown };
-        addUser(obj.id, obj.name || obj.displayValue);
+        const obj = v as {
+          id?: unknown;
+          identifier?: unknown;
+          userId?: unknown;
+          name?: unknown;
+          displayValue?: unknown;
+        };
+        addUser(obj.id ?? obj.identifier ?? obj.userId, obj.name || obj.displayValue);
       }
     }
   } else if (rawVerifier && typeof rawVerifier === 'object') {
-    const obj = rawVerifier as { id?: unknown; name?: unknown; displayValue?: unknown };
-    addUser(obj.id, obj.name || obj.displayValue);
+    const obj = rawVerifier as {
+      id?: unknown;
+      identifier?: unknown;
+      userId?: unknown;
+      name?: unknown;
+      displayValue?: unknown;
+    };
+    addUser(obj.id ?? obj.identifier ?? obj.userId, obj.name || obj.displayValue);
   }
 
   // 2. Custom fields (e.g., "任务验证者", "验证人", "测试负责人", "QA", "Tester")
@@ -524,7 +537,7 @@ function extractVerifiers(
       if (!Array.isArray(f.values)) continue;
       for (const v of f.values as Array<Record<string, unknown>>) {
         if (!v || typeof v !== 'object') continue;
-        addUser(v.identifier || v.id, v.displayValue || v.name || v.value);
+        addUser(v.identifier ?? v.id ?? v.userId, v.displayValue || v.name || v.value);
       }
     }
   }
@@ -538,7 +551,7 @@ function extractVerifiers(
   };
 }
 
-function normalizeWorkitemSummary(
+export function normalizeWorkitemSummary(
   raw: Record<string, unknown>,
   currentUserId: string
 ): YunxiaoWorkitemSummary {
@@ -561,7 +574,9 @@ function normalizeWorkitemSummary(
   const assignedToId = assignedTo?.id ? String(assignedTo.id) : undefined;
   const isMine =
     Boolean(currentUserId) &&
-    (assignedToId === currentUserId || participantIds.includes(currentUserId));
+    (assignedToId === currentUserId ||
+      participantIds.includes(currentUserId) ||
+      verifierIds.includes(currentUserId));
 
   const categoryId = String(raw.categoryId || '');
   const typeName = String(workitemType?.name || categoryId || '工作项');
