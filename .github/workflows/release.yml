@@ -96,7 +96,11 @@ jobs:
             const shortSha = sha.slice(0, 7);
             const isTag = ref.startsWith("refs/tags/v");
             const isMain = ref === "refs/heads/main";
+            const headVersionTags = isMain
+              ? execFileSync("git", ["tag", "--points-at", "HEAD", "v*"], { encoding: "utf8" }).trim()
+              : "";
             const shouldPublish = isTag || isMain;
+            const makeLatest = isTag || (isMain && !headVersionTags);
             const tag = isTag ? ref.slice("refs/tags/".length) : "latest";
             const title = isTag ? `Codeup Auto ${tag}` : `Codeup Auto v${pkg.version} (${shortSha})`;
             const commitMsg = execFileSync("git", ["log", "-1", "--pretty=%s"], { encoding: "utf8" }).trim();
@@ -108,6 +112,7 @@ jobs:
             fs.appendFileSync(out, `is_tag=${isTag}\n`);
             fs.appendFileSync(out, `is_main=${isMain}\n`);
             fs.appendFileSync(out, `should_publish=${shouldPublish}\n`);
+            fs.appendFileSync(out, `make_latest=${makeLatest}\n`);
 
             const portableRows = (portableManifest.items || []).map((item) => {
               const mb = (item.sizeBytes / (1024 * 1024)).toFixed(1);
@@ -154,7 +159,7 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: ${{ steps.meta.outputs.title }}
           body_path: release/RELEASE_NOTES.md
-          make_latest: true
+          make_latest: ${{ steps.meta.outputs.make_latest }}
           fail_on_unmatched_files: true
           files: |
             release/codeup-auto-prebuilt.zip

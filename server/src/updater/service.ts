@@ -460,13 +460,37 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
     try {
       const commitApiUrl = `https://api.github.com/repos/${local.githubRepo}/commits/${encodeURIComponent(local.branch)}`;
       const rawPkgUrl = `https://raw.githubusercontent.com/${local.githubRepo}/${encodeURIComponent(local.branch)}/package.json`;
-      const manifestUrl = `https://github.com/${local.githubRepo}/releases/latest/download/release-manifest.json`;
+      const latestReleaseApiUrl = `https://api.github.com/repos/${local.githubRepo}/releases/latest`;
+      const floatingManifestUrl = `https://github.com/${local.githubRepo}/releases/latest/download/release-manifest.json`;
 
-      const [commitRaw, pkgRaw, manifestRaw] = await Promise.all([
+      const [commitRaw, pkgRaw, latestReleaseRaw] = await Promise.all([
         httpGetText(commitApiUrl),
         httpGetText(rawPkgUrl, 'application/json').catch(() => ''),
-        httpGetText(manifestUrl, 'application/json').catch(() => ''),
+        httpGetText(latestReleaseApiUrl).catch(() => ''),
       ]);
+
+      // Resolve pinned asset URLs from one atomic GitHub Release tag so manifest & zip
+      // can never come from two different releases during a concurrent tag/main publish.
+      let pinnedReleaseTag = '';
+      const pinnedAssetUrls = new Map<string, string>();
+      if (latestReleaseRaw) {
+        try {
+          const relJson = JSON.parse(latestReleaseRaw) as {
+            tag_name?: string;
+            assets?: Array<{ name?: string; browser_download_url?: string }>;
+          };
+          pinnedReleaseTag = (relJson.tag_name || '').trim();
+          for (const a of relJson.assets || []) {
+            if (a?.name && a?.browser_download_url) {
+              pinnedAssetUrls.set(a.name.trim(), a.browser_download_url.trim());
+            }
+          }
+        } catch {
+          // ignore malformed release metadata
+        }
+      }
+      const manifestUrl = pinnedAssetUrls.get('release-manifest.json') || floatingManifestUrl;
+      const manifestRaw = await httpGetText(manifestUrl, 'application/json').catch(() => '');
 
       const commitJson = JSON.parse(commitRaw) as {
         sha?: string;
@@ -511,7 +535,11 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
             /^[a-zA-Z0-9._-]+\.zip$/.test(mAsset)
           ) {
             prebuiltReady = true;
-            prebuiltUrl = `https://github.com/${local.githubRepo}/releases/latest/download/${encodeURIComponent(mAsset)}`;
+            prebuiltUrl =
+              pinnedAssetUrls.get(mAsset) ||
+              (pinnedReleaseTag
+                ? `https://github.com/${local.githubRepo}/releases/download/${encodeURIComponent(pinnedReleaseTag)}/${encodeURIComponent(mAsset)}`
+                : `https://github.com/${local.githubRepo}/releases/latest/download/${encodeURIComponent(mAsset)}`);
             prebuiltSha256 = mHash;
             prebuiltSizeBytes = Number(manifest.sizeBytes || 0);
           }
@@ -1180,7 +1208,10 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
           await runCommandStreaming(pnpm.command, [...pnpm.prefixArgs, 'install'], {
             cwd: ROOT_DIR,
             shell: pnpm.shell,
-            env: getProxyAwareEnv(),
+            env: {
+              ...getProxyAwareEnv(),
+              npm_config_strict_dep_builds: 'false',
+            },
             timeoutMs: 240_000,
           });
         }
