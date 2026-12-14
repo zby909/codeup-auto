@@ -53,7 +53,13 @@ export function buildClaudeExecArgs(opts: {
   ];
 
   if (isReadOnly) {
-    args.push('--permission-mode', 'plan', '--disallowedTools', CLAUDE_READONLY_DISALLOWED_TOOLS);
+    args.push(
+      '--permission-mode',
+      'plan',
+      '--strict-mcp-config',
+      '--disallowedTools',
+      CLAUDE_READONLY_DISALLOWED_TOOLS
+    );
   } else if (isFullBypass) {
     args.push('--dangerously-skip-permissions');
   } else {

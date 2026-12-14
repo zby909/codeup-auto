@@ -43,11 +43,13 @@ export function buildAgyPlanSettings(): {
   permissions: { allow: string[]; deny: string[] };
 } {
   // agy CLI has no standalone list_dir/grep tools and relies on run_command for folder listing & code search.
-  // Allow read_file(*) + command(*) while strictly denying write_file(*) and mutating/destructive shell commands.
+  // Allow read_file(*) + command(*) while strictly denying write_file(*), mcp(*), and mutating shell commands.
+  // Explicitly denying mcp(*) prevents headless plan/review runs from aborting with
+  // `no output produced — a tool required the "mcp" permission` when MCP defaults to `ask`.
   return {
     permissions: {
       allow: ['read_file(*)', 'command(*)'],
-      deny: ['write_file(*)', `command(regex:${AGY_READONLY_MUTATING_CMD_REGEX})`],
+      deny: ['write_file(*)', 'mcp(*)', `command(regex:${AGY_READONLY_MUTATING_CMD_REGEX})`],
     },
   };
 }

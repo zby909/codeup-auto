@@ -349,6 +349,7 @@ test('buildAgyPlanSettings allows read-only directory/search commands while bloc
   assert.ok(settings.permissions.allow.includes('read_file(*)'));
   assert.ok(settings.permissions.allow.includes('command(*)'));
   assert.ok(settings.permissions.deny.includes('write_file(*)'));
+  assert.ok(settings.permissions.deny.includes('mcp(*)'));
   assert.ok(
     settings.permissions.deny.includes(`command(regex:${AGY_READONLY_MUTATING_CMD_REGEX})`)
   );
@@ -832,6 +833,7 @@ test('buildClaudeExecArgs honors plan readonly, workspace acceptEdits, full bypa
     });
     assert.ok(planArgs.includes('--permission-mode'));
     assert.equal(planArgs[planArgs.indexOf('--permission-mode') + 1], 'plan');
+    assert.ok(planArgs.includes('--strict-mcp-config'));
     assert.ok(planArgs.includes('--disallowedTools'));
     const disallowed = planArgs[planArgs.indexOf('--disallowedTools') + 1];
     assert.ok(disallowed.includes('Edit') && disallowed.includes('Bash') && disallowed.includes('PowerShell'));
