@@ -1,11 +1,14 @@
 import crypto from 'node:crypto';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   DATA_DIR,
   PORT,
+  RUN_ASSETS_DIR,
+  UPLOADS_DIR,
   isHardProtectedBranch,
   isProtectedBranch,
   isReleaseBranch,
@@ -3177,6 +3180,282 @@ Start-Process -FilePath $code.Source -ArgumentList ('"' + $p + '"') -WindowStyle
   }
   spawnDetachedLinux('xdg-open', [worktreePath]);
   return { launched: 'xdg-open', path: worktreePath };
+}
+
+const SAFE_LOCAL_IMAGE_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+};
+
+const MAX_LOCAL_IMAGE_BYTES = 25 * 1024 * 1024;
+
+export interface ParsedLocalFileHref {
+  filePath: string;
+  line?: number;
+  col?: number;
+}
+
+export function parseLocalFileHref(raw: string): ParsedLocalFileHref | null {
+  let s = String(raw || '').trim();
+  if (!s || s.includes('\0')) return null;
+  if (/^(?:https?|mailto|javascript|vbscript|data):/i.test(s)) return null;
+  if (s.startsWith('#')) return null;
+
+  let line: number | undefined;
+  let col: number | undefined;
+
+  const hashIdx = s.indexOf('#');
+  if (hashIdx >= 0) {
+    const hash = s.slice(hashIdx + 1);
+    s = s.slice(0, hashIdx);
+    const m = hash.match(/^L?(\d+)(?:C(\d+))?/i);
+    if (m) {
+      line = Number(m[1]);
+      if (m[2]) col = Number(m[2]);
+    }
+  }
+
+  const qIdx = s.indexOf('?');
+  if (qIdx >= 0) {
+    s = s.slice(0, qIdx);
+  }
+
+  if (/^file:\/\//i.test(s)) {
+    s = s.replace(/^file:\/\/(?:localhost)?/i, '');
+  }
+
+  try {
+    s = decodeURIComponent(s);
+  } catch {
+    // keep raw string if percent-encoding is malformed
+  }
+
+  if (/^\/+[A-Za-z]:[\\/]/.test(s)) {
+    s = s.replace(/^\/+/, '');
+  }
+
+  // Strip trailing :line or :line:col while preserving Windows drive letter (e.g. D:)
+  const lineColMatch = s.match(/^(.*?):(\d+)(?::(\d+))?$/);
+  if (lineColMatch && lineColMatch[1] && !/^[A-Za-z]$/.test(lineColMatch[1])) {
+    s = lineColMatch[1];
+    if (line === undefined) {
+      line = Number(lineColMatch[2]);
+      if (lineColMatch[3]) col = Number(lineColMatch[3]);
+    }
+  }
+
+  s = s.trim();
+  if (!s) return null;
+  return { filePath: s, line, col };
+}
+
+function isRealPathInsideRoot(realFilePath: string, rootDir: string): boolean {
+  if (!rootDir || !fs.existsSync(rootDir)) return false;
+  const normFile = normalizePathForCompare(realFilePath);
+  const normRoot = normalizePathForCompare(rootDir);
+  if (!normFile || !normRoot) return false;
+  const rel = path.relative(normRoot, normFile);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+export interface ResolvedRunLocalFile {
+  filePath: string;
+  mimeType?: string;
+  size?: number;
+  line?: number;
+  col?: number;
+}
+
+export function resolveAllowedRunLocalFile(opts: {
+  runId: string;
+  worktreePath?: string;
+  repoLocalPath?: string;
+  rawHref: string;
+  kind: 'image' | 'code';
+}): { ok: true; file: ResolvedRunLocalFile } | { ok: false; status: number; error: string } {
+  const parsed = parseLocalFileHref(opts.rawHref);
+  if (!parsed) {
+    return { ok: false, status: 400, error: '无效的本地文件路径' };
+  }
+
+  const ext = path.extname(parsed.filePath).toLowerCase();
+  if (opts.kind === 'image' && !SAFE_LOCAL_IMAGE_MIME[ext]) {
+    return { ok: false, status: 400, error: '仅允许预览常见位图格式（png / jpg / webp / gif / bmp）' };
+  }
+
+  const runAssetsDir = path.join(RUN_ASSETS_DIR, opts.runId);
+  const homeDir = os.homedir();
+  const baseRoots = [
+    opts.worktreePath || '',
+    opts.repoLocalPath || '',
+    runAssetsDir,
+    UPLOADS_DIR,
+    os.tmpdir(),
+  ].filter((p) => Boolean(p && fs.existsSync(p)));
+
+  const allowedRoots =
+    opts.kind === 'image'
+      ? [
+          ...baseRoots,
+          path.join(homeDir, '.gemini'),
+          path.join(homeDir, '.codex'),
+          path.join(homeDir, '.claude'),
+          path.join(homeDir, '.pi'),
+        ].filter((p) => Boolean(p && fs.existsSync(p)))
+      : baseRoots;
+
+  const isWinAbs = /^[A-Za-z]:[\\/]/.test(parsed.filePath);
+  const isAbs = isWinAbs || path.isAbsolute(parsed.filePath);
+
+  const candidates: string[] = [];
+  if (isAbs) {
+    candidates.push(path.resolve(parsed.filePath));
+  } else {
+    for (const root of baseRoots) {
+      candidates.push(path.resolve(root, parsed.filePath));
+    }
+  }
+
+  let matchedRealPath = '';
+  let sawExistingOutsideRoot = false;
+
+  for (const cand of candidates) {
+    if (!fs.existsSync(cand)) continue;
+    let realPath = '';
+    try {
+      realPath = fs.realpathSync(cand);
+    } catch {
+      continue;
+    }
+    const insideAllowed = allowedRoots.some((root) => isRealPathInsideRoot(realPath, root));
+    if (!insideAllowed) {
+      sawExistingOutsideRoot = true;
+      continue;
+    }
+    matchedRealPath = realPath;
+    break;
+  }
+
+  if (!matchedRealPath) {
+    if (sawExistingOutsideRoot) {
+      return { ok: false, status: 403, error: '安全限制：拒绝访问当前工作区与受信任目录之外的文件' };
+    }
+    return {
+      ok: false,
+      status: 404,
+      error: opts.kind === 'image' ? '本地截图文件不存在或已被清理' : '本地文件不存在或已被清理',
+    };
+  }
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(matchedRealPath);
+  } catch {
+    return { ok: false, status: 404, error: '无法读取目标文件信息' };
+  }
+  if (!stat.isFile()) {
+    return { ok: false, status: 400, error: '目标路径不是常规文件' };
+  }
+  if (opts.kind === 'image') {
+    const realExt = path.extname(matchedRealPath).toLowerCase();
+    const mimeType = SAFE_LOCAL_IMAGE_MIME[realExt];
+    if (!mimeType) {
+      return { ok: false, status: 400, error: '目标文件不是受支持的图片格式' };
+    }
+    if (stat.size > MAX_LOCAL_IMAGE_BYTES) {
+      return { ok: false, status: 413, error: '图片文件过大（上限 25 MB）' };
+    }
+    return {
+      ok: true,
+      file: {
+        filePath: matchedRealPath,
+        mimeType,
+        size: stat.size,
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    file: {
+      filePath: matchedRealPath,
+      line: parsed.line,
+      col: parsed.col,
+    },
+  };
+}
+
+export function openFileInEditor(
+  filePath: string,
+  line?: number,
+  col?: number
+): { launched: string; path: string } {
+  if (!filePath || !fs.existsSync(filePath)) {
+    throw new Error('目标文件不存在或已被清理');
+  }
+  const hasLine = typeof line === 'number' && Number.isFinite(line) && line > 0;
+  const hasCol = hasLine && typeof col === 'number' && Number.isFinite(col) && col > 0;
+
+  if (process.platform === 'win32') {
+    assertInteractiveWindowsDesktop('VS Code 文件定位');
+    const winPath = path.win32.resolve(filePath);
+    const gotoTarget = hasLine ? `${winPath}:${line}${hasCol ? `:${col}` : ''}` : winPath;
+    const args = hasLine ? ['--goto', gotoTarget] : [winPath];
+    const vscodeCandidates = [
+      path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Microsoft VS Code', 'Code.exe'),
+      'C:\\Program Files\\Microsoft VS Code\\Code.exe',
+      'C:\\Program Files (x86)\\Microsoft VS Code\\Code.exe',
+    ];
+    const codeExe = vscodeCandidates.find((p) => fs.existsSync(p));
+    if (codeExe) {
+      const child = spawn(codeExe, args, {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+      });
+      child.on('error', () => {
+        // ignore async spawn errors after unref
+      });
+      child.unref();
+    } else {
+      const psGoto = `'${gotoTarget.replace(/'/g, "''")}'`;
+      const psArgList = hasLine ? `'--goto', ('"' + $p + '"')` : `('"' + $p + '"')`;
+      runHiddenPowerShellScript(`
+$p = ${psGoto}
+$code = Get-Command code.cmd, code.exe, code -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $code) { throw '未在本机 PATH 中找到 VS Code (code)' }
+Start-Process -FilePath $code.Source -ArgumentList @(${psArgList}) -WindowStyle Hidden
+`.trim());
+    }
+    return { launched: 'vscode', path: gotoTarget };
+  }
+
+  const gotoTarget = hasLine ? `${filePath}:${line}${hasCol ? `:${col}` : ''}` : filePath;
+  const args = hasLine ? ['--goto', gotoTarget] : [filePath];
+  const spawnDetached = (cmd: string, cmdArgs: string[]) => {
+    const child = spawn(cmd, cmdArgs, { detached: true, stdio: 'ignore' });
+    child.on('error', () => {
+      // ignore async spawn errors after unref
+    });
+    child.unref();
+  };
+
+  if (process.platform === 'darwin') {
+    const codeRes = spawnSync('which', ['code'], { encoding: 'utf8' });
+    if (codeRes.status === 0) {
+      spawnDetached('code', args);
+    } else {
+      spawnDetached('open', ['-a', 'Visual Studio Code', filePath]);
+    }
+    return { launched: 'vscode', path: gotoTarget };
+  }
+
+  spawnDetached('code', args);
+  return { launched: 'vscode', path: gotoTarget };
 }
 
 export async function pickLocalFolderDialog(): Promise<string | null> {

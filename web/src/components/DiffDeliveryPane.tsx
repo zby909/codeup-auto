@@ -34,6 +34,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { confirmDialog } from './ConfirmDialogHost';
+import { ImageLightbox } from './ImageLightbox';
 import { MarkdownView } from './MarkdownView';
 import {
   clearRunDeliveryDraft,
@@ -120,6 +121,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 }: DiffDeliveryPaneProps) {
   const [diff, setDiff] = useState<WorktreeDiffResult | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
+  const [previewImg, setPreviewImg] = useState<string | null>(null);
   const [openingTarget, setOpeningTarget] = useState<OpenWorktreeTarget | null>(null);
   const [revertingPath, setRevertingPath] = useState<string | null>(null);
 
@@ -2004,7 +2006,11 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 </div>
                 {showReviewPreview && crossSummary.latestReviewerMarkdown && (
                   <div className="mx-3 mb-3 pt-3 border-t border-[#E4E4E7] max-h-72 overflow-y-auto rounded-lg bg-white px-4 py-3 border">
-                    <MarkdownView content={crossSummary.latestReviewerMarkdown} />
+                    <MarkdownView
+                      content={crossSummary.latestReviewerMarkdown}
+                      runId={run.id}
+                      onPreviewImg={setPreviewImg}
+                    />
                   </div>
                 )}
               </div>
@@ -2703,6 +2709,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           </div>
         </div>
       </div>
+      <ImageLightbox src={previewImg} onClose={() => setPreviewImg(null)} />
     </div>
   );
 });

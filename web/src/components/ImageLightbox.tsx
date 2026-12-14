@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Minus, Plus, RotateCcw, X } from 'lucide-react';
+import { AlertTriangle, Minus, Plus, RotateCcw, X } from 'lucide-react';
 
 interface ImageLightboxProps {
   src: string | null;
@@ -21,6 +21,7 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
   const [scale, setScale] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
 
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const scaleRef = useRef(1);
@@ -40,6 +41,7 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
     setScale(1);
     setOffset({ x: 0, y: 0 });
     setDragging(false);
+    setLoadFailed(false);
     dragStateRef.current = null;
   }, [src]);
 
@@ -132,72 +134,88 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
         <X className="w-5 h-5" />
       </button>
 
-      {/* Zoomable & Pannable Image */}
-      <img
-        src={src}
-        alt={alt}
-        draggable={false}
-        style={{
-          transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
-          transition: dragging ? 'none' : 'transform 120ms cubic-bezier(0.22, 1, 0.36, 1)',
-        }}
-        className={`max-w-[92vw] max-h-[84vh] rounded-xl shadow-2xl border border-white/15 bg-white object-contain will-change-transform ${
-          scale > 1
-            ? dragging
-              ? 'cursor-grabbing'
-              : 'cursor-grab'
-            : 'cursor-zoom-in'
-        }`}
-        onClick={(e) => e.stopPropagation()}
-        onDoubleClick={(e) => {
-          e.stopPropagation();
-          if (scaleRef.current > 1.05) {
-            handleReset();
-          } else {
-            setScale(2);
-          }
-        }}
-        onPointerDown={(e) => {
-          if (scaleRef.current <= 1) return;
-          e.stopPropagation();
-          e.currentTarget.setPointerCapture(e.pointerId);
-          dragStateRef.current = {
-            pointerId: e.pointerId,
-            startX: e.clientX,
-            startY: e.clientY,
-            originX: offset.x,
-            originY: offset.y,
-            moved: false,
-          };
-          setDragging(true);
-        }}
-        onPointerMove={(e) => {
-          const st = dragStateRef.current;
-          if (!st || st.pointerId !== e.pointerId) return;
-          const dx = e.clientX - st.startX;
-          const dy = e.clientY - st.startY;
-          if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
-            st.moved = true;
-          }
-          setOffset({ x: st.originX + dx, y: st.originY + dy });
-        }}
-        onPointerUp={(e) => {
-          const st = dragStateRef.current;
-          if (!st || st.pointerId !== e.pointerId) return;
-          if (st.moved) {
-            suppressBackdropClickRef.current = true;
-            window.setTimeout(() => {
-              suppressBackdropClickRef.current = false;
-            }, 60);
-          }
-          dragStateRef.current = null;
-          setDragging(false);
-        }}
-        onPointerCancel={() => {
-          dragStateRef.current = null;
-          setDragging(false);
-        }}
-      />
+      {/* Zoomable & Pannable Image (or clean error fallback if local temp file was cleaned up) */}
+      {loadFailed ? (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="rounded-xl border border-white/15 bg-zinc-900/95 text-zinc-100 px-6 py-5 shadow-2xl max-w-md text-center space-y-2"
+        >
+          <div className="inline-flex items-center justify-center w-10 h-10 rounded-full bg-amber-500/15 text-amber-400">
+            <AlertTriangle className="w-5 h-5" />
+          </div>
+          <div className="text-sm font-medium">图片无法加载</div>
+          <div className="text-xs text-zinc-400 leading-relaxed">
+            该本地截图文件可能已被系统临时目录或 Worktree 清理，或不在当前任务允许读取的目录范围内。
+          </div>
+        </div>
+      ) : (
+        <img
+          src={src}
+          alt={alt}
+          draggable={false}
+          onError={() => setLoadFailed(true)}
+          style={{
+            transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
+            transition: dragging ? 'none' : 'transform 120ms cubic-bezier(0.22, 1, 0.36, 1)',
+          }}
+          className={`max-w-[92vw] max-h-[84vh] rounded-xl shadow-2xl border border-white/15 bg-white object-contain will-change-transform ${
+            scale > 1
+              ? dragging
+                ? 'cursor-grabbing'
+                : 'cursor-grab'
+              : 'cursor-zoom-in'
+          }`}
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            if (scaleRef.current > 1.05) {
+              handleReset();
+            } else {
+              setScale(2);
+            }
+          }}
+          onPointerDown={(e) => {
+            if (scaleRef.current <= 1) return;
+            e.stopPropagation();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            dragStateRef.current = {
+              pointerId: e.pointerId,
+              startX: e.clientX,
+              startY: e.clientY,
+              originX: offset.x,
+              originY: offset.y,
+              moved: false,
+            };
+            setDragging(true);
+          }}
+          onPointerMove={(e) => {
+            const st = dragStateRef.current;
+            if (!st || st.pointerId !== e.pointerId) return;
+            const dx = e.clientX - st.startX;
+            const dy = e.clientY - st.startY;
+            if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+              st.moved = true;
+            }
+            setOffset({ x: st.originX + dx, y: st.originY + dy });
+          }}
+          onPointerUp={(e) => {
+            const st = dragStateRef.current;
+            if (!st || st.pointerId !== e.pointerId) return;
+            if (st.moved) {
+              suppressBackdropClickRef.current = true;
+              window.setTimeout(() => {
+                suppressBackdropClickRef.current = false;
+              }, 60);
+            }
+            dragStateRef.current = null;
+            setDragging(false);
+          }}
+          onPointerCancel={() => {
+            dragStateRef.current = null;
+            setDragging(false);
+          }}
+        />
+      )}
 
       {/* Bottom Floating Zoom Controls */}
       <div

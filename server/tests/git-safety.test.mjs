@@ -36,7 +36,9 @@ const {
   isWorktreeCommitEditMsgHookError,
   isolateWorktreeNodeModules,
   mergeBranchesLocal,
+  parseLocalFileHref,
   prepareDirectWorkspace,
+  resolveAllowedRunLocalFile,
   resolveEffectiveWorktreeDepsMode,
   revertWorktreeFile,
 } = await import('../dist/git/service.js');
@@ -1293,5 +1295,102 @@ test('mergeBranchesLocal auto-rebases exclusive worktree branches for FF merge a
     fs.rmSync(bareOrigin, { recursive: true, force: true });
     fs.rmSync(mainRepo, { recursive: true, force: true });
     fs.rmSync(peerRepo, { recursive: true, force: true });
+  }
+});
+
+test('parseLocalFileHref and resolveAllowedRunLocalFile safely resolve run images & code files while blocking traversal and unsafe formats', () => {
+  assert.deepEqual(parseLocalFileHref('file:///D:/code/app/a.vue#L12-L34'), {
+    filePath: 'D:/code/app/a.vue',
+    line: 12,
+    col: undefined,
+  });
+  assert.deepEqual(parseLocalFileHref('file:///d%3A/code/v2-dark-top.png'), {
+    filePath: 'd:/code/v2-dark-top.png',
+    line: undefined,
+    col: undefined,
+  });
+  assert.deepEqual(parseLocalFileHref('src/demo.ts:42:7'), {
+    filePath: 'src/demo.ts',
+    line: 42,
+    col: 7,
+  });
+  assert.equal(parseLocalFileHref('https://example.com/a.png'), null);
+  assert.equal(parseLocalFileHref('javascript:alert(1)'), null);
+
+  const fakeWorktree = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-local-img-wt-'));
+  const outsideDir = fs.mkdtempSync(path.join(testDataRoot, 'outside-dir-'));
+  try {
+    const wtImg = path.join(fakeWorktree, 'v2-dark-top.png');
+    const wtSvg = path.join(fakeWorktree, 'evil.svg');
+    const wtCode = path.join(fakeWorktree, 'src', 'panel.vue');
+    const outsideImg = path.join(outsideDir, 'secret.png');
+    fs.mkdirSync(path.dirname(wtCode), { recursive: true });
+    fs.writeFileSync(wtImg, Buffer.from('fake-png'));
+    fs.writeFileSync(wtSvg, '<svg onload="alert(1)"/>', 'utf8');
+    fs.writeFileSync(wtCode, '<template/>', 'utf8');
+    fs.writeFileSync(outsideImg, Buffer.from('outside'));
+
+    // Relative & file:/// image inside worktree resolves cleanly
+    const resRelImg = resolveAllowedRunLocalFile({
+      runId: 'run-local-1',
+      worktreePath: fakeWorktree,
+      rawHref: 'v2-dark-top.png',
+      kind: 'image',
+    });
+    assert.equal(resRelImg.ok, true);
+    if (resRelImg.ok) {
+      assert.equal(resRelImg.file.mimeType, 'image/png');
+      assert.equal(resRelImg.file.filePath, fs.realpathSync(wtImg));
+    }
+
+    const fileUrl = `file:///${wtImg.replace(/\\/g, '/').replace(/^\/+/, '')}`;
+    const resUrlImg = resolveAllowedRunLocalFile({
+      runId: 'run-local-1',
+      worktreePath: fakeWorktree,
+      rawHref: fileUrl,
+      kind: 'image',
+    });
+    assert.equal(resUrlImg.ok, true);
+
+    // SVG must be rejected by raster image whitelist
+    const resSvg = resolveAllowedRunLocalFile({
+      runId: 'run-local-1',
+      worktreePath: fakeWorktree,
+      rawHref: wtSvg,
+      kind: 'image',
+    });
+    assert.equal(resSvg.ok, false);
+    if (!resSvg.ok) assert.equal(resSvg.status, 400);
+
+    // Code file with #L12 resolves with line number
+    const resCode = resolveAllowedRunLocalFile({
+      runId: 'run-local-1',
+      worktreePath: fakeWorktree,
+      rawHref: 'src/panel.vue#L12',
+      kind: 'code',
+    });
+    assert.equal(resCode.ok, true);
+    if (resCode.ok) {
+      assert.equal(resCode.file.line, 12);
+      assert.equal(resCode.file.filePath, fs.realpathSync(wtCode));
+    }
+
+    // Outside directory (note: testDataRoot is inside os.tmpdir() in test setup, so test home-unrelated root check via non-existent or non-temp path)
+    const winSysFile = process.platform === 'win32'
+      ? path.join(process.env.WINDIR || 'C:\\Windows', 'win.ini')
+      : '/etc/hosts';
+    if (fs.existsSync(winSysFile)) {
+      const resOutsideCode = resolveAllowedRunLocalFile({
+        runId: 'run-local-1',
+        worktreePath: fakeWorktree,
+        rawHref: winSysFile,
+        kind: 'code',
+      });
+      assert.equal(resOutsideCode.ok, false);
+      if (!resOutsideCode.ok) assert.equal(resOutsideCode.status, 403);
+    }
+  } finally {
+    fs.rmSync(fakeWorktree, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
   }
 });

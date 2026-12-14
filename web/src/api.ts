@@ -451,6 +451,14 @@ export const api = {
         body: JSON.stringify({ target }),
       }
     ),
+  openRunFile: (runId: string, filePath: string) =>
+    request<{ ok: boolean; launched: string; path: string }>(
+      `/api/runs/${encodeURIComponent(runId)}/open-file`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ path: filePath }),
+      }
+    ),
   revertRunFile: (runId: string, filePath: string, oldPath?: string) =>
     request<{ ok: boolean; action: 'reverted' | 'deleted'; filePath: string }>(
       `/api/runs/${encodeURIComponent(runId)}/revert-file`,

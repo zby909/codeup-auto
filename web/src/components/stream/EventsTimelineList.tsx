@@ -84,14 +84,18 @@ const UserMessageImageStrip = memo(function UserMessageImageStrip({
 
 const AssistantMessageCard = memo(function AssistantMessageCard({
   ev,
+  runId,
   serialNumber,
   canPostYunxiao,
   onPostYunxiao,
+  onPreviewImage,
 }: {
   ev: RunEventRecord;
+  runId?: string;
   serialNumber?: string;
   canPostYunxiao?: boolean;
   onPostYunxiao?: (markdown: string) => Promise<void>;
+  onPreviewImage?: (url: string) => void;
 }) {
   const [showRaw, setShowRaw] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -245,7 +249,7 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
           {ev.content}
         </pre>
       ) : (
-        <MarkdownView content={ev.content} />
+        <MarkdownView content={ev.content} runId={runId} onPreviewImg={onPreviewImage} />
       )}
     </div>
   );
@@ -716,9 +720,11 @@ export const EventsTimelineList = memo(function EventsTimelineList({
             <AssistantMessageCard
               key={ev.seq}
               ev={ev}
+              runId={runId}
               serialNumber={serialNumber}
               canPostYunxiao={canPostYunxiao}
               onPostYunxiao={onPostYunxiao}
+              onPreviewImage={onPreviewImage}
             />
           );
         }

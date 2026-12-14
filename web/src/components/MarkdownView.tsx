@@ -1,9 +1,73 @@
-import { memo, useState } from 'react';
-import { Check, Copy } from 'lucide-react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Check, Copy, Image as ImageIcon } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { api } from '../api';
 
 const REMARK_PLUGINS = [remarkGfm];
+const LOCAL_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
+
+function safeMarkdownUrlTransform(url: string): string {
+  const trimmed = String(url || '').trim();
+  if (!trimmed) return '';
+  if (/^(?:https?:|mailto:|file:)/i.test(trimmed)) return trimmed;
+  if (/^data:image\/(?:png|jpe?g|gif|webp|bmp);base64,/i.test(trimmed)) return trimmed;
+  if (/^[A-Za-z]:[\\/]/.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('/') || trimmed.startsWith('#') || trimmed.startsWith('./') || trimmed.startsWith('../')) {
+    return trimmed;
+  }
+  const colonIdx = trimmed.indexOf(':');
+  const slashIdx = trimmed.search(/[\\/?#]/);
+  // Allow relative paths without a dangerous URL scheme (also allow foo.vue:12 line suffixes)
+  if (colonIdx === -1 || (slashIdx !== -1 && colonIdx > slashIdx)) {
+    return trimmed;
+  }
+  if (/:\d+(?::\d+)?(?:$|[?#])/.test(trimmed) && !/^(?:javascript|vbscript|data):/i.test(trimmed)) {
+    return trimmed;
+  }
+  return '';
+}
+
+function stripHrefSuffix(href: string): string {
+  let clean = href.trim();
+  const hashIdx = clean.indexOf('#');
+  if (hashIdx >= 0) clean = clean.slice(0, hashIdx);
+  const qIdx = clean.indexOf('?');
+  if (qIdx >= 0) clean = clean.slice(0, qIdx);
+  clean = clean.replace(/:(\d+)(?::\d+)?$/, '');
+  return clean;
+}
+
+function classifyHref(href?: string): 'external' | 'local-image' | 'local-file' {
+  const raw = (href || '').trim();
+  if (
+    !raw ||
+    /^(?:https?:|mailto:|data:)/i.test(raw) ||
+    raw.startsWith('#') ||
+    raw.startsWith('/api/')
+  ) {
+    return 'external';
+  }
+  const cleanPath = stripHrefSuffix(raw);
+  if (LOCAL_IMAGE_EXT_RE.test(cleanPath)) {
+    return 'local-image';
+  }
+  if (
+    /^file:\/\//i.test(raw) ||
+    /^[A-Za-z]:[\\/]/.test(raw) ||
+    raw.startsWith('/') ||
+    raw.startsWith('./') ||
+    raw.startsWith('../') ||
+    /\.[a-z0-9]{1,8}$/i.test(cleanPath)
+  ) {
+    return 'local-file';
+  }
+  return 'external';
+}
+
+function buildRunLocalImageUrl(runId: string, rawPath: string): string {
+  return `/api/runs/${encodeURIComponent(runId)}/local-image?path=${encodeURIComponent(rawPath)}`;
+}
 
 function CodeBlock({
   className,
@@ -146,11 +210,96 @@ const MARKDOWN_COMPONENTS: Components = {
 
 export const MarkdownView = memo(function MarkdownView({
   content,
+  runId,
   onPreviewImg,
 }: {
   content: string;
+  runId?: string;
   onPreviewImg?: (url: string) => void;
 }) {
+  const [openFileErr, setOpenFileErr] = useState('');
+  const errTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (errTimerRef.current) clearTimeout(errTimerRef.current);
+    };
+  }, []);
+
+  const showFileErr = useCallback((text: string) => {
+    setOpenFileErr(text);
+    if (errTimerRef.current) clearTimeout(errTimerRef.current);
+    errTimerRef.current = setTimeout(() => setOpenFileErr(''), 4000);
+  }, []);
+
+  const components = useMemo<Components>(() => {
+    if (!runId) return MARKDOWN_COMPONENTS;
+    return {
+      ...MARKDOWN_COMPONENTS,
+      a: ({ href, children }) => {
+        const kind = classifyHref(href);
+        if (href && kind === 'local-image') {
+          const proxyUrl = buildRunLocalImageUrl(runId, href);
+          return (
+            <button
+              type="button"
+              onClick={() => {
+                if (onPreviewImg) {
+                  onPreviewImg(proxyUrl);
+                } else {
+                  window.open(proxyUrl, '_blank', 'noopener,noreferrer');
+                }
+              }}
+              className="inline-flex items-center gap-1 align-baseline text-[#2563EB] underline decoration-[#2563EB]/35 hover:text-[#1D4ED8] hover:decoration-[#1D4ED8] underline-offset-[3px] cursor-pointer transition"
+              title="点击预览本地截图"
+            >
+              <ImageIcon className="w-3 h-3 shrink-0 self-center opacity-80" />
+              <span>{children}</span>
+            </button>
+          );
+        }
+        if (href && kind === 'local-file') {
+          return (
+            <button
+              type="button"
+              onClick={() => {
+                void api.openRunFile(runId, href).catch((err) => {
+                  showFileErr(err instanceof Error ? err.message : String(err));
+                });
+              }}
+              className="inline text-left text-[#2563EB] underline decoration-[#2563EB]/35 hover:text-[#1D4ED8] hover:decoration-[#1D4ED8] underline-offset-[3px] cursor-pointer transition"
+              title="在 VS Code 中打开本地文件"
+            >
+              {children}
+            </button>
+          );
+        }
+        return (
+          <a
+            href={href}
+            target="_blank"
+            rel="noreferrer"
+            className="text-[#2563EB] underline decoration-[#2563EB]/35 hover:text-[#1D4ED8] hover:decoration-[#1D4ED8] underline-offset-[3px] transition"
+          >
+            {children}
+          </a>
+        );
+      },
+      img: ({ src, alt }) => {
+        const resolvedSrc =
+          src && classifyHref(src) === 'local-image' ? buildRunLocalImageUrl(runId, src) : src;
+        return (
+          <img
+            src={resolvedSrc}
+            alt={alt || ''}
+            loading="lazy"
+            className="max-w-full max-h-96 rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] my-2 object-contain"
+          />
+        );
+      },
+    };
+  }, [runId, onPreviewImg, showFileErr]);
+
   return (
     <div
       onClick={
@@ -168,9 +317,18 @@ export const MarkdownView = memo(function MarkdownView({
         onPreviewImg ? ' [&_img]:cursor-zoom-in' : ''
       }`}
     >
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        urlTransform={safeMarkdownUrlTransform}
+        components={components}
+      >
         {content}
       </ReactMarkdown>
+      {openFileErr && (
+        <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1">
+          {openFileErr}
+        </div>
+      )}
     </div>
   );
 });

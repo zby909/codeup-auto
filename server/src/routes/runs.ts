@@ -21,7 +21,9 @@ import {
   isSafeBranchName,
   isolateWorktreeNodeModules,
   mergeBranchesLocal,
+  openFileInEditor,
   openWorktreeExternally,
+  resolveAllowedRunLocalFile,
   revertWorktreeFile,
   runCheckCommand,
 } from '../git/service.js';
@@ -867,6 +869,71 @@ runsRouter.post('/:id/open', (req, res, next) => {
     }
     const result = openWorktreeExternally(run.worktree_path, target);
     res.json({ ok: true, target, ...result });
+  } catch (err) {
+    next(err);
+  }
+});
+
+runsRouter.get('/:id/local-image', (req, res, next) => {
+  try {
+    const fetchSite =
+      typeof req.headers['sec-fetch-site'] === 'string'
+        ? req.headers['sec-fetch-site'].trim().toLowerCase()
+        : '';
+    if (fetchSite === 'cross-site') {
+      res.status(403).json({ error: '禁止跨站读取本机截图资源' });
+      return;
+    }
+    const run = getRunById(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: '未找到执行记录' });
+      return;
+    }
+    const rawHref = typeof req.query.path === 'string' ? req.query.path : '';
+    const repo = getRepoById(run.repo_id);
+    const resolved = resolveAllowedRunLocalFile({
+      runId: run.id,
+      worktreePath: run.worktree_path,
+      repoLocalPath: repo?.local_path,
+      rawHref,
+      kind: 'image',
+    });
+    if (!resolved.ok) {
+      res.status(resolved.status).json({ error: resolved.error });
+      return;
+    }
+    res.setHeader('Content-Type', resolved.file.mimeType || 'application/octet-stream');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader('Cache-Control', 'private, max-age=60');
+    res.sendFile(resolved.file.filePath);
+  } catch (err) {
+    next(err);
+  }
+});
+
+runsRouter.post('/:id/open-file', (req, res, next) => {
+  try {
+    const run = getRunById(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: '未找到执行记录' });
+      return;
+    }
+    const rawHref = typeof req.body?.path === 'string' ? req.body.path : '';
+    const repo = getRepoById(run.repo_id);
+    const resolved = resolveAllowedRunLocalFile({
+      runId: run.id,
+      worktreePath: run.worktree_path,
+      repoLocalPath: repo?.local_path,
+      rawHref,
+      kind: 'code',
+    });
+    if (!resolved.ok) {
+      res.status(resolved.status).json({ error: resolved.error });
+      return;
+    }
+    const result = openFileInEditor(resolved.file.filePath, resolved.file.line, resolved.file.col);
+    res.json({ ok: true, ...result });
   } catch (err) {
     next(err);
   }

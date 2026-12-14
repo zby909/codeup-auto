@@ -1859,7 +1859,7 @@ export const RunStreamPane = memo(function RunStreamPane({
                       {streamingText.length} 字
                     </span>
                   </div>
-                  <MarkdownView content={streamingText} />
+                  <MarkdownView content={streamingText} runId={run.id} onPreviewImg={setPreviewImg} />
                 </div>
               </div>
             )}
