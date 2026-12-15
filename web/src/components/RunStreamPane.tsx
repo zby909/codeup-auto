@@ -10,6 +10,7 @@ import {
   Clock,
   Code2,
   Copy,
+  FlaskConical,
   FolderGit2,
   FolderOpen,
   GitBranch,
@@ -1538,16 +1539,23 @@ export const RunStreamPane = memo(function RunStreamPane({
   }, [run?.status, events]);
 
   if (!run) {
+    const isTestcase = Boolean(workitem?.isTestcase);
     return (
       <div className="flex-1 flex flex-col items-center justify-center p-10 text-center bg-[#FAFAFA] space-y-3.5">
         <div className="w-11 h-11 rounded-xl bg-white border border-[#E4E4E7] flex items-center justify-center shadow-xs">
-          <Bot className="w-5 h-5 text-[#52525B]" />
+          {isTestcase ? (
+            <FlaskConical className="w-5 h-5 text-[#52525B]" />
+          ) : (
+            <Bot className="w-5 h-5 text-[#52525B]" />
+          )}
         </div>
         <div className="text-[15px] font-semibold tracking-[-0.015em] text-[#111113]">
-          尚未启动 AI 会话
+          {isTestcase ? '尚未启动 AI 测试会话' : '尚未启动 AI 会话'}
         </div>
         <div className="text-xs text-[#71717A] max-w-md leading-relaxed">
-          可在「01 需求与补充」底部选好本地仓库与 AI 引擎后启动，或直接点下方新建会话；建议先「只读出方案」，确认后再切「编码执行」。
+          {isTestcase
+            ? '可在「01 用例与补充」底部确认执行引擎后直接点「开始 AI 测试」（默认免绑仓库独立沙盒），或先「仅分析用例」。'
+            : '可在「01 需求与补充」底部选好本地仓库与 AI 引擎后启动，或直接点下方新建会话；建议先「只读出方案」，确认后再切「编码执行」。'}
         </div>
         <div className="flex items-center gap-2 pt-1">
           {onGoToContext && (
@@ -1556,7 +1564,7 @@ export const RunStreamPane = memo(function RunStreamPane({
               onClick={onGoToContext}
               className="btn-secondary h-8 px-3 text-xs"
             >
-              前往 01 需求与补充
+              {isTestcase ? '前往 01 用例与补充' : '前往 01 需求与补充'}
             </button>
           )}
           {onOpenNewRunModal && (
@@ -1565,7 +1573,7 @@ export const RunStreamPane = memo(function RunStreamPane({
               onClick={onOpenNewRunModal}
               className="btn-primary h-8 px-3.5 text-xs"
             >
-              新建 AI 会话
+              {isTestcase ? '新建测试会话' : '新建 AI 会话'}
             </button>
           )}
         </div>
@@ -1574,6 +1582,11 @@ export const RunStreamPane = memo(function RunStreamPane({
   }
 
   const isRunning = run.status === 'running';
+  const isScratchRun = run.repo_id === SCRATCH_REPO_ID;
+  const isNonGitRun =
+    isScratchRun ||
+    Boolean(repo && repo.is_git === false) ||
+    (run.workspace_mode === 'direct' && !run.branch_name);
   const displayedModel =
     run.actual_model ||
     run.model ||
@@ -1616,63 +1629,62 @@ export const RunStreamPane = memo(function RunStreamPane({
       {/* Crisp Single-line Telemetry & Action Ribbon */}
       <div className="px-6 py-1.5 border-b border-[#E4E4E7] bg-white flex items-center justify-between gap-2 text-[11px] shrink-0 flex-wrap xl:flex-nowrap">
         <div className="flex items-center gap-1.5 text-[#71717A] min-w-0 overflow-hidden">
-          {/* Active Local Repository */}
-          {(() => {
-            const isScratch = run.repo_id === SCRATCH_REPO_ID;
-            const repoDisplayName = isScratch
-              ? '独立测试工作区'
-              : repo?.name ||
-                (run.workspace_mode === 'direct' && run.worktree_path
-                  ? run.worktree_path.split(/[\\/]/).filter(Boolean).pop() || ''
-                  : '');
-            if (!repoDisplayName) return null;
-            return (
-              <>
-                <span
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#111113] font-medium shrink-0 max-w-[160px] 2xl:max-w-[220px]"
-                  title={repo?.local_path || run.worktree_path || repoDisplayName}
-                >
-                  <FolderGit2 className="w-3 h-3 shrink-0 text-[#52525B]" />
-                  <span className="truncate">{repoDisplayName}</span>
-                </span>
-                <span className="text-[#D4D4D8] shrink-0">·</span>
-              </>
-            );
-          })()}
+          {/* Active Local Repository / Sandbox & Branch */}
+          {isScratchRun ? (
+            <span
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 font-medium shrink-0"
+              title={run.worktree_path || '免绑仓库独立测试沙盒'}
+            >
+              <FlaskConical className="w-3 h-3 shrink-0" />
+              <span>独立测试沙盒</span>
+            </span>
+          ) : (
+            <>
+              {(() => {
+                const repoDisplayName =
+                  repo?.name ||
+                  (run.workspace_mode === 'direct' && run.worktree_path
+                    ? run.worktree_path.split(/[\\/]/).filter(Boolean).pop() || ''
+                    : '');
+                if (!repoDisplayName) return null;
+                return (
+                  <>
+                    <span
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#111113] font-medium shrink-0 max-w-[160px] 2xl:max-w-[220px]"
+                      title={repo?.local_path || run.worktree_path || repoDisplayName}
+                    >
+                      <FolderGit2 className="w-3 h-3 shrink-0 text-[#52525B]" />
+                      <span className="truncate">{repoDisplayName}</span>
+                    </span>
+                    <span className="text-[#D4D4D8] shrink-0">·</span>
+                  </>
+                );
+              })()}
 
-          {/* Branch / Non-Git Workspace Badge */}
-          {(() => {
-            const isScratch = run.repo_id === SCRATCH_REPO_ID;
-            const isNonGit =
-              isScratch ||
-              Boolean(repo && repo.is_git === false) ||
-              (run.workspace_mode === 'direct' && !run.branch_name);
-            if (isNonGit) {
-              return (
+              {isNonGitRun ? (
                 <span
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 font-medium shrink-0"
                   title={run.worktree_path || ''}
                 >
-                  <span>{isScratch ? '独立测试沙盒' : '非 Git 目录'}</span>
+                  <span>非 Git 目录</span>
                 </span>
-              );
-            }
-            return (
-              <span
-                className={`inline-flex items-center gap-1 font-mono shrink-0 ${
-                  run.workspace_mode === 'direct' ? 'text-amber-700 font-medium' : 'text-[#3F3F46]'
-                }`}
-                title={run.worktree_path || ''}
-              >
-                <GitBranch className="w-3 h-3 shrink-0 opacity-75" />
-                <span className="truncate max-w-[155px] 2xl:max-w-[220px]">
-                  {run.workspace_mode === 'direct'
-                    ? `主目录 · ${run.branch_name || '当前分支'}`
-                    : run.branch_name || '准备分支...'}
+              ) : (
+                <span
+                  className={`inline-flex items-center gap-1 font-mono shrink-0 ${
+                    run.workspace_mode === 'direct' ? 'text-amber-700 font-medium' : 'text-[#3F3F46]'
+                  }`}
+                  title={run.worktree_path || ''}
+                >
+                  <GitBranch className="w-3 h-3 shrink-0 opacity-75" />
+                  <span className="truncate max-w-[155px] 2xl:max-w-[220px]">
+                    {run.workspace_mode === 'direct'
+                      ? `主目录 · ${run.branch_name || '当前分支'}`
+                      : run.branch_name || '准备分支...'}
+                  </span>
                 </span>
-              </span>
-            );
-          })()}
+              )}
+            </>
+          )}
 
           {/* Live Running Engine/Model (only shown while actively executing; idle config lives solely in the bottom composer) */}
           {isRunning && (
@@ -1942,7 +1954,13 @@ export const RunStreamPane = memo(function RunStreamPane({
                   {liveActorLabel
                     ? `${liveActorLabel} 正在分析与处理中...`
                     : `${run.runner.toUpperCase()} (${displayedModel} · 思考 ${displayedEffort}) 正在${
-                        run.workspace_mode === 'direct' ? '主目录当前分支' : '隔离 Worktree '
+                        isScratchRun
+                          ? '独立测试沙盒'
+                          : isNonGitRun
+                            ? '普通本地目录'
+                            : run.workspace_mode === 'direct'
+                              ? '主目录当前分支'
+                              : '隔离 Worktree '
                       }中分析与处理...`}
                 </span>
               </div>

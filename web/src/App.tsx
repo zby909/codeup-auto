@@ -352,6 +352,7 @@ export default function App() {
   }, [sidebarWidth, sidebarCollapsed]);
 
   const hasOpenOverlayRef = useRef(false);
+  const showStep3TabRef = useRef(true);
 
   // Global keyboard shortcuts: Ctrl+B (sidebar), Ctrl+K (focus search), Alt+1/2/3 (workspace tabs)
   useEffect(() => {
@@ -388,7 +389,7 @@ export default function App() {
         } else if (e.key === '2' || e.code === 'Digit2') {
           e.preventDefault();
           setWorkspaceTab('stream');
-        } else if (e.key === '3' || e.code === 'Digit3') {
+        } else if ((e.key === '3' || e.code === 'Digit3') && showStep3TabRef.current) {
           e.preventDefault();
           setWorkspaceTab('diff');
         }
@@ -2712,6 +2713,7 @@ export default function App() {
         effectiveActiveRun.repo_id !== SCRATCH_REPO_ID &&
         effectiveActiveRepo?.is_git !== false)
   );
+  showStep3TabRef.current = showStep3Tab;
 
   useEffect(() => {
     const detailMatchesSelection = !selectedWorkitemId || detail?.id === selectedWorkitemId;
@@ -2738,8 +2740,15 @@ export default function App() {
     switchProfile: handleSwitchYunxiaoProfile,
     changeProject: handleChangeProject,
     changeSprint: handleChangeSprint,
+    selectTestRepo: handleSelectTestRepo,
     parseUrl: handleParseUrl,
-    refresh: handleRefreshWorkitems,
+    refresh: () => {
+      if (sidebarModeRef.current === 'testhub') {
+        handleRefreshTesthub();
+      } else {
+        void handleRefreshWorkitems();
+      }
+    },
     toggleNotifications: handleToggleNotifications,
     refreshAllRuns,
   });
@@ -2747,8 +2756,15 @@ export default function App() {
     switchProfile: handleSwitchYunxiaoProfile,
     changeProject: handleChangeProject,
     changeSprint: handleChangeSprint,
+    selectTestRepo: handleSelectTestRepo,
     parseUrl: handleParseUrl,
-    refresh: handleRefreshWorkitems,
+    refresh: () => {
+      if (sidebarModeRef.current === 'testhub') {
+        handleRefreshTesthub();
+      } else {
+        void handleRefreshWorkitems();
+      }
+    },
     toggleNotifications: handleToggleNotifications,
     refreshAllRuns,
   };
@@ -2758,8 +2774,9 @@ export default function App() {
   );
   const onTopBarChangeProject = useCallback((p: string) => void topBarActionsRef.current.changeProject(p), []);
   const onTopBarChangeSprint = useCallback((s: string) => void topBarActionsRef.current.changeSprint(s), []);
+  const onTopBarSelectTestRepo = useCallback((id: string) => topBarActionsRef.current.selectTestRepo(id), []);
   const onTopBarParseUrl = useCallback((url: string) => topBarActionsRef.current.parseUrl(url), []);
-  const onTopBarRefresh = useCallback(() => void topBarActionsRef.current.refresh(), []);
+  const onTopBarRefresh = useCallback(() => topBarActionsRef.current.refresh(), []);
   const onTopBarToggleNotifications = useCallback(
     () => void topBarActionsRef.current.toggleNotifications(),
     []
@@ -2820,13 +2837,17 @@ export default function App() {
   return (
     <div className="h-screen flex flex-col bg-white text-[#111113] overflow-hidden">
       <TopBar
+        sidebarMode={sidebarMode}
         identity={identity}
         yunxiaoProfiles={yunxiaoProfiles}
         projects={projects}
         sprints={sprints}
         projectId={projectId}
         sprintId={sprintId}
-        loading={loadingList}
+        testRepos={testRepos}
+        selectedTestRepoId={selectedTestRepoId}
+        loadingTestRepos={loadingTestRepos}
+        loading={sidebarMode === 'testhub' ? loadingTestcases : loadingList}
         activeRunCount={globalRunningIds.length}
         waitingReviewCount={waitingReviewCount}
         totalRunCount={allRuns.length}
@@ -2841,6 +2862,7 @@ export default function App() {
         onSwitchYunxiaoProfile={onTopBarSwitchProfile}
         onChangeProject={onTopBarChangeProject}
         onChangeSprint={onTopBarChangeSprint}
+        onSelectTestRepo={onTopBarSelectTestRepo}
         onParseUrl={onTopBarParseUrl}
         onRefresh={onTopBarRefresh}
         onToggleNotifications={onTopBarToggleNotifications}
@@ -2941,7 +2963,7 @@ export default function App() {
           </div>
         )}
 
-      {listError && (
+      {sidebarMode === 'projex' && listError && (
         <div className="mx-5 mt-2 px-3.5 py-2 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700 flex items-center justify-between">
           <span>云效数据加载异常：{listError}</span>
           <button
@@ -2962,13 +2984,13 @@ export default function App() {
           <TesthubSidebar
             width={sidebarWidth}
             collapsed={sidebarCollapsed}
+            isResizing={isResizingSidebar}
             onToggleCollapse={handleToggleSidebar}
             onResizeStart={handleStartSidebarResize}
+            onResetWidth={handleResetSidebarWidth}
             sidebarMode={sidebarMode}
             onSidebarModeChange={handleSwitchSidebarMode}
-            testRepos={testRepos}
             selectedTestRepoId={selectedTestRepoId}
-            onSelectTestRepo={handleSelectTestRepo}
             directories={testDirectories}
             selectedDirectoryId={selectedTestDirId}
             onSelectDirectory={handleSelectTestDir}
@@ -2977,14 +2999,12 @@ export default function App() {
             page={testcasesPage}
             perPage={TESTHUB_PER_PAGE}
             loading={loadingTestcases}
-            loadingRepos={loadingTestRepos}
             error={testhubError}
             keyword={testcaseKeyword}
             onKeywordChange={handleTestcaseKeywordChange}
             onlyMine={testcaseOnlyMine}
             onOnlyMineChange={handleTestcaseOnlyMineChange}
             onPageChange={setTestcasesPage}
-            onRefresh={handleRefreshTesthub}
             selectedWorkitemId={selectedWorkitemId || ''}
             onSelectTestcase={(item) => setSelectedWorkitemId(item.workitemId)}
             searchInputRef={testhubSearchInputRef}
@@ -3104,6 +3124,25 @@ export default function App() {
                     </span>
                     <span className="text-[#D4D4D8]">·</span>
                     <span>{detail.workitemTypeName}</span>
+                    {detail.isTestcase && detail.priority && detail.priority !== '-' && (
+                      <>
+                        <span className="text-[#D4D4D8]">·</span>
+                        <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#3F3F46] text-[10.5px] font-mono font-semibold">
+                          {detail.priority}
+                        </span>
+                      </>
+                    )}
+                    {detail.isTestcase && detail.directoryName && (
+                      <>
+                        <span className="text-[#D4D4D8]">·</span>
+                        <span
+                          className="text-[#52525B] truncate max-w-[200px]"
+                          title={`所属目录：${detail.directoryName}`}
+                        >
+                          {detail.directoryName}
+                        </span>
+                      </>
+                    )}
                     <span className="text-[#D4D4D8]">·</span>
                     <span className="text-[#3F3F46]" title={`负责人：${detail.assignedToName}`}>
                       {detail.assignedToName}
@@ -3122,22 +3161,28 @@ export default function App() {
                       </>
                     )}
 
-                    {detail.participantNames && detail.participantNames.length > 0 && (
-                      <>
-                        <span className="text-[#D4D4D8]">·</span>
-                        <span
-                          className="inline-flex items-center gap-1 text-[#71717A] max-w-[200px]"
-                          title={`参与者：${detail.participantNames.join('、')}`}
-                        >
-                          <Users className="w-3 h-3 shrink-0" />
-                          <span className="truncate">
-                            {detail.participantNames.length <= 2
-                              ? detail.participantNames.join('、')
-                              : `${detail.participantNames.slice(0, 2).join('、')} +${detail.participantNames.length - 2}`}
+                    {(() => {
+                      const extraParticipants = (detail.participantNames || []).filter(
+                        (n) => n && n !== detail.assignedToName
+                      );
+                      if (extraParticipants.length === 0) return null;
+                      return (
+                        <>
+                          <span className="text-[#D4D4D8]">·</span>
+                          <span
+                            className="inline-flex items-center gap-1 text-[#71717A] max-w-[200px]"
+                            title={`参与者：${extraParticipants.join('、')}`}
+                          >
+                            <Users className="w-3 h-3 shrink-0" />
+                            <span className="truncate">
+                              {extraParticipants.length <= 2
+                                ? extraParticipants.join('、')
+                                : `${extraParticipants.slice(0, 2).join('、')} +${extraParticipants.length - 2}`}
+                            </span>
                           </span>
-                        </span>
-                      </>
-                    )}
+                        </>
+                      );
+                    })()}
 
                     {detail.webUrl && (
                       <>
@@ -3217,6 +3262,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setWorkspaceTab('context')}
+                      title={`${detail.isTestcase ? '用例与补充' : '需求与补充'} (Alt+1)`}
                       className={`relative inline-flex items-center gap-1.5 pt-1 pb-2.5 text-xs border-b-2 -mb-px transition-colors cursor-pointer whitespace-nowrap ${
                         workspaceTab === 'context'
                           ? 'border-[#18181B] text-[#111113] font-semibold'
@@ -3240,6 +3286,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setWorkspaceTab('stream')}
+                      title={`${detail.isTestcase ? 'AI 测试与对话' : 'AI 规划与编码'} (Alt+2)`}
                       className={`relative inline-flex items-center gap-1.5 pt-1 pb-2.5 text-xs border-b-2 -mb-px transition-colors cursor-pointer whitespace-nowrap ${
                         workspaceTab === 'stream'
                           ? 'border-[#18181B] text-[#111113] font-semibold'
@@ -3273,6 +3320,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => setWorkspaceTab('diff')}
+                        title="审阅与交付 (Alt+3)"
                         className={`relative inline-flex items-center gap-1.5 pt-1 pb-2.5 text-xs border-b-2 -mb-px transition-colors cursor-pointer whitespace-nowrap ${
                           workspaceTab === 'diff'
                             ? 'border-[#18181B] text-[#111113] font-semibold'

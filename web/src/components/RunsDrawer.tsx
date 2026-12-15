@@ -451,20 +451,24 @@ export function RunsDrawer({
 
                   {/* Quiet inline metadata row */}
                   <div className="flex items-center gap-2 flex-wrap text-[11px] text-[#71717A]">
-                    <span className="inline-flex items-center gap-1">
-                      <FolderGit2 className="w-3 h-3 text-[#71717A]" />
-                      <span className="text-[#3F3F46] font-medium">{repoName}</span>
-                    </span>
-                    {run.branch_name && (
+                    {!isScratch && (
                       <>
-                        <span className="text-[#D4D4D8]">·</span>
-                        <span className="inline-flex items-center gap-1 font-mono text-[10.5px]">
-                          <GitBranch className="w-3 h-3 text-[#71717A]" />
-                          <span className="max-w-[160px] truncate">{run.branch_name}</span>
+                        <span className="inline-flex items-center gap-1">
+                          <FolderGit2 className="w-3 h-3 text-[#71717A]" />
+                          <span className="text-[#3F3F46] font-medium">{repoName}</span>
                         </span>
+                        {run.branch_name && (
+                          <>
+                            <span className="text-[#D4D4D8]">·</span>
+                            <span className="inline-flex items-center gap-1 font-mono text-[10.5px]">
+                              <GitBranch className="w-3 h-3 text-[#71717A]" />
+                              <span className="max-w-[160px] truncate">{run.branch_name}</span>
+                            </span>
+                          </>
+                        )}
+                        <span className="text-[#D4D4D8]">·</span>
                       </>
                     )}
-                    <span className="text-[#D4D4D8]">·</span>
                     <span className="font-mono text-[10.5px] text-[#71717A]">
                       {run.runner.toUpperCase()} / {run.actual_model || run.model || '默认'}
                     </span>

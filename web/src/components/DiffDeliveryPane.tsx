@@ -10,6 +10,7 @@ import {
   Copy,
   Eraser,
   ExternalLink,
+  FlaskConical,
   FolderGit2,
   FolderOpen,
   GitBranch,
@@ -1267,13 +1268,25 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-[#FAFAFA]">
         <div className="px-6 py-1.5 border-b border-[#E4E4E7] bg-white flex items-center justify-between gap-3 flex-wrap shrink-0 text-[11px]">
           <div className="flex items-center gap-2 text-[#71717A]">
-            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#111113] font-medium">
-              <FolderGit2 className="w-3 h-3 text-[#52525B]" />
-              <span>{isScratch ? '独立测试工作区' : repo?.name || '普通本地目录'}</span>
-            </span>
-            <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 font-medium">
-              {isScratch ? '独立测试沙盒（无 Git）' : '非 Git 普通目录'}
-            </span>
+            {isScratch ? (
+              <span
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 font-medium"
+                title={run.worktree_path || '独立测试沙盒'}
+              >
+                <FlaskConical className="w-3 h-3 shrink-0" />
+                <span>独立测试沙盒（无 Git）</span>
+              </span>
+            ) : (
+              <>
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#111113] font-medium">
+                  <FolderGit2 className="w-3 h-3 text-[#52525B]" />
+                  <span>{repo?.name || '普通本地目录'}</span>
+                </span>
+                <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 font-medium">
+                  非 Git 普通目录
+                </span>
+              </>
+            )}
           </div>
           {run.worktree_path && (
             <div className="flex items-center gap-1">

@@ -252,7 +252,7 @@ export const TaskSidebar = memo(function TaskSidebar({
 
   if (collapsed) {
     return (
-      <aside className="w-11 shrink-0 bg-[#FAFAFA] border-r border-[#E4E4E7] flex flex-col items-center py-3 gap-3 h-full select-none">
+      <aside className="w-11 shrink-0 bg-[#FAFAFA] border-r border-[#E4E4E7] flex flex-col items-center py-3 gap-2.5 h-full select-none">
         <button
           type="button"
           onClick={onToggleCollapse}
@@ -261,6 +261,30 @@ export const TaskSidebar = memo(function TaskSidebar({
         >
           <PanelLeftOpen className="w-4 h-4" />
         </button>
+        {onSidebarModeChange && (
+          <>
+            <div className="w-5 h-px bg-[#E4E4E7]" />
+            <button
+              type="button"
+              onClick={onToggleCollapse}
+              className="p-1.5 rounded-md bg-white border border-[#E4E4E7] text-[#111113] shadow-xs cursor-pointer"
+              title="当前：研发工作项（点击展开）"
+            >
+              <Layers className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onSidebarModeChange('testhub');
+                onToggleCollapse();
+              }}
+              className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
+              title="切换并展开「测试用例库」"
+            >
+              <FlaskConical className="w-3.5 h-3.5" />
+            </button>
+          </>
+        )}
         <div className="px-1.5 py-0.5 rounded bg-[#F4F4F5] border border-[#E4E4E7] text-[10px] font-mono font-semibold text-[#52525B] tabular-nums">
           {filtered.length}
         </div>

@@ -973,7 +973,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
           <div className="flex items-center justify-between mb-3 gap-2 flex-wrap">
             <div className="flex items-center gap-2 flex-wrap">
               <h3 className="text-[13.5px] font-semibold text-[#111113] tracking-[-0.01em]">
-                人工补充要求 / 给 AI 的额外上下文
+                {detail.isTestcase ? '测试补充要求 / 环境与额外上下文' : '人工补充要求 / 给 AI 的额外上下文'}
               </h3>
               <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#52525B] text-[10.5px] font-medium">
                 最高优先级
@@ -1021,7 +1021,11 @@ export const TaskDetailPane = memo(function TaskDetailPane({
                 disabled={uploading}
                 onClick={() => docInputRef.current?.click()}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11.5px] font-medium text-[#3F3F46] transition cursor-pointer disabled:opacity-50"
-                title="上传 .html / .mhtml / .md / .txt / .json 等需求文档"
+                title={
+                  detail.isTestcase
+                    ? '上传 .html / .md / .txt / .json 等测试文档或接口样例'
+                    : '上传 .html / .mhtml / .md / .txt / .json 等需求文档'
+                }
               >
                 {uploading ? (
                   <Loader2 className="w-3 h-3 animate-spin text-[#2563EB]" />
@@ -1125,7 +1129,11 @@ export const TaskDetailPane = memo(function TaskDetailPane({
               if (pendingNotesRef.current?.wid === detail.id) flushNotes(notesDraft, true);
             }}
             rows={2}
-            placeholder="补充修改约束或需求重点；可直接 Ctrl+V 粘贴截图..."
+            placeholder={
+              detail.isTestcase
+                ? '补充测试环境 URL、测试账号、前置数据或注意事项；可直接 Ctrl+V 粘贴截图...'
+                : '补充修改约束或需求重点；可直接 Ctrl+V 粘贴截图...'
+            }
             className="w-full bg-[#FAFAFA] border border-[#E4E4E7] rounded-lg px-3 py-2 text-xs text-[#111113] placeholder:text-[#71717A] focus:outline-none focus:border-[#18181B] focus:bg-white resize-y transition leading-relaxed"
           />
 

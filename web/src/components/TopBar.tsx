@@ -7,6 +7,7 @@ import {
   Building2,
   Check,
   ChevronDown,
+  FlaskConical,
   Layers,
   Link2,
   Moon,
@@ -21,15 +22,21 @@ import type {
   YunxiaoIdentity,
   YunxiaoProject,
   YunxiaoSprint,
+  YunxiaoTestRepo,
 } from '../types';
+import type { SidebarMode } from './TesthubSidebar';
 
 interface TopBarProps {
+  sidebarMode: SidebarMode;
   identity: YunxiaoIdentity | null;
   yunxiaoProfiles: SafeYunxiaoProfile[];
   projects: YunxiaoProject[];
   sprints: YunxiaoSprint[];
   projectId: string;
   sprintId: string;
+  testRepos: YunxiaoTestRepo[];
+  selectedTestRepoId: string;
+  loadingTestRepos: boolean;
   loading: boolean;
   activeRunCount: number;
   waitingReviewCount: number;
@@ -45,6 +52,7 @@ interface TopBarProps {
   onSwitchYunxiaoProfile: (profileId: string) => Promise<void>;
   onChangeProject: (projectId: string) => void;
   onChangeSprint: (sprintId: string) => void;
+  onSelectTestRepo: (repoId: string) => void;
   onParseUrl: (url: string) => Promise<void>;
   onRefresh: () => void;
   onToggleNotifications: () => void;
@@ -57,12 +65,16 @@ interface TopBarProps {
 }
 
 export const TopBar = memo(function TopBar({
+  sidebarMode,
   identity,
   yunxiaoProfiles,
   projects,
   sprints,
   projectId,
   sprintId,
+  testRepos,
+  selectedTestRepoId,
+  loadingTestRepos,
   loading,
   activeRunCount,
   waitingReviewCount,
@@ -78,6 +90,7 @@ export const TopBar = memo(function TopBar({
   onSwitchYunxiaoProfile,
   onChangeProject,
   onChangeSprint,
+  onSelectTestRepo,
   onParseUrl,
   onRefresh,
   onToggleNotifications,
@@ -207,37 +220,62 @@ export const TopBar = memo(function TopBar({
             </>
           )}
 
-          <select
-            value={projectId}
-            onChange={(e) => onChangeProject(e.target.value)}
-            className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[12px] font-medium text-[#111113] focus:outline-none max-w-[165px] truncate transition cursor-pointer"
-            title="选择云效项目"
-          >
-            {projects.length === 0 && (
-              <option value={projectId}>{loading ? '加载项目中...' : '暂无项目'}</option>
-            )}
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
+          {sidebarMode === 'testhub' ? (
+            <div className="inline-flex items-center gap-1 min-w-0">
+              <FlaskConical className="w-3.5 h-3.5 text-[#71717A] shrink-0 ml-1" />
+              <select
+                value={selectedTestRepoId}
+                disabled={loadingTestRepos || testRepos.length === 0}
+                onChange={(e) => onSelectTestRepo(e.target.value)}
+                className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-1.5 py-1 text-[12px] font-medium text-[#111113] focus:outline-none max-w-[240px] truncate transition cursor-pointer disabled:opacity-50"
+                title="选择云效测试用例库"
+              >
+                {testRepos.length === 0 ? (
+                  <option value="">{loadingTestRepos ? '加载用例库...' : '暂无用例库'}</option>
+                ) : (
+                  testRepos.map((repo) => (
+                    <option key={repo.id} value={repo.id}>
+                      {repo.name}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+          ) : (
+            <>
+              <select
+                value={projectId}
+                onChange={(e) => onChangeProject(e.target.value)}
+                className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[12px] font-medium text-[#111113] focus:outline-none max-w-[165px] truncate transition cursor-pointer"
+                title="选择云效项目"
+              >
+                {projects.length === 0 && (
+                  <option value={projectId}>{loading ? '加载项目中...' : '暂无项目'}</option>
+                )}
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
 
-          <span className="text-[#D4D4D8] text-xs select-none">/</span>
+              <span className="text-[#D4D4D8] text-xs select-none">/</span>
 
-          <select
-            value={sprintId}
-            onChange={(e) => onChangeSprint(e.target.value)}
-            className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[12px] font-normal text-[#52525B] hover:text-[#111113] focus:outline-none max-w-[165px] truncate transition cursor-pointer"
-            title="选择云效迭代"
-          >
-            <option value="">全部迭代</option>
-            {sprints.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name}
-              </option>
-            ))}
-          </select>
+              <select
+                value={sprintId}
+                onChange={(e) => onChangeSprint(e.target.value)}
+                className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[12px] font-normal text-[#52525B] hover:text-[#111113] focus:outline-none max-w-[165px] truncate transition cursor-pointer"
+                title="选择云效迭代"
+              >
+                <option value="">全部迭代</option>
+                {sprints.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </>
+          )}
         </div>
 
         <span className="h-3.5 w-px bg-[#E4E4E7] mx-0.5 shrink-0 hidden sm:inline-block" />
@@ -256,7 +294,7 @@ export const TopBar = memo(function TopBar({
                   ? 'bg-[#F4F4F5] text-[#111113]'
                   : 'text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5]'
               }`}
-              title="粘贴云效迭代或工作项链接快速定位"
+              title="粘贴云效迭代、工作项或测试用例链接快速定位"
             >
               <Link2 className="w-3.5 h-3.5" />
               <span className="hidden md:inline">粘贴链接</span>
@@ -264,8 +302,11 @@ export const TopBar = memo(function TopBar({
 
             {urlOpen && (
               <div className="absolute left-0 top-9 w-96 rounded-xl border border-[#E4E4E7] bg-white shadow-xl p-4 z-50">
-                <div className="text-xs font-semibold text-[#111113] mb-2">
-                  粘贴云效迭代或任务页面 URL
+                <div className="text-xs font-semibold text-[#111113] mb-1">
+                  粘贴云效链接快速定位
+                </div>
+                <div className="text-[11px] text-[#71717A] mb-2">
+                  支持云效迭代、研发工作项以及测试用例库单条用例 URL
                 </div>
                 <input
                   type="text"
@@ -275,7 +316,7 @@ export const TopBar = memo(function TopBar({
                     if (e.key === 'Enter') void handleParse();
                     if (e.key === 'Escape') setUrlOpen(false);
                   }}
-                  placeholder="https://devops.aliyun.com/projex/project/.../sprint/..."
+                  placeholder="https://devops.aliyun.com/projex/... 或 /testhub/repo/..."
                   className="w-full bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-3 py-2 text-xs text-[#111113] focus:outline-none focus:border-[#18181B] focus:bg-white transition"
                   autoFocus
                 />
@@ -304,11 +345,17 @@ export const TopBar = memo(function TopBar({
           <button
             type="button"
             onClick={onRefresh}
-            disabled={loading}
+            disabled={loading || (sidebarMode === 'testhub' && loadingTestRepos)}
             className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] disabled:opacity-40 transition cursor-pointer"
-            title="刷新云效任务列表"
+            title={sidebarMode === 'testhub' ? '刷新当前用例库目录与用例列表' : '刷新云效任务列表'}
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-[#2563EB]' : ''}`} />
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${
+                loading || (sidebarMode === 'testhub' && loadingTestRepos)
+                  ? 'animate-spin text-[#2563EB]'
+                  : ''
+              }`}
+            />
           </button>
         </div>
       </div>
@@ -352,14 +399,14 @@ export const TopBar = memo(function TopBar({
           )}
         </button>
 
-        {repoCount === 0 && (
+        {repoCount === 0 && sidebarMode === 'projex' && (
           <button
             type="button"
             onClick={() => onOpenSettings('repos')}
             className="inline-flex h-7 items-center gap-1 px-2.5 rounded-md border border-amber-300/80 bg-amber-50 text-amber-800 hover:bg-amber-100/80 text-[12px] font-medium transition cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>绑定仓库</span>
+            <span>添加本地项目</span>
           </button>
         )}
 
@@ -464,9 +511,7 @@ export const TopBar = memo(function TopBar({
                 {userInitial}
               </span>
               <span className="font-medium hidden xl:inline max-w-[96px] truncate">
-                {activeProfile && (yunxiaoProfiles.length > 1 || !identity)
-                  ? activeProfile.name
-                  : identity?.user?.name || '未连接'}
+                {identity?.user?.name || activeProfile?.name || '未连接'}
               </span>
               <span
                 className={`w-1.5 h-1.5 rounded-full shrink-0 ${

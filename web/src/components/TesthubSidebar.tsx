@@ -12,7 +12,6 @@ import {
   Loader2,
   PanelLeftClose,
   PanelLeftOpen,
-  RefreshCw,
   Search,
   X,
   XCircle,
@@ -20,7 +19,6 @@ import {
 import type {
   RunRecord,
   YunxiaoTestDirectory,
-  YunxiaoTestRepo,
   YunxiaoTestcaseSummary,
 } from '../types';
 
@@ -29,13 +27,13 @@ export type SidebarMode = 'projex' | 'testhub';
 interface TesthubSidebarProps {
   width: number;
   collapsed: boolean;
+  isResizing: boolean;
   onToggleCollapse: () => void;
   onResizeStart: (e: React.MouseEvent) => void;
+  onResetWidth: () => void;
   sidebarMode: SidebarMode;
   onSidebarModeChange: (mode: SidebarMode) => void;
-  testRepos: YunxiaoTestRepo[];
   selectedTestRepoId: string;
-  onSelectTestRepo: (repoId: string) => void;
   directories: YunxiaoTestDirectory[];
   selectedDirectoryId: string;
   onSelectDirectory: (dirId: string) => void;
@@ -44,14 +42,12 @@ interface TesthubSidebarProps {
   page: number;
   perPage: number;
   loading: boolean;
-  loadingRepos: boolean;
   error: string;
   keyword: string;
   onKeywordChange: (v: string) => void;
   onlyMine: boolean;
   onOnlyMineChange: (v: boolean) => void;
   onPageChange: (page: number) => void;
-  onRefresh: () => void;
   selectedWorkitemId: string;
   onSelectTestcase: (item: YunxiaoTestcaseSummary) => void;
   searchInputRef?: RefObject<HTMLInputElement | null>;
@@ -131,13 +127,13 @@ function renderRunBadge(run?: RunRecord | null) {
 export function TesthubSidebar({
   width,
   collapsed,
+  isResizing,
   onToggleCollapse,
   onResizeStart,
+  onResetWidth,
   sidebarMode,
   onSidebarModeChange,
-  testRepos,
   selectedTestRepoId,
-  onSelectTestRepo,
   directories,
   selectedDirectoryId,
   onSelectDirectory,
@@ -146,14 +142,12 @@ export function TesthubSidebar({
   page,
   perPage,
   loading,
-  loadingRepos,
   error,
   keyword,
   onKeywordChange,
   onlyMine,
   onOnlyMineChange,
   onPageChange,
-  onRefresh,
   selectedWorkitemId,
   onSelectTestcase,
   searchInputRef,
@@ -209,6 +203,7 @@ export function TesthubSidebar({
           style={{ paddingLeft: `${8 + depth * 12}px` }}
           onClick={() => {
             onSelectDirectory(node.id === rootDirId ? '' : node.id);
+            setDirTreeOpen(false);
           }}
         >
           {hasChildren ? (
@@ -246,7 +241,7 @@ export function TesthubSidebar({
 
   if (collapsed) {
     return (
-      <aside className="w-11 shrink-0 bg-[#FAFAFA] border-r border-[#E4E4E7] flex flex-col items-center py-2.5 gap-3">
+      <aside className="w-11 shrink-0 bg-[#FAFAFA] border-r border-[#E4E4E7] flex flex-col items-center py-3 gap-2.5 h-full select-none">
         <button
           type="button"
           onClick={onToggleCollapse}
@@ -254,6 +249,26 @@ export function TesthubSidebar({
           title="展开左侧用例栏 (Ctrl+B)"
         >
           <PanelLeftOpen className="w-4 h-4" />
+        </button>
+        <div className="w-5 h-px bg-[#E4E4E7]" />
+        <button
+          type="button"
+          onClick={() => {
+            onSidebarModeChange('projex');
+            onToggleCollapse();
+          }}
+          className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
+          title="切换并展开「研发工作项」"
+        >
+          <Layers className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          className="p-1.5 rounded-md bg-white border border-[#E4E4E7] text-[#111113] shadow-xs cursor-pointer"
+          title="当前：测试用例库（点击展开）"
+        >
+          <FlaskConical className="w-3.5 h-3.5" />
         </button>
         <div className="px-1.5 py-0.5 rounded bg-[#F4F4F5] border border-[#E4E4E7] text-[10px] font-mono font-semibold text-[#52525B] tabular-nums">
           {total > 999 ? '999+' : total}
@@ -315,37 +330,7 @@ export function TesthubSidebar({
           </button>
         </div>
 
-        {/* TestRepo Selector */}
-        <div className="flex items-center gap-1.5">
-          <select
-            value={selectedTestRepoId}
-            onChange={(e) => onSelectTestRepo(e.target.value)}
-            disabled={loadingRepos || testRepos.length === 0}
-            className="flex-1 min-w-0 h-7.5 bg-white border border-[#E4E4E7] focus:border-[#18181B] rounded-md px-2 text-xs font-medium text-[#111113] focus:outline-none truncate cursor-pointer"
-            title="选择云效测试用例库"
-          >
-            {testRepos.length === 0 ? (
-              <option value="">{loadingRepos ? '加载用例库...' : '未找到可用用例库'}</option>
-            ) : (
-              testRepos.map((repo) => (
-                <option key={repo.id} value={repo.id}>
-                  {repo.name}
-                </option>
-              ))
-            )}
-          </select>
-          <button
-            type="button"
-            onClick={onRefresh}
-            disabled={loading || loadingRepos}
-            className="h-7.5 w-7.5 inline-flex items-center justify-center rounded-md border border-[#E4E4E7] bg-white text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] transition shrink-0 cursor-pointer disabled:opacity-50"
-            title="刷新当前用例列表与目录"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          </button>
-        </div>
-
-        {/* Search Input */}
+        {/* Search Input (TestRepo selector & refresh live cleanly in TopBar) */}
         <div className="relative">
           <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
@@ -353,7 +338,7 @@ export function TesthubSidebar({
             type="text"
             value={keyword}
             onChange={(e) => onKeywordChange(e.target.value)}
-            placeholder="搜索标题或准确编号（如 JSTC-4230）"
+            placeholder="搜索标题或准确编号 (Ctrl+K)"
             className="w-full h-7.5 bg-white border border-[#E4E4E7] focus:border-[#18181B] rounded-md pl-8 pr-6 text-xs text-[#111113] placeholder:text-[#71717A] focus:outline-none transition"
           />
           {keyword && (
@@ -414,8 +399,11 @@ export function TesthubSidebar({
               <span>我的用例</span>
             </button>
           </div>
-          <span className="text-[11px] font-mono text-[#71717A] tabular-nums shrink-0">
-            {total.toLocaleString()} 条
+          <span className="inline-flex items-center gap-1 text-[11px] font-mono text-[#71717A] tabular-nums shrink-0">
+            {loading && items.length > 0 && (
+              <Loader2 className="w-3 h-3 animate-spin text-[#71717A]" />
+            )}
+            <span>{total.toLocaleString()} 条</span>
           </span>
         </div>
 
@@ -456,6 +444,7 @@ export function TesthubSidebar({
                         type="button"
                         onClick={() => {
                           onSelectDirectory(d.id === rootDirId ? '' : d.id);
+                          setDirTreeOpen(false);
                         }}
                         className={`w-full flex items-center gap-1.5 px-2 py-1 rounded-md text-left text-[11.5px] cursor-pointer transition ${
                           isSelected
@@ -480,7 +469,11 @@ export function TesthubSidebar({
       </div>
 
       {/* Testcase List */}
-      <div className="flex-1 overflow-y-auto px-2 py-2 space-y-1">
+      <div
+        className={`flex-1 overflow-y-auto px-2 py-2 space-y-1 transition-opacity ${
+          loading && items.length > 0 ? 'opacity-60' : ''
+        }`}
+      >
         {error ? (
           <div className="m-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-700 leading-relaxed">
             {error}
@@ -606,8 +599,11 @@ export function TesthubSidebar({
       {/* Drag Resize Handle */}
       <div
         onMouseDown={onResizeStart}
-        className="absolute top-0 right-0 w-1 h-full cursor-col-resize hover:bg-[#2563EB]/40 transition"
-        title="拖动调整侧栏宽度"
+        onDoubleClick={onResetWidth}
+        className={`absolute top-0 right-0 w-1 h-full cursor-col-resize transition ${
+          isResizing ? 'bg-[#2563EB]/60' : 'hover:bg-[#2563EB]/40'
+        }`}
+        title="拖动调整侧栏宽度（双击恢复默认宽度）"
       />
     </aside>
   );

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   ArrowRight,
   Compass,
+  FlaskConical,
   FolderGit2,
   Play,
   Plus,
@@ -111,7 +112,9 @@ export function StepOneLaunchBar(props: StepOneLaunchBarProps) {
 
   if (activeRun) {
     const runModel = activeRun.actual_model || activeRun.model || activeRun.runner.toUpperCase();
-    const activeRunRepo = repos.find((r) => r.id === activeRun.repo_id);
+    const isScratchRun = activeRun.repo_id === SCRATCH_REPO_ID;
+    const activeRunRepo = isScratchRun ? undefined : repos.find((r) => r.id === activeRun.repo_id);
+    const isActiveRunning = activeRun.status === 'running' || activeRun.status === 'queued';
     return (
       <div className="shrink-0 border-t border-[#E4E4E7] bg-white px-5 py-2.5 flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-2 min-w-0 text-xs">
@@ -135,8 +138,16 @@ export function StepOneLaunchBar(props: StepOneLaunchBarProps) {
             </div>
           ) : (
             <span className="inline-flex items-center gap-1.5 text-[#52525B] min-w-0 flex-wrap">
-              <span>已有进行中的会话：</span>
-              {activeRunRepo?.name && (
+              <span>{isActiveRunning ? '当前运行中会话：' : '当前最新会话：'}</span>
+              {isScratchRun ? (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 text-[11px] font-medium"
+                  title={activeRun.worktree_path || '独立测试沙盒'}
+                >
+                  <FlaskConical className="w-3 h-3 shrink-0" />
+                  <span>独立测试沙盒</span>
+                </span>
+              ) : activeRunRepo?.name ? (
                 <span
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#111113] text-[11px] font-medium"
                   title={activeRunRepo.local_path}
@@ -144,7 +155,7 @@ export function StepOneLaunchBar(props: StepOneLaunchBarProps) {
                   <FolderGit2 className="w-3 h-3 shrink-0 text-[#52525B]" />
                   <span>{activeRunRepo.name}</span>
                 </span>
-              )}
+              ) : null}
               <span className="font-mono font-medium text-[#111113]">
                 {activeRun.runner.toUpperCase()} / {runModel}
               </span>
@@ -203,7 +214,7 @@ export function StepOneLaunchBar(props: StepOneLaunchBarProps) {
               title={isTestcase ? '可免绑仓库直接测试，或选择本地项目/非 Git 目录' : '该任务绑定的本地项目/目录（自动记忆）'}
             >
               {isTestcase && (
-                <option value={SCRATCH_REPO_ID}>免绑仓库（独立测试区）</option>
+                <option value={SCRATCH_REPO_ID}>免绑仓库</option>
               )}
               {repos.map((r) => (
                 <option key={r.id} value={r.id}>
