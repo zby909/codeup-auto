@@ -139,3 +139,53 @@ test('observeRunStatusTransition fires once across racing SSE/resync paths and t
   assert.match(tcDone.title, /AI 测试已完成/);
   assert.equal(tcDone.targetTab, 'stream');
 });
+
+test('delivery state store preserves in-flight commit/merge status and completed results across task switches', async () => {
+  const {
+    clearRunDeliveryDraft,
+    getRunDeliveryState,
+    patchRunDeliveryState,
+    subscribeRunDeliveryState,
+  } = await tsImport('../../web/src/components/diff/deliveryHelpers.ts', import.meta.url);
+
+  const runA = 'run-delivery-a';
+  const runB = 'run-delivery-b';
+  clearRunDeliveryDraft(runA);
+  clearRunDeliveryDraft(runB);
+
+  // Start push on runA, switch away (unsubscribe), complete in background, then return
+  patchRunDeliveryState(runA, { submitting: 'push', commitResult: null });
+  assert.equal(getRunDeliveryState(runA).submitting, 'push');
+  assert.equal(getRunDeliveryState(runB).submitting, null);
+
+  patchRunDeliveryState(runA, {
+    submitting: null,
+    commitResult: { type: 'ok', title: '提交并推送分支成功 (a1b2c3d)' },
+  });
+  assert.equal(getRunDeliveryState(runA).submitting, null);
+  assert.equal(getRunDeliveryState(runA).commitResult?.title, '提交并推送分支成功 (a1b2c3d)');
+
+  // Re-subscribing to runA receives live merge transition updates
+  const updates = [];
+  const unsub = subscribeRunDeliveryState(runA, (next, prev) => {
+    updates.push({ from: prev.submitting, to: next.submitting, text: next.mergeResult?.text });
+  });
+  patchRunDeliveryState(runA, { submitting: 'merge', mergeResult: null });
+  patchRunDeliveryState(runA, {
+    submitting: null,
+    mergeResult: { type: 'ok', text: '已将 ai/a 合并到 develop', canPromoteFromBase: true },
+  });
+  unsub();
+
+  assert.equal(updates.length, 2);
+  assert.deepEqual(updates[1], {
+    from: 'merge',
+    to: null,
+    text: '已将 ai/a 合并到 develop',
+  });
+  assert.equal(getRunDeliveryState(runA).mergeResult?.canPromoteFromBase, true);
+
+  clearRunDeliveryDraft(runA);
+  assert.equal(getRunDeliveryState(runA).commitResult, null);
+  assert.equal(getRunDeliveryState(runA).mergeResult, null);
+});

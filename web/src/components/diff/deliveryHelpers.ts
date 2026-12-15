@@ -129,6 +129,122 @@ export function saveDeliveryDraft(runId: string, entry: DeliveryDraftCacheEntry)
   }
 }
 
+export interface CommitResultState {
+  type: 'ok' | 'err';
+  title: string;
+  detail?: string;
+}
+
+export interface MergeResultState {
+  type: 'ok' | 'err';
+  text: string;
+  canPromoteFromBase?: boolean;
+}
+
+export interface MrResultState {
+  type: 'ok' | 'err';
+  text: string;
+  webUrl?: string;
+}
+
+export interface YunxiaoResultState {
+  type: 'ok' | 'err';
+  text: string;
+}
+
+export interface DeliveryFeedbackState {
+  type: 'ok' | 'err';
+  text: string;
+}
+
+export interface CheckResultState {
+  exitCode: number;
+  output: string;
+  durationMs: number;
+}
+
+export interface RunDeliveryState {
+  submitting: string | null;
+  checking: boolean;
+  checkResult: CheckResultState | null;
+  commitResult: CommitResultState | null;
+  mergeResult: MergeResultState | null;
+  mrResult: MrResultState | null;
+  yunxiaoResult: YunxiaoResultState | null;
+  feedback: DeliveryFeedbackState | null;
+  commentSynced: boolean;
+  lastPostedComment: string;
+}
+
+const EMPTY_RUN_DELIVERY_STATE: RunDeliveryState = {
+  submitting: null,
+  checking: false,
+  checkResult: null,
+  commitResult: null,
+  mergeResult: null,
+  mrResult: null,
+  yunxiaoResult: null,
+  feedback: null,
+  commentSynced: false,
+  lastPostedComment: '',
+};
+
+type RunDeliveryListener = (next: RunDeliveryState, prev: RunDeliveryState) => void;
+
+const deliveryStateByRun = new Map<string, RunDeliveryState>();
+const deliveryListenersByRun = new Map<string, Set<RunDeliveryListener>>();
+
+export function getRunDeliveryState(runId: string): RunDeliveryState {
+  if (!runId) return EMPTY_RUN_DELIVERY_STATE;
+  return deliveryStateByRun.get(runId) || EMPTY_RUN_DELIVERY_STATE;
+}
+
+export function patchRunDeliveryState(
+  runId: string,
+  patch: Partial<RunDeliveryState>
+): RunDeliveryState {
+  if (!runId) return EMPTY_RUN_DELIVERY_STATE;
+  const prev = deliveryStateByRun.get(runId) || EMPTY_RUN_DELIVERY_STATE;
+  const next: RunDeliveryState = { ...prev, ...patch };
+  deliveryStateByRun.delete(runId);
+  deliveryStateByRun.set(runId, next);
+  if (deliveryStateByRun.size > MAX_DELIVERY_DRAFT_CACHE) {
+    for (const [key, entry] of deliveryStateByRun.entries()) {
+      if (key === runId) continue;
+      if (entry.submitting !== null || entry.checking) continue;
+      deliveryStateByRun.delete(key);
+      if (deliveryStateByRun.size <= MAX_DELIVERY_DRAFT_CACHE) break;
+    }
+  }
+  const listeners = deliveryListenersByRun.get(runId);
+  if (listeners) {
+    for (const listener of Array.from(listeners)) {
+      listener(next, prev);
+    }
+  }
+  return next;
+}
+
+export function subscribeRunDeliveryState(
+  runId: string,
+  listener: RunDeliveryListener
+): () => void {
+  if (!runId) return () => {};
+  let set = deliveryListenersByRun.get(runId);
+  if (!set) {
+    set = new Set();
+    deliveryListenersByRun.set(runId, set);
+  }
+  set.add(listener);
+  return () => {
+    set?.delete(listener);
+    if (set && set.size === 0) {
+      deliveryListenersByRun.delete(runId);
+    }
+  };
+}
+
 export function clearRunDeliveryDraft(runId: string): void {
   deliveryDraftsByRun.delete(runId);
+  deliveryStateByRun.delete(runId);
 }

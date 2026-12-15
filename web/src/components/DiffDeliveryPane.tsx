@@ -42,14 +42,23 @@ import {
   DEFAULT_PROTECTED_BRANCH_SPEC,
   DEFAULT_RELEASE_BRANCH_SPEC,
   deliveryDraftsByRun,
+  getRunDeliveryState,
   isHardProtectedBranchName,
   isReleaseBranchName,
   loadRecentMergeTargets,
   parseEventMeta,
+  patchRunDeliveryState,
   rememberMergeTarget,
   REVIEW_PROMPT_PRESETS,
   saveDeliveryDraft,
+  subscribeRunDeliveryState,
+  type CommitResultState,
   type DeliveryDraftCacheEntry,
+  type DeliveryFeedbackState,
+  type MergeResultState,
+  type MrResultState,
+  type RunDeliveryState,
+  type YunxiaoResultState,
 } from './diff/deliveryHelpers';
 import { DiffViewerSection } from './diff/DiffViewerSection';
 import {
@@ -128,12 +137,6 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const [revertingPath, setRevertingPath] = useState<string | null>(null);
 
   const [checkCmd, setCheckCmd] = useState(repo?.check_command || '');
-  const [checking, setChecking] = useState(false);
-  const [checkResult, setCheckResult] = useState<{
-    exitCode: number;
-    output: string;
-    durationMs: number;
-  } | null>(null);
 
   // Cross-engine Live Dual-AI config (hydrated & persisted per workitem)
   const [reviewRunner, setReviewRunner] = useState<RunnerType>('codex');
@@ -147,7 +150,6 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const [sendingFix, setSendingFix] = useState(false);
   const [showReviewPreview, setShowReviewPreview] = useState(false);
   const [sendingCheckFix, setSendingCheckFix] = useState(false);
-  const [commentSynced, setCommentSynced] = useState(false);
   const reviewPromptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingReviewPromptRef = useRef<{ wid: string; val: string } | null>(null);
   const onSaveReviewPrefsRef = useRef(onSaveReviewPrefs);
@@ -177,7 +179,6 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     commit?: { text: string; isAi: boolean };
     comment?: { text: string; isAi: boolean };
   }>({});
-  const [submitting, setSubmitting] = useState<string | null>(null);
   const [pushBaseOnMerge, setPushBaseOnMerge] = useState(false);
   const [repoBranches, setRepoBranches] = useState<RepoBranchItem[]>([]);
   const [loadingBranches, setLoadingBranches] = useState(false);
@@ -188,31 +189,49 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const [targetQuery, setTargetQuery] = useState('');
   const [targetSearching, setTargetSearching] = useState(false);
   const [targetDropdownOpen, setTargetDropdownOpen] = useState(false);
-  const [lastPostedComment, setLastPostedComment] = useState('');
-  const [commitResult, setCommitResult] = useState<{
-    type: 'ok' | 'err';
-    title: string;
-    detail?: string;
-  } | null>(null);
-  const [mergeResult, setMergeResult] = useState<{
-    type: 'ok' | 'err';
-    text: string;
-    canPromoteFromBase?: boolean;
-  } | null>(null);
-  const [mrResult, setMrResult] = useState<{
-    type: 'ok' | 'err';
-    text: string;
-    webUrl?: string;
-  } | null>(null);
-  const [yunxiaoResult, setYunxiaoResult] = useState<{
-    type: 'ok' | 'err';
-    text: string;
-  } | null>(null);
   const targetPickerRef = useRef<HTMLDivElement | null>(null);
   const [nextStatusId, setNextStatusId] = useState('');
-  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const activeRunIdRef = useRef<string>(run?.id || '');
   activeRunIdRef.current = run?.id || '';
+  const [deliveryState, setDeliveryState] = useState<RunDeliveryState>(() =>
+    getRunDeliveryState(run?.id || '')
+  );
+  const {
+    submitting,
+    checking,
+    checkResult,
+    commitResult,
+    mergeResult,
+    mrResult,
+    yunxiaoResult,
+    feedback,
+    commentSynced,
+    lastPostedComment,
+  } = deliveryState;
+  const setCommitResult = useCallback((val: CommitResultState | null) => {
+    const id = activeRunIdRef.current;
+    if (id) patchRunDeliveryState(id, { commitResult: val });
+  }, []);
+  const setMergeResult = useCallback((val: MergeResultState | null) => {
+    const id = activeRunIdRef.current;
+    if (id) patchRunDeliveryState(id, { mergeResult: val });
+  }, []);
+  const setMrResult = useCallback((val: MrResultState | null) => {
+    const id = activeRunIdRef.current;
+    if (id) patchRunDeliveryState(id, { mrResult: val });
+  }, []);
+  const setYunxiaoResult = useCallback((val: YunxiaoResultState | null) => {
+    const id = activeRunIdRef.current;
+    if (id) patchRunDeliveryState(id, { yunxiaoResult: val });
+  }, []);
+  const setFeedback = useCallback((val: DeliveryFeedbackState | null) => {
+    const id = activeRunIdRef.current;
+    if (id) patchRunDeliveryState(id, { feedback: val });
+  }, []);
+  const setCommentSynced = useCallback((val: boolean) => {
+    const id = activeRunIdRef.current;
+    if (id) patchRunDeliveryState(id, { commentSynced: val });
+  }, []);
   const diffReqSeqRef = useRef(0);
   const branchReqSeqRef = useRef(0);
   const lastHandledDiffSeqRef = useRef(diffRefreshSeq);
@@ -328,21 +347,11 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     draftOwnerRunIdRef.current = run?.id || '';
 
     setDiff(null);
-    setCheckResult(null);
-    setChecking(false);
-    setSubmitting(null);
     setSendingCheckFix(false);
     setDraftingTarget(null);
     setStartingReview(false);
     setRevertingPath(null);
-    setFeedback(null);
-    setCommitResult(null);
-    setMergeResult(null);
-    setMrResult(null);
-    setYunxiaoResult(null);
     setShowReviewPreview(false);
-    setCommentSynced(false);
-    setLastPostedComment('');
     setNextStatusId('');
     setPushBaseOnMerge(false);
     setTargetDropdownOpen(false);
@@ -445,16 +454,47 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     if (curBranch !== prev.branch || (curWt && curWt !== prev.wtPath)) {
       const nextSrc = curBranch || run?.base_branch || 'develop';
       setMergeSourceBranch(nextSrc);
-      setCommitResult(null);
-      setMergeResult(null);
-      setMrResult(null);
-      setCheckResult(null);
+      patchRunDeliveryState(curRunId, {
+        commitResult: null,
+        mergeResult: null,
+        mrResult: null,
+        checkResult: null,
+      });
       const targetRepoId = repo?.id || run?.repo_id;
       if (targetRepoId) {
         void loadRepoBranches(targetRepoId, false);
       }
     }
   }, [run?.id, run?.branch_name, run?.worktree_path, run?.base_branch, run?.repo_id, repo?.id, loadRepoBranches]);
+
+  // Hydrate & live-subscribe per-run delivery action states (commit/push/merge/MR/check/Yunxiao)
+  // so switching tasks mid-operation preserves spinners and displays results upon returning.
+  useEffect(() => {
+    const id = run?.id || '';
+    setDeliveryState(getRunDeliveryState(id));
+    if (!id) return;
+    return subscribeRunDeliveryState(id, (next, prev) => {
+      setDeliveryState(next);
+      if (
+        (prev.submitting === 'commit' ||
+          prev.submitting === 'push' ||
+          prev.submitting === 'isolate-deps') &&
+        next.submitting === null
+      ) {
+        void loadDiff(id);
+      }
+      if (prev.submitting === 'merge' && next.submitting === null && next.mergeResult?.type === 'ok') {
+        const targetRepoId = repo?.id || run?.repo_id;
+        if (targetRepoId) {
+          setRecentMergeTargets(loadRecentMergeTargets(targetRepoId));
+          void loadRepoBranches(targetRepoId, false);
+        }
+      }
+      if (prev.submitting === 'cleanup' && next.submitting === null && next.feedback?.type === 'ok') {
+        setDiff(null);
+      }
+    });
+  }, [run?.id, run?.repo_id, repo?.id, loadDiff, loadRepoBranches]);
 
   // Re-validate reviewRunner if CLI availability changes (e.g. after re-detect in Settings)
   useEffect(() => {
@@ -756,19 +796,15 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const handleRunCheck = async () => {
     if (!checkCmd.trim()) return;
     const requestRunId = run.id;
-    setChecking(true);
-    setFeedback(null);
+    patchRunDeliveryState(requestRunId, { checking: true, feedback: null });
     try {
       const res = await api.runCheck(requestRunId, checkCmd.trim());
-      if (activeRunIdRef.current !== requestRunId) return;
-      setCheckResult(res);
+      patchRunDeliveryState(requestRunId, { checkResult: res, checking: false });
     } catch (e) {
-      if (activeRunIdRef.current !== requestRunId) return;
-      setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
-    } finally {
-      if (activeRunIdRef.current === requestRunId) {
-        setChecking(false);
-      }
+      patchRunDeliveryState(requestRunId, {
+        feedback: { type: 'err', text: e instanceof Error ? e.message : String(e) },
+        checking: false,
+      });
     }
   };
 
@@ -847,43 +883,41 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
   const handleCommitPush = async (push: boolean) => {
     const requestRunId = run.id;
-    setSubmitting(push ? 'push' : 'commit');
-    setCommitResult(null);
+    patchRunDeliveryState(requestRunId, {
+      submitting: push ? 'push' : 'commit',
+      commitResult: null,
+    });
     try {
       const res = await api.commitPush(requestRunId, commitMsg, push);
-      if (activeRunIdRef.current === requestRunId) {
-        const cleanedLines = (res.output || '')
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter(
-            (l) =>
-              l &&
-              !/^To\s+\S+/i.test(l) &&
-              !/^[0-9a-f]{7,}\.\.[0-9a-f]{7,}\s+/i.test(l) &&
-              !/^branch\s+['"].+['"]\s+set up to track/i.test(l)
-          )
-          .slice(0, 4);
-        setCommitResult({
+      const cleanedLines = (res.output || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(
+          (l) =>
+            l &&
+            !/^To\s+\S+/i.test(l) &&
+            !/^[0-9a-f]{7,}\.\.[0-9a-f]{7,}\s+/i.test(l) &&
+            !/^branch\s+['"].+['"]\s+set up to track/i.test(l)
+        )
+        .slice(0, 4);
+      patchRunDeliveryState(requestRunId, {
+        commitResult: {
           type: 'ok',
           title: `${push ? '提交并推送分支成功' : '本地提交成功'} (${res.commitHash})`,
           detail: cleanedLines.join('\n') || undefined,
-        });
-        await loadDiff(requestRunId);
-      }
+        },
+        submitting: null,
+      });
       await onRunUpdated();
     } catch (e) {
-      if (activeRunIdRef.current === requestRunId) {
-        setCommitResult({
+      patchRunDeliveryState(requestRunId, {
+        commitResult: {
           type: 'err',
           title: push ? '提交或推送失败' : '本地提交失败',
           detail: e instanceof Error ? e.message : String(e),
-        });
-        void loadDiff(requestRunId);
-      }
-    } finally {
-      if (activeRunIdRef.current === requestRunId) {
-        setSubmitting(null);
-      }
+        },
+        submitting: null,
+      });
     }
   };
 
@@ -930,8 +964,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     const requestBranchName = run.branch_name;
     const requestBaseBranch = run.base_branch;
     const targetRepoId = repo?.id || run.repo_id;
-    setSubmitting('merge');
-    setMergeResult(null);
+    patchRunDeliveryState(requestRunId, { submitting: 'merge', mergeResult: null });
     try {
       const res = await api.mergeLocal(requestRunId, {
         sourceBranch: source,
@@ -939,32 +972,26 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         pushTarget: pushBaseOnMerge,
         allowReleaseTarget: isRelease,
       });
-      const updatedRecents = rememberMergeTarget(targetRepoId, res.targetBranch);
-      if (activeRunIdRef.current === requestRunId) {
-        setRecentMergeTargets(updatedRecents);
-        const summaryText = `已将 ${res.sourceBranch} 合并到 ${res.targetBranch}${
-          res.pushed ? ` 并推送 origin/${res.targetBranch}` : ''
-        }${res.restoredBranch ? `（主仓库已切回 ${res.restoredBranch}）` : ''}`;
-        setMergeResult({
+      rememberMergeTarget(targetRepoId, res.targetBranch);
+      const summaryText = `已将 ${res.sourceBranch} 合并到 ${res.targetBranch}${
+        res.pushed ? ` 并推送 origin/${res.targetBranch}` : ''
+      }${res.restoredBranch ? `（主仓库已切回 ${res.restoredBranch}）` : ''}`;
+      patchRunDeliveryState(requestRunId, {
+        mergeResult: {
           type: 'ok',
           text: summaryText,
           canPromoteFromBase:
             res.sourceBranch === requestBranchName && res.targetBranch === requestBaseBranch,
-        });
-        if (targetRepoId) {
-          void loadRepoBranches(targetRepoId, false);
-        }
-      }
+        },
+        submitting: null,
+      });
       await onRunUpdated();
     } catch (e) {
-      if (activeRunIdRef.current === requestRunId) {
-        const msg = e instanceof Error ? e.message : String(e);
-        setMergeResult({ type: 'err', text: msg });
-      }
-    } finally {
-      if (activeRunIdRef.current === requestRunId) {
-        setSubmitting(null);
-      }
+      const msg = e instanceof Error ? e.message : String(e);
+      patchRunDeliveryState(requestRunId, {
+        mergeResult: { type: 'err', text: msg },
+        submitting: null,
+      });
     }
   };
 
@@ -989,46 +1016,44 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     const shouldPostComment = Boolean(
       trimmedComment && !workitem.isLocal && trimmedComment !== lastPostedComment
     );
-    setSubmitting('yunxiao');
-    setYunxiaoResult(null);
+    patchRunDeliveryState(requestRunId, { submitting: 'yunxiao', yunxiaoResult: null });
     try {
       const doneNotes: string[] = [];
+      let postedCommentText = lastPostedComment;
+      let didPostComment = commentSynced;
       if (shouldPostComment) {
         await api.postWorkitemComment(targetWorkitemId, trimmedComment);
-        if (activeRunIdRef.current === requestRunId) {
-          setCommentSynced(true);
-          setLastPostedComment(trimmedComment);
-        }
+        didPostComment = true;
+        postedCommentText = trimmedComment;
         doneNotes.push('已发表云效评论');
       }
       if (nextStatusId && !workitem.isLocal) {
         await api.updateWorkitemStatus(targetWorkitemId, nextStatusId);
         doneNotes.push('已更新云效任务状态');
       }
-      if (activeRunIdRef.current === requestRunId) {
-        if (doneNotes.length === 0) {
-          setYunxiaoResult({
-            type: 'err',
-            text:
-              trimmedComment && trimmedComment === lastPostedComment
-                ? '当前评论内容已发表过，如需流转状态请先选择目标状态，或修改评论后再发表'
-                : '请填写评论内容或选择目标状态',
-          });
-        } else {
-          setYunxiaoResult({ type: 'ok', text: doneNotes.join('，') });
-        }
-      }
+      patchRunDeliveryState(requestRunId, {
+        commentSynced: didPostComment,
+        lastPostedComment: postedCommentText,
+        yunxiaoResult:
+          doneNotes.length === 0
+            ? {
+                type: 'err',
+                text:
+                  trimmedComment && trimmedComment === lastPostedComment
+                    ? '当前评论内容已发表过，如需流转状态请先选择目标状态，或修改评论后再发表'
+                    : '请填写评论内容或选择目标状态',
+              }
+            : { type: 'ok', text: doneNotes.join('，') },
+        submitting: null,
+      });
       if (doneNotes.length > 0) {
         await onWorkitemUpdated();
       }
     } catch (e) {
-      if (activeRunIdRef.current === requestRunId) {
-        setYunxiaoResult({ type: 'err', text: e instanceof Error ? e.message : String(e) });
-      }
-    } finally {
-      if (activeRunIdRef.current === requestRunId) {
-        setSubmitting(null);
-      }
+      patchRunDeliveryState(requestRunId, {
+        yunxiaoResult: { type: 'err', text: e instanceof Error ? e.message : String(e) },
+        submitting: null,
+      });
     }
   };
 
@@ -1038,8 +1063,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       return;
     }
     const requestRunId = run.id;
-    setSubmitting('mr');
-    setMrResult(null);
+    patchRunDeliveryState(requestRunId, { submitting: 'mr', mrResult: null });
     try {
       const mrSource = effectiveSourceBranch || run.branch_name;
       const mrTarget =
@@ -1052,43 +1076,38 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         sourceBranch: mrSource,
         targetBranch: mrTarget,
       });
-      if (activeRunIdRef.current === requestRunId) {
-        setMrResult({
+      patchRunDeliveryState(requestRunId, {
+        mrResult: {
           type: 'ok',
           text: `Codeup MR (${mrSource} → ${mrTarget}) 已创建`,
           webUrl: mr.webUrl || undefined,
-        });
-      }
+        },
+        submitting: null,
+      });
       await onRunUpdated();
     } catch (e) {
-      if (activeRunIdRef.current === requestRunId) {
-        setMrResult({ type: 'err', text: e instanceof Error ? e.message : String(e) });
-      }
-    } finally {
-      if (activeRunIdRef.current === requestRunId) {
-        setSubmitting(null);
-      }
+      patchRunDeliveryState(requestRunId, {
+        mrResult: { type: 'err', text: e instanceof Error ? e.message : String(e) },
+        submitting: null,
+      });
     }
   };
 
   const handleMarkCompleted = async () => {
     const requestRunId = run.id;
-    setSubmitting('complete');
-    setFeedback(null);
+    patchRunDeliveryState(requestRunId, { submitting: 'complete', feedback: null });
     try {
       await api.completeRun(requestRunId);
-      if (activeRunIdRef.current === requestRunId) {
-        setFeedback({ type: 'ok', text: '已标记本轮任务为已完成' });
-      }
+      patchRunDeliveryState(requestRunId, {
+        feedback: { type: 'ok', text: '已标记本轮任务为已完成' },
+        submitting: null,
+      });
       await onRunUpdated();
     } catch (e) {
-      if (activeRunIdRef.current === requestRunId) {
-        setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
-      }
-    } finally {
-      if (activeRunIdRef.current === requestRunId) {
-        setSubmitting(null);
-      }
+      patchRunDeliveryState(requestRunId, {
+        feedback: { type: 'err', text: e instanceof Error ? e.message : String(e) },
+        submitting: null,
+      });
     }
   };
 
@@ -1101,23 +1120,19 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     });
     if (!ok) return;
     const requestRunId = run.id;
-    setSubmitting('isolate-deps');
-    setFeedback(null);
+    patchRunDeliveryState(requestRunId, { submitting: 'isolate-deps', feedback: null });
     try {
       const res = await api.isolateRunDeps(requestRunId);
-      if (activeRunIdRef.current === requestRunId) {
-        setFeedback({ type: 'ok', text: res.message || '已完成 Worktree 依赖独立化' });
-        await loadDiff(requestRunId);
-      }
+      patchRunDeliveryState(requestRunId, {
+        feedback: { type: 'ok', text: res.message || '已完成 Worktree 依赖独立化' },
+        submitting: null,
+      });
       await onRunUpdated();
     } catch (e) {
-      if (activeRunIdRef.current === requestRunId) {
-        setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
-      }
-    } finally {
-      if (activeRunIdRef.current === requestRunId) {
-        setSubmitting(null);
-      }
+      patchRunDeliveryState(requestRunId, {
+        feedback: { type: 'err', text: e instanceof Error ? e.message : String(e) },
+        submitting: null,
+      });
     }
   };
 
@@ -1130,23 +1145,19 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     });
     if (!ok) return;
     const requestRunId = run.id;
-    setSubmitting('cleanup');
-    setFeedback(null);
+    patchRunDeliveryState(requestRunId, { submitting: 'cleanup', feedback: null });
     try {
       await api.cleanupRun(requestRunId, false);
-      if (activeRunIdRef.current === requestRunId) {
-        setFeedback({ type: 'ok', text: 'Worktree 隔离目录已清理' });
-        setDiff(null);
-      }
+      patchRunDeliveryState(requestRunId, {
+        feedback: { type: 'ok', text: 'Worktree 隔离目录已清理' },
+        submitting: null,
+      });
       await onRunUpdated();
     } catch (e) {
-      if (activeRunIdRef.current === requestRunId) {
-        setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
-      }
-    } finally {
-      if (activeRunIdRef.current === requestRunId) {
-        setSubmitting(null);
-      }
+      patchRunDeliveryState(requestRunId, {
+        feedback: { type: 'err', text: e instanceof Error ? e.message : String(e) },
+        submitting: null,
+      });
     }
   };
 
