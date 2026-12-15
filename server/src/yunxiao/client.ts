@@ -635,13 +635,36 @@ export function normalizeWorkitemSummary(
     sprintName: sprint?.name ? String(sprint.name) : undefined,
     projectId,
     projectName: space?.name ? String(space.name) : undefined,
-    createdAt: Number(raw.gmtCreate || 0),
-    updatedAt: Number(raw.gmtModified || raw.gmtCreate || 0),
+    createdAt: parseTimestampMs(raw.gmtCreate) || parseTimestampMs(raw.createTime),
+    updatedAt:
+      parseTimestampMs(raw.gmtModified) ||
+      parseTimestampMs(raw.updateTime) ||
+      parseTimestampMs(raw.gmtCreate) ||
+      parseTimestampMs(raw.createTime),
     isMine,
     webUrl: projectId
       ? `https://devops.aliyun.com/projex/project/${projectId}/workitem/${idStr}`
       : undefined,
   };
+}
+
+function parseTimestampMs(val: unknown): number {
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val) || val <= 0) return 0;
+    return val < 1e12 ? Math.round(val * 1000) : Math.round(val);
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return 0;
+    if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+      const asNum = Number(trimmed);
+      if (!Number.isFinite(asNum) || asNum <= 0) return 0;
+      return asNum < 1e12 ? Math.round(asNum * 1000) : Math.round(asNum);
+    }
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return 0;
 }
 
 export async function listWorkitems(
@@ -1250,7 +1273,11 @@ export async function createCodeupChangeRequest(input: {
     description: input.description,
     createFrom: 'WEB',
   };
-  if (input.workitemId && !input.workitemId.startsWith('local-')) {
+  if (
+    input.workitemId &&
+    !input.workitemId.startsWith('local-') &&
+    !input.workitemId.startsWith('tc:')
+  ) {
     body.workItemIds = [input.workitemId];
   }
 

@@ -8,10 +8,7 @@ import {
   FlaskConical,
   Folder,
   FolderOpen,
-  Layers,
   Loader2,
-  PanelLeftClose,
-  PanelLeftOpen,
   Search,
   X,
   XCircle,
@@ -21,18 +18,15 @@ import type {
   YunxiaoTestDirectory,
   YunxiaoTestcaseSummary,
 } from '../types';
+import {
+  formatCompactDate,
+  formatItemTimestampsTooltip,
+} from '../utils/timeFormat';
 
 export type SidebarMode = 'projex' | 'testhub';
 
 interface TesthubSidebarProps {
-  width: number;
-  collapsed: boolean;
-  isResizing: boolean;
-  onToggleCollapse: () => void;
-  onResizeStart: (e: React.MouseEvent) => void;
-  onResetWidth: () => void;
-  sidebarMode: SidebarMode;
-  onSidebarModeChange: (mode: SidebarMode) => void;
+  active: boolean;
   selectedTestRepoId: string;
   directories: YunxiaoTestDirectory[];
   selectedDirectoryId: string;
@@ -125,14 +119,7 @@ function renderRunBadge(run?: RunRecord | null) {
 }
 
 export function TesthubSidebar({
-  width,
-  collapsed,
-  isResizing,
-  onToggleCollapse,
-  onResizeStart,
-  onResetWidth,
-  sidebarMode,
-  onSidebarModeChange,
+  active,
   selectedTestRepoId,
   directories,
   selectedDirectoryId,
@@ -239,107 +226,42 @@ export function TesthubSidebar({
     );
   };
 
-  if (collapsed) {
-    return (
-      <aside className="w-11 shrink-0 bg-[#FAFAFA] border-r border-[#E4E4E7] flex flex-col items-center py-3 gap-2.5 h-full select-none">
-        <button
-          type="button"
-          onClick={onToggleCollapse}
-          className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
-          title="展开左侧用例栏 (Ctrl+B)"
-        >
-          <PanelLeftOpen className="w-4 h-4" />
-        </button>
-        <div className="w-5 h-px bg-[#E4E4E7]" />
-        <button
-          type="button"
-          onClick={() => {
-            onSidebarModeChange('projex');
-            onToggleCollapse();
-          }}
-          className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
-          title="切换并展开「研发工作项」"
-        >
-          <Layers className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={onToggleCollapse}
-          className="p-1.5 rounded-md bg-white border border-[#E4E4E7] text-[#111113] shadow-xs cursor-pointer"
-          title="当前：测试用例库（点击展开）"
-        >
-          <FlaskConical className="w-3.5 h-3.5" />
-        </button>
-        <div className="px-1.5 py-0.5 rounded bg-[#F4F4F5] border border-[#E4E4E7] text-[10px] font-mono font-semibold text-[#52525B] tabular-nums">
-          {total > 999 ? '999+' : total}
-        </div>
-        <button
-          type="button"
-          onClick={onToggleCollapse}
-          className="text-[11px] text-[#71717A] hover:text-[#111113] tracking-widest cursor-pointer font-medium"
-          style={{ writingMode: 'vertical-rl' }}
-          title="点击展开测试用例库"
-        >
-          测试用例
-        </button>
-      </aside>
-    );
-  }
-
   return (
-    <aside
-      style={{ width }}
-      className="relative shrink-0 bg-[#FAFAFA] border-r border-[#E4E4E7] flex flex-col h-full"
-    >
-      {/* Top Mode Switcher + Controls */}
-      <div className="p-2.5 pb-2 border-b border-[#E4E4E7] space-y-2 shrink-0">
-        <div className="flex items-center gap-1.5">
-          <div className="flex-1 inline-flex items-center rounded-md border border-[#E4E4E7] bg-[#F4F4F5] p-0.5 text-[11px]">
-            <button
-              type="button"
-              onClick={() => onSidebarModeChange('projex')}
-              className={`flex-1 inline-flex items-center justify-center gap-1 py-1 rounded-[4px] transition cursor-pointer ${
-                sidebarMode === 'projex'
-                  ? 'bg-white text-[#111113] font-semibold shadow-xs'
-                  : 'text-[#52525B] hover:text-[#111113]'
-              }`}
-            >
-              <Layers className="w-3 h-3" />
-              <span>研发工作项</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onSidebarModeChange('testhub')}
-              className={`flex-1 inline-flex items-center justify-center gap-1 py-1 rounded-[4px] transition cursor-pointer ${
-                sidebarMode === 'testhub'
-                  ? 'bg-white text-[#111113] font-semibold shadow-xs'
-                  : 'text-[#52525B] hover:text-[#111113]'
-              }`}
-            >
-              <FlaskConical className="w-3 h-3" />
-              <span>测试用例库</span>
-            </button>
-          </div>
-          <button
-            type="button"
-            onClick={onToggleCollapse}
-            className="h-7 w-7 inline-flex items-center justify-center rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition shrink-0 cursor-pointer"
-            title="收起左侧栏 (Ctrl+B)"
+    <div className={`flex-1 flex flex-col min-h-0 ${active ? '' : 'hidden'}`}>
+      {/* Header + Search + Directory Controls */}
+      <div
+        className="px-2.5 pt-2.5 pb-2 space-y-2 shrink-0"
+        style={{ borderBottom: '1px solid var(--line)' }}
+      >
+        <div className="flex items-center justify-between gap-2 px-0.5">
+          <span
+            className="text-[12px] font-semibold tracking-tight"
+            style={{ color: 'var(--ink-primary)' }}
           >
-            <PanelLeftClose className="w-3.5 h-3.5" />
-          </button>
+            测试用例库
+          </span>
+          <span
+            className="inline-flex items-center gap-1 text-[11px] font-mono tabular-nums"
+            style={{ color: 'var(--ink-muted)' }}
+          >
+            {loading && items.length > 0 && <Loader2 className="w-3 h-3 animate-spin" />}
+            <span>{total.toLocaleString()} 条</span>
+          </span>
         </div>
 
-        {/* Search Input (TestRepo selector & refresh live cleanly in TopBar) */}
+        {/* Search Input */}
         <div className="relative">
-          <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <Search
+            className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+            style={{ color: 'var(--ink-muted)' }}
+          />
           <input
             ref={searchInputRef}
             type="text"
             value={keyword}
             onChange={(e) => onKeywordChange(e.target.value)}
             placeholder="搜索标题或准确编号 (Ctrl+K)"
-            className="w-full h-7.5 bg-white border border-[#E4E4E7] focus:border-[#18181B] rounded-md pl-8 pr-6 text-xs text-[#111113] placeholder:text-[#71717A] focus:outline-none transition"
+            className="w-full h-8 rounded-md pl-8 pr-6 text-[12.5px] wb-input"
           />
           {keyword && (
             <button
@@ -348,7 +270,8 @@ export function TesthubSidebar({
                 onKeywordChange('');
                 searchInputRef?.current?.focus();
               }}
-              className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 rounded text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 rounded hover:bg-[var(--surface-hover)] transition cursor-pointer"
+              style={{ color: 'var(--ink-muted)' }}
               title="清空搜索"
             >
               <X className="w-3 h-3" />
@@ -356,17 +279,26 @@ export function TesthubSidebar({
           )}
         </div>
 
-        {/* Directory Picker Toggle + Only Mine + Count */}
+        {/* Directory Picker Toggle + Only Mine */}
         <div className="flex items-center justify-between gap-1.5 flex-wrap">
           <div className="flex items-center gap-1 min-w-0">
             <button
               type="button"
               onClick={() => setDirTreeOpen((v) => !v)}
-              className={`inline-flex h-6 items-center gap-1 px-2 rounded-md text-[11px] font-medium transition cursor-pointer max-w-[175px] ${
+              className="inline-flex h-6 items-center gap-1 px-2 rounded-md text-[11.5px] font-medium transition cursor-pointer max-w-[185px]"
+              style={
                 selectedDirectoryId || dirTreeOpen
-                  ? 'bg-[#EFF6FF] text-[#1D4ED8] border border-[#BFDBFE]'
-                  : 'bg-white text-[#52525B] hover:text-[#111113] border border-[#E4E4E7]'
-              }`}
+                  ? {
+                      backgroundColor: 'var(--accent-soft)',
+                      color: 'var(--accent)',
+                      border: '1px solid var(--accent-border)',
+                    }
+                  : {
+                      backgroundColor: 'var(--surface-editor)',
+                      color: 'var(--ink-secondary)',
+                      border: '1px solid var(--line)',
+                    }
+              }
               title={`按目录筛选（当前：${selectedDirName}）`}
             >
               <Folder className="w-3 h-3 shrink-0" />
@@ -379,7 +311,8 @@ export function TesthubSidebar({
               <button
                 type="button"
                 onClick={() => onSelectDirectory('')}
-                className="h-6 w-5 inline-flex items-center justify-center rounded text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] cursor-pointer"
+                className="h-6 w-5 inline-flex items-center justify-center rounded hover:bg-[var(--surface-hover)] cursor-pointer"
+                style={{ color: 'var(--ink-muted)' }}
                 title="重置为全部用例"
               >
                 <X className="w-3 h-3" />
@@ -389,22 +322,29 @@ export function TesthubSidebar({
               type="button"
               onClick={() => onOnlyMineChange(!onlyMine)}
               title="仅显示负责人是我的测试用例"
-              className={`inline-flex h-6 items-center gap-1 px-2 rounded-md text-[11px] font-medium transition cursor-pointer ${
+              className="inline-flex h-6 items-center gap-1 px-2 rounded-md text-[11.5px] font-medium transition cursor-pointer"
+              style={
                 onlyMine
-                  ? 'bg-[#F4F4F5] text-[#111113] border border-[#D4D4D8]'
-                  : 'text-[#52525B] hover:bg-[#F4F4F5] hover:text-[#111113] border border-transparent'
-              }`}
+                  ? {
+                      backgroundColor: 'var(--accent-soft)',
+                      color: 'var(--accent)',
+                      border: '1px solid var(--accent-border)',
+                    }
+                  : {
+                      color: 'var(--ink-secondary)',
+                      border: '1px solid transparent',
+                    }
+              }
             >
-              {onlyMine && <span className="w-1.5 h-1.5 rounded-full bg-[#2563EB]" />}
+              {onlyMine && (
+                <span
+                  className="w-1.5 h-1.5 rounded-full"
+                  style={{ backgroundColor: 'var(--accent)' }}
+                />
+              )}
               <span>我的用例</span>
             </button>
           </div>
-          <span className="inline-flex items-center gap-1 text-[11px] font-mono text-[#71717A] tabular-nums shrink-0">
-            {loading && items.length > 0 && (
-              <Loader2 className="w-3 h-3 animate-spin text-[#71717A]" />
-            )}
-            <span>{total.toLocaleString()} 条</span>
-          </span>
         </div>
 
         {/* Collapsible Directory Tree */}
@@ -509,12 +449,18 @@ export function TesthubSidebar({
                 key={item.workitemId}
                 type="button"
                 onClick={() => onSelectTestcase(item)}
-                className={`w-full text-left rounded-lg px-2.5 py-2 border transition cursor-pointer space-y-1 ${
+                className={`relative w-full text-left rounded-lg px-2.5 py-2 border transition cursor-pointer space-y-1 ${
                   selected
-                    ? 'bg-white border-[#18181B]/35 shadow-xs'
+                    ? 'bg-white border-[#E4E4E7] shadow-xs'
                     : 'bg-transparent border-transparent hover:bg-white hover:border-[#E4E4E7]'
                 }`}
               >
+                {selected && (
+                  <span
+                    className="absolute left-0 top-2 bottom-2 w-[2.5px] rounded-r"
+                    style={{ backgroundColor: 'var(--accent)' }}
+                  />
+                )}
                 <div className="flex items-center justify-between gap-1.5 text-[10.5px]">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <span className="font-mono font-semibold text-[#52525B] shrink-0">
@@ -545,7 +491,7 @@ export function TesthubSidebar({
                 </div>
 
                 <div
-                  className={`text-[12.5px] line-clamp-2 leading-[1.45] ${
+                  className={`text-[13px] line-clamp-2 leading-[1.42] ${
                     selected ? 'font-semibold text-[#111113]' : 'font-medium text-[#27272A]'
                   }`}
                 >
@@ -561,7 +507,17 @@ export function TesthubSidebar({
                       </span>
                     )}
                   </div>
-                  {renderRunBadge(item.latestRun)}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {renderRunBadge(item.latestRun) ||
+                      ((item.updatedAt > 0 || item.createdAt > 0) && (
+                        <span
+                          className="text-[10.5px] font-mono tabular-nums text-[#71717A]"
+                          title={formatItemTimestampsTooltip(item.createdAt, item.updatedAt)}
+                        >
+                          {formatCompactDate(item.updatedAt || item.createdAt)}
+                        </span>
+                      ))}
+                  </div>
                 </div>
               </button>
             );
@@ -595,16 +551,6 @@ export function TesthubSidebar({
           </button>
         </div>
       )}
-
-      {/* Drag Resize Handle */}
-      <div
-        onMouseDown={onResizeStart}
-        onDoubleClick={onResetWidth}
-        className={`absolute top-0 right-0 w-1 h-full cursor-col-resize transition ${
-          isResizing ? 'bg-[#2563EB]/60' : 'hover:bg-[#2563EB]/40'
-        }`}
-        title="拖动调整侧栏宽度（双击恢复默认宽度）"
-      />
-    </aside>
+    </div>
   );
 }

@@ -1,24 +1,19 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowUpCircle,
   Bell,
   BellOff,
-  BookOpen,
   Building2,
   Check,
   ChevronDown,
   FlaskConical,
-  Layers,
   Link2,
-  Moon,
   Plus,
   RefreshCw,
-  Settings,
-  Sun,
 } from 'lucide-react';
 import type {
   SafeYunxiaoProfile,
-  ThemeMode,
   YunxiaoIdentity,
   YunxiaoProject,
   YunxiaoSprint,
@@ -44,8 +39,6 @@ interface TopBarProps {
   repoCount: number;
   notificationsEnabled: boolean;
   notificationSupported: boolean;
-  isDark: boolean;
-  themeMode: ThemeMode;
   hasUpdate: boolean;
   updateBusy: boolean;
   updateLatestVersion?: string;
@@ -56,8 +49,6 @@ interface TopBarProps {
   onParseUrl: (url: string) => Promise<void>;
   onRefresh: () => void;
   onToggleNotifications: () => void;
-  onToggleTheme: () => void;
-  onOpenHelp: () => void;
   onOpenUpdateModal: () => void;
   onOpenRunsDrawer: () => void;
   onOpenSettings: (tab?: 'repos' | 'yunxiao' | 'ai') => void;
@@ -82,8 +73,6 @@ export const TopBar = memo(function TopBar({
   repoCount,
   notificationsEnabled,
   notificationSupported,
-  isDark,
-  themeMode,
   hasUpdate,
   updateBusy,
   updateLatestVersion,
@@ -94,8 +83,6 @@ export const TopBar = memo(function TopBar({
   onParseUrl,
   onRefresh,
   onToggleNotifications,
-  onToggleTheme,
-  onOpenHelp,
   onOpenUpdateModal,
   onOpenRunsDrawer,
   onOpenSettings,
@@ -185,21 +172,36 @@ export const TopBar = memo(function TopBar({
   const userInitial = identity?.user?.name?.trim().slice(-1) || 'U';
 
   return (
-    <header className="h-11 shrink-0 bg-white border-b border-[#E4E4E7] px-3.5 flex items-center justify-between gap-3 relative z-30 select-none">
-      {/* Left: Minimal Brand Wordmark + Inline Breadcrumb Selectors */}
+    <header
+      className="h-10 shrink-0 px-3 flex items-center justify-between gap-3 relative z-30 select-none"
+      style={{
+        backgroundColor: 'var(--surface-editor)',
+        borderBottom: '1px solid var(--line)',
+      }}
+    >
+      {/* Left: Crisp Monochrome Brand Mark + Source Context Breadcrumb */}
       <div className="flex items-center gap-1.5 min-w-0">
-        <div className="flex items-center gap-1.5 shrink-0 pr-1">
-          <span className="text-[13.5px] font-bold tracking-[-0.03em] text-[#111113] leading-none">
-            CODEUP
+        <div className="flex items-center gap-2 shrink-0 pr-1.5">
+          <span
+            className="w-5 h-5 rounded-[5px] flex items-center justify-center text-[10px] font-mono font-bold shrink-0"
+            style={{
+              backgroundColor: 'var(--primary)',
+              color: 'var(--primary-on)',
+            }}
+          >
+            C
           </span>
-          <span className="text-[11.5px] font-medium text-[#71717A] hidden sm:inline">
-            Workbench
+          <span
+            className="text-[13px] font-bold tracking-[-0.025em] leading-none"
+            style={{ color: 'var(--ink-primary)' }}
+          >
+            CODEUP
           </span>
         </div>
 
-        <span className="h-3.5 w-px bg-[#E4E4E7] shrink-0" />
+        <span className="h-3.5 w-px shrink-0" style={{ backgroundColor: 'var(--line)' }} />
 
-        {/* Clean Borderless Inline Source Selectors */}
+        {/* Dynamic Source Breadcrumb (Projex: Profile/Project/Sprint | Testhub: Profile/TestRepo) */}
         <div className="flex items-center gap-0.5 min-w-0">
           {yunxiaoProfiles.length > 1 && (
             <>
@@ -207,7 +209,8 @@ export const TopBar = memo(function TopBar({
                 value={activeProfile?.id || ''}
                 disabled={switchingProfile || loading}
                 onChange={(e) => void handleSelectProfile(e.target.value)}
-                className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[12px] font-medium text-[#111113] focus:outline-none max-w-[130px] truncate transition cursor-pointer disabled:opacity-50"
+                className="bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-2 py-1 text-[12.5px] font-medium focus:outline-none max-w-[130px] truncate transition cursor-pointer disabled:opacity-50"
+                style={{ color: 'var(--ink-primary)' }}
                 title="切换公司云效主体"
               >
                 {yunxiaoProfiles.map((p) => (
@@ -216,18 +219,24 @@ export const TopBar = memo(function TopBar({
                   </option>
                 ))}
               </select>
-              <span className="text-[#D4D4D8] text-xs select-none">/</span>
+              <span className="text-xs select-none" style={{ color: 'var(--border-strong)' }}>
+                /
+              </span>
             </>
           )}
 
           {sidebarMode === 'testhub' ? (
             <div className="inline-flex items-center gap-1 min-w-0">
-              <FlaskConical className="w-3.5 h-3.5 text-[#71717A] shrink-0 ml-1" />
+              <FlaskConical
+                className="w-3.5 h-3.5 shrink-0 ml-1"
+                style={{ color: 'var(--accent)' }}
+              />
               <select
                 value={selectedTestRepoId}
                 disabled={loadingTestRepos || testRepos.length === 0}
                 onChange={(e) => onSelectTestRepo(e.target.value)}
-                className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-1.5 py-1 text-[12px] font-medium text-[#111113] focus:outline-none max-w-[240px] truncate transition cursor-pointer disabled:opacity-50"
+                className="bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-1.5 py-1 text-[12.5px] font-medium focus:outline-none max-w-[240px] truncate transition cursor-pointer disabled:opacity-50"
+                style={{ color: 'var(--ink-primary)' }}
                 title="选择云效测试用例库"
               >
                 {testRepos.length === 0 ? (
@@ -246,7 +255,8 @@ export const TopBar = memo(function TopBar({
               <select
                 value={projectId}
                 onChange={(e) => onChangeProject(e.target.value)}
-                className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[12px] font-medium text-[#111113] focus:outline-none max-w-[165px] truncate transition cursor-pointer"
+                className="bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-2 py-1 text-[12.5px] font-medium focus:outline-none max-w-[175px] truncate transition cursor-pointer"
+                style={{ color: 'var(--ink-primary)' }}
                 title="选择云效项目"
               >
                 {projects.length === 0 && (
@@ -259,12 +269,15 @@ export const TopBar = memo(function TopBar({
                 ))}
               </select>
 
-              <span className="text-[#D4D4D8] text-xs select-none">/</span>
+              <span className="text-xs select-none" style={{ color: 'var(--border-strong)' }}>
+                /
+              </span>
 
               <select
                 value={sprintId}
                 onChange={(e) => onChangeSprint(e.target.value)}
-                className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[12px] font-normal text-[#52525B] hover:text-[#111113] focus:outline-none max-w-[165px] truncate transition cursor-pointer"
+                className="bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-2 py-1 text-[12.5px] font-normal focus:outline-none max-w-[170px] truncate transition cursor-pointer"
+                style={{ color: 'var(--ink-secondary)' }}
                 title="选择云效迭代"
               >
                 <option value="">全部迭代</option>
@@ -278,9 +291,12 @@ export const TopBar = memo(function TopBar({
           )}
         </div>
 
-        <span className="h-3.5 w-px bg-[#E4E4E7] mx-0.5 shrink-0 hidden sm:inline-block" />
+        <span
+          className="h-3.5 w-px mx-0.5 shrink-0 hidden sm:inline-block"
+          style={{ backgroundColor: 'var(--line)' }}
+        />
 
-        {/* Quiet Ghost Utility Actions */}
+        {/* Source Utility Actions */}
         <div className="flex items-center gap-0.5">
           <div className="relative" ref={urlMenuRef}>
             <button
@@ -289,11 +305,11 @@ export const TopBar = memo(function TopBar({
                 setUrlOpen((v) => !v);
                 setUrlError('');
               }}
-              className={`inline-flex h-7 items-center gap-1.5 px-2 rounded-md text-[12px] font-medium transition cursor-pointer ${
-                urlOpen
-                  ? 'bg-[#F4F4F5] text-[#111113]'
-                  : 'text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5]'
-              }`}
+              className="inline-flex h-7 items-center gap-1.5 px-2 rounded-md text-[12px] font-medium transition cursor-pointer hover:bg-[var(--surface-hover)]"
+              style={{
+                backgroundColor: urlOpen ? 'var(--surface-hover)' : 'transparent',
+                color: urlOpen ? 'var(--ink-primary)' : 'var(--ink-secondary)',
+              }}
               title="粘贴云效迭代、工作项或测试用例链接快速定位"
             >
               <Link2 className="w-3.5 h-3.5" />
@@ -301,11 +317,17 @@ export const TopBar = memo(function TopBar({
             </button>
 
             {urlOpen && (
-              <div className="absolute left-0 top-9 w-96 rounded-xl border border-[#E4E4E7] bg-white shadow-xl p-4 z-50">
-                <div className="text-xs font-semibold text-[#111113] mb-1">
+              <div
+                className="absolute left-0 top-9 w-96 rounded-xl shadow-xl p-4 z-50 animate-panel-enter"
+                style={{
+                  backgroundColor: 'var(--surface-raised)',
+                  border: '1px solid var(--line)',
+                }}
+              >
+                <div className="text-xs font-semibold mb-1" style={{ color: 'var(--ink-primary)' }}>
                   粘贴云效链接快速定位
                 </div>
-                <div className="text-[11px] text-[#71717A] mb-2">
+                <div className="text-[11.5px] mb-2.5" style={{ color: 'var(--ink-muted)' }}>
                   支持云效迭代、研发工作项以及测试用例库单条用例 URL
                 </div>
                 <input
@@ -317,15 +339,20 @@ export const TopBar = memo(function TopBar({
                     if (e.key === 'Escape') setUrlOpen(false);
                   }}
                   placeholder="https://devops.aliyun.com/projex/... 或 /testhub/repo/..."
-                  className="w-full bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-3 py-2 text-xs text-[#111113] focus:outline-none focus:border-[#18181B] focus:bg-white transition"
+                  className="w-full rounded-md px-3 py-2 text-xs wb-input"
                   autoFocus
                 />
-                {urlError && <div className="text-[11px] text-rose-600 mt-1.5">{urlError}</div>}
+                {urlError && (
+                  <div className="text-[11.5px] mt-1.5" style={{ color: 'var(--danger)' }}>
+                    {urlError}
+                  </div>
+                )}
                 <div className="flex justify-end gap-2 mt-3">
                   <button
                     type="button"
                     onClick={() => setUrlOpen(false)}
-                    className="px-3 py-1.5 rounded-md text-xs text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] cursor-pointer transition"
+                    className="px-3 py-1.5 rounded-md text-xs cursor-pointer transition hover:bg-[var(--surface-hover)]"
+                    style={{ color: 'var(--ink-secondary)' }}
                   >
                     取消
                   </button>
@@ -346,64 +373,101 @@ export const TopBar = memo(function TopBar({
             type="button"
             onClick={onRefresh}
             disabled={loading || (sidebarMode === 'testhub' && loadingTestRepos)}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] disabled:opacity-40 transition cursor-pointer"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md disabled:opacity-40 transition cursor-pointer hover:bg-[var(--surface-hover)]"
+            style={{ color: 'var(--ink-secondary)' }}
             title={sidebarMode === 'testhub' ? '刷新当前用例库目录与用例列表' : '刷新云效任务列表'}
+            aria-label={sidebarMode === 'testhub' ? '刷新测试用例库' : '刷新任务列表'}
           >
             <RefreshCw
               className={`w-3.5 h-3.5 ${
-                loading || (sidebarMode === 'testhub' && loadingTestRepos)
-                  ? 'animate-spin text-[#2563EB]'
-                  : ''
+                loading || (sidebarMode === 'testhub' && loadingTestRepos) ? 'animate-spin' : ''
               }`}
+              style={
+                loading || (sidebarMode === 'testhub' && loadingTestRepos)
+                  ? { color: 'var(--accent)' }
+                  : undefined
+              }
             />
           </button>
         </div>
       </div>
 
-      {/* Right: Quiet Borderless Toolbar */}
-      <div className="flex items-center gap-1 shrink-0">
-        {/* Runs Center */}
-        <button
-          type="button"
-          onClick={onOpenRunsDrawer}
-          className={`inline-flex h-7 items-center gap-1.5 px-2.5 rounded-md text-[12px] font-medium transition cursor-pointer ${
-            activeRunCount > 0
-              ? 'bg-[#EFF6FF] text-[#2563EB] hover:bg-[#EFF6FF]'
-              : waitingReviewCount > 0
-                ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100/70'
-                : 'text-[#52525B] hover:bg-[#F4F4F5] hover:text-[#111113]'
-          }`}
-          title="打开全局运行中心：查看所有并行/历史任务、一键跳转与批量清理 Worktree"
-        >
-          {activeRunCount > 0 ? (
-            <span className="relative flex h-2 w-2">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#2563EB] opacity-60" />
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-[#2563EB]" />
-            </span>
-          ) : waitingReviewCount > 0 ? (
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-          ) : (
-            <Layers className="w-3.5 h-3.5 text-[#71717A]" />
+      {/* Right: Simultaneous Parallel Status Chips + Local Task + Notifications + Account */}
+      <div className="flex items-center gap-1.5 shrink-0">
+        {/* Parallel Run & Review Status Chips — simultaneously visible! */}
+        <div className="flex items-center gap-1">
+          {activeRunCount > 0 && (
+            <button
+              type="button"
+              onClick={onOpenRunsDrawer}
+              className="inline-flex h-7 items-center gap-1.5 px-2.5 rounded-md text-[12px] font-medium transition cursor-pointer"
+              style={{
+                backgroundColor: 'var(--running-soft)',
+                color: 'var(--running)',
+                border: '1px solid var(--running-border)',
+              }}
+              title="查看正在运行中的 AI 会话"
+            >
+              <span
+                className="w-1.5 h-1.5 rounded-full animate-pulse"
+                style={{ backgroundColor: 'var(--running)' }}
+              />
+              <span className="tabular-nums">运行 {activeRunCount}</span>
+            </button>
           )}
-          <span className="tabular-nums">
-            {activeRunCount > 0
-              ? `${activeRunCount} 运行中`
-              : waitingReviewCount > 0
-                ? `${waitingReviewCount} 待验收`
-                : '运行中心'}
-          </span>
-          {activeRunCount === 0 && waitingReviewCount === 0 && totalRunCount > 0 && (
-            <span className="text-[11px] font-mono text-[#71717A] tabular-nums">
-              {totalRunCount}
-            </span>
+
+          {waitingReviewCount > 0 && (
+            <button
+              type="button"
+              onClick={onOpenRunsDrawer}
+              className="inline-flex h-7 items-center gap-1.5 px-2.5 rounded-md text-[12px] font-medium transition cursor-pointer hover:bg-[var(--surface-hover)]"
+              style={{
+                backgroundColor: 'var(--surface-subtle)',
+                color: 'var(--ink-primary)',
+                border: '1px solid var(--line)',
+              }}
+              title="查看待确认方案 / 待验收 Diff / 待看报告"
+            >
+              <span
+                className="w-1.5 h-1.5 rounded-full"
+                style={{ backgroundColor: 'var(--success)' }}
+              />
+              <span className="tabular-nums">待处理 {waitingReviewCount}</span>
+            </button>
           )}
-        </button>
+
+          {activeRunCount === 0 && waitingReviewCount === 0 && (
+            <button
+              type="button"
+              onClick={onOpenRunsDrawer}
+              className="inline-flex h-7 items-center gap-1.5 px-2 rounded-md text-[12px] font-medium transition cursor-pointer hover:bg-[var(--surface-hover)]"
+              style={{ color: 'var(--ink-secondary)' }}
+              title="打开全局运行中心：查看所有历史会话与清理 Worktree"
+            >
+              <Activity className="w-3.5 h-3.5" style={{ color: 'var(--ink-muted)' }} />
+              <span className="hidden lg:inline">运行中心</span>
+              {totalRunCount > 0 && (
+                <span
+                  className="text-[11px] font-mono tabular-nums"
+                  style={{ color: 'var(--ink-muted)' }}
+                >
+                  {totalRunCount}
+                </span>
+              )}
+            </button>
+          )}
+        </div>
 
         {repoCount === 0 && sidebarMode === 'projex' && (
           <button
             type="button"
             onClick={() => onOpenSettings('repos')}
-            className="inline-flex h-7 items-center gap-1 px-2.5 rounded-md border border-amber-300/80 bg-amber-50 text-amber-800 hover:bg-amber-100/80 text-[12px] font-medium transition cursor-pointer"
+            className="inline-flex h-7 items-center gap-1 px-2.5 rounded-md text-[12px] font-medium transition cursor-pointer"
+            style={{
+              backgroundColor: 'var(--warning-soft)',
+              border: '1px solid var(--warning-border)',
+              color: 'var(--warning)',
+            }}
           >
             <Plus className="w-3.5 h-3.5" />
             <span>添加本地项目</span>
@@ -413,24 +477,27 @@ export const TopBar = memo(function TopBar({
         <button
           type="button"
           onClick={onOpenNewLocalTask}
-          className="inline-flex h-7 items-center gap-1 px-2 rounded-md text-[12px] text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] font-medium transition cursor-pointer"
+          className="inline-flex h-7 items-center gap-1 px-2 rounded-md text-[12px] font-medium transition cursor-pointer hover:bg-[var(--surface-hover)]"
+          style={{ color: 'var(--ink-secondary)' }}
           title="新建本地自定义任务"
         >
           <Plus className="w-3.5 h-3.5" />
           <span className="hidden lg:inline">本地任务</span>
         </button>
 
-        <span className="h-3.5 w-px bg-[#E4E4E7] mx-0.5" />
+        <span className="h-3.5 w-px mx-0.5" style={{ backgroundColor: 'var(--line)' }} />
 
         {notificationSupported && (
           <button
             type="button"
             onClick={onToggleNotifications}
-            className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition cursor-pointer ${
+            aria-label={notificationsEnabled ? '关闭桌面通知' : '开启桌面通知'}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md transition cursor-pointer hover:bg-[var(--surface-hover)]"
+            style={
               notificationsEnabled
-                ? 'text-[#2563EB] bg-[#EFF6FF]'
-                : 'text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5]'
-            }`}
+                ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }
+                : { color: 'var(--ink-muted)' }
+            }
             title={
               notificationsEnabled
                 ? '已开启浏览器桌面通知（AI 规划/编码/测试完成或报错时自动提醒；点击可关闭）'
@@ -447,25 +514,16 @@ export const TopBar = memo(function TopBar({
           </button>
         )}
 
-        <button
-          type="button"
-          onClick={onToggleTheme}
-          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
-          title={
-            isDark
-              ? `当前暗色模式${themeMode === 'system' ? '（跟随系统）' : ''} · 点击切换为浅色模式`
-              : `当前浅色模式${themeMode === 'system' ? '（跟随系统）' : ''} · 点击切换为暗色模式`
-          }
-          aria-label={isDark ? '切换为浅色模式' : '切换为暗色模式'}
-        >
-          {isDark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-        </button>
-
         {(hasUpdate || updateBusy) && (
           <button
             type="button"
             onClick={onOpenUpdateModal}
-            className="inline-flex h-7 items-center gap-1.5 px-2 rounded-md bg-[#EFF6FF] text-[12px] font-medium text-[#2563EB] transition cursor-pointer"
+            className="inline-flex h-7 items-center gap-1.5 px-2 rounded-md text-[12px] font-medium transition cursor-pointer"
+            style={{
+              backgroundColor: 'var(--accent-soft)',
+              color: 'var(--accent)',
+              border: '1px solid var(--accent-border)',
+            }}
             title={
               updateBusy
                 ? '正在更新工作台，点击查看进度'
@@ -477,39 +535,26 @@ export const TopBar = memo(function TopBar({
           </button>
         )}
 
-        <button
-          type="button"
-          onClick={onOpenHelp}
-          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
-          title="使用说明与配置手册（含云效 Token 获取与权限清单）"
-          aria-label="打开使用说明与配置手册"
-        >
-          <BookOpen className="w-3.5 h-3.5" />
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onOpenSettings('repos')}
-          className="inline-flex h-7 items-center gap-1.5 px-2 rounded-md text-[12px] text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] font-medium transition cursor-pointer"
-          title="打开工作台设置"
-        >
-          <Settings className="w-3.5 h-3.5" />
-          <span className="hidden md:inline">设置</span>
-        </button>
-
         {(identity || yunxiaoProfiles.length > 0) && (
           <div className="relative" ref={profileMenuRef}>
             <button
               type="button"
               onClick={() => setProfileMenuOpen((v) => !v)}
-              className={`inline-flex h-7 items-center gap-1.5 pl-1 pr-1.5 rounded-md text-[12px] transition cursor-pointer ${
-                profileMenuOpen
-                  ? 'bg-[#F4F4F5] text-[#111113]'
-                  : 'hover:bg-[#F4F4F5] text-[#3F3F46]'
-              }`}
+              className="inline-flex h-7 items-center gap-1.5 pl-1 pr-1.5 rounded-md text-[12px] transition cursor-pointer hover:bg-[var(--surface-hover)]"
+              style={{
+                backgroundColor: profileMenuOpen ? 'var(--surface-hover)' : 'transparent',
+                color: 'var(--ink-body)',
+              }}
               title={`${identity?.user?.name || activeProfile?.name || '云效连接'} · ${activeProfile ? `当前主体: ${activeProfile.name}` : `凭证来源: ${identity?.tokenSource || '未连接'}`}（点击切换或新增公司云效主体）`}
             >
-              <span className="w-5 h-5 rounded-md bg-[#F4F4F5] border border-[#E4E4E7] text-[#111113] text-[10px] font-semibold flex items-center justify-center shrink-0">
+              <span
+                className="w-5 h-5 rounded-md text-[10px] font-semibold flex items-center justify-center shrink-0"
+                style={{
+                  backgroundColor: 'var(--accent-soft)',
+                  border: '1px solid var(--accent-border)',
+                  color: 'var(--accent)',
+                }}
+              >
                 {userInitial}
               </span>
               <span className="font-medium hidden xl:inline max-w-[96px] truncate">
@@ -524,7 +569,7 @@ export const TopBar = memo(function TopBar({
                       : 'bg-rose-500'
                 }`}
               />
-              <ChevronDown className="w-3 h-3 text-[#71717A] shrink-0" />
+              <ChevronDown className="w-3 h-3 shrink-0" style={{ color: 'var(--ink-muted)' }} />
             </button>
 
             {profileMenuOpen && (

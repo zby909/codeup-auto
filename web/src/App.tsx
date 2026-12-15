@@ -1,23 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bot,
-  Check,
-  ExternalLink,
   FlaskConical,
   Loader2,
-  Plus,
   Sparkles,
-  Trash2,
-  UserCheck,
-  Users,
   X,
 } from 'lucide-react';
 import { api } from './api';
+import { ActivityRail } from './components/ActivityRail';
 import { confirmDialog } from './components/ConfirmDialogHost';
 import { clearRunDeliveryDraft, DiffDeliveryPane } from './components/DiffDeliveryPane';
 import { HelpGuideModal, type HelpGuideSection } from './components/HelpGuideModal';
 import { LocalTaskModal } from './components/LocalTaskModal';
-import { NewRunModal, StepOneLaunchBar, type LaunchConfigProps } from './components/RunLaunchControls';
+import { ResourceSidebar } from './components/ResourceSidebar';
+import {
+  NewRunModal,
+  StepOneCommandBody,
+  StepOneCommandFooter,
+  type LaunchConfigProps,
+} from './components/RunLaunchControls';
 import { RunsDrawer } from './components/RunsDrawer';
 import { clearRunComposerDraft, RunStreamPane } from './components/RunStreamPane';
 import { SettingsModal } from './components/SettingsModal';
@@ -26,6 +27,7 @@ import { TaskSidebar } from './components/TaskSidebar';
 import { TesthubSidebar, type SidebarMode } from './components/TesthubSidebar';
 import { TopBar } from './components/TopBar';
 import { UpdateModal } from './components/UpdateModal';
+import { WorkspaceHeader } from './components/WorkspaceHeader';
 import { contiguousWindowEnd, mergeEventsBySeq } from './utils/runEvents';
 import {
   observeRunStatusTransition,
@@ -156,6 +158,8 @@ export default function App() {
   const testhubReposSeqRef = useRef(0);
   const testhubDirSeqRef = useRef(0);
   const testhubSearchSeqRef = useRef(0);
+  const selectedTestRepoIdRef = useRef(selectedTestRepoId);
+  selectedTestRepoIdRef.current = selectedTestRepoId;
   const TESTHUB_PER_PAGE = 50;
 
   useEffect(() => {
@@ -184,10 +188,10 @@ export default function App() {
   useEffect(() => {
     if (sidebarMode !== 'testhub') return;
     const onFocusSearch = () => {
-      window.setTimeout(() => {
+      requestAnimationFrame(() => {
         testhubSearchInputRef.current?.focus();
         testhubSearchInputRef.current?.select();
-      }, 30);
+      });
     };
     window.addEventListener('codeup:focus-search', onFocusSearch);
     return () => window.removeEventListener('codeup:focus-search', onFocusSearch);
@@ -277,11 +281,32 @@ export default function App() {
     testhubReloadTick,
   ]);
 
-  const handleSelectTestRepo = useCallback((nextRepoId: string) => {
-    setSelectedTestRepoId(nextRepoId);
-    setSelectedTestDirId('');
-    setTestcasesPage(1);
-  }, []);
+  const handleSelectTestRepo = useCallback(
+    (nextRepoId: string, opts?: { preserveSelection?: boolean }) => {
+      const changedRepo = selectedTestRepoIdRef.current !== nextRepoId;
+      selectedTestRepoIdRef.current = nextRepoId;
+      setSelectedTestRepoId(nextRepoId);
+      setSelectedTestDirId('');
+      setTestcasesPage(1);
+      if (changedRepo) {
+        setTestcases([]);
+        setTestcasesTotal(0);
+        setTestDirectories([]);
+      }
+      if (!opts?.preserveSelection) {
+        const expectedPrefix = nextRepoId ? `tc:${nextRepoId}:` : '';
+        const savedTc = lastSelectedByModeRef.current.testhub;
+        if (savedTc && (!expectedPrefix || !savedTc.startsWith(expectedPrefix))) {
+          lastSelectedByModeRef.current.testhub = null;
+        }
+        const curId = selectedWorkitemIdRef.current;
+        if (curId && curId.startsWith('tc:') && (!expectedPrefix || !curId.startsWith(expectedPrefix))) {
+          setSelectedWorkitemId(null);
+        }
+      }
+    },
+    []
+  );
 
   const handleSelectTestDir = useCallback((dirId: string) => {
     setSelectedTestDirId(dirId);
@@ -321,7 +346,14 @@ export default function App() {
   const isDark = themeMode === 'dark' || (themeMode === 'system' && systemPrefersDark);
 
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', isDark);
+    const root = document.documentElement;
+    const prevDark = root.classList.contains('dark');
+    if (prevDark !== isDark) {
+      root.classList.add('theme-switching');
+      root.classList.toggle('dark', isDark);
+      void root.offsetHeight;
+      requestAnimationFrame(() => root.classList.remove('theme-switching'));
+    }
     try {
       localStorage.setItem('codeup_theme', themeMode);
     } catch {
@@ -336,9 +368,9 @@ export default function App() {
     });
   }, [systemPrefersDark]);
 
-  // Resizable & collapsible sidebar state
+  // Resizable & collapsible sidebar state (new default 304px; respects existing stored width)
   const [sidebarWidth, setSidebarWidth] = useState(() =>
-    readStoredNum('codeup_sidebarWidth', 360, 240, 560)
+    readStoredNum('codeup_sidebarWidth', 304, 240, 560)
   );
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
     readStoredBool('codeup_sidebarCollapsed', false)
@@ -417,7 +449,7 @@ export default function App() {
   }, []);
 
   const handleResetSidebarWidth = useCallback(() => {
-    setSidebarWidth(360);
+    setSidebarWidth(304);
   }, []);
 
   const handleStartSidebarResize = useCallback((e: React.MouseEvent) => {
@@ -811,6 +843,11 @@ export default function App() {
       const isTc = run.workitem_id.startsWith('tc:');
       if (isTc) {
         setSidebarMode('testhub');
+        const tcParts = run.workitem_id.split(':');
+        const targetTestRepoId = tcParts.length >= 3 ? tcParts[1] : '';
+        if (targetTestRepoId && targetTestRepoId !== selectedTestRepoId) {
+          handleSelectTestRepo(targetTestRepoId, { preserveSelection: true });
+        }
       } else {
         setSidebarMode('projex');
       }
@@ -830,7 +867,7 @@ export default function App() {
         setSelectedWorkitemId(run.workitem_id);
       }
     },
-    [selectedWorkitemId]
+    [selectedWorkitemId, selectedTestRepoId, handleSelectTestRepo]
   );
   selectRunHandlerRef.current = handleSelectRunFromDrawer;
 
@@ -1843,9 +1880,10 @@ export default function App() {
     const parsed = await api.parseYunxiaoUrl(url, true);
     if (parsed.testRepoId) {
       setSidebarMode('testhub');
-      setSelectedTestRepoId(parsed.testRepoId);
-      setSelectedTestDirId(parsed.testDirectoryId || '');
-      setTestcasesPage(1);
+      handleSelectTestRepo(parsed.testRepoId, { preserveSelection: Boolean(parsed.workitemId) });
+      if (parsed.testDirectoryId) {
+        setSelectedTestDirId(parsed.testDirectoryId);
+      }
       if (parsed.workitemId) {
         setSelectedWorkitemId(parsed.workitemId);
       }
@@ -2422,6 +2460,7 @@ export default function App() {
     category: string
   ) => {
     const { task } = await api.createLocalTask(subject, description, category);
+    setSidebarMode('projex');
     await handleRefreshWorkitems(false);
     setSelectedWorkitemId(task.id);
   };
@@ -2540,32 +2579,6 @@ export default function App() {
             '',
             reviewMarkdown,
           ].join('\n');
-      const { run } = await api.continueRun(curRunId, {
-        message: prompt,
-        mode: 'execute',
-      });
-      syncRunSnapshotToLists(run);
-      if (activeRunIdRef.current === curRunId) {
-        setActiveRun(run);
-        setWorkspaceTab('stream');
-      }
-    },
-    [flushWorkitemPrefs, syncRunSnapshotToLists]
-  );
-
-  const handleSendCheckErrorToFix = useCallback(
-    async (cmd: string, exitCode: number, output: string) => {
-      const curRunId = activeRunIdRef.current;
-      if (!curRunId) return;
-      await flushWorkitemPrefs();
-      const clipped = output.length > 12000 ? `${output.slice(0, 12000)}\n...(已截断，完整日志共 ${output.length} 字符)` : output;
-      const prompt = [
-        `本地校验命令 \`${cmd}\` 执行失败（退出码 ${exitCode}），请定位原因、修复代码并重新运行该校验命令直至通过：`,
-        '',
-        '```text',
-        clipped,
-        '```',
-      ].join('\n');
       const { run } = await api.continueRun(curRunId, {
         message: prompt,
         mode: 'execute',
@@ -2803,14 +2816,6 @@ export default function App() {
     return null;
   }, [activeRun, serverCrossCheckpoint]);
 
-  const isStep2Running = activeRun?.status === 'running';
-  const isStep2Completed = Boolean(
-    activeRun && activeRun.status !== 'running' && activeRun.status !== 'queued'
-  );
-  const isStep3Ready = Boolean(
-    activeRun && activeRun.mode === 'execute' && activeRun.status === 'waiting_review'
-  );
-  const isStep3Delivered = Boolean(activeRun && activeRun.status === 'completed');
   const effectiveActiveRun =
     activeRun || (activeRunId ? taskRuns.find((r) => r.id === activeRunId) || null : null);
   const effectiveActiveRepo = effectiveActiveRun?.repo_id
@@ -2945,7 +2950,10 @@ export default function App() {
   );
 
   return (
-    <div className="h-screen flex flex-col bg-white text-[#111113] overflow-hidden">
+    <div
+      className="h-screen flex flex-col overflow-hidden"
+      style={{ backgroundColor: 'var(--canvas)', color: 'var(--ink-primary)' }}
+    >
       <TopBar
         sidebarMode={sidebarMode}
         identity={identity}
@@ -2964,8 +2972,6 @@ export default function App() {
         repoCount={repos.length}
         notificationsEnabled={notificationsEnabled}
         notificationSupported={notificationSupported}
-        isDark={isDark}
-        themeMode={themeMode}
         hasUpdate={Boolean(updateInfo?.hasUpdate)}
         updateBusy={isUpdateBusy}
         updateLatestVersion={updateInfo?.latestVersion}
@@ -2976,8 +2982,6 @@ export default function App() {
         onParseUrl={onTopBarParseUrl}
         onRefresh={onTopBarRefresh}
         onToggleNotifications={onTopBarToggleNotifications}
-        onToggleTheme={handleToggleTheme}
-        onOpenHelp={onTopBarOpenHelp}
         onOpenUpdateModal={onTopBarOpenUpdateModal}
         onOpenRunsDrawer={onTopBarOpenRunsDrawer}
         onOpenSettings={onTopBarOpenSettings}
@@ -3090,16 +3094,60 @@ export default function App() {
       )}
 
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {sidebarMode === 'testhub' ? (
+        {/* 48px Obsidian-Pine Functional Activity Rail */}
+        <ActivityRail
+          sidebarMode={sidebarMode}
+          sidebarCollapsed={sidebarCollapsed}
+          activeRunCount={globalRunningIds.length}
+          waitingReviewCount={waitingReviewCount}
+          needsSetupDot={
+            Boolean(identity) &&
+            (identity?.mode === 'mock' ||
+              (sidebarMode === 'projex' && repos.length === 0) ||
+              !clis.some((c) => c.available))
+          }
+          isDark={isDark}
+          themeMode={themeMode}
+          onSelectMode={handleSwitchSidebarMode}
+          onToggleSidebar={handleToggleSidebar}
+          onOpenRunsDrawer={onTopBarOpenRunsDrawer}
+          onToggleTheme={handleToggleTheme}
+          onOpenHelp={onTopBarOpenHelp}
+          onOpenSettings={onTopBarOpenSettings}
+        />
+
+        {/* Unified Resizable Resource Sidebar + Collapsible Mini Parallel Runs */}
+        <ResourceSidebar
+          width={sidebarWidth}
+          collapsed={sidebarCollapsed}
+          isResizing={isResizingSidebar}
+          allRuns={allRuns}
+          activeRunId={activeRunId}
+          onStartResize={handleStartSidebarResize}
+          onResetWidth={handleResetSidebarWidth}
+          onSelectRun={handleSelectRunFromDrawer}
+          onOpenRunsDrawer={onTopBarOpenRunsDrawer}
+        >
+          <TaskSidebar
+            active={sidebarMode === 'projex'}
+            items={workitems}
+            repos={repos}
+            selectedId={selectedWorkitemId}
+            loading={loadingList}
+            search={search}
+            onlyMine={onlyMine}
+            hideClosed={hideClosed}
+            categoryFilter={categoryFilter}
+            statusFilters={statusFilters}
+            onSearchChange={setSearch}
+            onOnlyMineChange={setOnlyMine}
+            onHideClosedChange={setHideClosed}
+            onCategoryChange={setCategoryFilter}
+            onStatusFiltersChange={setStatusFilters}
+            onSelect={setSelectedWorkitemId}
+          />
           <TesthubSidebar
-            width={sidebarWidth}
-            collapsed={sidebarCollapsed}
-            isResizing={isResizingSidebar}
-            onToggleCollapse={handleToggleSidebar}
-            onResizeStart={handleStartSidebarResize}
-            onResetWidth={handleResetSidebarWidth}
-            sidebarMode={sidebarMode}
-            onSidebarModeChange={handleSwitchSidebarMode}
+            active={sidebarMode === 'testhub'}
             selectedTestRepoId={selectedTestRepoId}
             directories={testDirectories}
             selectedDirectoryId={selectedTestDirId}
@@ -3119,36 +3167,13 @@ export default function App() {
             onSelectTestcase={(item) => setSelectedWorkitemId(item.workitemId)}
             searchInputRef={testhubSearchInputRef}
           />
-        ) : (
-          <TaskSidebar
-            items={workitems}
-            repos={repos}
-            selectedId={selectedWorkitemId}
-            width={sidebarWidth}
-            collapsed={sidebarCollapsed}
-            isResizing={isResizingSidebar}
-            loading={loadingList}
-            search={search}
-            onlyMine={onlyMine}
-            hideClosed={hideClosed}
-            categoryFilter={categoryFilter}
-            statusFilters={statusFilters}
-            sidebarMode={sidebarMode}
-            onSidebarModeChange={handleSwitchSidebarMode}
-            onSearchChange={setSearch}
-            onOnlyMineChange={setOnlyMine}
-            onHideClosedChange={setHideClosed}
-            onCategoryChange={setCategoryFilter}
-            onStatusFiltersChange={setStatusFilters}
-            onSelect={setSelectedWorkitemId}
-            onToggleCollapse={handleToggleSidebar}
-            onStartResize={handleStartSidebarResize}
-            onResetWidth={handleResetSidebarWidth}
-          />
-        )}
+        </ResourceSidebar>
 
-        {/* Crisp Minimalist Workspace */}
-        <main className="relative flex-1 flex flex-col min-w-0 min-h-0 bg-white overflow-hidden">
+        {/* Primary Object Workspace (Container Query Root) */}
+        <main
+          className="@container relative flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden"
+          style={{ backgroundColor: 'var(--canvas)' }}
+        >
           {selectedWorkitemId && detail?.id !== selectedWorkitemId ? (
             loadingDetail ? (
               <div className="flex-1 flex items-center justify-center gap-2 text-xs text-[#71717A] bg-[#FAFAFA]">
@@ -3212,297 +3237,24 @@ export default function App() {
             </div>
           ) : (
             <>
-              {/* Clean Engineering Task Header — Zero Bloat, Flush Underline Tabs */}
-              <div className="px-6 pt-3.5 pb-0 bg-white border-b border-[#E4E4E7] space-y-2.5 shrink-0">
-                {/* Line 1: Clean Inline Meta Breadcrumb + Right Primary/Secondary CTAs */}
-                <div className="flex items-center justify-between gap-3 flex-wrap">
-                  <div className="flex items-center gap-2 flex-wrap min-w-0 text-[12px] text-[#71717A]">
-                    <span className="inline-flex items-center gap-1.5 text-[#111113]">
-                      <span className="relative flex h-1.5 w-1.5 shrink-0">
-                        {isStep2Running && (
-                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#2563EB] opacity-65" />
-                        )}
-                        <span
-                          className={`relative inline-flex rounded-full h-1.5 w-1.5 ${
-                            isStep2Running ? 'bg-[#2563EB]' : 'bg-[#A1A1AA]'
-                          }`}
-                        />
-                      </span>
-                      <span className="font-mono text-[11.5px] font-semibold tracking-tight">
-                        {detail.serialNumber}
-                      </span>
-                    </span>
-                    <span className="text-[#D4D4D8]">·</span>
-                    <span>{detail.workitemTypeName}</span>
-                    {detail.isTestcase && detail.priority && detail.priority !== '-' && (
-                      <>
-                        <span className="text-[#D4D4D8]">·</span>
-                        <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#3F3F46] text-[10.5px] font-mono font-semibold">
-                          {detail.priority}
-                        </span>
-                      </>
-                    )}
-                    {detail.isTestcase && detail.directoryName && (
-                      <>
-                        <span className="text-[#D4D4D8]">·</span>
-                        <span
-                          className="text-[#52525B] truncate max-w-[200px]"
-                          title={`所属目录：${detail.directoryName}`}
-                        >
-                          {detail.directoryName}
-                        </span>
-                      </>
-                    )}
-                    <span className="text-[#D4D4D8]">·</span>
-                    <span className="text-[#3F3F46]" title={`负责人：${detail.assignedToName}`}>
-                      {detail.assignedToName}
-                    </span>
-
-                    {detail.verifierName && (
-                      <>
-                        <span className="text-[#D4D4D8]">·</span>
-                        <span
-                          className="inline-flex items-center gap-1 text-emerald-700 max-w-[180px]"
-                          title={`验证人 / 测试负责：${detail.verifierName}`}
-                        >
-                          <UserCheck className="w-3 h-3 shrink-0" />
-                          <span className="truncate">验: {detail.verifierName}</span>
-                        </span>
-                      </>
-                    )}
-
-                    {(() => {
-                      const extraParticipants = (detail.participantNames || []).filter(
-                        (n) => n && n !== detail.assignedToName
-                      );
-                      if (extraParticipants.length === 0) return null;
-                      return (
-                        <>
-                          <span className="text-[#D4D4D8]">·</span>
-                          <span
-                            className="inline-flex items-center gap-1 text-[#71717A] max-w-[200px]"
-                            title={`参与者：${extraParticipants.join('、')}`}
-                          >
-                            <Users className="w-3 h-3 shrink-0" />
-                            <span className="truncate">
-                              {extraParticipants.length <= 2
-                                ? extraParticipants.join('、')
-                                : `${extraParticipants.slice(0, 2).join('、')} +${extraParticipants.length - 2}`}
-                            </span>
-                          </span>
-                        </>
-                      );
-                    })()}
-
-                    {detail.webUrl && (
-                      <>
-                        <span className="text-[#D4D4D8]">·</span>
-                        <a
-                          href={detail.webUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="group inline-flex items-center gap-1 text-[11.5px] text-[#52525B] hover:text-[#2563EB] transition font-medium"
-                        >
-                          <span>{detail.isTestcase ? '云效用例库' : '云效原单'}</span>
-                          <ExternalLink className="w-3 h-3 opacity-70" />
-                        </a>
-                      </>
-                    )}
-                  </div>
-
-                  {/* Right Actions: Quiet Secondary Controls + Clear Solid Primary CTA */}
-                  <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-                    {detail.isLocal && (
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteLocalTask(detail)}
-                        className="inline-flex h-7 items-center gap-1 px-2 rounded-md text-[11.5px] font-medium text-[#71717A] hover:text-rose-700 hover:bg-rose-50 transition cursor-pointer"
-                        title="删除此本地自建任务"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                        <span className="hidden sm:inline">删除</span>
-                      </button>
-                    )}
-
-                    {detail.isTestcase && (
-                      <span
-                        className="inline-flex h-7 items-center gap-1 px-2.5 rounded-md border border-[#E4E4E7] bg-[#FAFAFA] text-[11px] font-medium text-[#52525B]"
-                        title="当前版本对云效用例库保持只读，不会修改或回写用例"
-                      >
-                        <FlaskConical className="w-3 h-3 text-[#71717A]" />
-                        <span>只读用例</span>
-                      </span>
-                    )}
-
-                    {!detail.isLocal && !detail.isTestcase && detail.workflowStatuses.length > 0 && (
-                      <select
-                        value={detail.statusId}
-                        onChange={(e) => void handleStatusChange(e.target.value)}
-                        className="h-7 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#FAFAFA] px-2 text-[11.5px] font-medium text-[#3F3F46] focus:outline-none focus:border-[#18181B] transition cursor-pointer"
-                        title="直接切换云效任务状态"
-                      >
-                        {detail.workflowStatuses.map((st) => (
-                          <option key={st.id} value={st.id}>
-                            {st.displayName}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                  </div>
-                </div>
-
-                {/* Line 2: Clean Modern Sans-Serif Task Title */}
-                <h1 className="text-[18px] font-semibold text-[#111113] leading-[1.35] tracking-[-0.02em]">
-                  {detail.subject}
-                </h1>
-
-                {bannerError && (
-                  <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-700">
-                    {bannerError}
-                  </div>
-                )}
-
-                {/* Flush Minimalist Underline Tabs + Run History Selector */}
-                <div className="flex items-center justify-between gap-3 flex-wrap pt-0.5">
-                  <nav
-                    aria-label="AI 研发工作流步骤"
-                    className="flex items-center gap-5 flex-wrap"
-                  >
-                    {/* Step 01 */}
-                    <button
-                      type="button"
-                      onClick={() => setWorkspaceTab('context')}
-                      title={`${detail.isTestcase ? '用例与补充' : '需求与补充'} (Alt+1)`}
-                      className={`relative inline-flex items-center gap-1.5 pt-1 pb-2.5 text-xs border-b-2 -mb-px transition-colors cursor-pointer whitespace-nowrap ${
-                        workspaceTab === 'context'
-                          ? 'border-[#18181B] text-[#111113] font-semibold'
-                          : 'border-transparent text-[#71717A] hover:text-[#111113] font-medium'
-                      }`}
-                    >
-                      {taskRuns.length > 0 && workspaceTab !== 'context' ? (
-                        <Check className="w-3 h-3 text-emerald-600" />
-                      ) : (
-                        <span className="font-mono text-[10.5px] text-[#71717A]">01</span>
-                      )}
-                      <span>{detail.isTestcase ? '用例与补充' : '需求与补充'}</span>
-                      {currentSupplementsCount > 0 && (
-                        <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#52525B] text-[10px] font-mono tabular-nums">
-                          +{currentSupplementsCount}
-                        </span>
-                      )}
-                    </button>
-
-                    {/* Step 02 */}
-                    <button
-                      type="button"
-                      onClick={() => setWorkspaceTab('stream')}
-                      title={`${detail.isTestcase ? 'AI 测试与对话' : 'AI 规划与编码'} (Alt+2)`}
-                      className={`relative inline-flex items-center gap-1.5 pt-1 pb-2.5 text-xs border-b-2 -mb-px transition-colors cursor-pointer whitespace-nowrap ${
-                        workspaceTab === 'stream'
-                          ? 'border-[#18181B] text-[#111113] font-semibold'
-                          : 'border-transparent text-[#71717A] hover:text-[#111113] font-medium'
-                      }`}
-                    >
-                      {isStep2Running ? (
-                        <span className="relative flex h-2 w-2">
-                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#2563EB] opacity-65" />
-                          <span className="relative inline-flex rounded-full h-2 w-2 bg-[#2563EB]" />
-                        </span>
-                      ) : isStep2Completed && workspaceTab !== 'stream' ? (
-                        <Check className="w-3 h-3 text-emerald-600" />
-                      ) : (
-                        <span className="font-mono text-[10.5px] text-[#71717A]">02</span>
-                      )}
-                      <span>{detail.isTestcase ? 'AI 测试与对话' : 'AI 规划与编码'}</span>
-                      {isStep2Running ? (
-                        <span className="text-[10.5px] font-medium text-[#2563EB]">运行中</span>
-                      ) : (
-                        (runEventsMeta?.total || runEvents.length) > 0 && (
-                          <span className="text-[10.5px] font-mono text-[#71717A] tabular-nums">
-                            {runEventsMeta?.total || runEvents.length}
-                          </span>
-                        )
-                      )}
-                    </button>
-
-                    {/* Step 03 */}
-                    {showStep3Tab && (
-                      <button
-                        type="button"
-                        onClick={() => setWorkspaceTab('diff')}
-                        title="审阅与交付 (Alt+3)"
-                        className={`relative inline-flex items-center gap-1.5 pt-1 pb-2.5 text-xs border-b-2 -mb-px transition-colors cursor-pointer whitespace-nowrap ${
-                          workspaceTab === 'diff'
-                            ? 'border-[#18181B] text-[#111113] font-semibold'
-                            : 'border-transparent text-[#71717A] hover:text-[#111113] font-medium'
-                        }`}
-                      >
-                        {isStep3Delivered && workspaceTab !== 'diff' ? (
-                          <Check className="w-3 h-3 text-emerald-600" />
-                        ) : (
-                          <span className="font-mono text-[10.5px] text-[#71717A]">03</span>
-                        )}
-                        <span>审阅与交付</span>
-                        {isStep3Ready && (
-                          <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-medium">
-                            待验收
-                          </span>
-                        )}
-                        {isStep3Delivered && (
-                          <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-medium">
-                            已交付
-                          </span>
-                        )}
-                      </button>
-                    )}
-                  </nav>
-
-                  {taskRuns.length > 0 && (
-                    <div className="flex items-center gap-1 shrink-0 pb-1.5">
-                      <select
-                        value={activeRunId || ''}
-                        onChange={(e) => setActiveRunId(e.target.value)}
-                        className="h-7 rounded-md border border-[#E4E4E7] bg-[#FAFAFA] hover:bg-white px-2 text-[11px] font-mono text-[#52525B] hover:text-[#111113] max-w-[260px] truncate focus:outline-none focus:border-[#18181B] transition cursor-pointer"
-                        title="切换历史运行记录"
-                      >
-                        {taskRuns.map((r) => {
-                          const runRepoName =
-                            r.repo_id === SCRATCH_REPO_ID
-                              ? '独立测试工作区'
-                              : repos.find((repo) => repo.id === r.repo_id)?.name;
-                          return (
-                            <option key={r.id} value={r.id}>
-                              {runRepoName ? `${runRepoName} · ` : ''}
-                              {r.runner.toUpperCase()}
-                              {r.actual_model || r.model ? `/${r.actual_model || r.model}` : ''} · {r.mode} ·{' '}
-                              {r.branch_name || r.id.slice(0, 6)} ({r.status})
-                            </option>
-                          );
-                        })}
-                      </select>
-                      {activeRunId && (
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteRun(activeRunId)}
-                          className="h-7 w-7 inline-flex items-center justify-center rounded-md text-[#71717A] hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
-                          title="删除本次运行记录"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={handleOpenNewRunModal}
-                        className="inline-flex h-7 items-center gap-1 px-2 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#FAFAFA] text-[11px] font-medium text-[#3F3F46] hover:text-[#111113] transition cursor-pointer shrink-0"
-                        title="新建独立的 AI 会话（可选仓库、目录模式、引擎与模型，不影响当前会话）"
-                      >
-                        <Plus className="w-3 h-3" />
-                        <span>新会话</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
+              <WorkspaceHeader
+                detail={detail}
+                workspaceTab={workspaceTab}
+                showStep3Tab={showStep3Tab}
+                currentSupplementsCount={currentSupplementsCount}
+                activeRun={activeRun}
+                activeRunId={activeRunId}
+                taskRuns={taskRuns}
+                repos={repos}
+                runEventCount={runEventsMeta?.total || runEvents.length}
+                bannerError={bannerError}
+                onChangeTab={setWorkspaceTab}
+                onChangeStatus={(stId) => void handleStatusChange(stId)}
+                onSelectRunId={setActiveRunId}
+                onOpenNewRunModal={handleOpenNewRunModal}
+                onDeleteRun={(rid) => void handleDeleteRun(rid)}
+                onDeleteLocalTask={(d) => void handleDeleteLocalTask(d)}
+              />
 
               {/* Tab Content (keep mounted via CSS hidden so switching 01/02/03 preserves scroll, Diff selection, & check results) */}
               {(() => {
@@ -3633,15 +3385,36 @@ export default function App() {
                         onAddUserAttachments={handleAddUserAttachments}
                         onRemoveUserAttachment={handleRemoveUserAttachment}
                         onPostComment={handlePostComment}
-                      />
-                      <StepOneLaunchBar
-                        {...launchConfig}
-                        activeRun={activeRun}
-                        hasPendingContextSync={hasPendingContextSync}
-                        hasPendingYunxiaoSync={yunxiaoSyncInfo.hasPending}
-                        pendingYunxiaoSyncSummary={yunxiaoSyncInfo.summary}
-                        onReturnToActiveRun={handleGoToStream}
-                        onOpenNewRunModal={handleOpenNewRunModal}
+                        narrowSummaryLabel={
+                          activeRun
+                            ? `${activeRun.runner.toUpperCase()} · ${
+                                activeRun.branch_name ||
+                                (activeRun.repo_id === SCRATCH_REPO_ID ? '独立沙盒' : '普通目录')
+                              }`
+                            : `${selectedRunner.toUpperCase()} · ${selectedRepoObj?.name || (detail.isTestcase ? '独立沙盒' : '未选目录')}`
+                        }
+                        commandDeckBody={
+                          <StepOneCommandBody
+                            {...launchConfig}
+                            activeRun={activeRun}
+                            hasPendingContextSync={hasPendingContextSync}
+                            hasPendingYunxiaoSync={yunxiaoSyncInfo.hasPending}
+                            pendingYunxiaoSyncSummary={yunxiaoSyncInfo.summary}
+                            onReturnToActiveRun={handleGoToStream}
+                            onOpenNewRunModal={handleOpenNewRunModal}
+                          />
+                        }
+                        commandDeckFooter={
+                          <StepOneCommandFooter
+                            {...launchConfig}
+                            activeRun={activeRun}
+                            hasPendingContextSync={hasPendingContextSync}
+                            hasPendingYunxiaoSync={yunxiaoSyncInfo.hasPending}
+                            pendingYunxiaoSyncSummary={yunxiaoSyncInfo.summary}
+                            onReturnToActiveRun={handleGoToStream}
+                            onOpenNewRunModal={handleOpenNewRunModal}
+                          />
+                        }
                       />
                     </div>
 
@@ -3719,7 +3492,6 @@ export default function App() {
                         onAbort={handleAbortRun}
                         onGoToStream={handleGoToStream}
                         onSendReviewToFix={handleSendReviewToFix}
-                        onSendCheckErrorToFix={handleSendCheckErrorToFix}
                       />
                     </div>
 

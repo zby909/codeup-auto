@@ -259,7 +259,8 @@ const RunComposer = memo(function RunComposer({
 
     const onMove = (ev: MouseEvent) => {
       const delta = startY - ev.clientY;
-      const next = Math.min(360, Math.max(44, startH + delta));
+      const maxH = Math.min(280, Math.max(120, Math.floor(window.innerHeight * 0.32)));
+      const next = Math.min(maxH, Math.max(44, startH + delta));
       setInputHeight(next);
     };
     const cleanup = () => {
@@ -387,19 +388,21 @@ const RunComposer = memo(function RunComposer({
         added.push(res.image);
       }
     } catch (e) {
-      if (activeDraftRunIdRef.current === targetRunId) {
+      if (isMountedRef.current && activeDraftRunIdRef.current === targetRunId) {
         setErr(e instanceof Error ? e.message : String(e));
       }
     } finally {
       if (added.length > 0) {
-        if (activeDraftRunIdRef.current === targetRunId) {
+        if (isMountedRef.current && activeDraftRunIdRef.current === targetRunId) {
           setFollowupImages((prev) => [...prev, ...added]);
         } else {
           const prev = composerDraftsByRun.get(targetRunId) || { text: '', images: [] };
           saveComposerDraft(targetRunId, { text: prev.text, images: [...prev.images, ...added] });
         }
       }
-      setUploadingImgCount((c) => Math.max(0, c - 1));
+      if (isMountedRef.current) {
+        setUploadingImgCount((c) => Math.max(0, c - 1));
+      }
     }
   };
 
@@ -607,8 +610,11 @@ const RunComposer = memo(function RunComposer({
     (runnerEfforts.length > 0 ? runnerEfforts[runnerEfforts.length - 1] : '');
 
   return (
-    <div className="bg-[#FAFAFA] px-6 pb-3.5 pt-2 shrink-0">
-      <div className="w-full space-y-2">
+    <div
+      className="px-6 pb-3.5 pt-2 shrink-0"
+      style={{ backgroundColor: 'var(--surface-editor)' }}
+    >
+      <div className="max-w-[960px] mx-auto w-full space-y-2">
         {!isRunning && run.mode === 'plan' && run.status === 'waiting_review' && run.worktree_path && (() => {
           const isTestcaseRun = run.workitem_id.startsWith('tc:');
           const isNonGitExec =
@@ -800,7 +806,7 @@ const RunComposer = memo(function RunComposer({
           <div className="flex items-center gap-2 flex-wrap">
             {hasPendingYunxiaoSync && (
               <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#EFF6FF] border border-[#BFDBFE] text-[11px] text-[#1D4ED8]">
-                <span className="w-1.5 h-1.5 rounded-full bg-[#2563EB]" />
+                <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />
                 <span>
                   检测到云效原单有新更新
                   {pendingYunxiaoSyncSummary ? `（${pendingYunxiaoSyncSummary}）` : ''}，下轮追问将自动同步给 AI
@@ -825,7 +831,14 @@ const RunComposer = memo(function RunComposer({
         )}
 
         {/* Crisp Floating Composer Card */}
-        <div className="relative rounded-xl bg-white border border-[#E4E4E7] shadow-xs focus-within:border-[#18181B] transition">
+        <div
+          className="relative rounded-xl focus-within:ring-2 focus-within:ring-[var(--accent)]/20 transition"
+          style={{
+            backgroundColor: 'var(--surface-raised)',
+            border: '1px solid var(--line)',
+            boxShadow: '0 4px 16px -4px var(--shadow-composer)',
+          }}
+        >
           {/* Subtle top drag-resize bar (double-click to reset) */}
           <div
             onMouseDown={handleStartInputResize}
@@ -836,7 +849,7 @@ const RunComposer = memo(function RunComposer({
             <div
               className={`w-10 h-1 rounded-full transition-colors ${
                 isResizingInput
-                  ? 'bg-[#2563EB]'
+                  ? 'bg-[var(--accent)]'
                   : 'bg-[#D4D4D8] group-hover:bg-[#A1A1AA]'
               }`}
             />
@@ -1047,7 +1060,7 @@ const RunComposer = memo(function RunComposer({
           <textarea
             value={followup}
             rows={2}
-            style={{ height: `${inputHeight}px` }}
+            style={{ height: `${inputHeight}px`, maxHeight: '32vh' }}
             disabled={Boolean(sending) || !run.worktree_path}
             onChange={(e) => setFollowup(e.target.value)}
             onPaste={(e) => {
@@ -1665,9 +1678,18 @@ export const RunStreamPane = memo(function RunStreamPane({
   };
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 bg-[#FAFAFA]">
-      {/* Crisp Single-line Telemetry & Action Ribbon */}
-      <div className="px-6 py-1.5 border-b border-[#E4E4E7] bg-white flex items-center justify-between gap-2 text-[11px] shrink-0 flex-wrap xl:flex-nowrap">
+    <div
+      className="flex-1 flex flex-col min-h-0"
+      style={{ backgroundColor: 'var(--surface-editor)' }}
+    >
+      {/* Crisp 36px Single-Line Session Telemetry Ribbon */}
+      <div
+        className="min-h-9 px-4 py-1 flex items-center justify-between gap-2 text-[11.5px] shrink-0 flex-wrap xl:flex-nowrap"
+        style={{
+          backgroundColor: 'var(--surface-nav)',
+          borderBottom: '1px solid var(--line)',
+        }}
+      >
         <div className="flex items-center gap-1.5 text-[#71717A] min-w-0 overflow-hidden">
           {/* Active Local Repository / Sandbox & Branch */}
           {isScratchRun ? (
@@ -1738,7 +1760,7 @@ export const RunStreamPane = memo(function RunStreamPane({
                     : `编码 · ${permissionLabel(run.runner, run.permission_mode)}`
                 }`}
               >
-                <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-[#2563EB] animate-pulse" />
+                <span className="w-1.5 h-1.5 rounded-full shrink-0 bg-[var(--running)] animate-pulse" />
                 <span className="uppercase font-semibold text-[#52525B] shrink-0">{run.runner}</span>
                 <span className="font-mono text-[#111113] font-medium truncate max-w-[150px] 2xl:max-w-[220px]">
                   {displayedModel}
@@ -1891,9 +1913,9 @@ export const RunStreamPane = memo(function RunStreamPane({
               autoScrollRef.current = false;
             }
           }}
-          className="flex-1 overflow-y-auto px-6 py-4"
+          className="flex-1 overflow-y-auto px-6 py-5"
         >
-          <div className="w-full space-y-3 animate-panel-enter">
+          <div className="max-w-[960px] mx-auto w-full space-y-4 animate-panel-enter">
             {eventsMeta?.hasMore && eventsMeta.omittedCount > 0 && onLoadOlderEvents && (
               <div className="flex items-center justify-between gap-3 flex-wrap rounded-lg border border-[#E4E4E7] bg-white px-3.5 py-2 text-xs text-[#3F3F46]">
                 <div className="flex items-center gap-2 min-w-0">
@@ -1945,30 +1967,48 @@ export const RunStreamPane = memo(function RunStreamPane({
             {/* Live streaming Markdown preview while AI is typing */}
             {isRunning && streamingText.trim() && (
               <div
-                className={`animate-msg-enter mr-auto w-full max-w-[92%] overflow-hidden rounded-xl border bg-white ${
+                className="animate-msg-enter w-full max-w-[920px] overflow-hidden rounded-lg"
+                style={
                   streamingDelta?.actor === 'reviewer'
-                    ? 'border-[#E4E4E7] border-l-[3px] border-l-[#18181B]'
+                    ? {
+                        border: '1px solid var(--reviewer-border)',
+                        borderLeft: '3px solid var(--reviewer)',
+                        backgroundColor: 'color-mix(in srgb, var(--reviewer-soft) 36%, var(--surface-editor))',
+                      }
                     : streamingDelta?.actor === 'coder'
-                      ? 'border-emerald-200 border-l-[3px] border-l-emerald-600'
-                      : 'border-[#E4E4E7]'
-                }`}
+                      ? {
+                          border: '1px solid var(--accent-border)',
+                          borderLeft: '3px solid var(--accent)',
+                          backgroundColor: 'color-mix(in srgb, var(--accent-soft) 32%, var(--surface-editor))',
+                        }
+                      : {
+                          border: '1px solid var(--line)',
+                          backgroundColor: 'var(--surface-editor)',
+                        }
+                }
               >
                 <div className="h-[2px] w-full jdix-live-filament" />
-                <div className="px-5 py-4 space-y-2.5">
+                <div className="px-4 py-3.5 space-y-2.5">
                   <div
-                    className={`flex items-center justify-between text-[11.5px] font-semibold border-b border-[#F0F0F2] pb-2 ${
-                      streamingDelta?.actor === 'coder' ? 'text-emerald-700' : 'text-[#111113]'
-                    }`}
+                    className="flex items-center justify-between text-[12px] font-semibold pb-2"
+                    style={{
+                      borderBottom: '1px solid var(--line-subtle)',
+                      color:
+                        streamingDelta?.actor === 'reviewer'
+                          ? 'var(--reviewer)'
+                          : streamingDelta?.actor === 'coder'
+                            ? 'var(--accent)'
+                            : 'var(--ink-primary)',
+                    }}
                   >
                     <span className="inline-flex items-center gap-1.5">
-                      <Loader2
-                        className={`w-3.5 h-3.5 animate-spin ${
-                          streamingDelta?.actor === 'coder' ? 'text-emerald-600' : 'text-[#2563EB]'
-                        }`}
-                      />
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
                       <span>{streamingDelta?.label || '正在实时输出...'}</span>
                     </span>
-                    <span className="font-mono text-[10.5px] text-[#71717A] tabular-nums">
+                    <span
+                      className="font-mono text-[10.5px] tabular-nums"
+                      style={{ color: 'var(--ink-muted)' }}
+                    >
                       {streamingText.length} 字
                     </span>
                   </div>
@@ -2004,7 +2044,7 @@ export const RunStreamPane = memo(function RunStreamPane({
             onClick={() => scrollToBottom(!isRunning)}
             className="animate-msg-enter absolute bottom-3 right-6 z-10 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white hover:bg-[#FAFAFA] border border-[#E4E4E7] shadow-sm text-xs font-medium text-[#111113] transition cursor-pointer"
           >
-            {isRunning && <span className="w-1.5 h-1.5 rounded-full bg-[#2563EB] animate-pulse" />}
+            {isRunning && <span className="w-1.5 h-1.5 rounded-full bg-[var(--running)] animate-pulse" />}
             <ArrowDown className="w-3.5 h-3.5 text-[#71717A]" />
             <span>{isRunning ? '回到底部看实时输出' : '回到底部'}</span>
           </button>

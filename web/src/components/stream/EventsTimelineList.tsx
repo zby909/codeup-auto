@@ -151,40 +151,78 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
   const meta = useMemo(() => parseMeta(ev.meta), [ev.meta]);
   const isCrossDialogue = meta.isCrossDialogue === true;
   const actor = meta.actor === 'reviewer' ? 'reviewer' : meta.actor === 'coder' ? 'coder' : null;
-  const cardBorderCls =
-    actor === 'reviewer'
-      ? 'border-[#E4E4E7] border-l-[3px] border-l-[#18181B] bg-white'
-      : actor === 'coder' && isCrossDialogue
-        ? 'border-[#E4E4E7] border-l-[3px] border-l-emerald-600 bg-white'
-        : 'border-[#E4E4E7] bg-white';
 
   return (
     <div
-      className={`jdix-cv-auto animate-msg-enter mr-auto w-full max-w-[92%] rounded-xl border ${cardBorderCls} px-5 py-4 space-y-3`}
+      className={`group jdix-cv-auto animate-msg-enter w-full max-w-[920px] ${
+        actor === 'reviewer'
+          ? 'rounded-r-xl pl-4 pr-3 py-3 space-y-2.5'
+          : actor === 'coder' && isCrossDialogue
+            ? 'rounded-r-xl pl-4 pr-3 py-3 space-y-2.5'
+            : 'py-2 space-y-2.5'
+      }`}
+      style={
+        actor === 'reviewer'
+          ? {
+              borderLeft: '3px solid var(--reviewer)',
+              backgroundColor: 'color-mix(in srgb, var(--reviewer-soft) 42%, var(--surface-editor))',
+            }
+          : actor === 'coder' && isCrossDialogue
+            ? {
+                borderLeft: '3px solid var(--accent)',
+                backgroundColor: 'color-mix(in srgb, var(--accent-soft) 36%, var(--surface-editor))',
+              }
+            : undefined
+      }
     >
-      <div className="flex items-center justify-between text-[11.5px] text-[#111113] font-semibold border-b border-[#F0F0F2] pb-2.5 gap-2 flex-wrap">
-        <span className="inline-flex items-center gap-2 flex-wrap">
+      <div className="flex items-center justify-between text-[12px] font-semibold gap-2 flex-wrap">
+        <span className="inline-flex items-center gap-2 flex-wrap" style={{ color: 'var(--ink-primary)' }}>
           {actor === 'reviewer' ? (
-            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#18181B] text-white text-[10px] font-semibold">
+            <span
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-semibold"
+              style={{
+                backgroundColor: 'var(--reviewer-soft)',
+                border: '1px solid var(--reviewer-border)',
+                color: 'var(--reviewer)',
+              }}
+            >
               <ScanSearch className="w-3 h-3" />
               Reviewer
             </span>
           ) : actor === 'coder' && isCrossDialogue ? (
-            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-semibold">
+            <span
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-semibold"
+              style={{
+                backgroundColor: 'var(--accent-soft)',
+                border: '1px solid var(--accent-border)',
+                color: 'var(--accent)',
+              }}
+            >
               <Wrench className="w-3 h-3" />
               Coder
             </span>
           ) : (
-            <span className="w-5 h-5 rounded-md bg-[#F4F4F5] text-[#52525B] inline-flex items-center justify-center">
+            <span
+              className="w-5 h-5 rounded-md inline-flex items-center justify-center"
+              style={{
+                backgroundColor: 'var(--accent-soft)',
+                color: 'var(--accent)',
+              }}
+            >
               <Bot className="w-3.5 h-3.5" />
             </span>
           )}
           <span>{ev.title}</span>
           {typeof meta.model === 'string' && meta.model && isCrossDialogue && (
-            <span className="font-mono text-[10.5px] font-normal text-[#71717A]">{meta.model}</span>
+            <span
+              className="font-mono text-[11px] font-normal"
+              style={{ color: 'var(--ink-muted)' }}
+            >
+              {meta.model}
+            </span>
           )}
         </span>
-        <div className="flex items-center gap-0.5 font-normal flex-wrap">
+        <div className="flex items-center gap-0.5 font-normal flex-wrap opacity-80 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
           <button
             type="button"
             onClick={() => setShowRaw((v) => !v)}
@@ -346,17 +384,18 @@ const ActivityGroupBlock = memo(function ActivityGroupBlock({
 
   return (
     <div
-      className={`relative mr-auto w-full max-w-[92%] rounded-lg border overflow-hidden transition ${
-        isLive
-          ? 'border-[#BFDBFE] bg-white'
-          : 'border-dashed border-[#D4D4D8] bg-white/80 hover:bg-white hover:border-[#A1A1AA]'
-      }`}
+      className="relative w-full max-w-[920px] rounded-lg overflow-hidden transition"
+      style={{
+        border: isLive ? '1px solid var(--accent-border)' : '1px solid var(--line)',
+        backgroundColor: 'var(--surface-nav)',
+      }}
     >
       {isLive && <div className="h-[2px] w-full jdix-live-filament" />}
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
-        className="w-full px-3.5 py-2 flex items-center justify-between gap-2 text-left text-[11px] text-[#71717A] transition cursor-pointer"
+        className="w-full min-h-8 px-3 py-1.5 flex items-center justify-between gap-2 text-left text-[11.5px] transition cursor-pointer hover:bg-[var(--surface-hover)]"
+        style={{ color: 'var(--ink-secondary)' }}
         title="点击展开查看期间的工具调用、命令执行与思考详情"
       >
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
@@ -606,16 +645,32 @@ export const EventsTimelineList = memo(function EventsTimelineList({
           return (
             <div
               key={ev.seq}
-              className="animate-msg-enter mr-auto w-full max-w-[92%] rounded-xl border border-[#27272A] bg-[#141417] text-[#F4F4F5] px-4 py-3 flex items-center justify-between gap-3 text-xs"
+              className="animate-msg-enter w-full max-w-[920px] rounded-lg px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
+              style={{
+                backgroundColor: 'var(--cross-banner-bg)',
+                border: '1px solid var(--cross-banner-border)',
+                color: 'var(--cross-banner-ink)',
+              }}
             >
               <div className="flex items-center gap-2.5 min-w-0">
-                <ArrowLeftRight className="w-4 h-4 text-[#60A5FA] shrink-0" />
+                <ArrowLeftRight
+                  className="w-4 h-4 shrink-0"
+                  style={{ color: 'var(--cross-banner-icon)' }}
+                />
                 <div className="min-w-0">
                   <div className="font-semibold truncate">{ev.title}</div>
-                  <div className="text-[11px] text-[#A1A1AA] font-mono truncate">{ev.content}</div>
+                  <div
+                    className="text-[11px] font-mono truncate"
+                    style={{ color: 'var(--cross-banner-muted)' }}
+                  >
+                    {ev.content}
+                  </div>
                 </div>
               </div>
-              <span className="text-[10.5px] font-mono text-[#A1A1AA] shrink-0 tabular-nums">
+              <span
+                className="text-[10.5px] font-mono shrink-0 tabular-nums"
+                style={{ color: 'var(--cross-banner-muted)' }}
+              >
                 {new Date(ev.created_at).toLocaleTimeString('zh-CN')}
               </span>
             </div>
@@ -627,22 +682,29 @@ export const EventsTimelineList = memo(function EventsTimelineList({
           return (
             <div
               key={ev.seq}
-              className={`mr-auto w-full max-w-[92%] rounded-lg border px-4 py-2.5 flex items-center justify-between gap-3 text-xs ${
+              className="w-full max-w-[920px] rounded-lg px-3.5 py-2 flex items-center justify-between gap-3 text-xs"
+              style={
                 toCoder
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                  : 'border-[#E4E4E7] bg-white text-[#111113]'
-              }`}
+                  ? {
+                      backgroundColor: 'var(--accent-soft)',
+                      border: '1px solid var(--accent-border)',
+                      color: 'var(--accent)',
+                    }
+                  : {
+                      backgroundColor: 'var(--reviewer-soft)',
+                      border: '1px solid var(--reviewer-border)',
+                      color: 'var(--reviewer)',
+                    }
+              }
             >
               <div className="flex items-center gap-2 min-w-0">
-                <ArrowLeftRight
-                  className={`w-3.5 h-3.5 shrink-0 ${toCoder ? 'text-emerald-600' : 'text-[#2563EB]'}`}
-                />
+                <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" />
                 <div className="min-w-0">
                   <div className="font-semibold">{ev.title}</div>
-                  {ev.content && <div className="text-[11px] opacity-80">{ev.content}</div>}
+                  {ev.content && <div className="text-[11px] opacity-85">{ev.content}</div>}
                 </div>
               </div>
-              <span className="text-[10px] font-mono opacity-65 shrink-0 tabular-nums">
+              <span className="text-[10.5px] font-mono opacity-70 shrink-0 tabular-nums">
                 {new Date(ev.created_at).toLocaleTimeString('zh-CN')}
               </span>
             </div>
@@ -679,29 +741,53 @@ export const EventsTimelineList = memo(function EventsTimelineList({
           return (
             <div key={ev.seq} className="flex justify-end w-full">
               <div
-                className={`jdix-cv-auto animate-msg-enter w-fit max-w-[78%] min-w-[240px] rounded-xl rounded-tr-[4px] border px-4 py-3 space-y-1.5 ${
+                className="jdix-cv-auto animate-msg-enter w-fit max-w-[76%] min-w-[220px] rounded-xl rounded-tr-[4px] px-3.5 py-2.5 space-y-1.5"
+                style={
                   isCrossInterjection
-                    ? 'border-[#BFDBFE] bg-[#EFF6FF] text-[#111113]'
-                    : 'border-[#E4E4E7] bg-[#F4F4F5] text-[#111113]'
-                }`}
+                    ? {
+                        backgroundColor: 'var(--warning-soft)',
+                        border: '1px solid var(--warning-border)',
+                        borderLeft: '3px solid var(--warning)',
+                        color: 'var(--ink-primary)',
+                      }
+                    : {
+                        backgroundColor: 'var(--surface-subtle)',
+                        border: '1px solid var(--line)',
+                        color: 'var(--ink-primary)',
+                      }
+                }
               >
-                <div className="flex items-center justify-between gap-4 text-[11px] text-[#52525B] font-medium">
-                  <span className="text-[#71717A] font-mono text-[10.5px] tabular-nums">
+                <div
+                  className="flex items-center justify-between gap-4 text-[11px] font-medium"
+                  style={{ color: 'var(--ink-secondary)' }}
+                >
+                  <span className="font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ink-muted)' }}>
                     {new Date(ev.created_at).toLocaleTimeString('zh-CN')}
                   </span>
                   <span className="inline-flex items-center gap-1.5">
                     {isCrossInterjection && (
-                      <span className="px-1.5 py-0.5 rounded bg-[#2563EB] text-white text-[10px] font-semibold">
-                        互审裁决
+                      <span
+                        className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                        style={{ backgroundColor: 'var(--warning)', color: 'var(--accent-on)' }}
+                      >
+                        人工裁决
                       </span>
                     )}
-                    <span className="text-[#111113] font-semibold">{ev.title}</span>
-                    <span className="w-4 h-4 rounded-md bg-[#18181B] text-white inline-flex items-center justify-center">
+                    <span className="font-semibold" style={{ color: 'var(--ink-primary)' }}>
+                      {ev.title}
+                    </span>
+                    <span
+                      className="w-4 h-4 rounded-md inline-flex items-center justify-center"
+                      style={{ backgroundColor: 'var(--primary)', color: 'var(--primary-on)' }}
+                    >
                       <User className="w-2.5 h-2.5" />
                     </span>
                   </span>
                 </div>
-                <div className="text-[13px] text-[#111113] whitespace-pre-wrap break-words leading-[1.68]">
+                <div
+                  className="text-[13.5px] whitespace-pre-wrap break-words leading-[1.68]"
+                  style={{ color: 'var(--ink-primary)' }}
+                >
                   {ev.content}
                 </div>
                 {userImageFiles.length > 0 && (

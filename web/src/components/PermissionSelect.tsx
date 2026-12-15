@@ -121,6 +121,7 @@ interface PermissionSelectProps {
   forcedReadonly?: boolean;
   size?: 'sm' | 'xs';
   popoverDirection?: 'down' | 'up';
+  popoverAlign?: 'left' | 'right';
   variant?: 'ghost' | 'boxed';
 }
 
@@ -132,6 +133,7 @@ export function PermissionSelect({
   forcedReadonly = false,
   size = 'sm',
   popoverDirection = 'down',
+  popoverAlign,
   variant = 'ghost',
 }: PermissionSelectProps) {
   const [open, setOpen] = useState(false);
@@ -168,7 +170,12 @@ export function PermissionSelect({
           : 'Antigravity CLI (agy)';
 
   return (
-    <div ref={wrapRef} className="relative inline-flex items-center gap-0.5">
+    <div
+      ref={wrapRef}
+      className={`relative items-center gap-0.5 ${
+        popoverAlign === 'right' ? 'flex w-full justify-between' : 'inline-flex'
+      }`}
+    >
       {forcedReadonly ? (
         <span
           className={`inline-flex items-center rounded-lg text-[#71717A] bg-[#F4F5F7] border border-[#E5E7EB]/80 select-none ${
@@ -214,10 +221,12 @@ export function PermissionSelect({
 
       {open && (
         <div
-          className={`absolute z-50 w-[356px] max-w-[92vw] rounded-xl border border-[#E4E4E7] bg-white shadow-xl p-4 space-y-2.5 text-left ${
-            popoverDirection === 'up'
-              ? 'bottom-full mb-2 left-0'
-              : 'top-full mt-2 right-0'
+          className={`absolute z-50 w-[min(316px,calc(100vw-24px))] rounded-xl border border-[var(--line)] bg-[var(--surface-raised)] shadow-xl p-4 space-y-2.5 text-left ${
+            popoverDirection === 'up' ? 'bottom-full mb-2' : 'top-full mt-2'
+          } ${
+            (popoverAlign ?? (popoverDirection === 'up' ? 'left' : 'right')) === 'right'
+              ? 'right-0'
+              : 'left-0'
           }`}
         >
           <div className="flex items-center justify-between gap-2 border-b border-[#F0F0F2] pb-2.5">
@@ -263,7 +272,7 @@ export function PermissionSelect({
                       {opt.optionLabel.replace(/^权限:\s*/, '')}
                     </span>
                     {selected && (
-                      <span className="px-1.5 py-0.5 rounded bg-[#2563EB] text-white text-[9.5px] font-medium">
+                      <span className="px-1.5 py-0.5 rounded bg-[var(--accent)] text-[var(--accent-on)] text-[9.5px] font-medium">
                         当前选中
                       </span>
                     )}

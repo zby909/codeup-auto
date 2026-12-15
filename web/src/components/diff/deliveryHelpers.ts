@@ -157,16 +157,8 @@ export interface DeliveryFeedbackState {
   text: string;
 }
 
-export interface CheckResultState {
-  exitCode: number;
-  output: string;
-  durationMs: number;
-}
-
 export interface RunDeliveryState {
   submitting: string | null;
-  checking: boolean;
-  checkResult: CheckResultState | null;
   commitResult: CommitResultState | null;
   mergeResult: MergeResultState | null;
   mrResult: MrResultState | null;
@@ -178,8 +170,6 @@ export interface RunDeliveryState {
 
 const EMPTY_RUN_DELIVERY_STATE: RunDeliveryState = {
   submitting: null,
-  checking: false,
-  checkResult: null,
   commitResult: null,
   mergeResult: null,
   mrResult: null,
@@ -211,7 +201,7 @@ export function patchRunDeliveryState(
   if (deliveryStateByRun.size > MAX_DELIVERY_DRAFT_CACHE) {
     for (const [key, entry] of deliveryStateByRun.entries()) {
       if (key === runId) continue;
-      if (entry.submitting !== null || entry.checking) continue;
+      if (entry.submitting !== null) continue;
       deliveryStateByRun.delete(key);
       if (deliveryStateByRun.size <= MAX_DELIVERY_DRAFT_CACHE) break;
     }

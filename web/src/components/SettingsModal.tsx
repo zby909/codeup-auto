@@ -1112,7 +1112,7 @@ export function SettingsModal({
                   )}
                   <div>
                     <label className="block text-[11px] font-medium text-[#52525B] mb-1">
-                      校验命令（可选，验收时一键跑）
+                      校验命令（可选，供 AI 执行完参考）
                     </label>
                     <input
                       type="text"

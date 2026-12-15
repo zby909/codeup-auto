@@ -54,7 +54,7 @@ export interface LaunchConfigProps {
   onLaunch: (mode: RunMode) => void;
 }
 
-interface StepOneLaunchBarProps extends LaunchConfigProps {
+export interface StepOneLaunchBarProps extends LaunchConfigProps {
   activeRun: RunRecord | null;
   hasPendingContextSync: boolean;
   hasPendingYunxiaoSync?: boolean;
@@ -63,25 +63,19 @@ interface StepOneLaunchBarProps extends LaunchConfigProps {
   onOpenNewRunModal: () => void;
 }
 
-const SHORT_RUNNER_LABEL: Record<RunnerType, string> = {
-  agy: 'AGY',
-  codex: 'Codex',
-  claude: 'Claude Code',
-  pi: 'Pi CLI',
-};
+const DECK_FIELD_CLS =
+  'w-full h-8 rounded-md px-2.5 text-[12px] wb-input cursor-pointer disabled:opacity-50';
 
-const MODAL_FIELD_CLS =
-  'w-full bg-white border border-[#E4E4E7] rounded-md px-2.5 py-1.5 text-xs text-[#111113] focus:outline-none focus:border-[#18181B] transition';
-
-export function StepOneLaunchBar(props: StepOneLaunchBarProps) {
+/**
+ * Vertical Launch Configuration & Active Session Card for the 356px Right Command Deck in View 01.
+ */
+export function StepOneCommandBody(props: StepOneLaunchBarProps) {
   const {
     isTestcase = false,
     activeRun,
     hasPendingContextSync,
     hasPendingYunxiaoSync = false,
     pendingYunxiaoSyncSummary = '',
-    onReturnToActiveRun,
-    onOpenNewRunModal,
     repos,
     selectedRepoId,
     selectedRepoObj,
@@ -96,8 +90,6 @@ export function StepOneLaunchBar(props: StepOneLaunchBarProps) {
     selectedRunnerModels,
     selectedRunnerEfforts,
     effectiveDefaultEffort,
-    launching,
-    launchDisabled,
     onChangeRepo,
     onChangeWorkspaceMode,
     onChangeBaseBranch,
@@ -107,7 +99,6 @@ export function StepOneLaunchBar(props: StepOneLaunchBarProps) {
     onChangeEffort,
     onChangePermission,
     onOpenRepoSettings,
-    onLaunch,
   } = props;
 
   if (activeRun) {
@@ -115,75 +106,129 @@ export function StepOneLaunchBar(props: StepOneLaunchBarProps) {
     const isScratchRun = activeRun.repo_id === SCRATCH_REPO_ID;
     const activeRunRepo = isScratchRun ? undefined : repos.find((r) => r.id === activeRun.repo_id);
     const isActiveRunning = activeRun.status === 'running' || activeRun.status === 'queued';
+
     return (
-      <div className="shrink-0 border-t border-[#E4E4E7] bg-white px-5 py-2.5 flex items-center justify-between gap-3 flex-wrap">
-        <div className="flex items-center gap-2 min-w-0 text-xs">
-          {hasPendingContextSync || hasPendingYunxiaoSync ? (
-            <div className="flex items-center gap-2 flex-wrap">
-              {hasPendingYunxiaoSync && (
-                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-[#BFDBFE] bg-[#EFF6FF] text-[#1D4ED8] text-[11px] font-medium">
-                  <Sparkles className="w-3 h-3 shrink-0" />
-                  <span>
-                    检测到云效原单有新更新
-                    {pendingYunxiaoSyncSummary ? `（${pendingYunxiaoSyncSummary}）` : ''}，回到会话追问时将自动同步给 AI
-                  </span>
-                </span>
-              )}
-              {hasPendingContextSync && (
-                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-amber-200 bg-amber-50 text-amber-800 text-[11px] font-medium">
-                  <Sparkles className="w-3 h-3 shrink-0" />
-                  <span>已更新补充说明或附件，回到会话继续追问时将自动同步给 AI</span>
-                </span>
-              )}
-            </div>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 text-[#52525B] min-w-0 flex-wrap">
-              <span>{isActiveRunning ? '当前运行中会话：' : '当前最新会话：'}</span>
-              {isScratchRun ? (
-                <span
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 text-[11px] font-medium"
-                  title={activeRun.worktree_path || '独立测试沙盒'}
-                >
-                  <FlaskConical className="w-3 h-3 shrink-0" />
-                  <span>独立测试沙盒</span>
-                </span>
-              ) : activeRunRepo?.name ? (
-                <span
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#111113] text-[11px] font-medium"
-                  title={activeRunRepo.local_path}
-                >
-                  <FolderGit2 className="w-3 h-3 shrink-0 text-[#52525B]" />
-                  <span>{activeRunRepo.name}</span>
-                </span>
-              ) : null}
-              <span className="font-mono font-medium text-[#111113]">
-                {activeRun.runner.toUpperCase()} / {runModel}
-              </span>
-              {activeRun.branch_name && (
-                <span className="font-mono text-[#71717A]">· {activeRun.branch_name}</span>
-              )}
+      <div className="space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <span
+            className="text-[12px] font-semibold tracking-tight"
+            style={{ color: 'var(--ink-primary)' }}
+          >
+            {isActiveRunning ? '当前运行中会话' : '当前最新会话'}
+          </span>
+          <span
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium"
+            style={
+              isActiveRunning
+                ? { backgroundColor: 'var(--running-soft)', color: 'var(--running)' }
+                : activeRun.status === 'failed'
+                  ? { backgroundColor: 'var(--danger-soft)', color: 'var(--danger)' }
+                  : activeRun.status === 'aborted'
+                    ? { backgroundColor: 'var(--warning-soft)', color: 'var(--warning)' }
+                    : { backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }
+            }
+          >
+            {isActiveRunning && (
+              <span
+                className="w-1.5 h-1.5 rounded-full animate-pulse"
+                style={{ backgroundColor: 'var(--running)' }}
+              />
+            )}
+            <span>
+              {isActiveRunning
+                ? '执行中'
+                : activeRun.status === 'failed'
+                  ? '执行异常'
+                  : activeRun.status === 'aborted'
+                    ? '已中止'
+                    : activeRun.status === 'completed'
+                      ? '已完成'
+                      : isTestcase
+                        ? '报告待看'
+                        : activeRun.mode === 'plan'
+                          ? '方案待确认'
+                          : '待验收'}
             </span>
-          )}
+          </span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={onOpenNewRunModal}
-            className="btn-secondary h-8 px-3 text-xs"
-            title="另起一个全新上下文或新分支的会话（不影响当前会话）"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>新开会话</span>
-          </button>
-          <button
-            type="button"
-            onClick={onReturnToActiveRun}
-            className="btn-primary h-8 px-3.5 text-xs"
-          >
-            <span>返回当前会话</span>
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
+        <div
+          className="rounded-lg p-3 space-y-2 text-[12px]"
+          style={{
+            backgroundColor: 'var(--surface-editor)',
+            border: '1px solid var(--line)',
+          }}
+        >
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {isScratchRun ? (
+              <span
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium"
+                style={{ backgroundColor: 'var(--running-soft)', color: 'var(--running)' }}
+                title={activeRun.worktree_path || '独立测试沙盒'}
+              >
+                <FlaskConical className="w-3 h-3 shrink-0" />
+                <span>独立测试沙盒</span>
+              </span>
+            ) : activeRunRepo?.name ? (
+              <span
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium"
+                style={{ backgroundColor: 'var(--surface-subtle)', color: 'var(--ink-primary)' }}
+                title={activeRunRepo.local_path}
+              >
+                <FolderGit2 className="w-3 h-3 shrink-0" style={{ color: 'var(--ink-muted)' }} />
+                <span className="truncate max-w-[160px]">{activeRunRepo.name}</span>
+              </span>
+            ) : null}
+            <span
+              className="font-mono font-medium truncate"
+              style={{ color: 'var(--ink-primary)' }}
+            >
+              {activeRun.runner.toUpperCase()} / {runModel}
+            </span>
+          </div>
+
+          {activeRun.branch_name && (
+            <div
+              className="font-mono text-[11.5px] truncate"
+              style={{ color: 'var(--ink-secondary)' }}
+              title={activeRun.branch_name}
+            >
+              分支：{activeRun.branch_name}
+            </div>
+          )}
+
+          {(hasPendingContextSync || hasPendingYunxiaoSync) && (
+            <div className="space-y-1.5 pt-1">
+              {hasPendingYunxiaoSync && (
+                <div
+                  className="flex items-start gap-1.5 px-2 py-1.5 rounded-md text-[11px] font-medium"
+                  style={{
+                    backgroundColor: 'var(--running-soft)',
+                    border: '1px solid var(--running-border)',
+                    color: 'var(--running)',
+                  }}
+                >
+                  <Sparkles className="w-3 h-3 shrink-0 mt-0.5" />
+                  <span>
+                    云效原单有新更新{pendingYunxiaoSyncSummary ? `（${pendingYunxiaoSyncSummary}）` : ''}，回到会话追问时自动同步
+                  </span>
+                </div>
+              )}
+              {hasPendingContextSync && (
+                <div
+                  className="flex items-start gap-1.5 px-2 py-1.5 rounded-md text-[11px] font-medium"
+                  style={{
+                    backgroundColor: 'var(--warning-soft)',
+                    border: '1px solid var(--warning-border)',
+                    color: 'var(--warning)',
+                  }}
+                >
+                  <Sparkles className="w-3 h-3 shrink-0 mt-0.5" />
+                  <span>上方补充说明或附件已更新，下次追问/互审时自动同步给 AI</span>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
     );
@@ -193,29 +238,45 @@ export function StepOneLaunchBar(props: StepOneLaunchBarProps) {
   const isNonGit = isScratch || Boolean(selectedRepoObj && selectedRepoObj.is_git === false);
 
   return (
-    <div className="shrink-0 border-t border-[#E4E4E7] bg-white px-5 py-2.5 flex items-center justify-between gap-2.5 flex-wrap">
-      {/* Compact Inline Config Controls */}
-      <div className="flex items-center gap-0.5 flex-wrap rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-1.5 py-0.5 text-[11px]">
-        <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-white transition">
-          <FolderGit2 className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
+    <div className="space-y-3">
+      <div
+        className="text-[12px] font-semibold tracking-tight"
+        style={{ color: 'var(--ink-primary)' }}
+      >
+        执行环境与 AI 引擎
+      </div>
+
+      <div className="space-y-2.5 text-[12px]">
+        {/* Repo / Workspace */}
+        <div className="grid grid-cols-[68px_minmax(0,1fr)] items-center gap-2">
+          <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+            工作目录
+          </span>
           {!isTestcase && repos.length === 0 ? (
             <button
               type="button"
               onClick={onOpenRepoSettings}
-              className="text-[#2563EB] font-medium hover:underline cursor-pointer whitespace-nowrap"
+              className="h-8 px-2.5 rounded-md text-left text-[12px] font-medium cursor-pointer transition"
+              style={{
+                backgroundColor: 'var(--warning-soft)',
+                border: '1px solid var(--warning-border)',
+                color: 'var(--warning)',
+              }}
             >
-              绑定项目/目录 →
+              + 绑定本地项目 / 目录 →
             </button>
           ) : (
             <select
               value={isScratch ? SCRATCH_REPO_ID : selectedRepoId}
               onChange={(e) => onChangeRepo(e.target.value)}
-              className="bg-transparent text-[#111113] font-medium focus:outline-none max-w-[152px] truncate cursor-pointer"
-              title={isTestcase ? '可免绑仓库直接测试，或选择本地项目/非 Git 目录' : '该任务绑定的本地项目/目录（自动记忆）'}
+              className={DECK_FIELD_CLS}
+              title={
+                isTestcase
+                  ? '可免绑仓库直接测试，或选择本地项目/非 Git 目录'
+                  : '该任务绑定的本地项目/目录（自动记忆）'
+              }
             >
-              {isTestcase && (
-                <option value={SCRATCH_REPO_ID}>免绑仓库</option>
-              )}
+              {isTestcase && <option value={SCRATCH_REPO_ID}>免绑仓库（独立沙盒）</option>}
               {repos.map((r) => (
                 <option key={r.id} value={r.id}>
                   {r.name}
@@ -226,165 +287,246 @@ export function StepOneLaunchBar(props: StepOneLaunchBarProps) {
           )}
         </div>
 
-        {isNonGit ? (
-          <span
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-sky-50 text-[11px] font-medium text-sky-700"
-            title={
-              isScratch
-                ? '独立测试工作区：无需绑定 Git 仓库，AI 可直接调浏览器/接口并保存截图'
-                : `非 Git 普通本地目录：直接工作在 ${selectedRepoObj?.local_path || '该目录'}，跳过分支与 Worktree`
-            }
-          >
-            {isScratch ? '独立测试沙盒' : '普通目录直连'}
+        {/* Workspace Isolation Mode & Base Branch */}
+        <div className="grid grid-cols-[68px_minmax(0,1fr)] items-center gap-2">
+          <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+            工作模式
           </span>
-        ) : (
-          <>
-            <select
-              value={selectedWorkspaceMode}
-              onChange={(e) => onChangeWorkspaceMode(e.target.value as WorkspaceMode)}
-              className={`rounded-md px-1.5 py-1 text-[11px] font-medium focus:outline-none transition cursor-pointer ${
-                selectedWorkspaceMode === 'direct'
-                  ? 'bg-amber-50 text-amber-800 ring-1 ring-amber-300/80'
-                  : 'bg-transparent text-[#52525B] hover:text-[#111113] hover:bg-white'
-              }`}
+          {isNonGit ? (
+            <div
+              className="h-8 px-2.5 rounded-md inline-flex items-center gap-1.5 text-[11.5px] font-medium"
+              style={{
+                backgroundColor: 'var(--running-soft)',
+                border: '1px solid var(--running-border)',
+                color: 'var(--running)',
+              }}
               title={
-                selectedWorkspaceMode === 'direct'
-                  ? '主目录直连：直接在本地项目目录当前分支执行，完整保留所有未入 Git 的本地忽略文件'
-                  : '隔离 Worktree（默认推荐）：从基准分支创建独立目录并行开发，自动挂载全仓 node_modules 并拷贝非缓存的 Git 忽略文件'
+                isScratch
+                  ? '独立测试工作区：无需绑定 Git 仓库，AI 可直接调浏览器/接口并保存截图'
+                  : `非 Git 普通本地目录：直接工作在 ${selectedRepoObj?.local_path || '该目录'}`
               }
             >
-              <option value="worktree">隔离 Worktree</option>
-              <option value="direct">主目录当前分支</option>
-            </select>
-
-            {selectedWorkspaceMode === 'worktree' ? (
-              <div className="inline-flex items-center gap-1 px-1 py-1 rounded-md hover:bg-white transition text-[11px]">
-                <span className="text-[11px] text-[#71717A]">←</span>
+              <FlaskConical className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{isScratch ? '独立测试沙盒（免 Git）' : '普通目录直连'}</span>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 min-w-0">
+              <select
+                value={selectedWorkspaceMode}
+                onChange={(e) => onChangeWorkspaceMode(e.target.value as WorkspaceMode)}
+                className="flex-1 min-w-0 h-8 rounded-md px-2 text-[12px] font-medium cursor-pointer wb-input"
+                style={
+                  selectedWorkspaceMode === 'direct'
+                    ? {
+                        backgroundColor: 'var(--warning-soft)',
+                        borderColor: 'var(--warning-border)',
+                        color: 'var(--warning)',
+                      }
+                    : undefined
+                }
+              >
+                <option value="worktree">隔离 Worktree</option>
+                <option value="direct">主目录直连</option>
+              </select>
+              {selectedWorkspaceMode === 'worktree' ? (
                 <input
                   type="text"
                   value={baseBranchOverride}
                   onChange={(e) => onChangeBaseBranch(e.target.value)}
                   onBlur={onBlurBaseBranch}
-                  className="w-[56px] bg-transparent font-mono text-[11px] font-medium text-[#3F3F46] focus:outline-none"
-                  title="从该开发分支创建独立 Worktree 分支（默认 develop）"
+                  className="w-[82px] h-8 rounded-md px-2 font-mono text-[11.5px] wb-input shrink-0"
+                  placeholder="develop"
+                  title="从该基准分支创建独立 Worktree"
                 />
-              </div>
-            ) : (
-              <span
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-50 text-[11px] font-mono text-amber-800"
-                title={`将直接工作在 ${selectedRepoObj?.local_path || '主仓库'} 的当前分支`}
-              >
-                <span className="font-sans opacity-75">当前</span>
-                <span className="font-semibold">
-                  {selectedRepoObj?.inspection?.currentBranch || '主目录'}
+              ) : (
+                <span
+                  className="h-8 px-2 rounded-md inline-flex items-center font-mono text-[11px] font-semibold max-w-[92px] truncate shrink-0"
+                  style={{
+                    backgroundColor: 'var(--warning-soft)',
+                    border: '1px solid var(--warning-border)',
+                    color: 'var(--warning)',
+                  }}
+                  title={`直接工作在主目录当前分支：${selectedRepoObj?.inspection?.currentBranch || '当前分支'}`}
+                >
+                  {selectedRepoObj?.inspection?.currentBranch || '当前分支'}
                 </span>
-              </span>
-            )}
-          </>
-        )}
-
-        <span className="w-px h-3.5 bg-[#E4E4E7] mx-0.5 hidden md:inline-block" />
-
-        <select
-          value={selectedRunner}
-          onChange={(e) => onChangeRunner(e.target.value as RunnerType)}
-          className="bg-transparent hover:bg-white focus:bg-white rounded-md px-1.5 py-1 text-[11px] font-medium text-[#111113] focus:outline-none transition cursor-pointer"
-          title="选择 AI 执行引擎"
-        >
-          {clis.map((c) => (
-            <option key={c.id} value={c.id} disabled={!c.available}>
-              {c.available ? '● ' : '○ '}
-              {SHORT_RUNNER_LABEL[c.id] || c.name}
-            </option>
-          ))}
-        </select>
-
-        <select
-          value={selectedModel}
-          onChange={(e) => onChangeModel(e.target.value)}
-          className="bg-transparent hover:bg-white focus:bg-white rounded-md px-1.5 py-1 text-[11px] font-mono text-[#3F3F46] max-w-[156px] truncate focus:outline-none transition cursor-pointer"
-          title="选择本次执行使用的具体模型（自动记忆）"
-        >
-          <option value="">
-            默认
-            {modelsCatalog?.defaults?.[selectedRunner]
-              ? ` (${modelsCatalog.defaults[selectedRunner]})`
-              : ''}
-          </option>
-          {selectedRunnerModels.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.label}
-            </option>
-          ))}
-          {selectedModel && !selectedRunnerModels.some((m) => m.id === selectedModel) && (
-            <option value={selectedModel}>{selectedModel} (自定义)</option>
+              )}
+            </div>
           )}
-        </select>
+        </div>
 
-        {selectedRunnerEfforts.length > 0 && (
+        {/* AI Runner */}
+        <div className="grid grid-cols-[68px_minmax(0,1fr)] items-center gap-2">
+          <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+            AI 引擎
+          </span>
           <select
-            value={selectedEffort}
-            onChange={(e) => onChangeEffort(e.target.value)}
-            className="bg-transparent hover:bg-white focus:bg-white rounded-md px-1.5 py-1 text-[11px] font-medium text-[#52525B] hover:text-[#111113] focus:outline-none transition cursor-pointer"
-            title="默认自动启用该模型真实支持的最高思考/推理档位，也可手动下调"
+            value={selectedRunner}
+            onChange={(e) => onChangeRunner(e.target.value as RunnerType)}
+            className={DECK_FIELD_CLS}
           >
-            <option value="">
-              思考: 最高
-              {effectiveDefaultEffort ? ` (${effectiveDefaultEffort})` : ''}
-            </option>
-            {selectedRunnerEfforts.map((ef) => (
-              <option key={ef} value={ef}>
-                思考: {ef}
+            {clis.map((c) => (
+              <option key={c.id} value={c.id} disabled={!c.available}>
+                {c.available ? '● ' : '○ '}
+                {SHORT_RUNNER_LABEL[c.id] || c.name}
+                {c.available ? '' : ' (未安装)'}
               </option>
             ))}
           </select>
+        </div>
+
+        {/* Model */}
+        <div className="grid grid-cols-[68px_minmax(0,1fr)] items-center gap-2">
+          <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+            执行模型
+          </span>
+          <select
+            value={selectedModel}
+            onChange={(e) => onChangeModel(e.target.value)}
+            className={`${DECK_FIELD_CLS} font-mono text-[11.5px]`}
+          >
+            <option value="">
+              默认
+              {modelsCatalog?.defaults?.[selectedRunner]
+                ? ` (${modelsCatalog.defaults[selectedRunner]})`
+                : ''}
+            </option>
+            {selectedRunnerModels.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label}
+              </option>
+            ))}
+            {selectedModel && !selectedRunnerModels.some((m) => m.id === selectedModel) && (
+              <option value={selectedModel}>{selectedModel} (自定义)</option>
+            )}
+          </select>
+        </div>
+
+        {/* Thinking Effort */}
+        {selectedRunnerEfforts.length > 0 && (
+          <div className="grid grid-cols-[68px_minmax(0,1fr)] items-center gap-2">
+            <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+              思考档位
+            </span>
+            <select
+              value={selectedEffort}
+              onChange={(e) => onChangeEffort(e.target.value)}
+              className={DECK_FIELD_CLS}
+            >
+              <option value="">
+                最高{effectiveDefaultEffort ? ` (${effectiveDefaultEffort})` : ''}
+              </option>
+              {selectedRunnerEfforts.map((ef) => (
+                <option key={ef} value={ef}>
+                  {ef}
+                </option>
+              ))}
+            </select>
+          </div>
         )}
 
-        <PermissionSelect
-          runner={selectedRunner}
-          value={selectedPermission}
-          onChange={onChangePermission}
-          size="xs"
-          variant="ghost"
-          popoverDirection="up"
-        />
-      </div>
-
-      {/* Primary Step 01 Actions */}
-      <div className="flex items-center gap-2 shrink-0 ml-auto">
-        <button
-          type="button"
-          disabled={launchDisabled}
-          onClick={() => onLaunch('plan')}
-          className="btn-secondary h-8 px-3 text-xs"
-          title={
-            isTestcase
-              ? '仅只读分析用例前置条件、步骤与检查点，不执行实测'
-              : '只读分析代码并输出改造方案，不会修改任何文件'
-          }
-        >
-          <Compass className="w-3.5 h-3.5 text-[#71717A]" />
-          <span>{launching ? '启动中...' : isTestcase ? '仅分析用例' : '只读出方案'}</span>
-        </button>
-
-        <button
-          type="button"
-          disabled={launchDisabled}
-          onClick={() => onLaunch('execute')}
-          className="btn-primary h-8 px-3.5 text-xs"
-          title={
-            isTestcase
-              ? '让 AI 按前置条件与测试步骤执行实际验证并输出测试报告与截图'
-              : '立即让 AI 编写代码并自动执行校验'
-          }
-        >
-          <Play className="w-3 h-3 fill-current" />
-          <span>{isTestcase ? '开始 AI 测试' : '开始编码'}</span>
-        </button>
+        {/* Execution Permission */}
+        <div className="grid grid-cols-[68px_minmax(0,1fr)] items-center gap-2">
+          <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+            执行权限
+          </span>
+          <div className="min-w-0">
+            <PermissionSelect
+              runner={selectedRunner}
+              value={selectedPermission}
+              onChange={onChangePermission}
+              size="sm"
+              popoverDirection="up"
+              popoverAlign="right"
+            />
+          </div>
+        </div>
       </div>
     </div>
   );
 }
+
+/**
+ * Fixed Bottom CTA Footer for the 356px Right Command Deck in View 01.
+ */
+export function StepOneCommandFooter(props: StepOneLaunchBarProps) {
+  const {
+    isTestcase = false,
+    activeRun,
+    launching,
+    launchDisabled,
+    onReturnToActiveRun,
+    onOpenNewRunModal,
+    onLaunch,
+  } = props;
+
+  if (activeRun) {
+    return (
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={onOpenNewRunModal}
+          className="btn-secondary flex-1 h-[34px] px-3 text-[12.5px] whitespace-nowrap shrink-0"
+          title="另起一个全新上下文或新分支的会话（不影响当前会话）"
+        >
+          <Plus className="w-3.5 h-3.5 shrink-0" />
+          <span>新开会话</span>
+        </button>
+        <button
+          type="button"
+          onClick={onReturnToActiveRun}
+          className="btn-primary flex-1 h-[34px] px-3 text-[12.5px] whitespace-nowrap shrink-0"
+        >
+          <span>返回会话</span>
+          <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex items-center gap-2">
+      <button
+        type="button"
+        disabled={launchDisabled}
+        onClick={() => onLaunch('plan')}
+        className="btn-secondary flex-1 h-[34px] px-3 text-[12.5px] whitespace-nowrap shrink-0"
+        title={
+          isTestcase
+            ? '仅只读分析用例前置条件、步骤与检查点，不执行实测'
+            : '只读分析代码并输出改造方案，不会修改任何文件'
+        }
+      >
+        <Compass className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ink-muted)' }} />
+        <span>{launching ? '启动中...' : isTestcase ? '仅分析用例' : '只读出方案'}</span>
+      </button>
+      <button
+        type="button"
+        disabled={launchDisabled}
+        onClick={() => onLaunch('execute')}
+        className="btn-primary flex-1 h-[34px] px-3 text-[12.5px] whitespace-nowrap shrink-0"
+        title={
+          isTestcase
+            ? '让 AI 按前置条件与测试步骤执行实际验证并输出测试报告与截图'
+            : '立即让 AI 编写代码并自动执行校验'
+        }
+      >
+        <Play className="w-3 h-3 fill-current shrink-0" />
+        <span>{isTestcase ? '开始 AI 测试' : '开始编码'}</span>
+      </button>
+    </div>
+  );
+}
+
+const SHORT_RUNNER_LABEL: Record<RunnerType, string> = {
+  agy: 'AGY',
+  codex: 'Codex',
+  claude: 'Claude Code',
+  pi: 'Pi CLI',
+};
+
+const MODAL_FIELD_CLS =
+  'w-full bg-white border border-[#E4E4E7] rounded-md px-2.5 py-1.5 text-xs text-[#111113] focus:outline-none focus:border-[#18181B] transition';
 
 interface NewRunModalProps extends LaunchConfigProps {
   open: boolean;

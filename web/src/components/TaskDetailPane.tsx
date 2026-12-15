@@ -1,9 +1,10 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Camera,
   Check,
+  Clock,
   Download,
   Eraser,
   ExternalLink,
@@ -14,6 +15,7 @@ import {
   ImagePlus,
   Loader2,
   Paperclip,
+  PanelRightOpen,
   Send,
   SlidersHorizontal,
   Sparkles,
@@ -31,6 +33,10 @@ import type {
 } from '../types';
 import { ImageLightbox } from './ImageLightbox';
 import { MarkdownView } from './MarkdownView';
+import {
+  formatDateTime,
+  formatItemTimestampsTooltip,
+} from '../utils/timeFormat';
 
 interface TaskDetailPaneProps {
   detail: WorkitemDetail;
@@ -47,6 +53,9 @@ interface TaskDetailPaneProps {
   onAddUserAttachments: (workitemId: string, files: UploadedAttachment[]) => void;
   onRemoveUserAttachment: (workitemId: string, filename: string) => void;
   onPostComment: (workitemId: string, content: string) => Promise<void>;
+  commandDeckBody?: ReactNode;
+  commandDeckFooter?: ReactNode;
+  narrowSummaryLabel?: string;
 }
 
 const DOC_ACCEPT = '.html,.htm,.mhtml,.mht,.md,.txt,.json,.yaml,.yml,.csv,.sql,.xml,.log';
@@ -765,7 +774,15 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   onAddUserAttachments,
   onRemoveUserAttachment,
   onPostComment,
+  commandDeckBody,
+  commandDeckFooter,
+  narrowSummaryLabel,
 }: TaskDetailPaneProps) {
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [showAllPresets, setShowAllPresets] = useState(false);
+  const descAnchorRef = useRef<HTMLDivElement>(null);
+  const attAnchorRef = useRef<HTMLDivElement>(null);
+  const commentAnchorRef = useRef<HTMLDivElement>(null);
   const [notesDraft, setNotesDraft] = useState(userNotes);
   const notesSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingNotesRef = useRef<{ wid: string; val: string } | null>(null);
@@ -939,134 +956,318 @@ export const TaskDetailPane = memo(function TaskDetailPane({
     }
   };
 
+  const allPresets = quickPromptPresets ?? DEFAULT_QUICK_PROMPT_PRESETS;
+  const visiblePresets = showAllPresets ? allPresets : allPresets.slice(0, 6);
+  const supplementsTotal =
+    (notesDraft.trim() ? 1 : 0) + userImages.length + userAttachments.length;
+
   return (
-    <div
-      ref={scrollContainerRef}
-      onScroll={(e) => {
-        const el = e.currentTarget;
-        if (el.clientHeight > 0) {
-          savedScrollTopRef.current = el.scrollTop;
-        }
-      }}
-      className="flex-1 overflow-y-auto px-6 py-4 bg-[#FAFAFA]"
-    >
-      <div className="w-full space-y-3.5 animate-panel-enter">
-        {/* Human extra notes + pasted screenshots + uploaded HTML/MHTML/MD docs for AI */}
-        <section
-          onPaste={handlePaste}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOver(true);
-          }}
-          onDragLeave={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-              setDragOver(false);
-            }
-          }}
-          onDrop={handleDrop}
-          className={`rounded-xl border bg-white p-5 transition-colors ${
-            dragOver
-              ? 'border-[#2563EB] border-dashed bg-[#EFF6FF]/70'
-              : 'border-[#E4E4E7]'
-          }`}
-        >
-          <div className="flex items-center justify-between mb-3 gap-2 flex-wrap">
-            <div className="flex items-center gap-2 flex-wrap">
-              <h3 className="text-[13.5px] font-semibold text-[#111113] tracking-[-0.01em]">
-                {detail.isTestcase ? '测试补充要求 / 环境与额外上下文' : '人工补充要求 / 给 AI 的额外上下文'}
-              </h3>
-              <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#52525B] text-[10.5px] font-medium">
-                最高优先级
-              </span>
-              {userImages.length > 0 && (
-                <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[10.5px] text-[#52525B] font-medium">
-                  {userImages.length} 张图
-                </span>
-              )}
-              {userAttachments.length > 0 && (
-                <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[10.5px] text-[#52525B] font-medium">
-                  {userAttachments.length} 份附件
-                </span>
-              )}
-              {hasPendingContextSync && (
-                <span
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10.5px] font-medium"
-                  title="当前运行会在下次追问或启动双 AI 互审时自动同步你的最新补充"
+    <div className="relative flex-1 flex flex-col @[900px]:flex-row min-h-0 overflow-hidden">
+      {/* Left Primary Spec / Testcase Reading Surface (Full-height independent scroll) */}
+      <div
+        ref={scrollContainerRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          if (el.clientHeight > 0) {
+            savedScrollTopRef.current = el.scrollTop;
+          }
+        }}
+        className="flex-1 min-w-0 overflow-y-auto px-6 py-5"
+        style={{ backgroundColor: 'var(--surface-editor)' }}
+      >
+        <div className="max-w-[920px] space-y-5 animate-panel-enter">
+          {/* Quick Section Anchor Strip + Creation / Update Timestamps */}
+          <div
+            className="flex items-center justify-between gap-3 flex-wrap pb-2.5 text-[12px] font-medium"
+            style={{
+              borderBottom: '1px solid var(--line-subtle)',
+              color: 'var(--ink-secondary)',
+            }}
+          >
+            <div className="flex items-center gap-4">
+              <button
+                type="button"
+                onClick={() => descAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                className="hover:underline cursor-pointer"
+                style={{ color: 'var(--ink-primary)' }}
+              >
+                {detail.isTestcase ? '用例步骤与预期' : '原单正文'}
+              </button>
+              {detail.attachments.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => attAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                  className="hover:underline cursor-pointer inline-flex items-center gap-1"
                 >
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                  <span>有新补充 · 下次执行自动同步</span>
-                </span>
+                  <span>附件</span>
+                  <span className="font-mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                    {detail.attachments.length}
+                  </span>
+                </button>
+              )}
+              {!detail.isTestcase && (
+                <button
+                  type="button"
+                  onClick={() => commentAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                  className="hover:underline cursor-pointer inline-flex items-center gap-1"
+                >
+                  <span>评论</span>
+                  <span className="font-mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                    {detail.comments.length}
+                  </span>
+                </button>
               )}
             </div>
 
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] text-[#71717A] hidden xl:inline mr-1">
-                Ctrl+V 贴图 · 拖拽 HTML/MD 文档
-              </span>
-
-              <input
-                ref={docInputRef}
-                type="file"
-                accept={DOC_ACCEPT}
-                multiple
-                className="hidden"
-                onChange={(e) => {
-                  const files = Array.from(e.target.files || []);
-                  if (files.length > 0) void handleMixedFiles(files);
-                  e.target.value = '';
-                }}
-              />
-              <button
-                type="button"
-                disabled={uploading}
-                onClick={() => docInputRef.current?.click()}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11.5px] font-medium text-[#3F3F46] transition cursor-pointer disabled:opacity-50"
-                title={
-                  detail.isTestcase
-                    ? '上传 .html / .md / .txt / .json 等测试文档或接口样例'
-                    : '上传 .html / .mhtml / .md / .txt / .json 等需求文档'
-                }
+            {(detail.createdAt > 0 || detail.updatedAt > 0) && (
+              <div
+                className="inline-flex items-center gap-2 text-[11px] font-normal font-mono tabular-nums flex-wrap"
+                style={{ color: 'var(--ink-muted)' }}
+                title={formatItemTimestampsTooltip(detail.createdAt, detail.updatedAt)}
               >
-                {uploading ? (
-                  <Loader2 className="w-3 h-3 animate-spin text-[#2563EB]" />
-                ) : (
-                  <Paperclip className="w-3 h-3 text-[#71717A]" />
-                )}
-                <span>上传附件</span>
-              </button>
-
-              <input
-                ref={imgInputRef}
-                type="file"
-                accept="image/*"
-                multiple
-                className="hidden"
-                onChange={(e) => {
-                  const files = Array.from(e.target.files || []);
-                  if (files.length > 0) void handleMixedFiles(files);
-                  e.target.value = '';
-                }}
-              />
-              <button
-                type="button"
-                disabled={uploading}
-                onClick={() => imgInputRef.current?.click()}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11.5px] font-medium text-[#3F3F46] transition cursor-pointer disabled:opacity-50"
-              >
-                <ImagePlus className="w-3 h-3 text-[#71717A]" />
-                <span>添加图片</span>
-              </button>
-            </div>
+                <Clock className="w-3 h-3 shrink-0 opacity-75" />
+                {detail.createdAt > 0 && <span>创建 {formatDateTime(detail.createdAt)}</span>}
+                {detail.updatedAt > 0 &&
+                  (!detail.createdAt || Math.abs(detail.updatedAt - detail.createdAt) >= 60_000) && (
+                    <>
+                      {detail.createdAt > 0 && <span className="opacity-50">·</span>}
+                      <span>更新 {formatDateTime(detail.updatedAt)}</span>
+                    </>
+                  )}
+              </div>
+            )}
           </div>
 
-          {/* Quick Prompt Presets */}
-          <div className="flex items-center justify-between gap-2 mb-2.5 flex-wrap">
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <span className="inline-flex items-center gap-1 text-[11px] text-[#71717A] mr-0.5">
-                <Sparkles className="w-3 h-3 text-[#71717A]" />
-                <span>快捷指令:</span>
-              </span>
-              {(quickPromptPresets ?? DEFAULT_QUICK_PROMPT_PRESETS).map((preset, idx) => {
+          {/* Original Requirement / Testcase Steps */}
+          <div ref={descAnchorRef}>
+            <DescriptionSection detail={detail} onPreviewImg={setPreviewImg} />
+          </div>
+
+          {/* Yunxiao Workitem Attachments (videos, images, audio, files) */}
+          <div ref={attAnchorRef}>
+            <YunxiaoAttachmentsSection
+              workitemId={detail.id}
+              attachments={detail.attachments}
+              visible={visible}
+              onPreviewImg={setPreviewImg}
+              onCaptureVideoFrame={(img) => onAddUserImages(detail.id, [img])}
+            />
+          </div>
+
+          {/* Comments (Projex & local tasks only; Testhub v1 is read-only) */}
+          {!detail.isTestcase && (
+            <div ref={commentAnchorRef}>
+              <CommentsSection
+                key={detail.id}
+                workitemId={detail.id}
+                comments={detail.comments}
+                isLocal={detail.isLocal}
+                onPreviewImg={setPreviewImg}
+                onPostComment={onPostComment}
+              />
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Narrow Backdrop when Command Deck Drawer is open (<900px workspace width) */}
+      {drawerOpen && (
+        <div
+          className="@[900px]:hidden absolute inset-0 z-20 bg-black/25"
+          onClick={() => setDrawerOpen(false)}
+        />
+      )}
+
+      {/* Right 348px AI Command Deck (Always docked >=900px; single mounted DOM slide-over <900px) */}
+      <aside
+        onPaste={handlePaste}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragOver(true);
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDragOver(false);
+          }
+        }}
+        onDrop={handleDrop}
+        className={`w-[348px] max-w-full shrink-0 flex flex-col min-h-0 transition-transform duration-150 ${
+          drawerOpen
+            ? 'absolute inset-y-0 right-0 z-30 shadow-2xl translate-x-0 @[900px]:static @[900px]:shadow-none'
+            : 'hidden @[900px]:flex'
+        }`}
+        style={{
+          backgroundColor: dragOver ? 'var(--accent-soft)' : 'var(--surface-nav)',
+          borderLeft: dragOver ? '2px dashed var(--accent)' : '1px solid var(--line)',
+        }}
+      >
+        {/* Scrollable Deck Body: AI Supplements + Launch / Active Session Config */}
+        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          {/* Section 1: AI Supplements (always visible even when a session already exists) */}
+          <section className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <h3
+                  className="text-[12.5px] font-semibold tracking-tight truncate"
+                  style={{ color: 'var(--ink-primary)' }}
+                >
+                  {detail.isTestcase ? '给 AI 的测试补充' : '给 AI 的补充'}
+                </h3>
+                <span
+                  className="px-1.5 py-0.25 rounded text-[10px] font-medium shrink-0"
+                  style={{
+                    backgroundColor: 'var(--accent-soft)',
+                    color: 'var(--accent)',
+                  }}
+                >
+                  最高优先级
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1 shrink-0">
+                {hasPendingContextSync ? (
+                  <span
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium"
+                    style={{
+                      backgroundColor: 'var(--warning-soft)',
+                      color: 'var(--warning)',
+                    }}
+                    title="当前运行会在下次追问或互审时自动同步你的最新补充"
+                  >
+                    <span
+                      className="w-1.5 h-1.5 rounded-full"
+                      style={{ backgroundColor: 'var(--warning)' }}
+                    />
+                    <span>待同步</span>
+                  </span>
+                ) : supplementsTotal > 0 ? (
+                  <span className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                    已保存
+                  </span>
+                ) : null}
+
+                <button
+                  type="button"
+                  onClick={() => setDrawerOpen(false)}
+                  className="@[900px]:hidden p-1 rounded-md hover:bg-[var(--surface-hover)] cursor-pointer"
+                  style={{ color: 'var(--ink-muted)' }}
+                  aria-label="关闭指挥台抽屉"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <textarea
+              value={notesDraft}
+              onChange={(e) => {
+                const val = e.target.value;
+                setNotesDraft(val);
+                flushNotes(val, false);
+              }}
+              onBlur={() => {
+                if (pendingNotesRef.current?.wid === detail.id) flushNotes(notesDraft, true);
+              }}
+              rows={4}
+              placeholder={
+                detail.isTestcase
+                  ? '补充测试环境 URL、测试账号、前置数据或注意事项；支持 Ctrl+V 贴图、拖拽文档...'
+                  : '补充修改约束、边界条件或需求重点；支持 Ctrl+V 贴图、拖拽 HTML/MD 文档...'
+              }
+              className="w-full min-h-[96px] rounded-lg px-3 py-2 text-[12.5px] resize-y leading-relaxed wb-input"
+            />
+
+            {/* Compact Attachment / Paste / Clear Toolbar */}
+            <div className="flex items-center justify-between gap-1.5 flex-wrap">
+              <div className="flex items-center gap-1.5">
+                <input
+                  ref={docInputRef}
+                  type="file"
+                  accept={DOC_ACCEPT}
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files || []);
+                    if (files.length > 0) void handleMixedFiles(files);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={uploading}
+                  onClick={() => docInputRef.current?.click()}
+                  className="btn-secondary h-7 px-2 text-[11.5px]"
+                  title={
+                    detail.isTestcase
+                      ? '上传 .html / .md / .txt / .json 等测试文档或接口样例'
+                      : '上传 .html / .mhtml / .md / .txt / .json 等需求文档'
+                  }
+                >
+                  {uploading ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Paperclip className="w-3 h-3" style={{ color: 'var(--ink-muted)' }} />
+                  )}
+                  <span>上传文档</span>
+                </button>
+
+                <input
+                  ref={imgInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files || []);
+                    if (files.length > 0) void handleMixedFiles(files);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={uploading}
+                  onClick={() => imgInputRef.current?.click()}
+                  className="btn-secondary h-7 px-2 text-[11.5px]"
+                >
+                  <ImagePlus className="w-3 h-3" style={{ color: 'var(--ink-muted)' }} />
+                  <span>贴图</span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {onManageQuickPrompts && (
+                  <button
+                    type="button"
+                    onClick={onManageQuickPrompts}
+                    className="inline-flex items-center gap-1 text-[11px] hover:underline cursor-pointer"
+                    style={{ color: 'var(--ink-muted)' }}
+                    title="自定义、编辑或排序快捷指令"
+                  >
+                    <SlidersHorizontal className="w-3 h-3" />
+                    <span>指令管理</span>
+                  </button>
+                )}
+                {notesDraft.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNotesDraft('');
+                      flushNotes('', true);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] hover:underline cursor-pointer"
+                    style={{ color: 'var(--ink-muted)' }}
+                    title="清空补充要求"
+                  >
+                    <Eraser className="w-3 h-3" />
+                    <span>清空</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Quick Prompt Presets */}
+            <div className="flex items-center gap-1 flex-wrap">
+              {visiblePresets.map((preset, idx) => {
                 const alreadyAdded = notesDraft.includes(preset.text);
                 return (
                   <button
@@ -1079,221 +1280,256 @@ export const TaskDetailPane = memo(function TaskDetailPane({
                       setNotesDraft(next);
                       flushNotes(next, true);
                     }}
-                    className={`px-2 py-0.5 rounded-md border text-[11px] transition cursor-pointer ${
+                    className="px-2 py-0.5 rounded-md text-[11px] transition cursor-pointer"
+                    style={
                       alreadyAdded
-                        ? 'animate-pop-spring border-[#BFDBFE] bg-[#EFF6FF] text-[#2563EB] font-medium'
-                        : 'border-[#E4E4E7] bg-[#FAFAFA] hover:bg-[#F4F4F5] text-[#52525B] hover:text-[#111113]'
-                    }`}
+                        ? {
+                            backgroundColor: 'var(--accent-soft)',
+                            border: '1px solid var(--accent-border)',
+                            color: 'var(--accent)',
+                            fontWeight: 500,
+                          }
+                        : {
+                            backgroundColor: 'var(--surface-editor)',
+                            border: '1px solid var(--line)',
+                            color: 'var(--ink-secondary)',
+                          }
+                    }
                     title={preset.text}
                   >
                     {alreadyAdded ? `✓ ${preset.label}` : `+ ${preset.label}`}
                   </button>
                 );
               })}
-              {onManageQuickPrompts && (
+              {allPresets.length > 6 && (
                 <button
                   type="button"
-                  onClick={onManageQuickPrompts}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-dashed border-[#D4D4D8] text-[11px] text-[#71717A] hover:text-[#111113] hover:border-[#A1A1AA] transition cursor-pointer"
-                  title="自定义、编辑或排序快捷指令"
+                  onClick={() => setShowAllPresets((v) => !v)}
+                  className="px-1.5 py-0.5 text-[11px] hover:underline cursor-pointer"
+                  style={{ color: 'var(--accent)' }}
                 >
-                  <SlidersHorizontal className="w-2.5 h-2.5" />
-                  <span>管理</span>
+                  {showAllPresets ? '收起' : `+${allPresets.length - 6} 更多`}
                 </button>
               )}
             </div>
-            {notesDraft.trim() && (
-              <button
-                type="button"
-                onClick={() => {
-                  setNotesDraft('');
-                  flushNotes('', true);
-                }}
-                className="inline-flex items-center gap-1 text-[11px] text-[#71717A] hover:text-[#111113] cursor-pointer transition"
-                title="清空补充要求"
-              >
-                <Eraser className="w-3 h-3" />
-                <span>清空</span>
-              </button>
+
+            {uploadErr && (
+              <div className="text-[11.5px]" style={{ color: 'var(--danger)' }}>
+                {uploadErr}
+              </div>
             )}
-          </div>
 
-          <textarea
-            value={notesDraft}
-            onChange={(e) => {
-              const val = e.target.value;
-              setNotesDraft(val);
-              flushNotes(val, false);
-            }}
-            onBlur={() => {
-              if (pendingNotesRef.current?.wid === detail.id) flushNotes(notesDraft, true);
-            }}
-            rows={2}
-            placeholder={
-              detail.isTestcase
-                ? '补充测试环境 URL、测试账号、前置数据或注意事项；可直接 Ctrl+V 粘贴截图...'
-                : '补充修改约束或需求重点；可直接 Ctrl+V 粘贴截图...'
-            }
-            className="w-full bg-[#FAFAFA] border border-[#E4E4E7] rounded-lg px-3 py-2 text-xs text-[#111113] placeholder:text-[#71717A] focus:outline-none focus:border-[#18181B] focus:bg-white resize-y transition leading-relaxed"
-          />
-
-          {uploadErr && <div className="text-[11px] text-rose-600 mt-1.5">{uploadErr}</div>}
-
-          {/* Uploaded Document Attachments */}
-          {userAttachments.length > 0 && (
-            <div className="mt-3 space-y-1.5">
-              {userAttachments.map((att) => (
-                <div
-                  key={att.filename}
-                  className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-3 py-2 space-y-1"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <FileCode2 className="w-3.5 h-3.5 text-[#52525B] shrink-0" />
-                      <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#52525B] font-mono text-[10px] uppercase shrink-0">
-                        {att.ext}
-                      </span>
-                      <span
-                        className="text-xs font-medium text-[#111113] truncate"
-                        title={att.name}
-                      >
-                        {att.name}
-                      </span>
-                      <span className="text-[11px] text-[#71717A] font-mono shrink-0">
-                        已提取 {formatChars(att.charCount)}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        disabled={loadingDocPreview}
-                        onClick={() => void handlePreviewDoc(att.filename)}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white hover:bg-[#F4F4F5] border border-[#E4E4E7] text-[11px] text-[#3F3F46] hover:text-[#111113] cursor-pointer transition"
-                      >
-                        <Eye className="w-3 h-3" />
-                        <span>预览文本</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onRemoveUserAttachment(detail.id, att.filename)}
-                        className="p-1 rounded-md text-[#71717A] hover:text-rose-600 hover:bg-rose-50 cursor-pointer transition"
-                        title="移除此附件"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                  {att.warning && (
-                    <div className="flex items-start gap-1.5 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
-                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                      <span>{att.warning}</span>
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* Uploaded / Pasted Images */}
-          {userImages.length > 0 && (
-            <div className="mt-3 flex flex-wrap gap-2.5">
-              {userImages.map((img) => (
-                <div
-                  key={img.filename}
-                  className="group relative rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-1"
-                >
-                  <img
-                    src={img.url}
-                    alt={img.name}
-                    onClick={() => setPreviewImg(img.url)}
-                    className="h-20 w-28 object-cover rounded-md cursor-zoom-in bg-white"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => onRemoveUserImage(detail.id, img.filename)}
-                    title="移除此图片"
-                    className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-[#18181B] text-white hover:bg-rose-600 flex items-center justify-center shadow cursor-pointer opacity-90 group-hover:opacity-100 transition"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
+            {/* Uploaded Document Attachments */}
+            {userAttachments.length > 0 && (
+              <div className="space-y-1.5">
+                {userAttachments.map((att) => (
                   <div
-                    className="text-[10px] text-[#71717A] truncate max-w-[112px] mt-1 px-0.5"
-                    title={img.name}
+                    key={att.filename}
+                    className="rounded-lg px-2.5 py-2 space-y-1"
+                    style={{
+                      backgroundColor: 'var(--surface-editor)',
+                      border: '1px solid var(--line)',
+                    }}
                   >
-                    {img.name}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <FileCode2
+                          className="w-3.5 h-3.5 shrink-0"
+                          style={{ color: 'var(--ink-secondary)' }}
+                        />
+                        <span
+                          className="text-[11.5px] font-medium truncate"
+                          style={{ color: 'var(--ink-primary)' }}
+                          title={att.name}
+                        >
+                          {att.name}
+                        </span>
+                        <span
+                          className="text-[10.5px] font-mono shrink-0"
+                          style={{ color: 'var(--ink-muted)' }}
+                        >
+                          {formatChars(att.charCount)}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          disabled={loadingDocPreview}
+                          onClick={() => void handlePreviewDoc(att.filename)}
+                          className="p-1 rounded hover:bg-[var(--surface-hover)] cursor-pointer transition"
+                          style={{ color: 'var(--ink-secondary)' }}
+                          title="预览提取文本"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRemoveUserAttachment(detail.id, att.filename)}
+                          className="p-1 rounded hover:bg-[var(--danger-soft)] cursor-pointer transition"
+                          style={{ color: 'var(--ink-muted)' }}
+                          title="移除此附件"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                    {att.warning && (
+                      <div
+                        className="flex items-start gap-1.5 text-[10.5px] rounded px-2 py-1"
+                        style={{
+                          backgroundColor: 'var(--warning-soft)',
+                          color: 'var(--warning)',
+                        }}
+                      >
+                        <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                        <span>{att.warning}</span>
+                      </div>
+                    )}
                   </div>
-                </div>
-              ))}
+                ))}
+              </div>
+            )}
+
+            {/* Uploaded / Pasted Images */}
+            {userImages.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {userImages.map((img) => (
+                  <div
+                    key={img.filename}
+                    className="group relative rounded-lg p-1"
+                    style={{
+                      backgroundColor: 'var(--surface-editor)',
+                      border: '1px solid var(--line)',
+                    }}
+                  >
+                    <img
+                      src={img.url}
+                      alt={img.name}
+                      onClick={() => setPreviewImg(img.url)}
+                      className="h-14 w-20 object-cover rounded cursor-zoom-in"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => onRemoveUserImage(detail.id, img.filename)}
+                      title="移除此图片"
+                      className="absolute -top-1.5 -right-1.5 w-4.5 h-4.5 rounded-full bg-[#18181B] text-white hover:bg-rose-600 flex items-center justify-center shadow cursor-pointer opacity-90 group-hover:opacity-100 transition"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Divider + Launch Config or Active Session Summary */}
+          {commandDeckBody && (
+            <div className="pt-3.5" style={{ borderTop: '1px solid var(--line)' }}>
+              {commandDeckBody}
             </div>
           )}
-        </section>
+        </div>
 
-        {/* Workitem Description */}
-        <DescriptionSection detail={detail} onPreviewImg={setPreviewImg} />
-
-        {/* Yunxiao Workitem Attachments (videos, images, audio, files) */}
-        <YunxiaoAttachmentsSection
-          workitemId={detail.id}
-          attachments={detail.attachments}
-          visible={visible}
-          onPreviewImg={setPreviewImg}
-          onCaptureVideoFrame={(img) => onAddUserImages(detail.id, [img])}
-        />
-
-        {/* Comments (Projex & local tasks only; Testhub v1 is read-only) */}
-        {!detail.isTestcase && (
-          <CommentsSection
-            key={detail.id}
-            workitemId={detail.id}
-            comments={detail.comments}
-            isLocal={detail.isLocal}
-            onPreviewImg={setPreviewImg}
-            onPostComment={onPostComment}
-          />
+        {/* Fixed Bottom Command Deck Footer (58px) */}
+        {commandDeckFooter && (
+          <div
+            className="shrink-0 px-4 py-3"
+            style={{
+              backgroundColor: 'var(--surface-editor)',
+              borderTop: '1px solid var(--line)',
+            }}
+          >
+            {commandDeckFooter}
+          </div>
         )}
+      </aside>
 
-        {/* Extracted Document Preview Modal (portaled to body to escape scroll/transform ancestors) */}
-        {previewDoc &&
-          typeof document !== 'undefined' &&
-          createPortal(
+      {/* Narrow-Screen Bottom Summary Bar (<900px workspace width) */}
+      {commandDeckFooter && (
+        <div
+          className="@[900px]:hidden h-12 shrink-0 px-4 flex items-center justify-between gap-3"
+          style={{
+            backgroundColor: 'var(--surface-editor)',
+            borderTop: '1px solid var(--line)',
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => setDrawerOpen(true)}
+            className="inline-flex items-center gap-2 text-[12px] font-medium cursor-pointer min-w-0"
+            style={{ color: 'var(--ink-primary)' }}
+          >
+            <PanelRightOpen className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
+            <span className="truncate">
+              {narrowSummaryLabel || 'AI 补充与启动配置'}
+              {supplementsTotal > 0 ? ` · 补充 +${supplementsTotal}` : ''}
+            </span>
+          </button>
+          <div className="shrink-0">{commandDeckFooter}</div>
+        </div>
+      )}
+
+      {/* Extracted Document Preview Modal (portaled to body to escape scroll/transform ancestors) */}
+      {previewDoc &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            data-codeup-overlay="true"
+            className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-6"
+            onClick={() => setPreviewDoc(null)}
+          >
             <div
-              data-codeup-overlay="true"
-              className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-6"
-              onClick={() => setPreviewDoc(null)}
+              className="w-full max-w-3xl max-h-[82vh] rounded-xl shadow-2xl flex flex-col overflow-hidden"
+              style={{
+                backgroundColor: 'var(--surface-raised)',
+                border: '1px solid var(--line)',
+              }}
+              onClick={(e) => e.stopPropagation()}
             >
               <div
-                className="w-full max-w-3xl max-h-[82vh] rounded-xl border border-[#E4E4E7] bg-white shadow-2xl flex flex-col overflow-hidden"
-                onClick={(e) => e.stopPropagation()}
+                className="px-5 py-3.5 flex items-center justify-between gap-3"
+                style={{
+                  backgroundColor: 'var(--surface-nav)',
+                  borderBottom: '1px solid var(--line)',
+                }}
               >
-                <div className="px-5 py-3.5 border-b border-[#E4E4E7] bg-[#FAFAFA] flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold text-[#111113] truncate">
-                      清洗后的文档内容：{previewDoc.name}
-                    </div>
-                    <div className="text-[11px] text-[#71717A]">
-                      共提取 {previewDoc.charCount} 字（以下即为发给 AI 的结构化文本）
-                      {previewDoc.truncated ? ' · 预览已截断至前 80k 字' : ''}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setPreviewDoc(null)}
-                    className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] cursor-pointer"
+                <div className="min-w-0">
+                  <div
+                    className="text-xs font-semibold truncate"
+                    style={{ color: 'var(--ink-primary)' }}
                   >
-                    <X className="w-4 h-4" />
-                  </button>
+                    清洗后的文档内容：{previewDoc.name}
+                  </div>
+                  <div className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                    共提取 {previewDoc.charCount} 字（以下即为发给 AI 的结构化文本）
+                    {previewDoc.truncated ? ' · 预览已截断至前 80k 字' : ''}
+                  </div>
                 </div>
-                <pre className="flex-1 overflow-y-auto p-5 text-xs font-mono text-[#27272A] whitespace-pre-wrap break-words leading-relaxed bg-white">
-                  {previewDoc.content || '（未提取到可读文本内容）'}
-                </pre>
+                <button
+                  type="button"
+                  onClick={() => setPreviewDoc(null)}
+                  className="p-1.5 rounded-md hover:bg-[var(--surface-hover)] cursor-pointer"
+                  style={{ color: 'var(--ink-muted)' }}
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-            </div>,
-            document.body
-          )}
+              <pre
+                className="flex-1 overflow-y-auto p-5 text-xs font-mono whitespace-pre-wrap break-words leading-relaxed"
+                style={{
+                  backgroundColor: 'var(--surface-editor)',
+                  color: 'var(--ink-body)',
+                }}
+              >
+                {previewDoc.content || '（未提取到可读文本内容）'}
+              </pre>
+            </div>
+          </div>,
+          document.body
+        )}
 
-        {/* Image lightbox with wheel zoom & drag pan */}
-        <ImageLightbox src={previewImg} onClose={() => setPreviewImg(null)} />
-      </div>
+      {/* Image lightbox with wheel zoom & drag pan */}
+      <ImageLightbox src={previewImg} onClose={() => setPreviewImg(null)} />
     </div>
   );
 });
