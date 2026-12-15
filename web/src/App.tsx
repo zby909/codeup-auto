@@ -10,6 +10,7 @@ import {
   Trash2,
   UserCheck,
   Users,
+  X,
 } from 'lucide-react';
 import { api } from './api';
 import { confirmDialog } from './components/ConfirmDialogHost';
@@ -26,6 +27,10 @@ import { TesthubSidebar, type SidebarMode } from './components/TesthubSidebar';
 import { TopBar } from './components/TopBar';
 import { UpdateModal } from './components/UpdateModal';
 import { contiguousWindowEnd, mergeEventsBySeq } from './utils/runEvents';
+import {
+  observeRunStatusTransition,
+  type RunNotificationPayload,
+} from './utils/runNotification';
 import { createPrefsWriter, mergePrefs, type PrefsPatch } from './utils/workitemPrefs';
 import { inspectPendingYunxiaoSync } from './utils/yunxiaoSync';
 import {
@@ -587,6 +592,27 @@ export default function App() {
   const editsDuringLoadRef = useRef<{ id: string; patch: PrefsPatch } | null>(null);
   const notificationsEnabledRef = useRef(notificationsEnabled);
   const runStatusMapRef = useRef<Record<string, RunStatus>>({});
+  const notifiedRunKeysRef = useRef<Set<string>>(new Set());
+  const globalRunningIdsRef = useRef<string[]>(globalRunningIds);
+  globalRunningIdsRef.current = globalRunningIds;
+  const [notifToast, setNotifToast] = useState<{
+    tone: 'ok' | 'warn';
+    text: string;
+  } | null>(null);
+  const notifToastTimerRef = useRef<number | null>(null);
+  const showNotifToast = useCallback((tone: 'ok' | 'warn', text: string, durationMs = 5000) => {
+    setNotifToast({ tone, text });
+    if (notifToastTimerRef.current) window.clearTimeout(notifToastTimerRef.current);
+    notifToastTimerRef.current = window.setTimeout(() => {
+      setNotifToast(null);
+      notifToastTimerRef.current = null;
+    }, durationMs);
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (notifToastTimerRef.current) window.clearTimeout(notifToastTimerRef.current);
+    };
+  }, []);
   const pendingRunSelectRef = useRef<{
     workitemId: string;
     runId: string;
@@ -601,15 +627,56 @@ export default function App() {
   selectedRunnerRef.current = selectedRunner;
   notificationsEnabledRef.current = notificationsEnabled;
 
+  const fireDesktopNotification = useCallback((run: RunRecord, payload: RunNotificationPayload) => {
+    if (
+      !notificationsEnabledRef.current ||
+      typeof Notification === 'undefined' ||
+      Notification.permission !== 'granted'
+    ) {
+      return;
+    }
+    try {
+      const notif = new Notification(payload.title, {
+        body: payload.body,
+        tag: payload.tag,
+      });
+      notif.onclick = () => {
+        window.focus();
+        selectRunHandlerRef.current(run, payload.targetTab);
+        notif.close();
+      };
+      notif.onerror = () => {
+        console.warn('[codeup-auto] Desktop notification failed to display:', payload.title);
+      };
+    } catch (err) {
+      console.warn('[codeup-auto] Failed to create Notification:', err);
+    }
+  }, []);
+
+  const observeRunStatus = useCallback(
+    (updated: RunRecord) => {
+      const payload = observeRunStatusTransition(
+        runStatusMapRef.current,
+        notifiedRunKeysRef.current,
+        updated
+      );
+      if (payload) {
+        fireDesktopNotification(updated, payload);
+      }
+    },
+    [fireDesktopNotification]
+  );
+
   const refreshAllRuns = useCallback(async () => {
     try {
       const runsRes = await api.listRuns();
       setAllRuns(runsRes.runs);
       setGlobalRunningIds(runsRes.activeRunIds);
-      const map: Record<string, RunStatus> = {};
+      const seenIds = new Set<string>();
       const latestByWorkitem = new Map<string, RunRecord>();
       for (const r of runsRes.runs) {
-        map[r.id] = r.status;
+        seenIds.add(r.id);
+        observeRunStatus(r);
         const existing = latestByWorkitem.get(r.workitem_id);
         if (
           !existing ||
@@ -619,7 +686,11 @@ export default function App() {
           latestByWorkitem.set(r.workitem_id, r);
         }
       }
-      runStatusMapRef.current = map;
+      for (const id of Object.keys(runStatusMapRef.current)) {
+        if (!seenIds.has(id)) {
+          delete runStatusMapRef.current[id];
+        }
+      }
       setWorkitems((prev) =>
         prev.map((item) => {
           const latest = latestByWorkitem.get(item.id);
@@ -648,7 +719,31 @@ export default function App() {
     } catch {
       // ignore
     }
-  }, []);
+  }, [observeRunStatus]);
+
+  const sendTestDesktopNotification = useCallback(() => {
+    try {
+      const testNotif = new Notification('Codeup Auto 桌面通知已开启', {
+        body: 'AI 在后台完成规划、编码、测试或出现异常时会自动提醒你。',
+        tag: 'codeup-notif-test',
+      });
+      testNotif.onerror = () => {
+        showNotifToast(
+          'warn',
+          '系统拦截了桌面通知弹窗，请检查操作系统「专注助手/勿扰模式」或浏览器系统通知权限。',
+          6500
+        );
+      };
+      showNotifToast(
+        'ok',
+        '桌面通知已开启并发送测试提醒（若未看到右下角弹窗，请检查系统通知/专注助手设置）。',
+        5000
+      );
+    } catch (err) {
+      console.warn('[codeup-auto] Test Notification failed:', err);
+      showNotifToast('warn', '桌面通知发送失败，请检查当前浏览器是否允许通知权限。', 6000);
+    }
+  }, [showNotifToast]);
 
   const handleToggleNotifications = useCallback(async () => {
     if (!notificationSupported) return;
@@ -659,6 +754,15 @@ export default function App() {
       } catch {
         // ignore
       }
+      showNotifToast('ok', '已关闭浏览器桌面通知', 2500);
+      return;
+    }
+    if (!window.isSecureContext) {
+      showNotifToast(
+        'warn',
+        '当前地址不是安全上下文（请使用 127.0.0.1 / localhost 或 HTTPS），浏览器禁止发送桌面通知。',
+        6500
+      );
       return;
     }
     if (Notification.permission === 'granted') {
@@ -668,10 +772,15 @@ export default function App() {
       } catch {
         // ignore
       }
+      sendTestDesktopNotification();
       return;
     }
     if (Notification.permission === 'denied') {
-      setBannerError('浏览器已禁止当前站点发送桌面通知，请在地址栏权限设置中允许通知后重试。');
+      showNotifToast(
+        'warn',
+        '浏览器已禁止本站发送桌面通知，请点击地址栏左侧图标将「通知」改为允许后重试。',
+        6500
+      );
       return;
     }
     try {
@@ -683,14 +792,18 @@ export default function App() {
         } catch {
           // ignore
         }
-        new Notification('Codeup Auto 桌面通知已开启', {
-          body: 'AI 在后台完成方案规划、代码修改或出现异常时会自动提醒你。',
-        });
+        sendTestDesktopNotification();
+      } else if (perm === 'denied') {
+        showNotifToast(
+          'warn',
+          '未授予桌面通知权限，如需开启请点击地址栏左侧图标将「通知」改为允许。',
+          6500
+        );
       }
     } catch {
-      // ignore
+      showNotifToast('warn', '请求浏览器通知权限失败，请在浏览器站点设置中手动允许通知。', 6000);
     }
-  }, [notificationSupported, notificationsEnabled]);
+  }, [notificationSupported, notificationsEnabled, sendTestDesktopNotification, showNotifToast]);
 
   const handleSelectRunFromDrawer = useCallback(
     (run: RunRecord, tab: 'stream' | 'diff') => {
@@ -903,6 +1016,11 @@ export default function App() {
         const data = JSON.parse((e as MessageEvent).data) as { activeRunIds?: string[] };
         if (Array.isArray(data.activeRunIds)) {
           setGlobalRunningIds(data.activeRunIds);
+          for (const activeId of data.activeRunIds) {
+            if (!runStatusMapRef.current[activeId]) {
+              runStatusMapRef.current[activeId] = 'running';
+            }
+          }
         }
         if (hasConnectedOnce) {
           void refreshAllRuns();
@@ -915,8 +1033,7 @@ export default function App() {
     es.addEventListener('run_status', (e) => {
       try {
         const updated = JSON.parse((e as MessageEvent).data) as RunRecord;
-        const prevStatus = runStatusMapRef.current[updated.id];
-        runStatusMapRef.current[updated.id] = updated.status;
+        observeRunStatus(updated);
 
         setAllRuns((prev) => {
           const exists = prev.some((r) => r.id === updated.id);
@@ -945,43 +1062,31 @@ export default function App() {
           else set.delete(updated.id);
           return Array.from(set);
         });
-
-        // Fire desktop notification when a background run finishes or fails
-        if (
-          prevStatus === 'running' &&
-          (updated.status === 'waiting_review' || updated.status === 'failed') &&
-          notificationsEnabledRef.current &&
-          typeof Notification !== 'undefined' &&
-          Notification.permission === 'granted'
-        ) {
-          const title =
-            updated.status === 'waiting_review'
-              ? `[${updated.workitem_serial}] ${updated.mode === 'plan' ? 'AI 方案已生成' : 'AI 编码完成，待验收'}`
-              : `[${updated.workitem_serial}] AI 执行异常`;
-          const body =
-            updated.status === 'failed'
-              ? updated.error_message || updated.workitem_subject
-              : `${updated.runner.toUpperCase()} · ${updated.workitem_subject}`;
-          const notif = new Notification(title, { body });
-          notif.onclick = () => {
-            window.focus();
-            const isTcOrNonGit =
-              updated.workitem_id.startsWith('tc:') || !updated.branch_name;
-            selectRunHandlerRef.current(
-              updated,
-              !isTcOrNonGit && updated.status === 'waiting_review' && updated.mode === 'execute'
-                ? 'diff'
-                : 'stream'
-            );
-            notif.close();
-          };
-        }
       } catch {
         // ignore parse error
       }
     });
     return () => es.close();
-  }, []);
+  }, [observeRunStatus, refreshAllRuns]);
+
+  // Safety net for throttled/slept tabs: re-check background runs & notification permission on tab wake-up
+  useEffect(() => {
+    const onVisibilityWake = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (
+        typeof Notification !== 'undefined' &&
+        Notification.permission !== 'granted' &&
+        notificationsEnabledRef.current
+      ) {
+        setNotificationsEnabled(false);
+      }
+      if (globalRunningIdsRef.current.length > 0) {
+        void refreshAllRuns();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityWake);
+    return () => document.removeEventListener('visibilitychange', onVisibilityWake);
+  }, [refreshAllRuns]);
 
   const loadWorkitemDetail = useCallback(async (workitemId: string) => {
     if (!workitemId || selectedWorkitemIdRef.current !== workitemId) return;
@@ -1191,51 +1296,54 @@ export default function App() {
   const resyncPendingRef = useRef<Set<string>>(new Set());
   const prevStreamingRunIdRef = useRef<string | null>(null);
 
-  const syncRunSnapshotToLists = useCallback((updated: RunRecord) => {
-    runStatusMapRef.current[updated.id] = updated.status;
-    setAllRuns((prev) =>
-      prev.some((r) => r.id === updated.id)
-        ? prev.map((r) => (r.id === updated.id ? updated : r))
-        : [updated, ...prev]
-    );
-    setTaskRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
-    setWorkitems((prev) =>
-      prev.map((item) => {
-        if (item.id !== updated.workitem_id) return item;
-        if (
-          item.latestRun &&
-          item.latestRun.id !== updated.id &&
-          (updated.updated_at < item.latestRun.updated_at ||
-            (updated.updated_at === item.latestRun.updated_at &&
-              updated.created_at <= item.latestRun.created_at))
-        ) {
-          return item;
-        }
-        return { ...item, latestRun: updated };
-      })
-    );
-    setTestcases((prev) =>
-      prev.map((item) => {
-        if (item.workitemId !== updated.workitem_id) return item;
-        if (
-          item.latestRun &&
-          item.latestRun.id !== updated.id &&
-          (updated.updated_at < item.latestRun.updated_at ||
-            (updated.updated_at === item.latestRun.updated_at &&
-              updated.created_at <= item.latestRun.created_at))
-        ) {
-          return item;
-        }
-        return { ...item, latestRun: updated };
-      })
-    );
-    setGlobalRunningIds((prev) => {
-      const set = new Set(prev);
-      if (updated.status === 'running') set.add(updated.id);
-      else set.delete(updated.id);
-      return Array.from(set);
-    });
-  }, []);
+  const syncRunSnapshotToLists = useCallback(
+    (updated: RunRecord) => {
+      observeRunStatus(updated);
+      setAllRuns((prev) =>
+        prev.some((r) => r.id === updated.id)
+          ? prev.map((r) => (r.id === updated.id ? updated : r))
+          : [updated, ...prev]
+      );
+      setTaskRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      setWorkitems((prev) =>
+        prev.map((item) => {
+          if (item.id !== updated.workitem_id) return item;
+          if (
+            item.latestRun &&
+            item.latestRun.id !== updated.id &&
+            (updated.updated_at < item.latestRun.updated_at ||
+              (updated.updated_at === item.latestRun.updated_at &&
+                updated.created_at <= item.latestRun.created_at))
+          ) {
+            return item;
+          }
+          return { ...item, latestRun: updated };
+        })
+      );
+      setTestcases((prev) =>
+        prev.map((item) => {
+          if (item.workitemId !== updated.workitem_id) return item;
+          if (
+            item.latestRun &&
+            item.latestRun.id !== updated.id &&
+            (updated.updated_at < item.latestRun.updated_at ||
+              (updated.updated_at === item.latestRun.updated_at &&
+                updated.created_at <= item.latestRun.created_at))
+          ) {
+            return item;
+          }
+          return { ...item, latestRun: updated };
+        })
+      );
+      setGlobalRunningIds((prev) => {
+        const set = new Set(prev);
+        if (updated.status === 'running') set.add(updated.id);
+        else set.delete(updated.id);
+        return Array.from(set);
+      });
+    },
+    [observeRunStatus]
+  );
 
   const resyncActiveRun = useCallback(
     async (
@@ -1594,6 +1702,7 @@ export default function App() {
         lastActivityAt = Date.now();
         const updated = JSON.parse((e as MessageEvent).data) as RunRecord;
         currentRunStatus = updated.status;
+        observeRunStatus(updated);
         setActiveRun(updated);
         if (updated.status !== 'running') {
           if (deltaFlushTimer) {
@@ -1629,7 +1738,7 @@ export default function App() {
       if (deltaFlushTimer) clearTimeout(deltaFlushTimer);
       es.close();
     };
-  }, [activeRunId, isActiveRunStreaming, resyncActiveRun]);
+  }, [activeRunId, isActiveRunStreaming, observeRunStatus, resyncActiveRun]);
 
   const resetYunxiaoWorkspaceContext = useCallback(() => {
     lastSelectedByModeRef.current = { projex: null, testhub: null };
@@ -1964,7 +2073,8 @@ export default function App() {
         userAttachmentFiles: (userAttachmentsMap[launchWid] || []).map((a) => a.filename),
       });
       setAllRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
-      runStatusMapRef.current[run.id] = run.status;
+      observeRunStatus(run);
+      setGlobalRunningIds((prev) => (prev.includes(run.id) ? prev : [...prev, run.id]));
       setTestcases((prev) =>
         prev.map((item) =>
           item.workitemId === launchWid ? { ...item, latestRun: run } : item
@@ -3681,6 +3791,27 @@ export default function App() {
         onClose={handleCloseLocalTask}
         onCreate={handleCreateLocalTask}
       />
+
+      {notifToast && (
+        <div
+          className={`fixed top-14 right-4 z-50 max-w-md rounded-lg border px-3.5 py-2.5 text-xs shadow-lg flex items-start gap-2.5 animate-panel-enter ${
+            notifToast.tone === 'warn'
+              ? 'border-amber-300 bg-amber-50 text-amber-900'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+          }`}
+          role="status"
+        >
+          <span className="leading-relaxed">{notifToast.text}</span>
+          <button
+            type="button"
+            onClick={() => setNotifToast(null)}
+            className="p-0.5 rounded opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+            aria-label="关闭提示"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -123,6 +123,7 @@ const RunComposer = memo(function RunComposer({
   onClearQueue,
   onResumeCrossReview,
   onInterjectCrossReview,
+  onAbort,
   onRecreateWorktree,
   onAfterSend,
   onGoToDiff,
@@ -145,6 +146,7 @@ const RunComposer = memo(function RunComposer({
   onClearQueue?: RunStreamPaneProps['onClearQueue'];
   onResumeCrossReview?: () => Promise<void>;
   onInterjectCrossReview?: RunStreamPaneProps['onInterjectCrossReview'];
+  onAbort: () => Promise<void>;
   onRecreateWorktree?: () => Promise<void>;
   onAfterSend: () => void;
   onGoToDiff: () => void;
@@ -173,6 +175,7 @@ const RunComposer = memo(function RunComposer({
     'send' | 'queue' | 'steer' | 'interject' | 'interject_interrupt' | null
   >(null);
   const [busyQueueId, setBusyQueueId] = useState<string | null>(null);
+  const [aborting, setAborting] = useState(false);
   const [resumingCross, setResumingCross] = useState(false);
   const [recreatingWorktree, setRecreatingWorktree] = useState(false);
   const [err, setErr] = useState('');
@@ -309,6 +312,24 @@ const RunComposer = memo(function RunComposer({
   }, [nextEffort, runnerEfforts]);
 
   const isRunning = run.status === 'running';
+  useEffect(() => {
+    if (!isRunning) setAborting(false);
+  }, [isRunning, run.id]);
+
+  const handleAbort = async () => {
+    if (aborting) return;
+    setAborting(true);
+    setErr('');
+    try {
+      await onAbort();
+    } catch (e) {
+      if (isMountedRef.current) {
+        setErr(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      if (isMountedRef.current) setAborting(false);
+    }
+  };
   const willSwitchRunner = nextRunner !== run.runner;
 
   const activeCrossState = useMemo<CrossReviewCheckpoint | null>(() => {
@@ -1062,9 +1083,11 @@ const RunComposer = memo(function RunComposer({
             }}
             placeholder={
               !run.worktree_path
-                ? run.status === 'failed' && !run.summary
-                  ? '该任务初始化失败（未生成工作目录），请返回「01 需求与补充」调整配置后重新启动'
-                  : '该任务 Worktree 已清理，可点击上方「重建 Worktree 继续此会话」保留上下文继续，或右上角新建会话'
+                ? isRunning
+                  ? '正在准备工作目录并启动 AI 会话，就绪后可随时输入追问或点击右下角「中止」...'
+                  : run.status === 'failed' && !run.summary
+                    ? '该任务初始化失败（未生成工作目录），请返回「01 需求与补充」调整配置后重新启动'
+                    : '该任务 Worktree 已清理，可点击上方「重建 Worktree 继续此会话」保留上下文继续，或右上角新建会话'
                 : isCrossReviewRunning
                   ? '双 AI 互审中：随时输入指导意见或人工裁决（Enter 下一棒注入继续互审 · Ctrl+Enter 打断当前棒并继续互审 · Shift+Enter 换行）...'
                   : isRunning
@@ -1112,7 +1135,7 @@ const RunComposer = memo(function RunComposer({
                   </span>
                   <span className="text-[#A1A1AA] hidden sm:inline">·</span>
                   <span className="text-[#71717A] hidden sm:inline">
-                    需退出互审转单聊可点顶部「中止」
+                    双 AI 互审进行中
                   </span>
                 </div>
               ) : (
@@ -1220,104 +1243,121 @@ const RunComposer = memo(function RunComposer({
               )}
             </div>
 
-            {isCrossReviewRunning && onInterjectCrossReview ? (
-              <div className="flex items-center gap-1.5 shrink-0">
+            {(() => {
+              const hasDraft = Boolean(followup.trim() || followupImages.length > 0);
+              const stopBtn = (
                 <button
                   type="button"
-                  disabled={
-                    Boolean(sending) ||
-                    uploadingImg ||
-                    (!followup.trim() && followupImages.length === 0) ||
-                    !run.worktree_path
+                  disabled={aborting}
+                  onClick={() => void handleAbort()}
+                  title={
+                    isCrossReviewRunning
+                      ? '中止当前双 AI 互审（保留代码改动与断点，可随时续跑或转单聊）'
+                      : '中止当前正在执行的 AI 轮次'
                   }
-                  onClick={() => void handleInterjectCross(true)}
-                  title="立即中止当前 AI 这一棒，带着你的指示继续双 AI 互审 (Ctrl+Enter)"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-medium cursor-pointer transition shrink-0"
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 disabled:opacity-50 text-xs font-medium cursor-pointer transition shrink-0"
                 >
-                  {sending === 'interject_interrupt' ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  {aborting ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
                   ) : (
-                    <Zap className="w-3.5 h-3.5 text-amber-600" />
+                    <Square className="w-2.5 h-2.5 fill-current" />
                   )}
-                  <span>{sending === 'interject_interrupt' ? '打断中...' : '打断当前棒'}</span>
+                  <span>{aborting ? '中止中...' : isCrossReviewRunning ? '中止互审' : '中止'}</span>
                 </button>
+              );
+
+              if (isCrossReviewRunning && onInterjectCrossReview) {
+                return (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {hasDraft && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={Boolean(sending) || uploadingImg || !run.worktree_path}
+                          onClick={() => void handleInterjectCross(true)}
+                          title="立即中止当前 AI 这一棒，带着你的指示继续双 AI 互审 (Ctrl+Enter)"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-medium cursor-pointer transition shrink-0"
+                        >
+                          {sending === 'interject_interrupt' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Zap className="w-3.5 h-3.5 text-amber-600" />
+                          )}
+                          <span>{sending === 'interject_interrupt' ? '打断中...' : '打断当前棒'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(sending) || uploadingImg || !run.worktree_path}
+                          onClick={() => void handleInterjectCross(false)}
+                          title="不打断当前棒，在下一棒交接时作为最高优先级人工裁决注入双 AI 互审 (Enter)"
+                          className="btn-primary px-3 py-1 text-xs shrink-0"
+                        >
+                          {sending === 'interject' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Send className="w-3.5 h-3.5" />
+                          )}
+                          <span>{sending === 'interject' ? '注入中...' : '插话注入'}</span>
+                        </button>
+                      </>
+                    )}
+                    {stopBtn}
+                  </div>
+                );
+              }
+
+              if (isRunning) {
+                return (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {hasDraft && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={Boolean(sending) || uploadingImg || !run.worktree_path}
+                          onClick={() => void handleSteerNow()}
+                          title="安全中止当前轮并立即按此指令续跑 (Ctrl+Enter)"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-medium cursor-pointer transition shrink-0"
+                        >
+                          {sending === 'steer' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Zap className="w-3.5 h-3.5 text-amber-600" />
+                          )}
+                          <span>{sending === 'steer' ? '切换中...' : '立即执行'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(sending) || uploadingImg || !run.worktree_path}
+                          onClick={() => void handleQueueFollowup()}
+                          title="加入待发送队列，当前轮结束后自动按序执行 (Enter)"
+                          className="btn-primary px-3 py-1 text-xs shrink-0"
+                        >
+                          {sending === 'queue' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <ListPlus className="w-3.5 h-3.5" />
+                          )}
+                          <span>{sending === 'queue' ? '排队中...' : '加入排队'}</span>
+                        </button>
+                      </>
+                    )}
+                    {stopBtn}
+                  </div>
+                );
+              }
+
+              return (
                 <button
                   type="button"
-                  disabled={
-                    Boolean(sending) ||
-                    uploadingImg ||
-                    (!followup.trim() && followupImages.length === 0) ||
-                    !run.worktree_path
-                  }
-                  onClick={() => void handleInterjectCross(false)}
-                  title="不打断当前棒，在下一棒交接时作为最高优先级人工裁决注入双 AI 互审 (Enter)"
-                  className="btn-primary px-3 py-1 text-xs shrink-0"
+                  disabled={Boolean(sending) || uploadingImg || !hasDraft || !run.worktree_path}
+                  onClick={() => void handleSendFollowup()}
+                  className="btn-primary px-3.5 py-1 text-xs shrink-0"
                 >
-                  {sending === 'interject' ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Send className="w-3.5 h-3.5" />
-                  )}
-                  <span>{sending === 'interject' ? '注入中...' : '插话注入'}</span>
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{sending === 'send' ? '发送中' : '发送'}</span>
                 </button>
-              </div>
-            ) : isRunning ? (
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  disabled={
-                    Boolean(sending) ||
-                    uploadingImg ||
-                    (!followup.trim() && followupImages.length === 0) ||
-                    !run.worktree_path
-                  }
-                  onClick={() => void handleSteerNow()}
-                  title="安全中止当前轮并立即按此指令续跑 (Ctrl+Enter)"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-medium cursor-pointer transition shrink-0"
-                >
-                  {sending === 'steer' ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Zap className="w-3.5 h-3.5 text-amber-600" />
-                  )}
-                  <span>{sending === 'steer' ? '切换中...' : '立即执行'}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={
-                    Boolean(sending) ||
-                    uploadingImg ||
-                    (!followup.trim() && followupImages.length === 0) ||
-                    !run.worktree_path
-                  }
-                  onClick={() => void handleQueueFollowup()}
-                  title="加入待发送队列，当前轮结束后自动按序执行 (Enter)"
-                  className="btn-primary px-3 py-1 text-xs shrink-0"
-                >
-                  {sending === 'queue' ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <ListPlus className="w-3.5 h-3.5" />
-                  )}
-                  <span>{sending === 'queue' ? '排队中...' : '加入排队'}</span>
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                disabled={
-                  Boolean(sending) ||
-                  uploadingImg ||
-                  (!followup.trim() && followupImages.length === 0) ||
-                  !run.worktree_path
-                }
-                onClick={() => void handleSendFollowup()}
-                className="btn-primary px-3.5 py-1 text-xs shrink-0"
-              >
-                <Send className="w-3.5 h-3.5" />
-                <span>{sending === 'send' ? '发送中' : '发送'}</span>
-              </button>
-            )}
+              );
+            })()}
           </div>
         </div>
 
@@ -1811,16 +1851,6 @@ export const RunStreamPane = memo(function RunStreamPane({
             </>
           )}
 
-          {isRunning && (
-            <button
-              type="button"
-              onClick={() => void onAbort()}
-              className="ml-1 inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-[11px] font-medium cursor-pointer transition"
-            >
-              <Square className="w-2.5 h-2.5 fill-current" />
-              <span>中止</span>
-            </button>
-          )}
           {!isRunning &&
             run.mode === 'execute' &&
             run.repo_id !== SCRATCH_REPO_ID &&
@@ -2000,6 +2030,7 @@ export const RunStreamPane = memo(function RunStreamPane({
         onClearQueue={onClearQueue}
         onResumeCrossReview={onResumeCrossReview}
         onInterjectCrossReview={onInterjectCrossReview}
+        onAbort={onAbort}
         onRecreateWorktree={onRecreateWorktree}
         onAfterSend={handleAfterSend}
         onGoToDiff={onGoToDiff}

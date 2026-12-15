@@ -433,8 +433,10 @@ export const TopBar = memo(function TopBar({
             }`}
             title={
               notificationsEnabled
-                ? '已开启浏览器桌面通知（AI 规划/编码完成或报错时自动提醒）'
-                : '点击开启浏览器桌面通知（AI 后台执行完成时自动弹窗提醒）'
+                ? '已开启浏览器桌面通知（AI 规划/编码/测试完成或报错时自动提醒；点击可关闭）'
+                : typeof Notification !== 'undefined' && Notification.permission === 'denied'
+                  ? '浏览器已拦截本站桌面通知，点击查看恢复说明'
+                  : '点击开启浏览器桌面通知并发送测试提醒'
             }
           >
             {notificationsEnabled ? (

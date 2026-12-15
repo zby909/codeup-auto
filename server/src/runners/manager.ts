@@ -411,6 +411,7 @@ export async function startNewTaskRun(input: {
     });
 
     pending = createPendingHandle(runId);
+    broadcastToRun(runId, 'run_status', initialRun);
   } finally {
     pendingRunStarts.delete(startToken);
     if (acquiredDirectLock && repo) {
