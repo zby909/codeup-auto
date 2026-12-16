@@ -1,4 +1,5 @@
 import type {
+  CdpStatusResult,
   CliInfo,
   CrossReviewCheckpoint,
   CrossReviewScope,
@@ -10,18 +11,25 @@ import type {
   RepoBranchListResult,
   RepoInspection,
   RepoRecord,
+  RunBugRecord,
   RunEventRecord,
   RunEventsMeta,
   RunMode,
   RunnerModelsCatalog,
   RunnerType,
   RunRecord,
+  RunScreenshotItem,
   SafeSettings,
+  SafeTestEnvProfile,
   SafeYunxiaoProfile,
   RemoveStorageWorktreeResult,
   StorageCleanupOptions,
   StorageCleanupResult,
   StorageOverview,
+  TestAuthType,
+  TestBrowserMode,
+  TestStorageKind,
+  TestVerdict,
   UpdateCheckResult,
   UpdateJobState,
   UploadedAttachment,
@@ -31,12 +39,17 @@ import type {
   WorkitemSummary,
   WorkspaceMode,
   WorktreeDiffResult,
+  YunxiaoBugMetaResult,
+  YunxiaoCreatedBugResult,
   YunxiaoIdentity,
   YunxiaoProject,
   YunxiaoSprint,
   YunxiaoTestDirectory,
   YunxiaoTestRepo,
   YunxiaoTestcaseSummary,
+  YunxiaoWorkitemBrief,
+  YunxiaoWorkitemField,
+  YunxiaoWorkitemRelationType,
 } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -67,9 +80,12 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getSettings: () =>
-    request<{ settings: SafeSettings; yunxiaoProfiles: SafeYunxiaoProfile[]; clis: CliInfo[] }>(
-      '/api/settings'
-    ),
+    request<{
+      settings: SafeSettings;
+      yunxiaoProfiles: SafeYunxiaoProfile[];
+      testEnvProfiles: SafeTestEnvProfile[];
+      clis: CliInfo[];
+    }>('/api/settings'),
   saveSettings: (payload: Record<string, unknown>) =>
     request<{ ok: boolean }>('/api/settings', {
       method: 'PUT',
@@ -108,6 +124,54 @@ export const api = {
       `/api/settings/yunxiao-profiles/${encodeURIComponent(id)}`,
       { method: 'DELETE' }
     ),
+  listTestEnvProfiles: () =>
+    request<{ testEnvProfiles: SafeTestEnvProfile[] }>('/api/settings/test-envs'),
+  saveTestEnvProfile: (payload: {
+    id?: string;
+    name: string;
+    base_url?: string;
+    browser_mode: TestBrowserMode;
+    cdp_port?: number;
+    auth_type: TestAuthType;
+    storage_entries?: Array<{
+      id?: string;
+      storage: TestStorageKind;
+      key: string;
+      value: string;
+      keep_existing?: boolean;
+    }>;
+    login_url?: string;
+    username?: string;
+    password?: string;
+    clear_password?: boolean;
+    extra_notes?: string;
+  }) =>
+    request<{ ok: boolean; profile: SafeTestEnvProfile; testEnvProfiles: SafeTestEnvProfile[] }>(
+      payload.id
+        ? `/api/settings/test-envs/${encodeURIComponent(payload.id)}`
+        : '/api/settings/test-envs',
+      { method: payload.id ? 'PUT' : 'POST', body: JSON.stringify(payload) }
+    ),
+  patchTestEnvToken: (
+    id: string,
+    payload: { entryId?: string; key?: string; storage?: TestStorageKind; value: string }
+  ) =>
+    request<{ ok: boolean; profile: SafeTestEnvProfile; testEnvProfiles: SafeTestEnvProfile[] }>(
+      `/api/settings/test-envs/${encodeURIComponent(id)}/token`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
+  deleteTestEnvProfile: (id: string) =>
+    request<{ ok: boolean; testEnvProfiles: SafeTestEnvProfile[] }>(
+      `/api/settings/test-envs/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+  getCdpStatus: (port = 9222) =>
+    request<CdpStatusResult>(`/api/settings/cdp/status?port=${encodeURIComponent(String(port))}`),
+  launchCdpBrowser: (payload: { port?: number; initialUrl?: string }) =>
+    request<CdpStatusResult & { ok: boolean; launched: boolean; executablePath?: string; userDataDir?: string }>(
+      '/api/settings/cdp/launch',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
   refreshClis: () => request<{ clis: CliInfo[] }>('/api/settings/clis?force=1'),
   getModelsCatalog: (force = false) =>
     request<RunnerModelsCatalog>(`/api/settings/models${force ? '?force=1' : ''}`),
@@ -129,6 +193,52 @@ export const api = {
     request<{ sprints: YunxiaoSprint[] }>(
       `/api/yunxiao/projects/${encodeURIComponent(projectId)}/sprints`
     ),
+  getProjectBugMeta: (projectId: string) =>
+    request<YunxiaoBugMetaResult>(
+      `/api/yunxiao/projects/${encodeURIComponent(projectId)}/bug-meta`
+    ),
+  listWorkitemTypeFields: (projectId: string, typeId: string) =>
+    request<{ fields: YunxiaoWorkitemField[] }>(
+      `/api/yunxiao/projects/${encodeURIComponent(projectId)}/workitem-types/${encodeURIComponent(typeId)}/fields`
+    ),
+  searchProjectWorkitemsBrief: (
+    projectId: string,
+    opts?: { category?: string; keyword?: string; limit?: number }
+  ) => {
+    const q = new URLSearchParams();
+    if (opts?.category) q.set('category', opts.category);
+    if (opts?.keyword?.trim()) q.set('keyword', opts.keyword.trim());
+    if (opts?.limit) q.set('limit', String(opts.limit));
+    const qs = q.toString();
+    return request<{ items: YunxiaoWorkitemBrief[]; mode: 'live' | 'mock'; warning?: string }>(
+      `/api/yunxiao/projects/${encodeURIComponent(projectId)}/workitems-brief${qs ? `?${qs}` : ''}`
+    );
+  },
+  createYunxiaoBug: (payload: {
+    spaceId: string;
+    workitemTypeId: string;
+    subject: string;
+    description: string;
+    assignedTo: string;
+    verifier?: string;
+    participants?: string[];
+    sprint?: string;
+    customFieldValues?: Record<string, string>;
+    runId?: string;
+    workitemId?: string;
+    expectedProfileId?: string;
+    expectedOrgId?: string;
+    embedImagePaths?: string[];
+    relatedWorkitems?: Array<{
+      workitemId: string;
+      relationType?: YunxiaoWorkitemRelationType;
+      label?: string;
+    }>;
+  }) =>
+    request<{ ok: boolean; bug: YunxiaoCreatedBugResult; runBug?: RunBugRecord }>('/api/yunxiao/bugs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   listWorkitems: (projectId: string, sprintId?: string) => {
     const q = new URLSearchParams();
     if (projectId) q.set('projectId', projectId);
@@ -172,9 +282,12 @@ export const api = {
     }>(`/api/yunxiao/testhub/repos/${encodeURIComponent(repoId)}/testcases${qs ? `?${qs}` : ''}`);
   },
   getWorkitemDetail: (workitemId: string) =>
-    request<{ workitem: WorkitemDetail; runs: RunRecord[]; prefs: WorkitemPrefs | null }>(
-      `/api/yunxiao/workitems/${encodeURIComponent(workitemId)}`
-    ),
+    request<{
+      workitem: WorkitemDetail;
+      runs: RunRecord[];
+      prefs: WorkitemPrefs | null;
+      runBugs?: RunBugRecord[];
+    }>(`/api/yunxiao/workitems/${encodeURIComponent(workitemId)}`),
   saveWorkitemPrefs: (
     workitemId: string,
     payload: Partial<WorkitemPrefs> & { updateLastUsed?: boolean }
@@ -259,6 +372,8 @@ export const api = {
   startRun: (payload: {
     workitemId: string;
     repoId?: string;
+    testEnvId?: string;
+    retestOfRunId?: string;
     runner: RunnerType;
     model?: string;
     effort?: string;
@@ -274,6 +389,20 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  updateRunVerdict: (runId: string, verdict: TestVerdict) =>
+    request<{ ok: boolean; run: RunRecord }>(
+      `/api/runs/${encodeURIComponent(runId)}/verdict`,
+      { method: 'PATCH', body: JSON.stringify({ verdict }) }
+    ),
+  listRunScreenshots: (runId: string, opts?: { reportEventSeq?: number }) => {
+    const qs =
+      typeof opts?.reportEventSeq === 'number' && opts.reportEventSeq > 0
+        ? `?reportEventSeq=${encodeURIComponent(String(opts.reportEventSeq))}`
+        : '';
+    return request<{ screenshots: RunScreenshotItem[]; worktreePath: string }>(
+      `/api/runs/${encodeURIComponent(runId)}/screenshots${qs}`
+    );
+  },
   getRun: (runId: string, opts?: { limit?: number; all?: boolean }) => {
     const q = new URLSearchParams();
     if (opts?.limit) q.set('limit', String(opts.limit));
@@ -287,6 +416,8 @@ export const api = {
       worktreeExists?: boolean;
       crossCheckpoint?: CrossReviewCheckpoint | null;
       queue?: QueuedFollowupItem[];
+      runBugs?: RunBugRecord[];
+      workitemBugs?: RunBugRecord[];
     }>(`/api/runs/${encodeURIComponent(runId)}${qs ? `?${qs}` : ''}`);
   },
   getRunEventsOlder: (

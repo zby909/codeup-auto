@@ -41,6 +41,7 @@ const {
   resolveAllowedRunLocalFile,
   resolveEffectiveWorktreeDepsMode,
   revertWorktreeFile,
+  runGit,
 } = await import('../dist/git/service.js');
 
 let tmpRepo = '';
@@ -1392,5 +1393,48 @@ test('parseLocalFileHref and resolveAllowedRunLocalFile safely resolve run image
   } finally {
     fs.rmSync(fakeWorktree, { recursive: true, force: true });
     fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('runGit enables core.longpaths=true on Windows so worktree remove cleans >260-char pnpm paths', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-longpath-wt-'));
+  const repo = path.join(base, 'repo');
+  const wt = path.join(base, 'wt-fgwh-longpath-test');
+  const toFsPath = (p) => (process.platform === 'win32' ? `\\\\?\\${path.resolve(p)}` : p);
+  try {
+    fs.mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-b', 'main']);
+    git(repo, ['config', 'user.name', 'Test Bot']);
+    git(repo, ['config', 'user.email', 'test@example.com']);
+    fs.writeFileSync(path.join(repo, 'index.ts'), 'export const ok = true;\n', 'utf8');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'init']);
+
+    const addRes = await runGit(repo, ['worktree', 'add', '-b', 'ai/longpath-check', wt]);
+    assert.equal(addRes.exitCode, 0, addRes.stderr);
+
+    const deepDir = path.join(
+      wt,
+      'node_modules',
+      '.pnpm',
+      '@typescript-eslint+eslint-plugin@8.12.0_typescript@5.8.0_222cc530b9588dcd96b43d6f19f04d08',
+      'node_modules',
+      '@typescript-eslint',
+      'eslint-plugin',
+      'dist',
+      'rules',
+      'prefer-optional-chain-utils',
+      'nested-long-segment-verification'
+    );
+    fs.mkdirSync(toFsPath(deepDir), { recursive: true });
+    const deepFile = path.join(deepDir, 'PreferOptionalChainOptions.d.ts.map');
+    fs.writeFileSync(toFsPath(deepFile), '{}', 'utf8');
+    assert.ok(deepFile.length > 260, `expected >260 char path, got ${deepFile.length}`);
+
+    const rmRes = await runGit(repo, ['worktree', 'remove', '--force', wt], 30_000);
+    assert.equal(rmRes.exitCode, 0, rmRes.stderr);
+    assert.equal(fs.existsSync(wt), false, 'worktree with >260-char nested files must be fully removed');
+  } finally {
+    fs.rmSync(toFsPath(base), { recursive: true, force: true });
   }
 });

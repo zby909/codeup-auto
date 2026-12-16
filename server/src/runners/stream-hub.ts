@@ -77,9 +77,10 @@ export function recordAndEmit(
 
 export function updateAndBroadcastRun(
   runId: string,
-  patch: Partial<RunRecord>
+  patch: Partial<RunRecord>,
+  opts?: { preserveUpdatedAt?: boolean }
 ): RunRecord | undefined {
-  const updated = updateRunRecord(runId, patch);
+  const updated = updateRunRecord(runId, patch, opts);
   if (updated) {
     broadcastToRun(runId, 'run_status', updated);
   }

@@ -1,6 +1,8 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { readLocalYunxiaoToken, RUN_ASSETS_DIR } from '../config.js';
+import { markdownToSimpleYunxiaoHtml } from '../testing/service.js';
 import {
   getSettings,
   getYunxiaoProfileById,
@@ -15,10 +17,17 @@ import { parseYunxiaoRichText } from './richtext.js';
 import type {
   YunxiaoAttachment,
   YunxiaoComment,
+  YunxiaoCreatedBugResult,
   YunxiaoOrg,
   YunxiaoProject,
+  YunxiaoProjectMember,
   YunxiaoSprint,
   YunxiaoUser,
+  YunxiaoWorkitemBrief,
+  YunxiaoWorkitemField,
+  YunxiaoWorkitemFieldOption,
+  YunxiaoWorkitemRelationType,
+  YunxiaoWorkitemTypeOption,
   YunxiaoWorkflowStatus,
   YunxiaoWorkitemDetail,
   YunxiaoWorkitemSummary,
@@ -1337,4 +1346,630 @@ export async function createCodeupChangeRequest(input: {
     }
     throw err;
   }
+}
+
+const MOCK_BUG_TYPES: YunxiaoWorkitemTypeOption[] = [
+  { id: 'mock-bug-type-1', name: '缺陷', categoryId: 'Bug', defaultType: true, enable: true },
+];
+
+const MOCK_BUG_FIELDS: YunxiaoWorkitemField[] = [
+  {
+    id: 'assignedTo',
+    name: '负责人',
+    type: 'NativeField',
+    format: 'user',
+    required: true,
+    showWhenCreate: true,
+    defaultValue: '',
+    options: [],
+  },
+  {
+    id: 'verifier',
+    name: '验证者',
+    type: 'Role',
+    format: 'user',
+    required: false,
+    showWhenCreate: true,
+    defaultValue: '',
+    options: [],
+  },
+  {
+    id: 'participants',
+    name: '参与者',
+    type: 'Role',
+    format: 'multiUser',
+    required: false,
+    showWhenCreate: true,
+    defaultValue: '',
+    options: [],
+  },
+  {
+    id: 'priority',
+    name: '优先级',
+    type: 'SystemCustomField',
+    format: 'list',
+    required: true,
+    showWhenCreate: true,
+    defaultValue: 'mock-prio-mid',
+    options: [
+      { id: 'mock-prio-urgent', value: '紧急', displayValue: '紧急' },
+      { id: 'mock-prio-high', value: '高', displayValue: '高' },
+      { id: 'mock-prio-mid', value: '中', displayValue: '中' },
+      { id: 'mock-prio-low', value: '低', displayValue: '低' },
+    ],
+  },
+  {
+    id: 'seriousLevel',
+    name: '严重程度',
+    type: 'SystemCustomField',
+    format: 'list',
+    required: true,
+    showWhenCreate: true,
+    defaultValue: 'mock-sev-normal',
+    options: [
+      { id: 'mock-sev-fatal', value: '1-致命', displayValue: '1-致命' },
+      { id: 'mock-sev-severe', value: '2-严重', displayValue: '2-严重' },
+      { id: 'mock-sev-normal', value: '3-一般', displayValue: '3-一般' },
+      { id: 'mock-sev-minor', value: '4-轻微', displayValue: '4-轻微' },
+    ],
+  },
+  {
+    id: 'sprint',
+    name: '迭代',
+    type: 'Application',
+    format: 'sprint',
+    required: false,
+    showWhenCreate: true,
+    defaultValue: '',
+    options: [],
+  },
+];
+
+const MOCK_PROJECT_MEMBERS: YunxiaoProjectMember[] = [
+  { userId: MOCK_USER.id, userName: MOCK_USER.name, roleName: '测试' },
+  { userId: 'mock-dev-1', userName: '林工', roleName: '研发' },
+  { userId: 'mock-dev-2', userName: '陈工', roleName: '前端开发' },
+];
+
+export async function listProjectBugTypes(projectId: string): Promise<YunxiaoWorkitemTypeOption[]> {
+  const id = await getIdentity();
+  if (id.mode === 'mock' || projectId.startsWith('mock-')) {
+    return MOCK_BUG_TYPES;
+  }
+  const { data } = await yunxiaoFetch<Array<Record<string, unknown>>>(
+    'GET',
+    `/oapi/v1/projex/organizations/${encodeURIComponent(id.orgId)}/projects/${encodeURIComponent(projectId)}/workitemTypes?category=Bug`
+  );
+  const raw = Array.isArray(data) ? data : [];
+  return raw
+    .filter((t) => t && t.enable !== false)
+    .map((t) => ({
+      id: String(t.id || ''),
+      name: String(t.name || '缺陷'),
+      categoryId: String(t.categoryId || 'Bug'),
+      defaultType: Boolean(t.defaultType || t.systemDefault),
+      enable: t.enable !== false,
+    }))
+    .filter((t) => Boolean(t.id))
+    .sort((a, b) => Number(Boolean(b.defaultType)) - Number(Boolean(a.defaultType)));
+}
+
+export async function listWorkitemTypeFields(
+  projectId: string,
+  workitemTypeId: string
+): Promise<YunxiaoWorkitemField[]> {
+  const id = await getIdentity();
+  if (id.mode === 'mock' || projectId.startsWith('mock-') || workitemTypeId.startsWith('mock-')) {
+    return MOCK_BUG_FIELDS;
+  }
+  const { data } = await yunxiaoFetch<Array<Record<string, unknown>>>(
+    'GET',
+    `/oapi/v1/projex/organizations/${encodeURIComponent(id.orgId)}/projects/${encodeURIComponent(projectId)}/workitemTypes/${encodeURIComponent(workitemTypeId)}/fields`
+  );
+  const raw = Array.isArray(data) ? data : [];
+  return raw
+    .map((f) => {
+      const rawOpts = Array.isArray(f.options) ? (f.options as Array<Record<string, unknown>>) : [];
+      const options: YunxiaoWorkitemFieldOption[] = rawOpts
+        .map((o) => ({
+          id: String(o?.id ?? o?.value ?? ''),
+          value: String(o?.value ?? o?.id ?? ''),
+          displayValue: String(o?.displayValue ?? o?.value ?? o?.id ?? ''),
+        }))
+        .filter((o) => Boolean(o.id));
+      return {
+        id: String(f.id || ''),
+        name: String(f.name || ''),
+        type: String(f.type || ''),
+        format: String(f.format || ''),
+        required: Boolean(f.required ?? f.isRequired),
+        showWhenCreate: f.showWhenCreate !== false,
+        defaultValue:
+          typeof f.defaultValue === 'string'
+            ? f.defaultValue
+            : typeof f.defaultValue === 'number'
+              ? String(f.defaultValue)
+              : '',
+        options,
+      };
+    })
+    .filter((f) => Boolean(f.id));
+}
+
+export async function listProjectMembers(projectId: string): Promise<YunxiaoProjectMember[]> {
+  const id = await getIdentity();
+  if (id.mode === 'mock' || projectId.startsWith('mock-')) {
+    return MOCK_PROJECT_MEMBERS;
+  }
+  const orgSeg = encodeURIComponent(id.orgId);
+  const projSeg = encodeURIComponent(projectId);
+  const map = new Map<string, { userName: string; roles: Set<string> }>();
+  try {
+    const { data } = await yunxiaoFetch<Array<Record<string, unknown>>>(
+      'GET',
+      `/oapi/v1/projex/organizations/${orgSeg}/projects/${projSeg}/members`
+    );
+    if (Array.isArray(data)) {
+      for (const m of data) {
+        const uid = String(m?.userId || m?.id || '').trim();
+        const uname = String(m?.userName || m?.name || '').trim();
+        const rname = String(m?.roleName || '').trim();
+        if (!uid || !uname) continue;
+        const cur = map.get(uid) || { userName: uname, roles: new Set<string>() };
+        if (rname) cur.roles.add(rname);
+        map.set(uid, cur);
+      }
+    }
+  } catch {
+    // fallback to org members below
+  }
+
+  if (map.size === 0) {
+    try {
+      const { data } = await yunxiaoFetch<Array<Record<string, unknown>>>(
+        'GET',
+        `/oapi/v1/platform/organizations/${orgSeg}/members?page=1&perPage=100`
+      );
+      if (Array.isArray(data)) {
+        for (const m of data) {
+          const uid = String(m?.userId || m?.id || '').trim();
+          const uname = String(m?.name || m?.userName || '').trim();
+          if (!uid || !uname) continue;
+          if (!map.has(uid)) {
+            map.set(uid, { userName: uname, roles: new Set<string>() });
+          }
+        }
+      }
+    } catch {
+      // ignore if org members permission is absent
+    }
+  }
+
+  if (id.user.id && !map.has(id.user.id)) {
+    map.set(id.user.id, { userName: id.user.name || '我', roles: new Set<string>() });
+  }
+
+  return Array.from(map.entries())
+    .map(([userId, info]) => ({
+      userId,
+      userName: info.userName,
+      roleName: Array.from(info.roles).slice(0, 2).join(' / '),
+    }))
+    .sort((a, b) => a.userName.localeCompare(b.userName, 'zh-CN'));
+}
+
+export async function getProjectBugMeta(projectId: string): Promise<{
+  bugTypes: YunxiaoWorkitemTypeOption[];
+  defaultBugTypeId: string;
+  fields: YunxiaoWorkitemField[];
+  fieldsError?: string;
+  members: YunxiaoProjectMember[];
+  sprints: YunxiaoSprint[];
+  profileId: string;
+  orgId: string;
+  mode: 'live' | 'mock';
+}> {
+  const id = await getIdentity();
+  const [bugTypes, members, sprints] = await Promise.all([
+    listProjectBugTypes(projectId),
+    listProjectMembers(projectId),
+    listSprints(projectId).catch(() => [] as YunxiaoSprint[]),
+  ]);
+  const defaultBugTypeId = bugTypes.find((t) => t.defaultType)?.id || bugTypes[0]?.id || '';
+  let fields: YunxiaoWorkitemField[] = [];
+  let fieldsError: string | undefined;
+  if (defaultBugTypeId) {
+    try {
+      fields = await listWorkitemTypeFields(projectId, defaultBugTypeId);
+    } catch (err) {
+      fieldsError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  return {
+    bugTypes,
+    defaultBugTypeId,
+    fields,
+    ...(fieldsError ? { fieldsError } : {}),
+    members,
+    sprints,
+    profileId: id.profileId,
+    orgId: id.orgId,
+    mode: id.mode,
+  };
+}
+
+const VALID_RELATION_TYPES = new Set<YunxiaoWorkitemRelationType>([
+  'ASSOCIATED',
+  'PARENT',
+  'SUB',
+  'DEPEND_ON',
+  'DEPENDED_BY',
+]);
+
+export async function searchProjectWorkitemsBrief(
+  projectId: string,
+  opts?: { category?: string; keyword?: string; limit?: number }
+): Promise<{ items: YunxiaoWorkitemBrief[]; mode: 'live' | 'mock'; warning?: string }> {
+  const cleanProjectId = projectId.trim();
+  const limit = Math.min(50, Math.max(1, Number(opts?.limit) || 30));
+  const rawCats = String(opts?.category || 'Bug')
+    .split(',')
+    .map((c) => c.trim())
+    .filter((c) => c === 'Bug' || c === 'Req' || c === 'Task');
+  const categories = rawCats.length > 0 ? Array.from(new Set(rawCats)) : ['Bug'];
+  const categoryParam = categories.join(',');
+  const keyword = String(opts?.keyword || '').trim();
+
+  const id = await getIdentity();
+  if (id.mode === 'mock' || !cleanProjectId || cleanProjectId.startsWith('mock-')) {
+    const kwLower = keyword.toLowerCase();
+    const items: YunxiaoWorkitemBrief[] = MOCK_WORKITEMS.map(toSummary)
+      .filter((w) => categories.includes(w.category))
+      .filter((w) => {
+        if (!kwLower) return true;
+        return (
+          w.serialNumber.toLowerCase().includes(kwLower) ||
+          w.subject.toLowerCase().includes(kwLower)
+        );
+      })
+      .slice(0, limit)
+      .map((w) => ({
+        id: w.id,
+        serialNumber: w.serialNumber,
+        subject: w.subject,
+        category: w.category,
+        workitemTypeName: w.workitemTypeName,
+        statusName: w.statusName,
+      }));
+    return { items, mode: 'mock' };
+  }
+
+  const orgSeg = encodeURIComponent(id.orgId);
+  const runSearch = async (conditionsObj?: unknown): Promise<YunxiaoWorkitemBrief[]> => {
+    const body: Record<string, unknown> = {
+      spaceId: cleanProjectId,
+      spaceType: 'Project',
+      category: categoryParam,
+      page: 1,
+      perPage: limit,
+      orderBy: 'gmtCreate',
+      sort: 'desc',
+    };
+    if (conditionsObj) {
+      body.conditions = JSON.stringify(conditionsObj);
+    }
+    const { data } = await yunxiaoFetch<Array<Record<string, unknown>>>(
+      'POST',
+      `/oapi/v1/projex/organizations/${orgSeg}/workitems:search`,
+      body
+    );
+    const list = Array.isArray(data) ? data : [];
+    return list
+      .map((raw) => {
+        const s = normalizeWorkitemSummary(raw, id.user.id);
+        return {
+          id: s.id,
+          serialNumber: s.serialNumber,
+          subject: s.subject,
+          category: s.category,
+          workitemTypeName: s.workitemTypeName,
+          statusName: s.statusName,
+        };
+      })
+      .filter((item) => Boolean(item.id));
+  };
+
+  if (!keyword) {
+    const items = await runSearch();
+    return { items: items.slice(0, limit), mode: 'live' };
+  }
+
+  const subjectCond = {
+    conditionGroups: [
+      [
+        {
+          fieldIdentifier: 'subject',
+          operator: 'CONTAINS',
+          value: [keyword],
+          toValue: null,
+          className: 'string',
+          format: 'input',
+        },
+      ],
+    ],
+  };
+
+  const looksLikeSerial = /^[A-Za-z0-9_-]{2,32}$/.test(keyword) && /\d/.test(keyword);
+  const serialCond = looksLikeSerial
+    ? {
+        conditionGroups: [
+          [
+            {
+              fieldIdentifier: 'serialNumber',
+              operator: 'CONTAINS',
+              value: [keyword],
+              toValue: null,
+              className: 'string',
+              format: 'input',
+            },
+          ],
+        ],
+      }
+    : null;
+
+  let serialErr = '';
+  let subjectErr = '';
+  const [serialHits, subjectHits] = await Promise.all([
+    serialCond
+      ? runSearch(serialCond).catch((err) => {
+          serialErr = err instanceof Error ? err.message : String(err);
+          return [] as YunxiaoWorkitemBrief[];
+        })
+      : Promise.resolve([] as YunxiaoWorkitemBrief[]),
+    runSearch(subjectCond).catch((err) => {
+      subjectErr = err instanceof Error ? err.message : String(err);
+      return [] as YunxiaoWorkitemBrief[];
+    }),
+  ]);
+
+  if (subjectErr && (!serialCond || serialErr)) {
+    throw new Error(subjectErr || serialErr);
+  }
+
+  const seen = new Set<string>();
+  const merged: YunxiaoWorkitemBrief[] = [];
+  for (const item of [...serialHits, ...subjectHits]) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    merged.push(item);
+    if (merged.length >= limit) break;
+  }
+  const partialWarning =
+    serialErr && !subjectErr
+      ? `按编号检索失败（${serialErr}），当前仅展示标题匹配结果`
+      : subjectErr && !serialErr
+        ? `按标题检索失败（${subjectErr}），当前仅展示编号匹配结果`
+        : undefined;
+  return { items: merged, mode: 'live', ...(partialWarning ? { warning: partialWarning } : {}) };
+}
+
+export async function createYunxiaoBugWorkitem(input: {
+  spaceId: string;
+  workitemTypeId: string;
+  subject: string;
+  description: string;
+  assignedTo: string;
+  verifier?: string;
+  participants?: string[];
+  sprint?: string;
+  customFieldValues?: Record<string, string>;
+  inlineImages?: Array<{ name: string; dataUri: string }>;
+  relatedWorkitems?: Array<{
+    workitemId: string;
+    relationType?: YunxiaoWorkitemRelationType;
+    label?: string;
+  }>;
+  expectedProfileId?: string;
+  expectedOrgId?: string;
+}): Promise<YunxiaoCreatedBugResult> {
+  const spaceId = input.spaceId.trim();
+  const workitemTypeId = input.workitemTypeId.trim();
+  const subject = input.subject.trim();
+  const assignedTo = input.assignedTo.trim();
+  if (!spaceId) throw Object.assign(new Error('请选择目标云效项目'), { status: 400 });
+  if (!workitemTypeId) throw Object.assign(new Error('请选择缺陷类型'), { status: 400 });
+  if (!subject) throw Object.assign(new Error('请填写缺陷标题'), { status: 400 });
+  if (!assignedTo) throw Object.assign(new Error('请选择缺陷负责人'), { status: 400 });
+
+  const participants = Array.from(
+    new Set(
+      (Array.isArray(input.participants) ? input.participants : [])
+        .map((p) => (typeof p === 'string' ? p.trim() : ''))
+        .filter(Boolean)
+    )
+  );
+
+  const relatedWorkitems: Array<{
+    workitemId: string;
+    relationType: YunxiaoWorkitemRelationType;
+    label?: string;
+  }> = [];
+  const seenRelations = new Set<string>();
+  for (const rel of Array.isArray(input.relatedWorkitems) ? input.relatedWorkitems : []) {
+    const wid = typeof rel?.workitemId === 'string' ? rel.workitemId.trim() : '';
+    if (!wid || wid.startsWith('local-') || wid.startsWith('tc:')) continue;
+    const rawType = rel?.relationType;
+    const relationType: YunxiaoWorkitemRelationType =
+      rawType && VALID_RELATION_TYPES.has(rawType) ? rawType : 'ASSOCIATED';
+    const dedupeKey = `${wid}:${relationType}`;
+    if (seenRelations.has(dedupeKey)) continue;
+    seenRelations.add(dedupeKey);
+    relatedWorkitems.push({
+      workitemId: wid,
+      relationType,
+      label: typeof rel?.label === 'string' && rel.label.trim() ? rel.label.trim() : undefined,
+    });
+  }
+
+  // Capture a single immutable auth snapshot for the entire create + detail + relationRecords flow
+  const auth = resolveYunxiaoAuth();
+  const id = await getIdentity();
+  if (
+    input.expectedProfileId &&
+    id.profileId &&
+    input.expectedProfileId !== id.profileId
+  ) {
+    throw Object.assign(
+      new Error('当前云效连接主体已切换，为避免提交到错误公司/组织，请关闭并重新打开提缺陷弹窗后再提交'),
+      { status: 409 }
+    );
+  }
+  if (input.expectedOrgId && id.orgId && input.expectedOrgId !== id.orgId) {
+    throw Object.assign(
+      new Error('当前云效组织上下文已变化，请关闭并重新打开提缺陷弹窗后再提交'),
+      { status: 409 }
+    );
+  }
+
+  if (id.mode === 'mock' || spaceId.startsWith('mock-')) {
+    const shortId = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+    const num = Math.floor(100 + Math.random() * 900);
+    return {
+      id: `mock-bug-${shortId}`,
+      serialNumber: `DEMO-BUG-${num}`,
+      subject,
+      webUrl: `https://devops.aliyun.com/projex/project/${encodeURIComponent(spaceId)}/workitem/mock-bug-${shortId}`,
+      spaceId,
+      profileId: id.profileId || 'mock',
+      orgId: id.orgId || 'mock-org-1',
+      mock: true,
+      ...(relatedWorkitems.length > 0 ? { linkedCount: relatedWorkitems.length } : {}),
+    };
+  }
+
+  const authSnap = { token: auth.token, domain: auth.domain };
+  const inlineImages = Array.isArray(input.inlineImages) ? input.inlineImages : [];
+  let finalDescription = input.description || '';
+  let formatType: 'MARKDOWN' | 'RICHTEXT' = 'MARKDOWN';
+
+  if (inlineImages.length > 0) {
+    const baseHtml = markdownToSimpleYunxiaoHtml(finalDescription);
+    const imgHtml = inlineImages
+      .map((img) => {
+        const safeName = img.name
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+        return `<p><strong>${safeName}</strong></p><p><img src="${img.dataUri}" alt="${safeName}" /></p>`;
+      })
+      .join('\n');
+    finalDescription = `${baseHtml}\n<h3>实测截图</h3>\n${imgHtml}`;
+    formatType = 'RICHTEXT';
+  }
+
+  const body: Record<string, unknown> = {
+    spaceId,
+    workitemTypeId,
+    subject,
+    description: finalDescription,
+    formatType,
+    assignedTo,
+  };
+  if (input.verifier?.trim()) {
+    body.verifier = input.verifier.trim();
+  }
+  if (participants.length > 0) {
+    body.participants = participants;
+  }
+  if (input.sprint?.trim()) {
+    body.sprint = input.sprint.trim();
+  }
+  if (input.customFieldValues && Object.keys(input.customFieldValues).length > 0) {
+    const cleanedCustom: Record<string, string> = {};
+    for (const [k, v] of Object.entries(input.customFieldValues)) {
+      if (k && typeof v === 'string' && v.trim() !== '') {
+        cleanedCustom[k] = v.trim();
+      }
+    }
+    if (Object.keys(cleanedCustom).length > 0) {
+      body.customFieldValues = cleanedCustom;
+    }
+  }
+
+  const orgSeg = encodeURIComponent(id.orgId);
+  const { data } = await yunxiaoFetch<Record<string, unknown>>(
+    'POST',
+    `/oapi/v1/projex/organizations/${orgSeg}/workitems`,
+    body,
+    authSnap
+  );
+
+  const createdId = String(data?.id || data?.identifier || data?.workitemId || '').trim();
+  if (!createdId) {
+    throw Object.assign(
+      new Error(
+        '云效接口已返回成功但未包含新建缺陷 ID，当前结果待确认；请先前往云效项目核查是否已生成，避免重复提单'
+      ),
+      { status: 502 }
+    );
+  }
+
+  let serialNumber = String(data?.serialNumber || '').trim();
+  if (!serialNumber) {
+    try {
+      const detailRes = await yunxiaoFetch<Record<string, unknown>>(
+        'GET',
+        `/oapi/v1/projex/organizations/${orgSeg}/workitems/${encodeURIComponent(createdId)}`,
+        undefined,
+        authSnap
+      );
+      serialNumber = String(detailRes.data?.serialNumber || '').trim();
+    } catch {
+      // non-fatal; created bug id & url are already valid
+    }
+  }
+
+  // Bind related workitems/bugs non-fatally after creation succeeds using the same auth snapshot
+  let linkedCount = 0;
+  const relationWarnings: Array<{ workitemId: string; label?: string; error: string }> = [];
+  if (relatedWorkitems.length > 0) {
+    for (const rel of relatedWorkitems) {
+      if (rel.workitemId === createdId || rel.workitemId.startsWith('mock-')) continue;
+      try {
+        await yunxiaoFetch(
+          'POST',
+          `/oapi/v1/projex/organizations/${orgSeg}/workitems/${encodeURIComponent(createdId)}/relationRecords`,
+          {
+            workitemId: rel.workitemId,
+            relationType: rel.relationType,
+          },
+          authSnap
+        );
+        linkedCount++;
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const isPermErr = /403|Forbidden|权限|Permission/i.test(rawMsg);
+        relationWarnings.push({
+          workitemId: rel.workitemId,
+          label: rel.label,
+          error: isPermErr
+            ? `缺少权限（请确认云效 Token 已勾选「项目协作 → 工作项相关项：读写」）：${rawMsg}`
+            : rawMsg,
+        });
+      }
+    }
+  }
+
+  return {
+    id: createdId,
+    serialNumber: serialNumber || createdId.slice(0, 8),
+    subject,
+    webUrl: `https://devops.aliyun.com/projex/project/${encodeURIComponent(spaceId)}/workitem/${encodeURIComponent(createdId)}`,
+    spaceId,
+    profileId: id.profileId,
+    orgId: id.orgId,
+    ...(linkedCount > 0 ? { linkedCount } : {}),
+    ...(relationWarnings.length > 0 ? { relationWarnings } : {}),
+  };
 }

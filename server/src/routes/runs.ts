@@ -5,8 +5,12 @@ import {
   deleteRunRecord,
   getRepoById,
   getRunById,
+  listRunBugsByRunId,
+  listRunBugsByWorkitemId,
+  listRunEvents,
   listRunEventsAfter,
   listRunEventsWindow,
+  listRunMessageEvents,
   listRuns,
   listRunsWithWorktree,
 } from '../db/index.js';
@@ -66,6 +70,7 @@ import { tryBatchCleanupWorktree } from '../storage/service.js';
 import { assertUpdateIdle } from '../updater/service.js';
 import { createCodeupChangeRequest } from '../yunxiao/client.js';
 import { isTestcaseWorkitemId } from '../yunxiao/testhub.js';
+import { listRunScreenshots, parseStrictTestVerdict } from '../testing/service.js';
 
 export const runsRouter = Router();
 
@@ -136,6 +141,9 @@ runsRouter.post('/', async (req, res, next) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const workitemId = String(body.workitemId || '').trim();
     const repoId = String(body.repoId || '').trim();
+    const testEnvId = typeof body.testEnvId === 'string' ? body.testEnvId.trim() : '';
+    const retestOfRunId =
+      typeof body.retestOfRunId === 'string' ? body.retestOfRunId.trim() : '';
     const rawRunner = String(body.runner || 'agy').trim();
     const runner = (['agy', 'codex', 'claude', 'pi'].includes(rawRunner) ? rawRunner : 'agy') as RunnerType;
     let mode: RunMode;
@@ -167,13 +175,15 @@ runsRouter.post('/', async (req, res, next) => {
       return;
     }
     if (!repoId && !isTestcaseWorkitemId(workitemId)) {
-      res.status(400).json({ error: '请先选择目标本地项目或代码仓库' });
+      res.status(400).json({ error: '请先选择目标本地项目、非 Git 目录或独立测试沙盒' });
       return;
     }
 
     const run = await startNewTaskRun({
       workitemId,
       repoId,
+      testEnvId: testEnvId || undefined,
+      retestOfRunId: retestOfRunId || undefined,
       runner,
       model,
       effort,
@@ -211,6 +221,8 @@ runsRouter.get('/:id', (req, res) => {
     worktreeExists: !run.worktree_path || fs.existsSync(run.worktree_path),
     crossCheckpoint,
     queue: getRunQueue(run.id),
+    runBugs: listRunBugsByRunId(run.id),
+    workitemBugs: listRunBugsByWorkitemId(run.workitem_id),
   });
 });
 
@@ -1322,4 +1334,50 @@ runsRouter.delete('/:id', async (req, res, next) => {
   } catch (err) {
     next(err);
   }
+});
+
+runsRouter.patch('/:id/verdict', (req, res) => {
+  const run = getRunById(req.params.id);
+  if (!run) {
+    res.status(404).json({ error: '未找到执行记录' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(body, 'verdict') || typeof body.verdict !== 'string') {
+    res.status(400).json({ error: '缺少 verdict 字段（仅支持 pass / fail / blocked 或空字符串）' });
+    return;
+  }
+  let verdict: '' | 'pass' | 'fail' | 'blocked';
+  try {
+    verdict = parseStrictTestVerdict(body.verdict);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    return;
+  }
+  const updated = updateAndBroadcastRun(
+    run.id,
+    { test_verdict: verdict, test_verdict_source: 'manual' },
+    { preserveUpdatedAt: true }
+  );
+  res.json({
+    ok: true,
+    run: updated || { ...run, test_verdict: verdict, test_verdict_source: 'manual' },
+  });
+});
+
+runsRouter.get('/:id/screenshots', (req, res) => {
+  const run = getRunById(req.params.id);
+  if (!run) {
+    res.status(404).json({ error: '未找到执行记录' });
+    return;
+  }
+  const repo = run.repo_id ? getRepoById(run.repo_id) : undefined;
+  const rawSeq = typeof req.query.reportEventSeq === 'string' ? Number(req.query.reportEventSeq) : NaN;
+  const reportEventSeq = Number.isInteger(rawSeq) && rawSeq > 0 ? rawSeq : undefined;
+  const events = listRunMessageEvents(run.id);
+  const screenshots = listRunScreenshots(run, events, repo?.local_path, { reportEventSeq });
+  res.json({
+    screenshots,
+    worktreePath: run.worktree_path || '',
+  });
 });

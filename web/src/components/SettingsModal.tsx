@@ -8,6 +8,7 @@ import {
   ChevronUp,
   Cpu,
   ExternalLink,
+  FlaskConical,
   FolderGit2,
   FolderOpen,
   HardDrive,
@@ -35,7 +36,12 @@ import {
 } from './diff/deliveryHelpers';
 import { YUNXIAO_PAT_URL, type HelpGuideSection } from './HelpGuideModal';
 import { StorageCleanupTab } from './StorageCleanupTab';
-import { DEFAULT_QUICK_PROMPT_PRESETS } from './TaskDetailPane';
+import {
+  DEFAULT_QUICK_PROMPT_PRESETS,
+  DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS,
+  QA_WORKITEM_QUICK_PROMPT_PRESETS,
+} from './TaskDetailPane';
+import { TestEnvSettingsTab } from './TestEnvSettingsTab';
 import type {
   CliInfo,
   ModelOption,
@@ -46,18 +52,23 @@ import type {
   RunnerModelsCatalog,
   RunnerType,
   SafeSettings,
+  SafeTestEnvProfile,
   SafeYunxiaoProfile,
   ThemeMode,
   WorktreeDepsMode,
 } from '../types';
 
+export type SettingsTab = 'repos' | 'test-envs' | 'yunxiao' | 'ai' | 'storage';
+export type PresetGroupType = 'task' | 'testcase' | 'review';
+
 interface SettingsModalProps {
   open: boolean;
-  initialTab: 'repos' | 'yunxiao' | 'ai' | 'storage';
-  initialPresetGroup?: 'task' | 'review';
+  initialTab: SettingsTab;
+  initialPresetGroup?: PresetGroupType;
   focusPresetsToken?: number;
   settings: SafeSettings | null;
   yunxiaoProfiles: SafeYunxiaoProfile[];
+  testEnvProfiles: SafeTestEnvProfile[];
   clis: CliInfo[];
   modelsCatalog: RunnerModelsCatalog | null;
   repos: RepoRecord[];
@@ -68,6 +79,7 @@ interface SettingsModalProps {
   onOpenUpdateModal: () => void;
   onClose: () => void;
   onSaved: (opts?: { resetYunxiaoContext?: boolean }) => Promise<void>;
+  onTestEnvProfilesChange?: (next: SafeTestEnvProfile[]) => void;
   onModelsCatalogUpdated?: (catalog: RunnerModelsCatalog) => void;
   onStorageCleaned?: () => Promise<void>;
 }
@@ -158,6 +170,7 @@ export function SettingsModal({
   focusPresetsToken = 0,
   settings,
   yunxiaoProfiles,
+  testEnvProfiles,
   clis,
   modelsCatalog,
   repos,
@@ -168,10 +181,11 @@ export function SettingsModal({
   onOpenUpdateModal,
   onClose,
   onSaved,
+  onTestEnvProfilesChange,
   onModelsCatalogUpdated,
   onStorageCleaned,
 }: SettingsModalProps) {
-  const [tab, setTab] = useState<'repos' | 'yunxiao' | 'ai' | 'storage'>(initialTab);
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [cliList, setCliList] = useState<CliInfo[]>(clis);
 
   // Repo form
@@ -221,10 +235,13 @@ export function SettingsModal({
   const [selectedCapCli, setSelectedCapCli] = useState<RunnerType>('agy');
   const [capPanelOpen, setCapPanelOpen] = useState(false);
 
-  // Quick Prompt Presets manager (01 需求快捷指令 & 03 互审快捷指令)
-  const [presetGroup, setPresetGroup] = useState<'task' | 'review'>(initialPresetGroup);
+  // Quick Prompt Presets manager (01 需求快捷指令 / 01 用例测试指令 / 03 互审快捷指令)
+  const [presetGroup, setPresetGroup] = useState<PresetGroupType>(initialPresetGroup);
   const [quickPresets, setQuickPresets] = useState<QuickPromptPreset[]>(
     () => DEFAULT_QUICK_PROMPT_PRESETS
+  );
+  const [testcasePresets, setTestcasePresets] = useState<QuickPromptPreset[]>(
+    () => DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS
   );
   const [reviewPresets, setReviewPresets] = useState<QuickPromptPreset[]>(
     () => REVIEW_PROMPT_PRESETS
@@ -312,6 +329,11 @@ export function SettingsModal({
       settings.quick_prompt_presets
         ? settings.quick_prompt_presets.map((item) => ({ ...item }))
         : DEFAULT_QUICK_PROMPT_PRESETS.map((item) => ({ ...item }))
+    );
+    setTestcasePresets(
+      settings.testcase_quick_prompt_presets
+        ? settings.testcase_quick_prompt_presets.map((item) => ({ ...item }))
+        : DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS.map((item) => ({ ...item }))
     );
     setReviewPresets(
       settings.review_prompt_presets
@@ -610,15 +632,52 @@ export function SettingsModal({
     }
   };
 
-  const activePresets = presetGroup === 'review' ? reviewPresets : quickPresets;
+  const activePresets =
+    presetGroup === 'review'
+      ? reviewPresets
+      : presetGroup === 'testcase'
+        ? testcasePresets
+        : quickPresets;
   const activePresetField =
-    presetGroup === 'review' ? 'review_prompt_presets' : 'quick_prompt_presets';
-  const activePresetTitle = presetGroup === 'review' ? '互审快捷指令' : '需求快捷指令';
+    presetGroup === 'review'
+      ? 'review_prompt_presets'
+      : presetGroup === 'testcase'
+        ? 'testcase_quick_prompt_presets'
+        : 'quick_prompt_presets';
+  const activePresetTitle =
+    presetGroup === 'review'
+      ? '互审快捷指令'
+      : presetGroup === 'testcase'
+        ? '用例测试快捷指令'
+        : '需求快捷指令';
   const activePresetDefaults =
-    presetGroup === 'review' ? REVIEW_PROMPT_PRESETS : DEFAULT_QUICK_PROMPT_PRESETS;
+    presetGroup === 'review'
+      ? REVIEW_PROMPT_PRESETS
+      : presetGroup === 'testcase'
+        ? DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS
+        : DEFAULT_QUICK_PROMPT_PRESETS;
   const setActivePresets = (next: QuickPromptPreset[]) => {
     if (presetGroup === 'review') setReviewPresets(next);
+    else if (presetGroup === 'testcase') setTestcasePresets(next);
     else setQuickPresets(next);
+  };
+
+  const handleAppendQaTaskPresets = async () => {
+    const existingLabels = new Set(quickPresets.map((p) => p.label));
+    const toAdd = QA_WORKITEM_QUICK_PROMPT_PRESETS.filter((p) => !existingLabels.has(p.label));
+    if (toAdd.length === 0) {
+      setMsg({ type: 'ok', text: '测试常用工作项指令已全部存在，无需重复添加' });
+      return;
+    }
+    if (quickPresets.length + toAdd.length > 20) {
+      setMsg({ type: 'err', text: '快捷指令总数超出 20 条上限，请先删除部分指令后再追加' });
+      return;
+    }
+    const prev = quickPresets.map((item) => ({ ...item }));
+    const next = [...prev, ...toAdd.map((item) => ({ ...item }))];
+    setQuickPresets(next);
+    const ok = await persistPresets(next, `已追加 ${toAdd.length} 条测试常用需求/验收指令`);
+    if (!ok) setQuickPresets(prev);
   };
 
   const persistPresets = async (
@@ -862,6 +921,21 @@ export function SettingsModal({
             >
               <FolderGit2 className="w-3.5 h-3.5" />
               <span>本地项目 ({repos.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTab('test-envs');
+                setMsg(null);
+              }}
+              className={`inline-flex items-center gap-1.5 pb-2.5 pt-0.5 border-b-2 -mb-px transition-colors cursor-pointer ${
+                tab === 'test-envs'
+                  ? 'border-[#18181B] text-[#111113] font-semibold'
+                  : 'border-transparent text-[#71717A] hover:text-[#111113] font-medium'
+              }`}
+            >
+              <FlaskConical className="w-3.5 h-3.5" />
+              <span>测试环境 ({testEnvProfiles.length})</span>
             </button>
             <button
               type="button"
@@ -1853,6 +1927,21 @@ export function SettingsModal({
                       <button
                         type="button"
                         onClick={() => {
+                          setPresetGroup('testcase');
+                          setPresetFormOpen(false);
+                          setEditingPresetIdx(null);
+                        }}
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                          presetGroup === 'testcase'
+                            ? 'bg-[#18181B] text-white'
+                            : 'text-[#52525B] hover:text-[#111113]'
+                        }`}
+                      >
+                        01 用例测试 ({testcasePresets.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
                           setPresetGroup('review');
                           setPresetFormOpen(false);
                           setEditingPresetIdx(null);
@@ -1867,7 +1956,19 @@ export function SettingsModal({
                       </button>
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {presetGroup === 'task' && (
+                      <button
+                        type="button"
+                        disabled={savingPresets}
+                        onClick={() => void handleAppendQaTaskPresets()}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-sky-200 bg-sky-50 hover:bg-sky-100 text-[11px] font-medium text-sky-800 cursor-pointer disabled:opacity-45 transition"
+                        title="往需求补充指令中一键追加测试常用的「生成用例」「Bug 实测验收」指令"
+                      >
+                        <FlaskConical className="w-3 h-3" />
+                        <span>追加测试指令</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={savingPresets}
@@ -1892,7 +1993,9 @@ export function SettingsModal({
                 <p className="text-[11px] text-[#71717A] -mt-1">
                   {presetGroup === 'review'
                     ? '在「03 审阅与交付」的双 AI 互审 / 修复补充 Prompt 中一键注入（最高优先级），支持自由增删、修改与上下调整顺序（即时保存，上限 20 条）。'
-                    : '在「01 需求与补充」的人工补充要求中一键注入，支持自由增删、修改与上下调整顺序（即时保存，上限 20 条）。'}
+                    : presetGroup === 'testcase'
+                      ? '在云效「测试用例库 → 01 用例与补充」中一键注入测试常用要求，支持自由增删、修改与排序（即时保存，上限 20 条）。'
+                      : '在「01 需求与补充」的人工补充要求中一键注入，支持自由增删、修改与上下调整顺序（即时保存，上限 20 条）。'}
                 </p>
 
                 {presetFormOpen && (
@@ -2020,6 +2123,15 @@ export function SettingsModal({
                 )}
               </div>
             </div>
+          )}
+
+          {tab === 'test-envs' && (
+            <TestEnvSettingsTab
+              profiles={testEnvProfiles}
+              onProfilesChange={(next) => {
+                onTestEnvProfilesChange?.(next);
+              }}
+            />
           )}
 
           {tab === 'storage' && <StorageCleanupTab onCleaned={onStorageCleaned || onSaved} />}

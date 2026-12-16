@@ -124,6 +124,22 @@ db.exec(`
     updated_at INTEGER NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS test_env_profiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    base_url TEXT NOT NULL DEFAULT '',
+    browser_mode TEXT NOT NULL DEFAULT 'fresh_headed',
+    cdp_port INTEGER NOT NULL DEFAULT 9222,
+    auth_type TEXT NOT NULL DEFAULT 'none',
+    storage_entries TEXT NOT NULL DEFAULT '[]',
+    login_url TEXT NOT NULL DEFAULT '',
+    username TEXT NOT NULL DEFAULT '',
+    password TEXT NOT NULL DEFAULT '',
+    extra_notes TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS run_followup_queue (
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
@@ -134,6 +150,27 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_run_followup_queue_run
     ON run_followup_queue (run_id, sort_order ASC, created_at ASC);
+
+  CREATE TABLE IF NOT EXISTS run_bugs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    workitem_id TEXT NOT NULL DEFAULT '',
+    profile_id TEXT NOT NULL DEFAULT '',
+    org_id TEXT NOT NULL DEFAULT '',
+    project_id TEXT NOT NULL DEFAULT '',
+    bug_id TEXT NOT NULL,
+    serial_number TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    web_url TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    UNIQUE(run_id, profile_id, org_id, bug_id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_run_bugs_run_id
+    ON run_bugs (run_id, created_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_run_bugs_workitem_id
+    ON run_bugs (workitem_id, created_at DESC);
 
   -- Keep the durable row in place until the CLI accepts it. Restarting the
   -- server releases unconfirmed dispatches automatically with this connection.
@@ -175,10 +212,29 @@ for (const [col, def] of [
   ['synced_yunxiao_state', 'TEXT'],
   ['cross_state', "TEXT NOT NULL DEFAULT ''"],
   ['repo_common_dir', "TEXT NOT NULL DEFAULT ''"],
+  ['test_env_id', "TEXT NOT NULL DEFAULT ''"],
+  ['test_env_name', "TEXT NOT NULL DEFAULT ''"],
+  ['test_verdict', "TEXT NOT NULL DEFAULT ''"],
+  ['test_verdict_source', "TEXT NOT NULL DEFAULT ''"],
+  ['test_executed_at', 'INTEGER NOT NULL DEFAULT 0'],
+  ['test_env_snapshot', "TEXT NOT NULL DEFAULT ''"],
+  ['test_env_updated_at', 'INTEGER NOT NULL DEFAULT 0'],
+  ['retest_of_run_id', "TEXT NOT NULL DEFAULT ''"],
 ] as const) {
   if (!runCols.has(col)) {
     db.exec(`ALTER TABLE runs ADD COLUMN ${col} ${def};`);
   }
+}
+
+// One-time safe backfill for legacy test runs so sidebar latestTestRun stays accurate across upgrades
+if (!runCols.has('test_executed_at')) {
+  db.exec(`
+    UPDATE runs
+    SET test_executed_at = created_at
+    WHERE test_executed_at = 0
+      AND mode = 'execute'
+      AND (workitem_id LIKE 'tc:%' OR repo_id = '__testcase_scratch__' OR test_verdict != '' OR test_env_id != '');
+  `);
 }
 
 const prefCols = new Set(
@@ -195,6 +251,7 @@ for (const col of [
   'review_effort',
   'review_dialogue_mode',
   'review_custom_prompt',
+  'test_env_id',
 ] as const) {
   if (!prefCols.has(col)) {
     db.exec(`ALTER TABLE workitem_prefs ADD COLUMN ${col} TEXT NOT NULL DEFAULT '';`);
@@ -213,6 +270,7 @@ export interface AppSettings {
   default_runner: 'agy' | 'codex' | 'claude' | 'pi';
   default_permission_mode: 'workspace' | 'full' | 'readonly';
   last_used_repo_id: string;
+  last_used_test_env_id: string;
   last_used_runner: string;
   last_used_model: string;
   last_used_effort: string;
@@ -226,6 +284,7 @@ export interface AppSettings {
   openai_api_key: string;
   openai_model: string;
   quick_prompt_presets: string;
+  testcase_quick_prompt_presets: string;
   review_prompt_presets: string;
 }
 
@@ -241,6 +300,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   default_runner: 'agy',
   default_permission_mode: 'workspace',
   last_used_repo_id: '',
+  last_used_test_env_id: '',
   last_used_runner: '',
   last_used_model: '',
   last_used_effort: '',
@@ -254,6 +314,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   openai_api_key: '',
   openai_model: 'gpt-4o',
   quick_prompt_presets: '',
+  testcase_quick_prompt_presets: '',
   review_prompt_presets: '',
 };
 
@@ -467,6 +528,94 @@ export function deleteYunxiaoProfile(id: string): void {
   db.prepare('DELETE FROM yunxiao_profiles WHERE id = ?').run(id);
 }
 
+export interface TestEnvProfileRecord {
+  id: string;
+  name: string;
+  base_url: string;
+  browser_mode: 'fresh_headed' | 'fresh_headless' | 'cdp_reuse';
+  cdp_port: number;
+  auth_type: 'none' | 'storage' | 'credentials';
+  storage_entries: string;
+  login_url: string;
+  username: string;
+  password: string;
+  extra_notes: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export function listTestEnvProfiles(): TestEnvProfileRecord[] {
+  return db
+    .prepare('SELECT * FROM test_env_profiles ORDER BY updated_at DESC, created_at ASC')
+    .all() as unknown as TestEnvProfileRecord[];
+}
+
+export function getTestEnvProfileById(id: string): TestEnvProfileRecord | undefined {
+  return db
+    .prepare('SELECT * FROM test_env_profiles WHERE id = ?')
+    .get(id) as unknown as TestEnvProfileRecord | undefined;
+}
+
+export function upsertTestEnvProfile(
+  profile: Omit<TestEnvProfileRecord, 'updated_at'> & { updated_at?: number }
+): TestEnvProfileRecord {
+  const now = profile.updated_at ?? Date.now();
+  const next: TestEnvProfileRecord = {
+    ...profile,
+    updated_at: now,
+  };
+  db.prepare(`
+    INSERT INTO test_env_profiles (
+      id, name, base_url, browser_mode, cdp_port, auth_type, storage_entries,
+      login_url, username, password, extra_notes, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      base_url = excluded.base_url,
+      browser_mode = excluded.browser_mode,
+      cdp_port = excluded.cdp_port,
+      auth_type = excluded.auth_type,
+      storage_entries = excluded.storage_entries,
+      login_url = excluded.login_url,
+      username = excluded.username,
+      password = excluded.password,
+      extra_notes = excluded.extra_notes,
+      updated_at = excluded.updated_at
+  `).run(
+    next.id,
+    next.name,
+    next.base_url,
+    next.browser_mode,
+    next.cdp_port,
+    next.auth_type,
+    next.storage_entries,
+    next.login_url,
+    next.username,
+    next.password,
+    next.extra_notes,
+    next.created_at,
+    next.updated_at
+  );
+  return next;
+}
+
+export function deleteTestEnvProfile(id: string): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM test_env_profiles WHERE id = ?').run(id);
+    db.prepare("UPDATE workitem_prefs SET test_env_id = '' WHERE test_env_id = ?").run(id);
+    db.prepare("UPDATE settings SET value = '' WHERE key = 'last_used_test_env_id' AND value = ?").run(id);
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
 export type RunStatus =
   | 'queued'
   | 'running'
@@ -546,11 +695,33 @@ export interface RunRecord {
   synced_yunxiao_state?: string | null;
   cross_state?: string;
   repo_common_dir?: string;
+  test_env_id?: string;
+  test_env_name?: string;
+  test_verdict?: '' | 'pass' | 'fail' | 'blocked';
+  test_verdict_source?: '' | 'auto' | 'manual';
+  test_executed_at?: number;
+  test_env_snapshot?: string;
+  test_env_updated_at?: number;
+  retest_of_run_id?: string;
   summary: string;
   error_message: string;
   mr_url: string;
   created_at: number;
   updated_at: number;
+}
+
+export interface RunBugRecord {
+  id?: number;
+  run_id: string;
+  workitem_id: string;
+  profile_id: string;
+  org_id: string;
+  project_id: string;
+  bug_id: string;
+  serial_number: string;
+  subject: string;
+  web_url: string;
+  created_at: number;
 }
 
 export function createRunRecord(run: RunRecord): RunRecord {
@@ -560,8 +731,10 @@ export function createRunRecord(run: RunRecord): RunRecord {
       repo_id, runner, model, effort, actual_model, actual_effort, last_usage, permission_mode,
       workspace_mode, mode, status, branch_name, base_branch, worktree_path, session_id,
       user_notes, synced_user_notes, synced_user_images, synced_user_attachments, synced_yunxiao_state, cross_state,
-      repo_common_dir, summary, error_message, mr_url, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      repo_common_dir, test_env_id, test_env_name, test_verdict, test_verdict_source,
+      test_executed_at, test_env_snapshot, test_env_updated_at, retest_of_run_id,
+      summary, error_message, mr_url, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     run.id,
     run.workitem_id,
@@ -590,6 +763,14 @@ export function createRunRecord(run: RunRecord): RunRecord {
     run.synced_yunxiao_state ?? null,
     run.cross_state ?? '',
     run.repo_common_dir ?? '',
+    run.test_env_id ?? '',
+    run.test_env_name ?? '',
+    run.test_verdict ?? '',
+    run.test_verdict_source ?? '',
+    run.test_executed_at ?? 0,
+    run.test_env_snapshot ?? '',
+    run.test_env_updated_at ?? 0,
+    run.retest_of_run_id ?? '',
     run.summary,
     run.error_message,
     run.mr_url,
@@ -599,19 +780,26 @@ export function createRunRecord(run: RunRecord): RunRecord {
   return run;
 }
 
-export function updateRunRecord(id: string, patch: Partial<RunRecord>): RunRecord | undefined {
+export function updateRunRecord(
+  id: string,
+  patch: Partial<RunRecord>,
+  opts?: { preserveUpdatedAt?: boolean }
+): RunRecord | undefined {
   const existing = getRunById(id);
   if (!existing) return undefined;
   const next: RunRecord = {
     ...existing,
     ...patch,
-    updated_at: Date.now(),
+    updated_at: opts?.preserveUpdatedAt ? existing.updated_at : Date.now(),
   };
   db.prepare(`
     UPDATE runs SET
       workitem_subject = ?, mode = ?, status = ?, branch_name = ?, base_branch = ?, worktree_path = ?,
       session_id = ?, user_notes = ?, synced_user_notes = ?, synced_user_images = ?, synced_user_attachments = ?,
-      synced_yunxiao_state = ?, cross_state = ?, repo_common_dir = ?, summary = ?, error_message = ?, mr_url = ?,
+      synced_yunxiao_state = ?, cross_state = ?, repo_common_dir = ?, test_env_id = ?, test_env_name = ?,
+      test_verdict = ?, test_verdict_source = ?, test_executed_at = ?, test_env_snapshot = ?,
+      test_env_updated_at = ?, retest_of_run_id = ?,
+      summary = ?, error_message = ?, mr_url = ?,
       runner = ?, model = ?, effort = ?, actual_model = ?, actual_effort = ?, last_usage = ?,
       permission_mode = ?, updated_at = ?
     WHERE id = ?
@@ -630,6 +818,14 @@ export function updateRunRecord(id: string, patch: Partial<RunRecord>): RunRecor
     next.synced_yunxiao_state ?? null,
     next.cross_state ?? '',
     next.repo_common_dir ?? '',
+    next.test_env_id ?? '',
+    next.test_env_name ?? '',
+    next.test_verdict ?? '',
+    next.test_verdict_source ?? '',
+    next.test_executed_at ?? 0,
+    next.test_env_snapshot ?? '',
+    next.test_env_updated_at ?? 0,
+    next.retest_of_run_id ?? '',
     next.summary,
     next.error_message,
     next.mr_url,
@@ -700,6 +896,62 @@ export function getLatestRunsByWorkitem(): Map<string, RunRecord> {
   return map;
 }
 
+export function getLatestTestRunsByWorkitem(): Map<string, RunRecord> {
+  const rows = db
+    .prepare(
+      `SELECT * FROM runs
+       WHERE test_executed_at > 0
+       ORDER BY test_executed_at DESC, created_at DESC, id DESC`
+    )
+    .all() as unknown as RunRecord[];
+  const map = new Map<string, RunRecord>();
+  for (const r of rows) {
+    if (!map.has(r.workitem_id)) map.set(r.workitem_id, r);
+  }
+  return map;
+}
+
+export function recordRunBug(bug: Omit<RunBugRecord, 'id'>): RunBugRecord {
+  db.prepare(
+    `INSERT OR REPLACE INTO run_bugs (
+      run_id, workitem_id, profile_id, org_id, project_id, bug_id, serial_number, subject, web_url, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    bug.run_id,
+    bug.workitem_id,
+    bug.profile_id,
+    bug.org_id,
+    bug.project_id,
+    bug.bug_id,
+    bug.serial_number,
+    bug.subject,
+    bug.web_url,
+    bug.created_at
+  );
+  return bug;
+}
+
+export function listRunBugsByRunId(runId: string): RunBugRecord[] {
+  if (!runId) return [];
+  return db
+    .prepare('SELECT * FROM run_bugs WHERE run_id = ? ORDER BY created_at DESC')
+    .all(runId) as unknown as RunBugRecord[];
+}
+
+export function listRunBugsByWorkitemId(workitemId: string): RunBugRecord[] {
+  if (!workitemId) return [];
+  return db
+    .prepare('SELECT * FROM run_bugs WHERE workitem_id = ? ORDER BY created_at DESC LIMIT 50')
+    .all(workitemId) as unknown as RunBugRecord[];
+}
+
+export function listRunMessageEvents(runId: string): RunEventRecord[] {
+  if (!runId) return [];
+  return db
+    .prepare("SELECT * FROM run_events WHERE run_id = ? AND kind = 'message' ORDER BY seq ASC")
+    .all(runId) as unknown as RunEventRecord[];
+}
+
 export function deleteRunRecord(id: string): void {
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -707,6 +959,7 @@ export function deleteRunRecord(id: string): void {
       'DELETE FROM dispatching_followups WHERE id IN (SELECT id FROM run_followup_queue WHERE run_id = ?)'
     ).run(id);
     db.prepare('DELETE FROM run_followup_queue WHERE run_id = ?').run(id);
+    db.prepare('DELETE FROM run_bugs WHERE run_id = ?').run(id);
     db.prepare('DELETE FROM run_events WHERE run_id = ?').run(id);
     db.prepare('DELETE FROM runs WHERE id = ?').run(id);
     db.exec('COMMIT');
@@ -1310,6 +1563,7 @@ export interface WorkitemPrefsRecord {
   repo_id: string;
   base_branch: string;
   workspace_mode: string;
+  test_env_id: string;
   runner: string;
   model: string;
   effort: string;
@@ -1345,6 +1599,7 @@ export function upsertWorkitemPrefs(
     repo_id: patch.repo_id ?? existing?.repo_id ?? '',
     base_branch: patch.base_branch ?? existing?.base_branch ?? '',
     workspace_mode: patch.workspace_mode ?? existing?.workspace_mode ?? 'worktree',
+    test_env_id: patch.test_env_id ?? existing?.test_env_id ?? '',
     runner: patch.runner ?? existing?.runner ?? '',
     model: patch.model ?? existing?.model ?? '',
     effort: patch.effort ?? existing?.effort ?? '',
@@ -1362,14 +1617,15 @@ export function upsertWorkitemPrefs(
 
   db.prepare(`
     INSERT INTO workitem_prefs (
-      workitem_id, repo_id, base_branch, workspace_mode, runner, model, effort, permission_mode,
+      workitem_id, repo_id, base_branch, workspace_mode, test_env_id, runner, model, effort, permission_mode,
       review_runner, review_model, review_effort, review_dialogue_mode, review_custom_prompt,
       user_notes, user_images, user_attachments, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(workitem_id) DO UPDATE SET
       repo_id = excluded.repo_id,
       base_branch = excluded.base_branch,
       workspace_mode = excluded.workspace_mode,
+      test_env_id = excluded.test_env_id,
       runner = excluded.runner,
       model = excluded.model,
       effort = excluded.effort,
@@ -1388,6 +1644,7 @@ export function upsertWorkitemPrefs(
     next.repo_id,
     next.base_branch,
     next.workspace_mode,
+    next.test_env_id,
     next.runner,
     next.model,
     next.effort,

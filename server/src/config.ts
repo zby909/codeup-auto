@@ -215,7 +215,7 @@ function extractTokenLine(raw: string): string {
 
 export function maskSecret(value: string): string {
   if (!value) return '';
-  if (value.length <= 8) return '••••••••';
+  if (value.length <= 14) return '••••••••';
   return `${value.slice(0, 4)}••••••${value.slice(-4)}`;
 }
 
@@ -253,20 +253,12 @@ export interface QuickPromptPreset {
 
 export const DEFAULT_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
   {
-    label: '先盘点线上已有差异',
-    text: '先完整盘点当前代码库中已实现的功能与需求文档的差异，列出已实现/待补充/需改造清单，避免重复开发。',
-  },
-  {
     label: '仅前端（接口先 Mock）',
     text: '仅负责前端实现；若后端接口尚未就绪，请先按需求定义清晰 TypeScript 类型与 Mock 占位，并在方案中列出接口契约。',
   },
   {
     label: '最小范围修改',
     text: '请严格控制修改范围，不做无关文件格式化或重构，保持项目既有代码风格与公共组件复用。',
-  },
-  {
-    label: '自查空态/异常/权限',
-    text: '请重点自查空状态、Loading、接口报错兜底与权限边界条件，并在方案中注明关键自测点。',
   },
   {
     label: '浏览器测试复用调试端口',
@@ -294,6 +286,44 @@ export const DEFAULT_REVIEW_PROMPT_PRESETS: QuickPromptPreset[] = [
   {
     label: '检查性能与重复请求',
     text: '重点排查是否存在不必要的重复接口请求、全量重渲染或内存/监听泄漏风险。',
+  },
+];
+
+export const DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
+  {
+    label: '按步骤实测并留关键截图',
+    text: '严格按用例的前置条件、操作步骤与预期结果逐条实测，关键页面状态和失败现场必须截图保存到当前工作目录，并在结果表格中逐条附截图链接。',
+  },
+  {
+    label: '新开独立浏览器并行验证',
+    text: '请新开独立空白浏览器（非无头可见窗口）执行本用例，不要复用本机共享调试端口，避免与其他并行测试窗口冲突。',
+  },
+  {
+    label: '浏览器测试复用调试端口',
+    text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
+  },
+  {
+    label: '重点校验接口参数与返回码',
+    text: '实测过程中同步观察 Network 请求或通过 Apifox CLI 核对接口请求参数、HTTP 状态码与响应体，若接口数据异常请记录具体 URL、Payload 与返回内容。',
+  },
+  {
+    label: '输出结构化缺陷复现说明',
+    text: '若本条用例实测失败，请额外输出一段可直接提缺陷单的结构化复现说明（含测试环境、前置条件、复现步骤、预期结果、实际结果与关键截图路径）。',
+  },
+];
+
+export const QA_WORKITEM_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
+  {
+    label: '按需求生成测试用例',
+    text: '请基于当前需求正文、评论与附件，输出结构化测试用例清单（覆盖正向主流程、反向异常、边界值、权限与空态），包含：用例编号、标题、优先级、前置条件、操作步骤、预期结果。',
+  },
+  {
+    label: '按 Bug 步骤实测验收',
+    text: '请严格按该缺陷单的描述与最新评论，在测试环境中实际复现并验证是否已修复；附上关键截图与接口现象，并明确给出「验证通过 / 验证不通过（需打回）」结论。',
+  },
+  {
+    label: '浏览器测试复用调试端口',
+    text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
   },
 ];
 

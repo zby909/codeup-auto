@@ -8,12 +8,20 @@ import {
   getRepoById,
   getRunById,
   getSettings,
+  getTestEnvProfileById,
   getWorkitemPrefs,
   recentRunMessages,
   saveSettings,
   upsertWorkitemPrefs,
   type RunRecord,
+  type TestEnvProfileRecord,
 } from '../db/index.js';
+import {
+  buildTestEnvSnapshot,
+  extractTestVerdict,
+  parseStorageEntries,
+  sanitizeUrlForDisplay,
+} from '../testing/service.js';
 import {
   assertWorktreeBranchMatch,
   createTaskWorktree,
@@ -246,6 +254,8 @@ async function fetchLatestYunxiaoWorkitemQuiet(
 export async function startNewTaskRun(input: {
   workitemId: string;
   repoId?: string;
+  testEnvId?: string;
+  retestOfRunId?: string;
   runner: RunnerType;
   model?: string;
   effort?: string;
@@ -270,10 +280,12 @@ export async function startNewTaskRun(input: {
 
   const isTestcase = isTestcaseWorkitemId(input.workitemId);
   const rawRepoId = (input.repoId || '').trim();
-  const isScratchTestcase = isTestcase && (!rawRepoId || rawRepoId === SCRATCH_REPO_ID);
+  const isScratchRun = rawRepoId === SCRATCH_REPO_ID || (isTestcase && !rawRepoId);
+  const rawTestEnvId = (input.testEnvId || '').trim();
+  let testEnv: TestEnvProfileRecord | null = null;
   let workspaceMode: WorkspaceMode = input.workspaceMode === 'direct' ? 'direct' : 'worktree';
   let repo: NonNullable<ReturnType<typeof getRepoById>> | null = null;
-  let isNonGit = isScratchTestcase;
+  let isNonGit = isScratchRun;
   let repoPhysKey = '';
   let acquiredDirectLock = false;
   let initialRun!: RunRecord;
@@ -287,10 +299,18 @@ export async function startNewTaskRun(input: {
   let repoCommonDir = '';
   let pending!: PendingRunGuard;
   let prevPrefsUpdatedAt = 0;
+  let isInitialTestExec = false;
 
   try {
     prevPrefsUpdatedAt = getWorkitemPrefs(input.workitemId)?.updated_at || 0;
-    if (!isScratchTestcase) {
+    if (rawTestEnvId) {
+      const foundEnv = getTestEnvProfileById(rawTestEnvId);
+      if (!foundEnv) {
+        throw Object.assign(new Error('所选测试环境预设不存在，请刷新或重新选择'), { status: 400 });
+      }
+      testEnv = foundEnv;
+    }
+    if (!isScratchRun) {
       const foundRepo = rawRepoId ? getRepoById(rawRepoId) : undefined;
       if (!foundRepo) {
         throw new Error('所选本地项目/代码仓库不存在，请先在设置中添加目录');
@@ -374,6 +394,7 @@ export async function startNewTaskRun(input: {
         repo_id: effectiveRepoId,
         base_branch: baseBranch,
         workspace_mode: workspaceMode,
+        test_env_id: testEnv?.id || '',
         runner: input.runner,
         model,
         effort,
@@ -382,6 +403,7 @@ export async function startNewTaskRun(input: {
       });
       saveSettings({
         ...(repo ? { last_used_repo_id: repo.id } : {}),
+        ...(testEnv ? { last_used_test_env_id: testEnv.id } : {}),
         last_used_runner: input.runner,
         last_used_model: model,
         last_used_effort: effort,
@@ -389,6 +411,8 @@ export async function startNewTaskRun(input: {
       });
     }
 
+    isInitialTestExec =
+      input.mode === 'execute' && (isTestcase || isScratchRun || Boolean(testEnv));
     initialRun = createRunRecord({
       id: runId,
       workitem_id: workitem.id,
@@ -416,6 +440,14 @@ export async function startNewTaskRun(input: {
       synced_user_images: '[]',
       synced_user_attachments: '[]',
       repo_common_dir: repoCommonDir,
+      test_env_id: testEnv?.id || '',
+      test_env_name: testEnv?.name || '',
+      test_verdict: '',
+      test_verdict_source: '',
+      test_executed_at: isInitialTestExec ? now : 0,
+      test_env_snapshot: testEnv ? buildTestEnvSnapshot(testEnv) : '',
+      test_env_updated_at: testEnv ? testEnv.updated_at : 0,
+      retest_of_run_id: (input.retestOfRunId || '').trim(),
       summary: '',
       error_message: '',
       mr_url: '',
@@ -437,7 +469,7 @@ export async function startNewTaskRun(input: {
       let targetDir = '';
       let boundBranch = '';
       const requireWritable = input.mode === 'execute' && permissionMode !== 'readonly';
-      if (isScratchTestcase) {
+      if (isScratchRun) {
         const scratchDir = path.join(RUN_ASSETS_DIR, runId, 'workspace');
         fs.mkdirSync(scratchDir, { recursive: true });
         targetDir = scratchDir;
@@ -449,8 +481,8 @@ export async function startNewTaskRun(input: {
         });
         recordAndEmit(runId, {
           kind: 'system',
-          title: '独立测试工作区已就绪',
-          content: `工作目录: ${scratchDir}\n模式: 免绑代码仓库的独立测试沙盒，AI 可调用浏览器调试端口 / Apifox CLI 等工具验证用例，并将测试截图保存在此目录中。`,
+          title: '独立测试沙盒已就绪',
+          content: `工作目录: ${scratchDir}\n模式: 免绑代码仓库的独立测试沙盒，AI 可执行浏览器实测 / 接口校验 / 生成用例文档，并将截图与产物保存在此目录中。`,
         });
       } else if (repo && isNonGit) {
         targetDir = repo.local_path;
@@ -593,9 +625,51 @@ export async function startNewTaskRun(input: {
         });
       }
 
+      if (testEnv) {
+        const modeLabel =
+          testEnv.browser_mode === 'fresh_headed'
+            ? '新开独立浏览器（非无头可见）'
+            : testEnv.browser_mode === 'fresh_headless'
+              ? '新开独立浏览器（无头静默）'
+              : `复用调试端口 (127.0.0.1:${Number(testEnv.cdp_port) || 9222})`;
+        const authSummary =
+          testEnv.auth_type === 'storage'
+            ? (() => {
+                const count = parseStorageEntries(testEnv.storage_entries).filter(
+                  (e) => e.key && e.value !== ''
+                ).length;
+                return count > 0
+                  ? input.mode === 'plan'
+                    ? `已配置 ${count} 项存储登录态（只读分析不下发密钥）`
+                    : `已下发 ${count} 项存储登录态配置（待浏览器执行登录）`
+                  : '未配置存储键值';
+              })()
+            : testEnv.auth_type === 'credentials'
+              ? input.mode === 'plan'
+                ? '已配置账号密码登录（只读分析不下发凭据）'
+                : testEnv.username
+                  ? `账号密码登录配置（${testEnv.username}）`
+                  : '账号密码登录配置'
+              : '无额外登录态注入';
+        const safeBaseUrl = sanitizeUrlForDisplay(testEnv.base_url);
+        const envDetails = [
+          safeBaseUrl ? `入口: ${safeBaseUrl}` : '',
+          `浏览器: ${modeLabel}`,
+          `认证: ${authSummary}`,
+        ]
+          .filter(Boolean)
+          .join('\n');
+        recordAndEmit(runId, {
+          kind: 'system',
+          title: `已应用测试环境：${testEnv.name}`,
+          content: envDetails,
+        });
+      }
+
       const prompt = buildInitialPrompt({
         workitem,
         repo,
+        testEnv,
         mode: input.mode,
         workspaceMode,
         isNonGit,
@@ -607,6 +681,10 @@ export async function startNewTaskRun(input: {
       });
 
       const userSummaryLines = [`[${workitem.serialNumber}] ${workitem.subject}`];
+      if (testEnv) {
+        const safeUrl = sanitizeUrlForDisplay(testEnv.base_url);
+        userSummaryLines.push(`\n测试环境：${testEnv.name}${safeUrl ? ` (${safeUrl})` : ''}`);
+      }
       if (input.userNotes?.trim()) {
         userSummaryLines.push(`\n人工补充说明：${input.userNotes.trim()}`);
       }
@@ -625,9 +703,13 @@ export async function startNewTaskRun(input: {
           ? input.mode === 'plan'
             ? '下发用例只读分析'
             : '下发 AI 用例实测任务'
-          : input.mode === 'plan'
-            ? '下发只读规划任务'
-            : '下发编码执行任务',
+          : isScratchRun
+            ? input.mode === 'plan'
+              ? '下发独立沙盒分析任务'
+              : '下发独立沙盒实测任务'
+            : input.mode === 'plan'
+              ? '下发只读规划任务'
+              : '下发编码执行任务',
         content: userSummaryLines.join(''),
         meta: validUserImageFiles.length > 0 ? { userImageFiles: validUserImageFiles } : undefined,
       });
@@ -641,6 +723,7 @@ export async function startNewTaskRun(input: {
         permissionMode,
         provider,
         mode: input.mode,
+        allowAutoVerdict: isInitialTestExec,
         worktreePath: targetDir,
         expectedBranch: boundBranch,
         prompt,
@@ -842,6 +925,26 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
     const prevSyncedImages = parseUploadFilenames(existing.synced_user_images);
     const prevSyncedAttachments = parseUploadFilenames(existing.synced_user_attachments);
 
+    const isScratchContinue = existing.repo_id === SCRATCH_REPO_ID;
+    const isTestRunContinue =
+      isTestcaseWorkitemId(existing.workitem_id) ||
+      isScratchContinue ||
+      Boolean(existing.test_env_id);
+    const isPlanToExecuteTest =
+      existing.mode === 'plan' && nextMode === 'execute' && isTestRunContinue;
+    const latestTestEnvForContinue = existing.test_env_id
+      ? getTestEnvProfileById(existing.test_env_id) || null
+      : null;
+    const testEnvUpdatedForContinue =
+      nextMode === 'execute' &&
+      Boolean(latestTestEnvForContinue) &&
+      (isPlanToExecuteTest ||
+        (latestTestEnvForContinue!.updated_at || 0) > (existing.test_env_updated_at || 0));
+    const allowAutoVerdictContinue =
+      nextMode === 'execute' &&
+      isTestRunContinue &&
+      (isPlanToExecuteTest || !existing.test_verdict);
+
     // NEVER overwrite `branch_name` on continue; defer `synced_user_notes` until CLI actually spawns!
     const updated = updateAndBroadcastRun(existing.id, {
       mode: nextMode,
@@ -852,6 +955,18 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       actual_model: model || (switchingRunner ? '' : existing.actual_model),
       actual_effort: nextEffort || (switchingRunner ? '' : existing.actual_effort),
       ...(switchingRunner || piSessionMissing ? { session_id: '' } : {}),
+      ...(isPlanToExecuteTest
+        ? {
+            test_executed_at: Date.now(),
+            ...(latestTestEnvForContinue
+              ? {
+                  test_env_name: latestTestEnvForContinue.name,
+                  test_env_snapshot: buildTestEnvSnapshot(latestTestEnvForContinue),
+                  test_env_updated_at: latestTestEnvForContinue.updated_at,
+                }
+              : {}),
+          }
+        : {}),
       user_notes: delta.latestNotes,
       cross_state: '',
       status: 'running',
@@ -970,6 +1085,9 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             return;
           }
           const repo = getRepoById(capturedExisting.repo_id) || null;
+          const handoffTestEnv = capturedExisting.test_env_id
+            ? getTestEnvProfileById(capturedExisting.test_env_id) || null
+            : null;
           const handoffYunxiaoImgRes = workitem
             ? await saveWorkitemImagesWithTracking(workitem, capturedExisting.id, {
                 prefix: `yx-handoff-t${turnIndex}`,
@@ -1059,6 +1177,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             workspaceMode: capturedExisting.workspace_mode,
             isNonGit: isNonGitContinue,
             isTestcase: isTestcaseContinue,
+            isScratchSandbox: isScratchContinue,
             steeredFromAbort: input.steeredFromAbort,
             handoff: {
               isEngineSwitch: switchingRunner,
@@ -1076,6 +1195,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
                 size: a.size,
               })),
               repoExtraRules: repo?.extra_rules || '',
+              testEnv: handoffTestEnv,
               latestUserNotes: delta.latestNotes,
               previousRunner: prevRunnerLabel,
               previousUserInstructions,
@@ -1095,6 +1215,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             permissionMode: nextPerm,
             provider,
             mode: nextMode,
+            allowAutoVerdict: allowAutoVerdictContinue,
             worktreePath: capturedExisting.worktree_path,
             expectedBranch: capturedExisting.branch_name,
             prompt,
@@ -1258,7 +1379,9 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             workspaceMode: capturedExisting.workspace_mode,
             isNonGit: isNonGitContinue,
             isTestcase: isTestcaseContinue,
+            isScratchSandbox: isScratchContinue,
             updatedUserNotes: delta.notesChanged ? delta.latestNotes : undefined,
+            updatedTestEnv: testEnvUpdatedForContinue ? latestTestEnvForContinue : null,
             newUserImagesCount: deltaImagePaths.length,
             steeredFromAbort: input.steeredFromAbort,
             yunxiaoDelta:
@@ -1291,6 +1414,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             permissionMode: nextPerm,
             provider,
             mode: nextMode,
+            allowAutoVerdict: allowAutoVerdictContinue,
             worktreePath: capturedExisting.worktree_path,
             expectedBranch: capturedExisting.branch_name,
             prompt,
@@ -1314,6 +1438,9 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
               }
               updateAndBroadcastRun(capturedExisting.id, {
                 ...yunxiaoPatch,
+                ...(testEnvUpdatedForContinue && latestTestEnvForContinue
+                  ? { test_env_updated_at: latestTestEnvForContinue.updated_at }
+                  : {}),
                 synced_user_notes: delta.latestNotes,
                 synced_user_images: JSON.stringify(nextSyncedImages),
                 synced_user_attachments: JSON.stringify(nextSyncedAttachments),
@@ -1366,6 +1493,7 @@ async function executeTurn(opts: {
   permissionMode: PermissionMode;
   provider: string;
   mode: RunMode;
+  allowAutoVerdict?: boolean;
   worktreePath: string;
   expectedBranch?: string;
   prompt: string;
@@ -1551,7 +1679,17 @@ async function executeTurn(opts: {
       const doneRun = getRunById(opts.runId);
       const doneRepo = doneRun?.repo_id ? getRepoById(doneRun.repo_id) : undefined;
       const isDoneTestcase = Boolean(doneRun && isTestcaseWorkitemId(doneRun.workitem_id));
+      const isDoneScratch = Boolean(doneRun && doneRun.repo_id === SCRATCH_REPO_ID);
       const isDoneNonGit = Boolean(doneRun && isNonGitRun(doneRun, doneRepo));
+      const turnSummary = (result.summary || '').trim();
+      const finalSummary = turnSummary || doneRun?.summary || '';
+      // Never overwrite an explicit manual QA verdict, and only extract from THIS turn's real summary
+      const canAutoVerdict =
+        Boolean(opts.allowAutoVerdict) &&
+        opts.mode === 'execute' &&
+        doneRun?.test_verdict_source !== 'manual' &&
+        (isDoneTestcase || isDoneScratch || Boolean(doneRun?.test_env_id));
+      const extractedVerdict = canAutoVerdict && turnSummary ? extractTestVerdict(turnSummary) : '';
       recordAndEmit(opts.runId, {
         kind: 'done',
         title: opts.mode === 'plan' ? '本轮分析已结束' : '本轮执行已结束',
@@ -1559,16 +1697,23 @@ async function executeTurn(opts: {
           opts.mode === 'plan'
             ? isDoneTestcase
               ? '可继续追问细化测试思路，或确认后切换为「开始 AI 测试」。'
-              : '可继续追问细化方案，或确认后切换为「编码执行」。'
+              : isDoneScratch
+                ? '可继续追问细化测试方案，或确认后切换为实测执行。'
+                : '可继续追问细化方案，或确认后切换为「编码执行」。'
             : isDoneTestcase
               ? '可继续追问补充测试场景，或点击上方截图链接查看实测现场。'
-              : isDoneNonGit
-                ? '可继续追问调整，或打开工作目录查看最新产物。'
-                : '可继续追问调整，或前往「审阅与交付」查看代码改动与验证。',
+              : isDoneScratch
+                ? '可继续追问或查看实测截图，发现问题可直接点击「提云效缺陷」。'
+                : isDoneNonGit
+                  ? '可继续追问调整，或打开工作目录查看最新产物。'
+                  : '可继续追问调整，或前往「审阅与交付」查看代码改动与验证。',
       });
       updateAndBroadcastRun(opts.runId, {
         status: 'waiting_review',
-        summary: result.summary || getRunById(opts.runId)?.summary || '',
+        summary: finalSummary,
+        ...(extractedVerdict
+          ? { test_verdict: extractedVerdict, test_verdict_source: 'auto' as const }
+          : {}),
         error_message: '',
       });
       if (hasQueuedFollowups(opts.runId)) {

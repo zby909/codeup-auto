@@ -1,15 +1,19 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowDown,
   ArrowLeftRight,
   ArrowRight,
   Bot,
+  Bug,
+  CheckCircle2,
   ChevronsDownUp,
   ChevronsUpDown,
   Clock,
   Code2,
   Copy,
+  ExternalLink,
   FlaskConical,
   FolderGit2,
   FolderOpen,
@@ -25,10 +29,11 @@ import {
   Square,
   TerminalSquare,
   X,
+  XCircle,
   Zap,
 } from 'lucide-react';
 import { api } from '../api';
-import { ImageLightbox } from './ImageLightbox';
+import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
 import {
   SCRATCH_REPO_ID,
   type CliInfo,
@@ -37,6 +42,7 @@ import {
   type PermissionMode,
   type QueuedFollowupItem,
   type RepoRecord,
+  type RunBugRecord,
   type RunEventRecord,
   type RunEventsMeta,
   type RunMode,
@@ -44,10 +50,11 @@ import {
   type RunnerType,
   type RunRecord,
   type StreamDeltaState,
+  type TestVerdict,
   type UploadedImage,
   type WorkitemDetail,
 } from '../types';
-import { MarkdownView } from './MarkdownView';
+import { extractPreviewImagesFromMarkdown, MarkdownView } from './MarkdownView';
 import { PermissionSelect } from './PermissionSelect';
 import { EventsTimelineList } from './stream/EventsTimelineList';
 import {
@@ -84,7 +91,6 @@ interface RunStreamPaneProps {
   pendingYunxiaoSyncSummary?: string;
   crossCheckpoint?: CrossReviewCheckpoint | null;
   queuedFollowups?: QueuedFollowupItem[];
-  onPostPlanToYunxiao?: (markdown: string) => Promise<void>;
   onContinue: (payload: FollowupPayload) => Promise<void>;
   onEnqueue?: (payload: FollowupPayload) => Promise<void>;
   onSteer?: (payload: FollowupPayload) => Promise<void>;
@@ -102,6 +108,11 @@ interface RunStreamPaneProps {
   onGoToContext?: () => void;
   onOpenNewRunModal?: () => void;
   onRecreateWorktree?: () => Promise<void>;
+  onUpdateVerdict?: (runId: string, verdict: TestVerdict) => Promise<void>;
+  onRetest?: (run: RunRecord) => Promise<void>;
+  onCreateBug?: (reportMarkdown?: string, reportEventSeq?: number) => void;
+  runBugs?: RunBugRecord[];
+  workitemBugs?: RunBugRecord[];
   visible?: boolean;
 }
 
@@ -676,27 +687,31 @@ const RunComposer = memo(function RunComposer({
       <div className="max-w-[960px] mx-auto w-full space-y-2">
         {!isRunning && run.mode === 'plan' && run.status === 'waiting_review' && run.worktree_path && (() => {
           const isTestcaseRun = run.workitem_id.startsWith('tc:');
+          const isScratchSandboxRun = run.repo_id === SCRATCH_REPO_ID;
+          const isTestExecRun = isTestcaseRun || isScratchSandboxRun;
           const isNonGitExec =
-            run.repo_id === SCRATCH_REPO_ID ||
+            isScratchSandboxRun ||
             (run.workspace_mode === 'direct' && !run.branch_name);
           return (
             <div className="flex items-center justify-between gap-3 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-2.5">
               <div className="text-xs text-[#111113]">
                 {isTestcaseRun
                   ? '用例分析已完成！点击即可切换为「AI 实测」按前置条件与步骤执行验证并截图留证。'
-                  : isNonGitExec
-                    ? '方案已生成！认可上方方案即可一键切换为「目录执行」继续处理当前本地目录。'
-                    : run.workspace_mode === 'direct'
-                      ? '方案已生成！认可上方方案即可一键切换为「编码执行」在主目录当前分支直接写代码。'
-                      : '方案已生成！认可上方方案即可一键切换为「编码执行」在当前隔离分支直接写代码。'}
+                  : isScratchSandboxRun
+                    ? '测试分析已完成！点击即可切换为「独立沙盒实测」执行验证、复现问题并截图留证。'
+                    : isNonGitExec
+                      ? '方案已生成！认可上方方案即可一键切换为「目录执行」继续处理当前本地目录。'
+                      : run.workspace_mode === 'direct'
+                        ? '方案已生成！认可上方方案即可一键切换为「编码执行」在主目录当前分支直接写代码。'
+                        : '方案已生成！认可上方方案即可一键切换为「编码执行」在当前隔离分支直接写代码。'}
               </div>
               <button
                 type="button"
                 disabled={Boolean(sending)}
                 onClick={() =>
                   void handleSendFollowup(
-                    isTestcaseRun
-                      ? '分析确认，请按上述前置条件、测试步骤和预期结果执行真实测试并截图留证，最后给出通过/失败结论。'
+                    isTestExecRun
+                      ? '分析确认，请按上述测试方案与步骤执行真实浏览器/接口实测并截图留证，最后给出明确的通过/失败/阻塞结论。'
                       : '方案确认，请严格按照上方规划直接完成代码修改并执行必要校验。',
                     'execute'
                   )
@@ -704,7 +719,13 @@ const RunComposer = memo(function RunComposer({
                 className="btn-primary px-3.5 py-1.5 text-xs shrink-0"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
-                <span>{isTestcaseRun ? '开始 AI 实测' : isNonGitExec ? '确认方案 → 开始执行' : '确认方案 → 开始编码'}</span>
+                <span>
+                  {isTestExecRun
+                    ? '开始 AI 实测'
+                    : isNonGitExec
+                      ? '确认方案 → 开始执行'
+                      : '确认方案 → 开始编码'}
+                </span>
               </button>
             </div>
           );
@@ -837,20 +858,30 @@ const RunComposer = memo(function RunComposer({
               <>
                 <div className="text-xs text-amber-900">
                   本轮执行未完成，可直接一键重试（保留现有
-                  {run.workspace_mode === 'direct' ? '主目录当前分支' : '隔离 Worktree'}
+                  {run.repo_id === SCRATCH_REPO_ID
+                    ? '独立测试沙盒'
+                    : run.workspace_mode === 'direct'
+                      ? '主目录当前分支'
+                      : '隔离 Worktree'}
                   、截图与附件上下文）。
                 </div>
                 <button
                   type="button"
                   disabled={Boolean(sending)}
-                  onClick={() =>
+                  onClick={() => {
+                    const isTestRetry =
+                      run.workitem_id.startsWith('tc:') || run.repo_id === SCRATCH_REPO_ID;
                     void handleSendFollowup(
                       nextMode === 'plan'
-                        ? '请继续完成上一步未完成的只读分析，并输出完整清晰的技术方案（Markdown 格式）。'
-                        : '请继续完成上一步未完成的代码修改并进行校验。',
+                        ? isTestRetry
+                          ? '请继续完成上一步未完成的测试分析与检查点梳理（Markdown 格式）。'
+                          : '请继续完成上一步未完成的只读分析，并输出完整清晰的技术方案（Markdown 格式）。'
+                        : isTestRetry
+                          ? '请继续完成上一步未完成的实测验证并截图留证，最后给出明确的通过/失败/阻塞结论。'
+                          : '请继续完成上一步未完成的代码修改并进行校验。',
                       nextMode
-                    )
-                  }
+                    );
+                  }}
                   className="btn-secondary px-3 py-1.5 text-xs shrink-0"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
@@ -1311,10 +1342,14 @@ const RunComposer = memo(function RunComposer({
                     title="本轮/下轮追问模式"
                   >
                     <option value="plan">
-                      {run.workitem_id.startsWith('tc:') ? '只读分析' : '只读规划'}
+                      {run.workitem_id.startsWith('tc:') || run.repo_id === SCRATCH_REPO_ID
+                        ? '只读分析'
+                        : '只读规划'}
                     </option>
                     <option value="execute">
-                      {run.workitem_id.startsWith('tc:') ? 'AI 实测' : '编码执行'}
+                      {run.workitem_id.startsWith('tc:') || run.repo_id === SCRATCH_REPO_ID
+                        ? 'AI 实测'
+                        : '编码执行'}
                     </option>
                   </select>
                 </>
@@ -1484,7 +1519,6 @@ export const RunStreamPane = memo(function RunStreamPane({
   pendingYunxiaoSyncSummary = '',
   crossCheckpoint = null,
   queuedFollowups = [],
-  onPostPlanToYunxiao,
   onContinue,
   onEnqueue,
   onSteer,
@@ -1498,10 +1532,17 @@ export const RunStreamPane = memo(function RunStreamPane({
   onGoToContext,
   onOpenNewRunModal,
   onRecreateWorktree,
+  onUpdateVerdict,
+  onRetest,
+  onCreateBug,
+  runBugs = [],
+  workitemBugs = [],
   visible = true,
 }: RunStreamPaneProps) {
   const streamingText = streamingDelta?.text || '';
   const [openingTarget, setOpeningTarget] = useState<OpenWorktreeTarget | null>(null);
+  const [savingVerdict, setSavingVerdict] = useState(false);
+  const [retesting, setRetesting] = useState(false);
   const [openToast, setOpenToast] = useState('');
   const [openErr, setOpenErr] = useState('');
   const [expandAllProcess, setExpandAllProcess] = useState(false);
@@ -1661,6 +1702,39 @@ export const RunStreamPane = memo(function RunStreamPane({
     return '';
   }, [streamingDelta?.label, run?.status, events]);
 
+  const lightboxItems = useMemo<LightboxImageItem[]>(() => {
+    if (!run?.id) return [];
+    const items: LightboxImageItem[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (src: string, caption?: string) => {
+      if (!src || seen.has(src)) return;
+      seen.add(src);
+      items.push({ src, caption });
+    };
+    for (const ev of events) {
+      if (ev.kind === 'user') {
+        const meta = parseMeta(ev.meta);
+        if (Array.isArray(meta.userImageFiles)) {
+          for (const fn of meta.userImageFiles) {
+            if (typeof fn === 'string' && fn.trim()) {
+              pushUnique(`/api/uploads/${encodeURIComponent(fn)}`, fn);
+            }
+          }
+        }
+      } else if (ev.kind === 'message' && ev.content) {
+        for (const img of extractPreviewImagesFromMarkdown(ev.content, run.id)) {
+          pushUnique(img.src, img.caption);
+        }
+      }
+    }
+    if (streamingText) {
+      for (const img of extractPreviewImagesFromMarkdown(streamingText, run.id)) {
+        pushUnique(img.src, img.caption);
+      }
+    }
+    return items;
+  }, [run?.id, events, streamingText]);
+
   const wasCrossInterrupted = useMemo(() => {
     if (!run || (run.status !== 'aborted' && run.status !== 'failed')) return false;
     for (let i = events.length - 1; i >= 0; i--) {
@@ -1770,9 +1844,6 @@ export const RunStreamPane = memo(function RunStreamPane({
     typeof usage.input_tokens === 'number' ||
     typeof usage.output_tokens === 'number' ||
     typeof usage.thinking_tokens === 'number';
-  const canPostYunxiao = Boolean(
-    workitem && !workitem.isLocal && !workitem.isTestcase && onPostPlanToYunxiao
-  );
 
   const handleOpenExternal = async (target: OpenWorktreeTarget) => {
     if (!run.worktree_path) return;
@@ -1868,6 +1939,20 @@ export const RunStreamPane = memo(function RunStreamPane({
             </>
           )}
 
+          {/* Applied Test Env Badge */}
+          {run.test_env_name && (
+            <>
+              <span className="text-[#D4D4D8] shrink-0">·</span>
+              <span
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[#1D4ED8] text-[10.5px] font-medium shrink-0 max-w-[150px]"
+                title={`已应用测试环境：${run.test_env_name}`}
+              >
+                <FlaskConical className="w-2.5 h-2.5 shrink-0" />
+                <span className="truncate">{run.test_env_name}</span>
+              </span>
+            </>
+          )}
+
           {/* Live Running Engine/Model (only shown while actively executing; idle config lives solely in the bottom composer) */}
           {isRunning && (
             <>
@@ -1918,6 +2003,127 @@ export const RunStreamPane = memo(function RunStreamPane({
 
         {/* Quiet Ghost Actions */}
         <div className="flex items-center gap-0.5 flex-wrap shrink-0">
+          {onUpdateVerdict &&
+            (run.workitem_id.startsWith('tc:') ||
+              run.repo_id === SCRATCH_REPO_ID ||
+              Boolean(run.test_env_id)) && (
+              <div
+                className="inline-flex items-center rounded-md border border-[#E4E4E7] bg-white p-0.5 mr-1.5 shrink-0"
+                title="自动提取或手动标注本条测试结论（点击已选状态可清除）"
+              >
+                {(
+                  [
+                    {
+                      id: 'pass' as const,
+                      label: '通过',
+                      Icon: CheckCircle2,
+                      activeCls: 'bg-emerald-600 text-white',
+                      idleCls: 'text-[#52525B] hover:text-emerald-700 hover:bg-emerald-50',
+                    },
+                    {
+                      id: 'fail' as const,
+                      label: '失败',
+                      Icon: XCircle,
+                      activeCls: 'bg-rose-600 text-white',
+                      idleCls: 'text-[#52525B] hover:text-rose-700 hover:bg-rose-50',
+                    },
+                    {
+                      id: 'blocked' as const,
+                      label: '阻塞',
+                      Icon: AlertTriangle,
+                      activeCls: 'bg-amber-500 text-white',
+                      idleCls: 'text-[#52525B] hover:text-amber-800 hover:bg-amber-50',
+                    },
+                  ] as const
+                ).map(({ id, label, Icon, activeCls, idleCls }) => {
+                  const active = run.test_verdict === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      disabled={savingVerdict}
+                      onClick={async () => {
+                        if (savingVerdict) return;
+                        setSavingVerdict(true);
+                        try {
+                          await onUpdateVerdict(run.id, active ? '' : id);
+                        } finally {
+                          setSavingVerdict(false);
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium transition cursor-pointer disabled:opacity-50 ${
+                        active ? activeCls : idleCls
+                      }`}
+                    >
+                      <Icon className="w-3 h-3" />
+                      <span>{label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+          {onRetest &&
+            !isRunning &&
+            (run.workitem_id.startsWith('tc:') ||
+              run.repo_id === SCRATCH_REPO_ID ||
+              Boolean(run.test_env_id)) && (
+              <button
+                type="button"
+                disabled={retesting}
+                onClick={async () => {
+                  if (retesting) return;
+                  setRetesting(true);
+                  try {
+                    await onRetest(run);
+                  } finally {
+                    setRetesting(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[#111113] text-[11px] font-medium mr-1 transition cursor-pointer shrink-0 disabled:opacity-50"
+                title="使用最新测试环境配置另起一条独立新会话重新实测（保留当前历史证据与已提缺陷）"
+              >
+                {retesting ? (
+                  <Loader2 className="w-3 h-3 animate-spin text-[#2563EB]" />
+                ) : (
+                  <RotateCcw className="w-3 h-3 text-[#2563EB]" />
+                )}
+                <span>{retesting ? '启动中...' : '重新实测'}</span>
+              </button>
+            )}
+
+          {onCreateBug &&
+            (run.workitem_id.startsWith('tc:') ||
+              run.repo_id === SCRATCH_REPO_ID ||
+              Boolean(run.test_env_id) ||
+              run.test_verdict === 'fail') && (() => {
+              // When the current workitem itself is already a Yunxiao Bug, demote "Create New Bug"
+              // to avoid accidentally filing duplicate Bugs on retest failures.
+              const isExistingBugWorkitem = Boolean(workitem && !workitem.isTestcase && workitem.category === 'Bug');
+              const emphasizeRed = run.test_verdict === 'fail' && !isExistingBugWorkitem;
+              return (
+                <button
+                  type="button"
+                  onClick={() => onCreateBug(undefined, undefined)}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium mr-1 transition cursor-pointer shrink-0 ${
+                    emphasizeRed
+                      ? 'bg-rose-600 hover:bg-rose-700 text-white shadow-xs'
+                      : isExistingBugWorkitem
+                        ? 'border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[#52525B]'
+                        : 'border border-rose-200 bg-rose-50/70 hover:bg-rose-100 text-rose-700'
+                  }`}
+                  title={
+                    isExistingBugWorkitem
+                      ? '当前原单本身就是云效缺陷；若复测发现的是另一个新问题，可点此另建新缺陷（否则建议回原单评论/流转状态）'
+                      : '基于当前实测结果与工作区截图，一键提云效缺陷（Bug）'
+                  }
+                >
+                  <Bug className="w-3 h-3" />
+                  <span>{isExistingBugWorkitem ? '另提新 Bug' : '提云效 Bug'}</span>
+                </button>
+              );
+            })()}
+
           {events.length > 0 && (
             <button
               type="button"
@@ -2010,6 +2216,63 @@ export const RunStreamPane = memo(function RunStreamPane({
         </div>
       </div>
 
+      {/* Persisted Filed Bugs Traceability Bar (current run + historical workitem bugs) */}
+      {(() => {
+        const currentBugIds = new Set(runBugs.map((b) => b.bug_id));
+        const historicalBugs = workitemBugs.filter((b) => !currentBugIds.has(b.bug_id));
+        if (runBugs.length === 0 && historicalBugs.length === 0) return null;
+        return (
+          <div
+            data-testid="run-filed-bugs-bar"
+            className="px-4 py-1.5 border-b border-[#E4E4E7] bg-[#FAFAFA] flex items-center gap-2 flex-wrap text-[11px] shrink-0"
+          >
+            {runBugs.length > 0 && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="inline-flex items-center gap-1 text-rose-700 font-medium shrink-0">
+                  <Bug className="w-3 h-3" />
+                  <span>本次已提 ({runBugs.length})</span>
+                </span>
+                {runBugs.map((b) => (
+                  <a
+                    key={`${b.run_id}-${b.bug_id}`}
+                    href={b.web_url || '#'}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-800 transition max-w-[260px]"
+                    title={`[${b.serial_number}] ${b.subject}`}
+                  >
+                    <span className="font-mono font-semibold shrink-0">{b.serial_number}</span>
+                    <span className="truncate">{b.subject}</span>
+                    <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-75" />
+                  </a>
+                ))}
+              </div>
+            )}
+            {historicalBugs.length > 0 && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-[#71717A] font-medium shrink-0">
+                  {runBugs.length > 0 ? '· 历史已提' : '历史已提缺陷'} ({historicalBugs.length})
+                </span>
+                {historicalBugs.slice(0, 5).map((b) => (
+                  <a
+                    key={`hist-${b.run_id}-${b.bug_id}`}
+                    href={b.web_url || '#'}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white hover:bg-[#F4F4F5] border border-[#E4E4E7] text-[#3F3F46] transition max-w-[240px]"
+                    title={`[${b.serial_number}] ${b.subject}`}
+                  >
+                    <span className="font-mono font-medium shrink-0">{b.serial_number}</span>
+                    <span className="truncate">{b.subject}</span>
+                    <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-60" />
+                  </a>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       {/* External open status toast / error */}
       {openToast && (
         <div className="px-6 py-1.5 bg-emerald-50 border-b border-emerald-200 text-[11px] text-emerald-800 font-medium shrink-0">
@@ -2077,8 +2340,7 @@ export const RunStreamPane = memo(function RunStreamPane({
               runId={run.id}
               windowStartSeq={eventsMeta?.windowStartSeq ?? 0}
               serialNumber={run.workitem_serial}
-              canPostYunxiao={canPostYunxiao}
-              onPostYunxiao={onPostPlanToYunxiao}
+              onCreateBug={onCreateBug}
               onPreviewImage={setPreviewImg}
               isRunning={isRunning}
               expandAllProcess={expandAllProcess}
@@ -2199,7 +2461,11 @@ export const RunStreamPane = memo(function RunStreamPane({
       />
 
       {/* Portaled Image Lightbox for Tab 02 conversation, queue & composer images */}
-      <ImageLightbox src={previewImg} onClose={() => setPreviewImg(null)} />
+      <ImageLightbox
+        src={previewImg}
+        items={lightboxItems}
+        onClose={() => setPreviewImg(null)}
+      />
     </div>
   );
 });

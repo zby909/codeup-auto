@@ -167,3 +167,65 @@ export interface YunxiaoTestcaseDetail extends YunxiaoTestcaseSummary {
   images: YunxiaoImageRef[];
   descriptionMarkdown: string;
 }
+
+export interface YunxiaoWorkitemTypeOption {
+  id: string;
+  name: string;
+  categoryId: string;
+  defaultType?: boolean;
+  enable?: boolean;
+}
+
+export interface YunxiaoWorkitemFieldOption {
+  id: string;
+  value: string;
+  displayValue: string;
+}
+
+export interface YunxiaoWorkitemField {
+  id: string;
+  name: string;
+  type: string;
+  format: string;
+  required: boolean;
+  showWhenCreate: boolean;
+  defaultValue: string;
+  options: YunxiaoWorkitemFieldOption[];
+}
+
+export interface YunxiaoProjectMember {
+  userId: string;
+  userName: string;
+  roleName?: string;
+}
+
+export type YunxiaoWorkitemRelationType =
+  | 'ASSOCIATED'
+  | 'PARENT'
+  | 'SUB'
+  | 'DEPEND_ON'
+  | 'DEPENDED_BY';
+
+export interface YunxiaoWorkitemBrief {
+  id: string;
+  serialNumber: string;
+  subject: string;
+  category: string;
+  workitemTypeName: string;
+  statusName: string;
+}
+
+export interface YunxiaoCreatedBugResult {
+  id: string;
+  serialNumber: string;
+  subject: string;
+  webUrl: string;
+  spaceId: string;
+  profileId?: string;
+  orgId?: string;
+  mock?: boolean;
+  skippedImages?: Array<{ name: string; reason: string }>;
+  linkedCount?: number;
+  relationWarnings?: Array<{ workitemId: string; label?: string; error: string }>;
+  storageWarning?: string;
+}

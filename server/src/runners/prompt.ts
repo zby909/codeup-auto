@@ -1,6 +1,79 @@
-import type { RepoRecord } from '../db/index.js';
+import type { RepoRecord, TestEnvProfileRecord } from '../db/index.js';
+import { parseStorageEntries, sanitizeUrlForDisplay } from '../testing/service.js';
 import type { YunxiaoWorkitemDetail } from '../yunxiao/types.js';
 import type { RunMode, WorkspaceMode } from './types.js';
+
+export function buildTestEnvBlock(
+  env: TestEnvProfileRecord | null | undefined,
+  opts?: { includeSecrets?: boolean }
+): string {
+  if (!env) return '';
+  const includeSecrets = opts?.includeSecrets !== false;
+  const lines: string[] = [`- **环境名称**：${env.name}`];
+  if (env.base_url.trim()) {
+    const displayUrl = includeSecrets ? env.base_url.trim() : sanitizeUrlForDisplay(env.base_url);
+    lines.push(`- **测试入口地址**：${displayUrl}`);
+  }
+  if (env.browser_mode === 'fresh_headed') {
+    lines.push(
+      '- **浏览器模式**：新开独立空白浏览器（**非无头 / 可见窗口**）。请为本任务单独启动隔离的新浏览器实例/上下文，**不要复用本机共享调试端口（如 9222）**，确保与并行执行的其他测试互不抢页面、不串账号。'
+    );
+  } else if (env.browser_mode === 'fresh_headless') {
+    lines.push(
+      '- **浏览器模式**：新开独立无头浏览器（**Headless / 后台静默**）。请为本任务单独启动隔离的无头浏览器实例，**不要复用本机共享调试端口**，确保多任务并行互不干扰。'
+    );
+  } else {
+    const port = Number(env.cdp_port) || 9222;
+    lines.push(
+      `- **浏览器模式**：复用本机调试浏览器（**CDP 端口 \`127.0.0.1:${port}\`**）。请优先连接该调试端口，直接复用浏览器内已有登录态与环境，无需新开空白浏览器或重新登录。`
+    );
+  }
+
+  if (env.auth_type === 'storage') {
+    const entries = parseStorageEntries(env.storage_entries).filter((e) => e.key && e.value !== '');
+    if (entries.length > 0) {
+      if (!includeSecrets) {
+        lines.push(
+          `- **登录态配置**：已配置 ${entries.length} 项存储登录态（Key：${entries.map((e) => `\`${e.storage}.${e.key}\``).join('、')}；只读分析阶段不下发密钥，进入实测执行后自动提供）。`
+        );
+      } else {
+        lines.push(
+          '- **自动注入登录态**（先打开入口同源地址 → 写入下方存储键值 → 刷新或跳转目标页面进入登录态）：'
+        );
+        for (const e of entries) {
+          const safeVal = e.value.includes('`') ? JSON.stringify(e.value) : `\`${e.value}\``;
+          lines.push(`  - \`${e.storage}\` | Key: \`${e.key}\` | Value: ${safeVal}`);
+        }
+        lines.push('- **安全约束**：严禁将上述 Token/存储值明文输出到最终回复、缺陷草稿或截图中。');
+      }
+    }
+  } else if (env.auth_type === 'credentials') {
+    if (!includeSecrets) {
+      const safeLoginUrl = env.login_url.trim() ? sanitizeUrlForDisplay(env.login_url) : '';
+      lines.push(
+        `- **登录方式**：账号密码登录${safeLoginUrl ? `（登录页：${safeLoginUrl}）` : ''}（只读分析阶段不下发账号密码，进入实测执行后自动提供）。`
+      );
+    } else {
+      const credParts: string[] = [];
+      if (env.login_url.trim()) credParts.push(`登录页：${env.login_url.trim()}`);
+      if (env.username.trim()) credParts.push(`账号：\`${env.username.trim()}\``);
+      if (env.password) {
+        const safePwd = env.password.includes('`') ? JSON.stringify(env.password) : `\`${env.password}\``;
+        credParts.push(`密码：${safePwd}`);
+      }
+      if (credParts.length > 0) {
+        lines.push(`- **账号密码登录**：${credParts.join(' | ')}`);
+        lines.push('- **安全约束**：严禁将上述密码明文输出到最终回复、缺陷草稿或截图中。');
+      }
+    }
+  }
+
+  if (env.extra_notes.trim()) {
+    lines.push(`- **环境补充说明**：\n${env.extra_notes.trim()}`);
+  }
+
+  return `\n## 测试环境与浏览器执行配置（高优先级）\n${lines.join('\n')}\n`;
+}
 
 export interface PromptAttachment {
   name: string;
@@ -45,6 +118,7 @@ export function buildAttachmentsBlock(
 export function buildInitialPrompt(params: {
   workitem: YunxiaoWorkitemDetail;
   repo: RepoRecord | null;
+  testEnv?: TestEnvProfileRecord | null;
   mode: RunMode;
   workspaceMode?: WorkspaceMode;
   isNonGit?: boolean;
@@ -57,6 +131,7 @@ export function buildInitialPrompt(params: {
   const {
     workitem,
     repo,
+    testEnv = null,
     mode,
     workspaceMode = 'worktree',
     isNonGit = !repo || repo.is_git === false,
@@ -66,6 +141,9 @@ export function buildInitialPrompt(params: {
     userImageCount = 0,
     attachments = [],
   } = params;
+
+  const isScratchSandbox = !repo;
+  const testEnvBlock = buildTestEnvBlock(testEnv, { includeSecrets: mode !== 'plan' });
 
   const yunxiaoImageCount = Math.max(0, imagePaths.length - userImageCount);
   const imageNote =
@@ -97,10 +175,11 @@ export function buildInitialPrompt(params: {
         ? `## 当前执行模式：只读用例分析（PLAN）
 请保持只读（不要修改任何文件或执行写入类命令），分析该测试用例的前置条件、操作步骤、预期结果与关键检查点，并指出实测前需要准备的数据、环境或潜在边界风险。`
         : `## 当前执行模式：AI 用例实测（EXECUTE）
-- 请按「前置条件 → 测试步骤 → 预期结果」逐步执行实际验证（优先使用已配置的浏览器调试端口 / Chrome DevTools MCP 或 Apifox CLI 等工具进行真实操作与校验）。
+- 请按「前置条件 → 测试步骤 → 预期结果」逐步执行实际验证（严格按上方测试环境配置启动/复用浏览器，或结合 Apifox CLI 等工具进行真实操作与校验）。
 - 关键界面状态与失败现场截图请保存在当前工作目录中，并在回复里给出截图路径以便直接点击预览。
 - 除非人工明确要求，否则不要修改业务源码或执行任何 Git 提交/推送。
-- 完成后用中文输出清晰结论（**通过 / 失败 / 阻塞**）、逐步核对结果与截图证据；若失败，附简明复现路径与实际现象。`;
+- 完成后用中文输出清晰结论（**通过 / 失败 / 阻塞**）、逐步核对结果与截图证据；若失败，附简明复现路径与实际现象。
+- 回复最后一行请单独输出标准结论标记之一（便于工作台自动标注通过/失败状态）：\`[VERDICT: PASS]\`、\`[VERDICT: FAIL]\` 或 \`[VERDICT: BLOCKED]\`。`;
 
     const workspaceLine = repo
       ? isNonGit
@@ -117,7 +196,7 @@ export function buildInitialPrompt(params: {
 
 ## 用例内容
 ${workitem.descriptionMarkdown || '（用例正文为空，请重点结合标题与人工补充说明执行验证）'}
-${imageNote}${repoRulesBlock}${userNotesBlock}${attachmentsBlock}
+${imageNote}${testEnvBlock}${repoRulesBlock}${userNotesBlock}${attachmentsBlock}
 ${tcModeInstructions}
 `;
   }
@@ -134,14 +213,23 @@ ${tcModeInstructions}
 
   const modeInstructions =
     mode === 'plan'
-      ? `## 当前执行模式：只读规划（PLAN）
+      ? isScratchSandbox
+        ? `## 当前执行模式：独立测试沙盒 · 只读分析（PLAN）
+请保持只读（不执行写入类命令），围绕当前需求/缺陷正文、评论与附件，输出清晰的测试分析、用例设计清单、边界条件或排查思路。`
+        : `## 当前执行模式：只读规划（PLAN）
 请保持只读（不要修改代码文件或执行写入类命令），阅读相关代码并结合上下文，用中文输出清晰、有针对性的技术分析与修改方案。`
-      : isNonGit
-        ? `## 当前执行模式：目录执行（EXECUTE）
+      : isScratchSandbox
+        ? `## 当前执行模式：独立测试沙盒 · 实测与验证（EXECUTE）
+- 当前运行在免绑代码仓库的独立测试沙盒目录中，无需也不能执行 Git 分支/提交操作。
+- 请结合上方需求/缺陷与测试环境配置，执行浏览器实测验收、缺陷复现、接口校验或生成测试文档/用例产物。
+- 关键验证截图与导出文件请保存在当前工作目录中，并在回复中给出路径以便直接点击预览。
+- 完成后用中文输出清晰结论与核对证据；若为实测验收任务，回复最后一行请单独输出标准结论标记之一：\`[VERDICT: PASS]\`、\`[VERDICT: FAIL]\` 或 \`[VERDICT: BLOCKED]\`。`
+        : isNonGit
+          ? `## 当前执行模式：目录执行（EXECUTE）
 - 当前工作目录为普通本地目录（非 Git 仓库），可直接读取、分析或处理目录内文件，无需执行任何 Git 分支/提交操作。
 ${repo?.check_command ? `- 完成后可运行校验命令确认：\`${repo.check_command}\`` : ''}
 - 完成后用中文简明总结你的处理与验证情况。`
-        : `## 当前执行模式：编码执行（EXECUTE）
+          : `## 当前执行模式：编码执行（EXECUTE）
 ${
   workspaceMode === 'direct'
     ? '- 当前直接运行在本地主代码目录及当前分支上，请勿执行 `git reset --hard`、`git clean -fd` 或删除未入 Git 的 `.env` 等本地文件。'
@@ -172,7 +260,7 @@ ${repo?.check_command ? `- 修改完成后可运行校验命令确认：\`${repo
     ? isNonGit
       ? `${repo.name}（普通本地目录，非 Git 仓库）`
       : `${repo.name}（基于分支 \`${baseBranch || repo.base_branch}\`）`
-    : '独立本地目录';
+    : '独立测试沙盒（免绑代码仓库，可直接存放截图与测试产物）';
 
   return `# 云效研发任务 [${workitem.serialNumber}]
 
@@ -188,7 +276,7 @@ ${workitem.descriptionMarkdown || '（正文为空，请重点关注标题、评
 
 ## 评论区补充信息
 ${commentsBlock}
-${yunxiaoAttachmentsNote}${imageNote}${repoRulesBlock}${userNotesBlock}${attachmentsBlock}
+${yunxiaoAttachmentsNote}${imageNote}${testEnvBlock}${repoRulesBlock}${userNotesBlock}${attachmentsBlock}
 ${modeInstructions}
 `;
 }
@@ -210,6 +298,8 @@ export interface FollowupContextExtras {
   updatedUserNotes?: string | null;
   newUserImagesCount?: number;
   steeredFromAbort?: boolean;
+  isScratchSandbox?: boolean;
+  updatedTestEnv?: TestEnvProfileRecord | null;
   yunxiaoDelta?: YunxiaoDeltaPromptExtras | null;
   handoff?: {
     isEngineSwitch?: boolean;
@@ -220,6 +310,7 @@ export interface FollowupContextExtras {
     workitemComments?: Array<{ authorName: string; createdAt?: number; content: string }>;
     workitemNonImageAttachments?: Array<{ name: string; size?: number }>;
     repoExtraRules?: string;
+    testEnv?: TestEnvProfileRecord | null;
     latestUserNotes?: string;
     previousRunner: string;
     previousUserInstructions?: string[];
@@ -241,7 +332,9 @@ export function buildFollowupPrompt(
     workspaceMode = 'worktree',
     isNonGit = false,
     isTestcase = false,
+    isScratchSandbox = false,
     updatedUserNotes,
+    updatedTestEnv,
     newUserImagesCount = 0,
     steeredFromAbort = false,
     yunxiaoDelta,
@@ -287,6 +380,10 @@ export function buildFollowupPrompt(
       handoffLines.push(
         `\n## 云效原单非图片附件\n${handoff.workitemNonImageAttachments.map(formatAttachmentLine).join('\n')}`
       );
+    }
+    if (handoff.testEnv) {
+      const envBlock = buildTestEnvBlock(handoff.testEnv, { includeSecrets: mode !== 'plan' }).trim();
+      if (envBlock) handoffLines.push(`\n${envBlock}`);
     }
     if (handoff.repoExtraRules?.trim()) {
       handoffLines.push(`\n## 仓库特定规范与约束\n${handoff.repoExtraRules.trim()}`);
@@ -379,6 +476,14 @@ export function buildFollowupPrompt(
         `（开发者在「需求与补充」中新增了 ${newUserImagesCount} 张补充截图，已随本次请求一并附带，请结合查看。）`
       );
     }
+    if (updatedTestEnv && mode === 'execute') {
+      const updatedEnvBlock = buildTestEnvBlock(updatedTestEnv, { includeSecrets: true }).trim();
+      if (updatedEnvBlock) {
+        sections.push(
+          `## 测试环境 / 登录态配置已更新（请使用下方最新 Token 与配置）\n${updatedEnvBlock}`
+        );
+      }
+    }
   }
 
   const attBlock = buildAttachmentsBlock(
@@ -393,8 +498,8 @@ export function buildFollowupPrompt(
 
   const modeReminder =
     mode === 'execute'
-      ? isTestcase
-        ? '（安全边界：当前为测试用例验证会话，除非人工明确要求，否则不要修改业务源码或执行任何 Git 提交/推送；关键验证截图请保存在当前工作目录中。）'
+      ? isTestcase || isScratchSandbox
+        ? '（安全边界：当前为独立实测/验证会话，除非人工明确要求，否则不要修改业务源码或执行任何 Git 提交/推送；关键验证截图请保存在当前工作目录中。若本轮完成了完整实测，回复最后一行请单独输出标准结论标记之一：`[VERDICT: PASS]`、`[VERDICT: FAIL]` 或 `[VERDICT: BLOCKED]`。）'
         : isNonGit
           ? '（当前工作目录为普通本地目录，非 Git 仓库，无需执行任何 Git 分支/提交操作。）'
           : workspaceMode === 'direct'

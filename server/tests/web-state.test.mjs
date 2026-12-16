@@ -189,3 +189,154 @@ test('delivery state store preserves in-flight commit/merge status and completed
   assert.equal(getRunDeliveryState(runA).commitResult, null);
   assert.equal(getRunDeliveryState(runA).mergeResult, null);
 });
+
+test('togglePresetInText safely appends and removes only standalone lines/blocks without corrupting prose or code fences', async () => {
+  const { hasPresetInText, togglePresetInText } = await tsImport(
+    '../../web/src/utils/quickPrompts.ts',
+    import.meta.url
+  );
+  const p1 = '请严格控制修改范围，不做无关文件格式化或重构。';
+  const p2 = '优先复用本机调试浏览器端口。';
+
+  // Add first preset
+  const r1 = togglePresetInText('', p1);
+  assert.equal(r1.removed, false);
+  assert.equal(r1.next, `- ${p1}`);
+  assert.equal(hasPresetInText(r1.next, p1), true);
+
+  // Add second preset
+  const r2 = togglePresetInText(r1.next, p2);
+  assert.equal(r2.next, `- ${p1}\n- ${p2}`);
+
+  // Clicking first preset again removes only first preset cleanly
+  const r3 = togglePresetInText(r2.next, p1);
+  assert.equal(r3.removed, true);
+  assert.equal(r3.next, `- ${p2}`);
+  assert.equal(hasPresetInText(r3.next, p1), false);
+  assert.equal(hasPresetInText(r3.next, p2), true);
+
+  // Handwritten prose containing preset text inline must NOT be matched or corrupted
+  const prose = `注意：${p2} 谢谢`;
+  assert.equal(hasPresetInText(prose, p2), false);
+  const r4 = togglePresetInText(prose, p2);
+  assert.equal(r4.removed, false);
+  assert.equal(r4.next, `${prose}\n- ${p2}`);
+  const r4Undo = togglePresetInText(r4.next, p2);
+  assert.equal(r4Undo.removed, true);
+  assert.equal(r4Undo.next, prose);
+
+  // Fenced code blocks containing preset text must be ignored
+  const withCode = `  缩进说明\n\n\`\`\`md\n- ${p2}\n\`\`\``;
+  assert.equal(hasPresetInText(withCode, p2), false);
+  const r5 = togglePresetInText(withCode, p2);
+  assert.equal(r5.removed, false);
+  assert.ok(r5.next.startsWith('  缩进说明\n\n```md'));
+  const r5Undo = togglePresetInText(r5.next, p2);
+  assert.equal(r5Undo.removed, true);
+  assert.equal(r5Undo.next, withCode);
+});
+
+test('matchPriorityOptionRegex maps Chinese & English priorities accurately without falling through to low', async () => {
+  const { matchPriorityOptionRegex } = await tsImport(
+    '../../web/src/utils/bugDraft.ts',
+    import.meta.url
+  );
+  const opts = [
+    { id: 'p0', displayValue: '紧急' },
+    { id: 'p1', displayValue: '高' },
+    { id: 'p2', displayValue: '中' },
+    { id: 'p3', displayValue: '低' },
+  ];
+  const pick = (src) => {
+    const re = matchPriorityOptionRegex(src);
+    if (!re) return null;
+    return opts.find((o) => re.test(o.displayValue))?.id || null;
+  };
+  assert.equal(pick('紧急'), 'p0');
+  assert.equal(pick('P0'), 'p0');
+  assert.equal(pick('高'), 'p1');
+  assert.equal(pick('P1'), 'p1');
+  assert.equal(pick('中'), 'p2');
+  assert.equal(pick('P2'), 'p2');
+  assert.equal(pick('低'), 'p3');
+  assert.equal(pick('P3'), 'p3');
+  assert.equal(pick('未知自定义等级'), null);
+  assert.equal(pick('-'), null);
+});
+
+test('buildBugDraft strips VERDICT, redacts JWTs, prefers immutable test_env_snapshot, and generates testcase template when empty', async () => {
+  const { buildBugDraft, sanitizeUrlForBugDraft, stripVerdictTag } = await tsImport(
+    '../../web/src/utils/bugDraft.ts',
+    import.meta.url
+  );
+  assert.equal(stripVerdictTag('步骤 3 失败\n\n[VERDICT: FAIL]'), '步骤 3 失败');
+  assert.equal(
+    sanitizeUrlForBugDraft('https://user:pass@staging.example.com/#/users?token=secret123&page=2'),
+    'https://staging.example.com/#/users?page=2'
+  );
+
+  const fakeJwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.signature_secret_part';
+  const draft = buildBugDraft({
+    workitem: {
+      id: 'tc:r1:c1',
+      serialNumber: 'JSTC-3099',
+      subject: '验证user Roles筛选结果的准确性',
+      isTestcase: true,
+      webUrl: 'https://devops.aliyun.com/testhub/repo/r1/case#openWorkitemIdentifier=c1',
+      testRepoName: 'Janus TestCases',
+      directoryName: 'UserManagement',
+      preConditionMarkdown: '使用 Admin 登录',
+    },
+    run: {
+      id: 'run-1',
+      workitem_serial: 'JSTC-3099',
+      workitem_subject: '验证user Roles筛选结果的准确性',
+      test_env_name: 'Old Name',
+      test_env_snapshot: JSON.stringify({
+        name: 'Snapshot Staging',
+        base_url: 'https://staging.example.com/?access_token=abc&tab=1',
+      }),
+      summary: `步骤 3 关键词筛选返回全量 77 条。携带 Bearer ${fakeJwt}\n[VERDICT: FAIL]`,
+    },
+    testEnv: {
+      id: 'env-other',
+      name: 'Unrelated Prod Env',
+      base_url: 'https://prod.example.com/',
+    },
+  });
+
+  assert.equal(draft.subject, '【缺陷】验证user Roles筛选结果的准确性（JSTC-3099）');
+  assert.ok(draft.description.includes('JSTC-3099'));
+  assert.ok(draft.description.includes('Snapshot Staging'));
+  assert.ok(!draft.description.includes('Unrelated Prod Env'));
+  assert.ok(!draft.description.includes('access_token=abc'));
+  assert.ok(draft.description.includes('tab=1'));
+  assert.ok(!draft.description.includes(fakeJwt));
+  assert.ok(draft.description.includes('[TOKEN_REDACTED]'));
+  assert.ok(!draft.description.includes('VERDICT'));
+
+  // Empty report falls back to structured testcase steps instead of blank bullets
+  const emptyReportDraft = buildBugDraft({
+    workitem: {
+      id: 'tc:r1:c2',
+      serialNumber: 'JSTC-4000',
+      subject: '测试空报告模板',
+      isTestcase: true,
+      testcaseSteps: [{ step: '打开用户页', expected: '显示列表' }],
+    },
+    run: {
+      id: 'run-2',
+      workitem_serial: 'JSTC-4000',
+      workitem_subject: '测试空报告模板',
+      summary: '',
+    },
+    testEnv: {
+      id: 'env-other',
+      name: 'Should Not Leak Into Historical Run Without Env',
+      base_url: 'https://staging.example.com/',
+    },
+  });
+  assert.ok(emptyReportDraft.description.includes('1. 打开用户页'));
+  assert.ok(emptyReportDraft.description.includes('1. 显示列表'));
+  assert.ok(!emptyReportDraft.description.includes('Should Not Leak'));
+});

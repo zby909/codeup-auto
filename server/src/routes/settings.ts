@@ -2,21 +2,37 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import {
   DEFAULT_REVIEW_PROMPT_PRESETS,
+  DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS,
   maskSecret,
   parseQuickPromptPresets,
   readLocalYunxiaoToken,
   sanitizeQuickPromptPresets,
 } from '../config.js';
 import {
+  deleteTestEnvProfile,
   deleteYunxiaoProfile,
   getSettings,
+  getTestEnvProfileById,
   getYunxiaoProfileById,
+  listTestEnvProfiles,
   listYunxiaoProfiles,
   saveSettings,
   updateYunxiaoProfilePartial,
+  upsertTestEnvProfile,
   upsertYunxiaoProfile,
   type YunxiaoProfileRecord,
 } from '../db/index.js';
+import {
+  launchDebuggingChrome,
+  normalizeCdpPort,
+  normalizeTestAuthType,
+  normalizeTestBrowserMode,
+  normalizeTestEnvUrl,
+  parseStorageEntries,
+  probeCdpPort,
+  sanitizeStorageEntriesInput,
+  toSafeTestEnvProfile,
+} from '../testing/service.js';
 import { detectAvailableClis } from '../runners/detect.js';
 import { validateOptionalCliArg } from '../runners/context-sync.js';
 import { getRunnerModelsCatalog } from '../runners/models.js';
@@ -112,6 +128,7 @@ settingsRouter.get('/', async (_req, res, next) => {
         default_runner: effectiveDefaultRunner,
         default_permission_mode: settings.default_permission_mode,
         last_used_repo_id: settings.last_used_repo_id,
+        last_used_test_env_id: settings.last_used_test_env_id,
         last_used_runner: settings.last_used_runner,
         last_used_model: settings.last_used_model,
         last_used_effort: settings.last_used_effort,
@@ -126,12 +143,17 @@ settingsRouter.get('/', async (_req, res, next) => {
         openai_api_key_masked: maskSecret(settings.openai_api_key.trim()),
         openai_model: settings.openai_model,
         quick_prompt_presets: parseQuickPromptPresets(settings.quick_prompt_presets),
+        testcase_quick_prompt_presets: parseQuickPromptPresets(
+          settings.testcase_quick_prompt_presets,
+          DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS
+        ),
         review_prompt_presets: parseQuickPromptPresets(
           settings.review_prompt_presets,
           DEFAULT_REVIEW_PROMPT_PRESETS
         ),
       },
       yunxiaoProfiles: profiles.map((p) => toSafeProfile(p, auth.profileId)),
+      testEnvProfiles: listTestEnvProfiles().map((env) => toSafeTestEnvProfile(env)),
       clis,
     });
   } catch (err) {
@@ -447,7 +469,11 @@ settingsRouter.put('/', async (req, res, next) => {
     } else if (body.clear_openai_key === true) {
       patch.openai_api_key = '';
     }
-    for (const presetField of ['quick_prompt_presets', 'review_prompt_presets'] as const) {
+    for (const presetField of [
+      'quick_prompt_presets',
+      'testcase_quick_prompt_presets',
+      'review_prompt_presets',
+    ] as const) {
       if (body[presetField] !== undefined) {
         if (body[presetField] === null || body[presetField] === '') {
           patch[presetField] = '';
@@ -568,6 +594,295 @@ settingsRouter.post('/storage/worktree/remove', async (req, res, next) => {
       res.status(err.statusCode).json({ error: err.message });
       return;
     }
+    next(err);
+  }
+});
+
+function safeUrlOrigin(raw: string): string {
+  if (!raw || !raw.trim()) return '';
+  try {
+    return new URL(raw.trim()).origin.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function saveTestEnvFromBody(
+  body: Record<string, unknown>,
+  explicitId?: string
+): { profile: ReturnType<typeof toSafeTestEnvProfile>; testEnvProfiles: ReturnType<typeof toSafeTestEnvProfile>[] } {
+  const id =
+    explicitId?.trim() || (typeof body.id === 'string' && body.id.trim() ? body.id.trim() : '');
+  const existing = id ? getTestEnvProfileById(id) : undefined;
+  if (explicitId && !existing) {
+    throw Object.assign(new Error('未找到对应的测试环境预设'), { status: 404 });
+  }
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  if (!name) {
+    throw Object.assign(new Error('请填写测试环境名称（例如：Staging · Admin）'), { status: 400 });
+  }
+  if (name.length > 60) {
+    throw Object.assign(new Error('测试环境名称不能超过 60 个字符'), { status: 400 });
+  }
+
+  let baseUrl = '';
+  let loginUrl = '';
+  let cdpPort = 9222;
+  let storageEntries: ReturnType<typeof sanitizeStorageEntriesInput> = [];
+  const browserMode = normalizeTestBrowserMode(body.browser_mode);
+  const authType = normalizeTestAuthType(body.auth_type);
+
+  const existingEntries = existing ? parseStorageEntries(existing.storage_entries) : [];
+  try {
+    baseUrl = normalizeTestEnvUrl(body.base_url, '测试入口 URL');
+    loginUrl = normalizeTestEnvUrl(body.login_url, '登录页 URL');
+    cdpPort = normalizeCdpPort(body.cdp_port);
+  } catch (err) {
+    throw Object.assign(new Error(err instanceof Error ? err.message : String(err)), {
+      status: 400,
+    });
+  }
+
+  // Guard against silently carrying over old credentials when the site origin changes
+  const oldBaseOrigin = existing ? safeUrlOrigin(existing.base_url) : '';
+  const newBaseOrigin = safeUrlOrigin(baseUrl);
+  const oldLoginOrigin = existing ? safeUrlOrigin(existing.login_url) : '';
+  const newLoginOrigin = safeUrlOrigin(loginUrl);
+  const originChanged =
+    Boolean(existing) &&
+    ((Boolean(oldBaseOrigin) && Boolean(newBaseOrigin) && oldBaseOrigin !== newBaseOrigin) ||
+      (Boolean(oldLoginOrigin) && Boolean(newLoginOrigin) && oldLoginOrigin !== newLoginOrigin));
+
+  const rawPassword = typeof body.password === 'string' ? body.password : '';
+  const clearPassword = body.clear_password === true;
+  const rawStorageInput = Array.isArray(body.storage_entries) ? body.storage_entries : null;
+  const wouldReuseStorageSecret =
+    authType === 'storage' &&
+    Boolean(
+      rawStorageInput?.some(
+        (it) =>
+          it &&
+          typeof it === 'object' &&
+          (it as Record<string, unknown>).keep_existing === true &&
+          !(typeof (it as Record<string, unknown>).value === 'string' && ((it as Record<string, unknown>).value as string) !== '')
+      )
+    );
+  const wouldReusePassword =
+    authType === 'credentials' &&
+    Boolean(existing?.password) &&
+    rawPassword === '' &&
+    !clearPassword;
+
+  if (originChanged && body.confirm_origin_change !== true && (wouldReuseStorageSecret || wouldReusePassword)) {
+    throw Object.assign(
+      new Error(
+        '检测到测试环境站点域名（Origin）已变更，为防止旧环境凭据误发至新站点，请重新输入新站点的 Token / 密码或先清空旧凭据后再保存'
+      ),
+      { status: 409 }
+    );
+  }
+
+  try {
+    if (authType !== 'storage') {
+      storageEntries = [];
+    } else {
+      storageEntries =
+        body.storage_entries !== undefined
+          ? sanitizeStorageEntriesInput(body.storage_entries, existingEntries)
+          : existingEntries;
+    }
+  } catch (err) {
+    throw Object.assign(new Error(err instanceof Error ? err.message : String(err)), {
+      status: 400,
+    });
+  }
+
+  const username =
+    authType === 'credentials'
+      ? typeof body.username === 'string'
+        ? body.username.trim().slice(0, 200)
+        : existing?.username || ''
+      : '';
+  const password =
+    authType !== 'credentials' || clearPassword
+      ? ''
+      : rawPassword !== ''
+        ? rawPassword.slice(0, 500)
+        : existing?.password || '';
+  const extraNotes =
+    typeof body.extra_notes === 'string'
+      ? body.extra_notes.trim().slice(0, 4000)
+      : existing?.extra_notes || '';
+
+  const now = Date.now();
+  const saved = upsertTestEnvProfile({
+    id: existing?.id || `env-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
+    name,
+    base_url: baseUrl,
+    browser_mode: browserMode,
+    cdp_port: cdpPort,
+    auth_type: authType,
+    storage_entries: JSON.stringify(storageEntries),
+    login_url: loginUrl,
+    username,
+    password,
+    extra_notes: extraNotes,
+    created_at: existing?.created_at || now,
+    updated_at: now,
+  });
+
+  const all = listTestEnvProfiles().map((env) => toSafeTestEnvProfile(env));
+  return {
+    profile: toSafeTestEnvProfile(saved),
+    testEnvProfiles: all,
+  };
+}
+
+settingsRouter.get('/test-envs', (_req, res) => {
+  res.json({
+    testEnvProfiles: listTestEnvProfiles().map((env) => toSafeTestEnvProfile(env)),
+  });
+});
+
+settingsRouter.post('/test-envs', (req, res, next) => {
+  try {
+    const result = saveTestEnvFromBody((req.body || {}) as Record<string, unknown>);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    const status = (err as { status?: number })?.status;
+    if (status && status >= 400 && status < 500) {
+      res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    next(err);
+  }
+});
+
+settingsRouter.put('/test-envs/:id', (req, res, next) => {
+  try {
+    const result = saveTestEnvFromBody(
+      (req.body || {}) as Record<string, unknown>,
+      req.params.id
+    );
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    const status = (err as { status?: number })?.status;
+    if (status && status >= 400 && status < 500) {
+      res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    next(err);
+  }
+});
+
+settingsRouter.patch('/test-envs/:id/token', (req, res) => {
+  const existing = getTestEnvProfileById(req.params.id);
+  if (!existing) {
+    res.status(404).json({ error: '未找到对应的测试环境预设' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const rawValue = typeof body.value === 'string' ? body.value.trim() : '';
+  if (!rawValue) {
+    res.status(400).json({ error: '请粘贴新的 Token 值' });
+    return;
+  }
+  if (rawValue.length > 16384) {
+    res.status(400).json({ error: 'Token 长度不能超过 16KB' });
+    return;
+  }
+  const entryId = typeof body.entryId === 'string' ? body.entryId.trim() : '';
+  const entryKey = typeof body.key === 'string' ? body.key.trim() : '';
+  const rawStorage = typeof body.storage === 'string' ? body.storage.trim() : 'localStorage';
+  const storage =
+    rawStorage === 'sessionStorage' || rawStorage === 'cookie' ? rawStorage : 'localStorage';
+
+  const entries = parseStorageEntries(existing.storage_entries);
+  let target: (typeof entries)[number] | undefined;
+  if (entryId) {
+    target = entries.find((e) => e.id === entryId);
+    if (!target) {
+      res.status(409).json({ error: '目标存储项已不存在或已被修改，请刷新测试环境配置后重试' });
+      return;
+    }
+  } else if (entryKey) {
+    target =
+      entries.find((e) => e.key === entryKey && e.storage === storage) ||
+      entries.find((e) => e.key === entryKey);
+  } else if (entries.length === 1) {
+    target = entries[0];
+  } else if (entries.length > 1) {
+    res.status(400).json({ error: '该测试环境包含多个存储项，请明确选择要更新的 Key' });
+    return;
+  }
+
+  if (target) {
+    target.value = rawValue;
+  } else {
+    const keyName = entryKey || 'token';
+    entries.push({
+      id: `se-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
+      storage,
+      key: keyName,
+      value: rawValue,
+    });
+  }
+
+  const saved = upsertTestEnvProfile({
+    ...existing,
+    auth_type: existing.auth_type === 'none' ? 'storage' : existing.auth_type,
+    storage_entries: JSON.stringify(entries),
+    updated_at: Date.now(),
+  });
+  res.json({
+    ok: true,
+    profile: toSafeTestEnvProfile(saved),
+    testEnvProfiles: listTestEnvProfiles().map((env) => toSafeTestEnvProfile(env)),
+  });
+});
+
+settingsRouter.delete('/test-envs/:id', (req, res) => {
+  const existing = getTestEnvProfileById(req.params.id);
+  if (!existing) {
+    res.status(404).json({ error: '未找到对应的测试环境预设' });
+    return;
+  }
+  deleteTestEnvProfile(existing.id);
+  res.json({
+    ok: true,
+    testEnvProfiles: listTestEnvProfiles().map((env) => toSafeTestEnvProfile(env)),
+  });
+});
+
+settingsRouter.get('/cdp/status', async (req, res, next) => {
+  try {
+    let port: number;
+    try {
+      port = normalizeCdpPort(req.query.port);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    const status = await probeCdpPort(port);
+    res.json(status);
+  } catch (err) {
+    next(err);
+  }
+});
+
+settingsRouter.post('/cdp/launch', async (req, res, next) => {
+  try {
+    const body = (req.body || {}) as Record<string, unknown>;
+    try {
+      const result = await launchDebuggingChrome({
+        port: body.port,
+        initialUrl: body.initialUrl,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  } catch (err) {
     next(err);
   }
 });

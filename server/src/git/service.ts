@@ -40,8 +40,15 @@ export async function runGit(
   args: string[],
   timeoutMs = 30_000
 ): Promise<GitCommandResult> {
+  // On Windows, enable core.longpaths=true for all git subcommands so deeply nested
+  // paths (e.g. monorepo node_modules/.pnpm/... > 260 chars) never fail with "Filename too long"
+  // during `worktree remove`, `worktree add`, `checkout`, `status`, or `clean`.
+  const finalArgs =
+    process.platform === 'win32' && args.length > 0 && !args[0].startsWith('-')
+      ? ['-c', 'core.longpaths=true', ...args]
+      : args;
   try {
-    const { stdout, stderr } = await execFileAsync('git', args, {
+    const { stdout, stderr } = await execFileAsync('git', finalArgs, {
       cwd,
       timeout: timeoutMs,
       maxBuffer: 10 * 1024 * 1024,

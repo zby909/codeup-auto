@@ -6,6 +6,7 @@ import {
   Copy,
   Cpu,
   ExternalLink,
+  FlaskConical,
   FolderGit2,
   HelpCircle,
   KeyRound,
@@ -25,7 +26,7 @@ interface HelpGuideModalProps {
   open: boolean;
   initialSection?: HelpGuideSection;
   onClose: () => void;
-  onOpenSettings: (tab: 'repos' | 'yunxiao' | 'ai') => void;
+  onOpenSettings: (tab: 'repos' | 'test-envs' | 'yunxiao' | 'ai') => void;
 }
 
 const NAV_ITEMS: Array<{
@@ -53,28 +54,42 @@ const YUNXIAO_PERMISSIONS: Array<{
     items: '工作项',
     level: 'rw',
     levelLabel: '读写（必需）',
-    usage: '拉取需求/缺陷详情，以及在工作台直接切换云效任务状态',
+    usage: '拉取需求/缺陷详情、在工作台切换云效任务状态，以及一键创建云效缺陷（Bug）',
   },
   {
     group: '项目协作',
     items: '工作项评论',
     level: 'rw',
     levelLabel: '读写（必需）',
-    usage: '读取评论上下文，并在工作台一键发表/回写 AI 生成的进度或自测评论',
+    usage: '读取评论上下文，并在工作台发表进度或自测评论',
+  },
+  {
+    group: '项目协作',
+    items: '工作项相关项',
+    level: 'opt',
+    levelLabel: '读写（关联 Bug/需求必选）',
+    usage: '仅在「提云效缺陷」时勾选关联已有 Bug / 需求 / 父项时需要；不关联其他工作项可不开通',
   },
   {
     group: '组织管理',
     items: '组织 / 用户成员信息',
     level: 'ro',
     levelLabel: '只读（必需）',
-    usage: '识别当前登录人身份、自动获取组织 ID，并支持「与我相关」筛选',
+    usage: '识别当前登录人身份、自动获取组织 ID、支持「与我相关」筛选与成员列表回退',
   },
   {
     group: '项目协作',
-    items: '项目、迭代、工作项类型、工作项工作流、工作项附件、工作项文件',
+    items: '项目、项目成员、迭代、工作项类型、工作项工作流、工作项附件、工作项文件',
     level: 'ro',
     levelLabel: '只读（必需）',
-    usage: '切换项目/迭代、读取可流转状态，以及直接拉取原单截图与附件给 AI',
+    usage: '切换项目/迭代、拉取负责人/验证者/参与者列表、读取可流转状态及原单截图与附件',
+  },
+  {
+    group: '测试管理（Testhub）',
+    items: '测试用例库、用例目录、测试用例',
+    level: 'opt',
+    levelLabel: '只读（测试人员必选）',
+    usage: '仅使用「测试用例库」拉取测试步骤、目录树并执行 AI 实测时需要（保持只读不改云效用例）',
   },
   {
     group: '代码管理（Codeup）',
@@ -141,7 +156,7 @@ export function HelpGuideModal({
 
   if (!open) return null;
 
-  const jumpToSettings = (tab: 'repos' | 'yunxiao' | 'ai') => {
+  const jumpToSettings = (tab: 'repos' | 'test-envs' | 'yunxiao' | 'ai') => {
     onClose();
     onOpenSettings(tab);
   };
@@ -304,6 +319,34 @@ export function HelpGuideModal({
                       <span>查看检测状态</span>
                     </button>
                   </div>
+                </div>
+
+                <div className="rounded-xl border border-sky-200 bg-sky-50/75 px-4 py-3 text-[11.5px] text-sky-900 flex items-start justify-between gap-3 flex-wrap">
+                  <div className="flex items-start gap-2.5 flex-1 min-w-0">
+                    <FlaskConical className="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <div>
+                        <strong>测试人员无代码快速上手（无需拉取 Git 仓库）：</strong>
+                      </div>
+                      <ol className="list-decimal pl-4 space-y-0.5 text-[11px] text-sky-800/95">
+                        <li>配置云效 Token 时额外勾选「测试管理（Testhub）」只读权限；</li>
+                        <li>
+                          在「设置 → 测试环境」添加入口 URL、<strong>新开独立浏览器 + localStorage Token 秒登</strong>（支持并行）或<strong>一键启动调试浏览器</strong>；
+                        </li>
+                        <li>
+                          无论是「测试用例库」还是「研发工作项（需求生用例 / Bug 复测）」，工作目录选<strong>免绑仓库（独立测试沙盒）</strong>即可直接启动 AI 实测。
+                        </li>
+                      </ol>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => jumpToSettings('test-envs')}
+                    className="btn-jdix-secondary px-3 py-1 text-[11.5px] shrink-0"
+                  >
+                    <FlaskConical className="w-3.5 h-3.5" />
+                    <span>去配测试环境</span>
+                  </button>
                 </div>
 
                 <div className="rounded-xl border border-emerald-200 bg-emerald-50/75 px-4 py-3 text-[11.5px] text-emerald-800 flex items-start gap-2.5">

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type RefObject } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -81,16 +82,55 @@ function priorityTone(priority: string): string {
   return 'bg-[#F4F4F5] text-[#52525B] border-[#E4E4E7]';
 }
 
-function renderRunBadge(run?: RunRecord | null) {
-  if (!run) return null;
-  if (run.status === 'running' || run.status === 'queued') {
+function verdictShortLabel(verdict?: string): string {
+  if (verdict === 'pass') return '通过';
+  if (verdict === 'fail') return '失败';
+  if (verdict === 'blocked') return '阻塞';
+  return '';
+}
+
+function renderRunBadge(latestRun?: RunRecord | null, latestTestRun?: RunRecord | null) {
+  const effectiveTest = latestTestRun || latestRun;
+  if (!latestRun && !effectiveTest) return null;
+
+  // When a retest/new run is currently active, show "复测中 · 上次失败" if there was a prior verdict
+  if (latestRun && (latestRun.status === 'running' || latestRun.status === 'queued')) {
+    const prevLabel =
+      effectiveTest && effectiveTest.id !== latestRun.id
+        ? verdictShortLabel(effectiveTest.test_verdict)
+        : '';
     return (
       <span className="inline-flex items-center gap-1 text-[10px] font-medium text-[#2563EB]">
         <Loader2 className="w-2.5 h-2.5 animate-spin" />
-        AI 测试中
+        <span>{prevLabel ? `复测中 · 上次${prevLabel}` : 'AI 测试中'}</span>
       </span>
     );
   }
+  if (effectiveTest?.test_verdict === 'pass') {
+    return (
+      <span className="inline-flex items-center gap-0.5 px-1.5 py-0 rounded bg-emerald-50 border border-emerald-200 text-[10px] font-semibold text-emerald-700">
+        <CheckCircle2 className="w-2.5 h-2.5" />
+        通过
+      </span>
+    );
+  }
+  if (effectiveTest?.test_verdict === 'fail') {
+    return (
+      <span className="inline-flex items-center gap-0.5 px-1.5 py-0 rounded bg-rose-50 border border-rose-200 text-[10px] font-semibold text-rose-700">
+        <XCircle className="w-2.5 h-2.5" />
+        失败
+      </span>
+    );
+  }
+  if (effectiveTest?.test_verdict === 'blocked') {
+    return (
+      <span className="inline-flex items-center gap-0.5 px-1.5 py-0 rounded bg-amber-50 border border-amber-200 text-[10px] font-semibold text-amber-800">
+        <AlertTriangle className="w-2.5 h-2.5" />
+        阻塞
+      </span>
+    );
+  }
+  const run = effectiveTest || latestRun!;
   if (run.status === 'waiting_review') {
     return (
       <span className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-700">
@@ -111,7 +151,7 @@ function renderRunBadge(run?: RunRecord | null) {
     return (
       <span className="inline-flex items-center gap-1 text-[10px] font-medium text-rose-600">
         <XCircle className="w-2.5 h-2.5" />
-        {run.status === 'aborted' ? '已中止' : '失败'}
+        {run.status === 'aborted' ? '已中止' : '异常'}
       </span>
     );
   }
@@ -142,11 +182,63 @@ export function TesthubSidebar({
   const [dirTreeOpen, setDirTreeOpen] = useState(false);
   const [dirFilter, setDirFilter] = useState('');
   const [expandedDirIds, setExpandedDirIds] = useState<Set<string>>(() => new Set());
+  const [verdictFilter, setVerdictFilter] = useState<'all' | 'untested' | 'pass' | 'fail' | 'blocked'>('all');
+  const [priorityFilter, setPriorityFilter] = useState<string>('all');
+  const [labelFilter, setLabelFilter] = useState<string>('all');
 
   useEffect(() => {
     setDirFilter('');
     setExpandedDirIds(new Set());
+    setVerdictFilter('all');
+    setPriorityFilter('all');
+    setLabelFilter('all');
   }, [selectedTestRepoId]);
+
+  const availablePriorities = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of items) {
+      const p = (item.priority || '').trim();
+      if (p && p !== '-') set.add(p);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [items]);
+
+  const availableLabels = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of items) {
+      for (const lbl of item.labels || []) {
+        if (lbl.name) set.add(lbl.name);
+      }
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [items]);
+
+  const hasClientFilters =
+    verdictFilter !== 'all' || priorityFilter !== 'all' || labelFilter !== 'all';
+
+  const visibleItems = useMemo(() => {
+    if (!hasClientFilters) return items;
+    return items.filter((item) => {
+      if (verdictFilter !== 'all') {
+        const v = (item.latestTestRun || item.latestRun)?.test_verdict || '';
+        if (verdictFilter === 'untested') {
+          if (v) return false;
+        } else if (v !== verdictFilter) {
+          return false;
+        }
+      }
+      if (priorityFilter !== 'all' && (item.priority || '').trim() !== priorityFilter) {
+        return false;
+      }
+      if (
+        labelFilter !== 'all' &&
+        !(item.labels || []).some((l) => l.name === labelFilter)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [items, hasClientFilters, verdictFilter, priorityFilter, labelFilter]);
 
   const dirTree = useMemo(() => buildDirTree(directories), [directories]);
   const rootDirId = dirTree[0]?.id || '';
@@ -347,6 +439,105 @@ export function TesthubSidebar({
           </div>
         </div>
 
+        {/* Verdict + Priority + Label Filters */}
+        <div className="flex items-center gap-1 flex-wrap">
+          <select
+            value={verdictFilter}
+            onChange={(e) =>
+              setVerdictFilter(
+                e.target.value as 'all' | 'untested' | 'pass' | 'fail' | 'blocked'
+              )
+            }
+            aria-label="按实测结论筛选"
+            className="h-6 rounded-md px-1.5 text-[11px] wb-input cursor-pointer"
+            style={
+              verdictFilter !== 'all'
+                ? {
+                    backgroundColor: 'var(--accent-soft)',
+                    borderColor: 'var(--accent-border)',
+                    color: 'var(--accent)',
+                  }
+                : undefined
+            }
+          >
+            <option value="all">全部结论</option>
+            <option value="fail">失败</option>
+            <option value="pass">通过</option>
+            <option value="blocked">阻塞</option>
+            <option value="untested">未标注</option>
+          </select>
+
+          <select
+            value={priorityFilter}
+            onChange={(e) => setPriorityFilter(e.target.value)}
+            aria-label="按优先级筛选"
+            className="h-6 rounded-md px-1.5 text-[11px] wb-input cursor-pointer"
+            style={
+              priorityFilter !== 'all'
+                ? {
+                    backgroundColor: 'var(--accent-soft)',
+                    borderColor: 'var(--accent-border)',
+                    color: 'var(--accent)',
+                  }
+                : undefined
+            }
+          >
+            <option value="all">优先级</option>
+            {(availablePriorities.length > 0 ? availablePriorities : ['P0', 'P1', 'P2', 'P3']).map(
+              (p) => (
+                <option key={p} value={p}>
+                  {p}
+                </option>
+              )
+            )}
+          </select>
+
+          {availableLabels.length > 0 && (
+            <select
+              value={labelFilter}
+              onChange={(e) => setLabelFilter(e.target.value)}
+              aria-label="按标签筛选"
+              className="h-6 max-w-[92px] rounded-md px-1.5 text-[11px] wb-input cursor-pointer"
+              style={
+                labelFilter !== 'all'
+                  ? {
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent-border)',
+                      color: 'var(--accent)',
+                    }
+                  : undefined
+              }
+            >
+              <option value="all">全部标签</option>
+              {availableLabels.map((lbl) => (
+                <option key={lbl} value={lbl}>
+                  {lbl}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {hasClientFilters && (
+            <button
+              type="button"
+              onClick={() => {
+                setVerdictFilter('all');
+                setPriorityFilter('all');
+                setLabelFilter('all');
+              }}
+              className="h-6 px-1.5 rounded text-[10.5px] text-[#2563EB] hover:underline cursor-pointer"
+            >
+              清空
+            </button>
+          )}
+        </div>
+
+        {hasClientFilters && total > perPage && (
+          <div className="text-[10.5px] text-[#71717A] px-0.5">
+            当前页筛选命中 {visibleItems.length}/{items.length} 条（跨页时建议先选定模块目录）
+          </div>
+        )}
+
         {/* Collapsible Directory Tree */}
         {dirTreeOpen && (
           <div className="rounded-lg border border-[#E4E4E7] bg-white p-1.5 space-y-1.5">
@@ -423,17 +614,20 @@ export function TesthubSidebar({
             <Loader2 className="w-4 h-4 animate-spin text-[#52525B]" />
             <span>正在加载云效测试用例...</span>
           </div>
-        ) : items.length === 0 ? (
+        ) : visibleItems.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-14 px-4 text-center text-xs text-[#71717A] gap-2">
             <FlaskConical className="w-5 h-5 text-[#A1A1AA]" />
             <span>当前条件下没有匹配的测试用例</span>
-            {(keyword || selectedDirectoryId || onlyMine) && (
+            {(keyword || selectedDirectoryId || onlyMine || hasClientFilters) && (
               <button
                 type="button"
                 onClick={() => {
                   onKeywordChange('');
                   onSelectDirectory('');
                   onOnlyMineChange(false);
+                  setVerdictFilter('all');
+                  setPriorityFilter('all');
+                  setLabelFilter('all');
                 }}
                 className="text-[#2563EB] hover:underline cursor-pointer"
               >
@@ -442,7 +636,7 @@ export function TesthubSidebar({
             )}
           </div>
         ) : (
-          items.map((item) => {
+          visibleItems.map((item) => {
             const selected = item.workitemId === selectedWorkitemId;
             return (
               <button
@@ -508,7 +702,7 @@ export function TesthubSidebar({
                     )}
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
-                    {renderRunBadge(item.latestRun) ||
+                    {renderRunBadge(item.latestRun, item.latestTestRun) ||
                       ((item.updatedAt > 0 || item.createdAt > 0) && (
                         <span
                           className="text-[10.5px] font-mono tabular-nums text-[#71717A]"

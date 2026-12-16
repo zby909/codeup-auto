@@ -51,7 +51,7 @@ interface TopBarProps {
   onToggleNotifications: () => void;
   onOpenUpdateModal: () => void;
   onOpenRunsDrawer: () => void;
-  onOpenSettings: (tab?: 'repos' | 'yunxiao' | 'ai') => void;
+  onOpenSettings: (tab?: 'repos' | 'test-envs' | 'yunxiao' | 'ai') => void;
   onOpenNewLocalTask: () => void;
 }
 

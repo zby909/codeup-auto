@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -31,12 +31,13 @@ import type {
   WorkitemDetail,
   YunxiaoAttachmentItem,
 } from '../types';
-import { ImageLightbox } from './ImageLightbox';
+import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
 import { MarkdownView } from './MarkdownView';
 import {
   formatDateTime,
   formatItemTimestampsTooltip,
 } from '../utils/timeFormat';
+import { hasPresetInText, togglePresetInText } from '../utils/quickPrompts';
 
 interface TaskDetailPaneProps {
   detail: WorkitemDetail;
@@ -63,10 +64,6 @@ const DOC_ACCEPT = '.html,.htm,.mhtml,.mht,.md,.txt,.json,.yaml,.yml,.csv,.sql,.
 
 export const DEFAULT_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
   {
-    label: '先盘点线上已有差异',
-    text: '先完整盘点当前代码库中已实现的功能与需求文档的差异，列出已实现/待补充/需改造清单，避免重复开发。',
-  },
-  {
     label: '仅前端（接口先 Mock）',
     text: '仅负责前端实现；若后端接口尚未就绪，请先按需求定义清晰 TypeScript 类型与 Mock 占位，并在方案中列出接口契约。',
   },
@@ -75,12 +72,42 @@ export const DEFAULT_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
     text: '请严格控制修改范围，不做无关文件格式化或重构，保持项目既有代码风格与公共组件复用。',
   },
   {
-    label: '自查空态/异常/权限',
-    text: '请重点自查空状态、Loading、接口报错兜底与权限边界条件，并在方案中注明关键自测点。',
+    label: '浏览器测试复用调试端口',
+    text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
+  },
+];
+
+export const DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
+  {
+    label: '按步骤实测并留关键截图',
+    text: '严格按用例的前置条件、操作步骤与预期结果逐条实测，关键页面状态和失败现场必须截图保存到当前工作目录，并在结果表格中逐条附截图链接。',
+  },
+  {
+    label: '新开独立浏览器并行验证',
+    text: '请新开独立空白浏览器（非无头可见窗口）执行本用例，不要复用本机共享调试端口，避免与其他并行测试窗口冲突。',
   },
   {
     label: '浏览器测试复用调试端口',
     text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
+  },
+  {
+    label: '重点校验接口参数与返回码',
+    text: '实测过程中同步观察 Network 请求或通过 Apifox CLI 核对接口请求参数、HTTP 状态码与响应体，若接口数据异常请记录具体 URL、Payload 与返回内容。',
+  },
+  {
+    label: '输出结构化缺陷复现说明',
+    text: '若本条用例实测失败，请额外输出一段可直接提缺陷单的结构化复现说明（含测试环境、前置条件、复现步骤、预期结果、实际结果与关键截图路径）。',
+  },
+];
+
+export const QA_WORKITEM_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
+  {
+    label: '按需求生成测试用例',
+    text: '请基于当前需求正文、评论与附件，输出结构化测试用例清单（覆盖正向主流程、反向异常、边界值、权限与空态），包含：用例编号、标题、优先级、前置条件、操作步骤、预期结果。',
+  },
+  {
+    label: '按 Bug 步骤实测验收',
+    text: '请严格按该缺陷单的描述与最新评论，在测试环境中实际复现并验证是否已修复；附上关键截图与接口现象，并明确给出「验证通过 / 验证不通过（需打回）」结论。',
   },
 ];
 
@@ -799,6 +826,33 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   onUserNotesChangeRef.current = onUserNotesChange;
 
   const [previewImg, setPreviewImg] = useState<string | null>(null);
+  const lightboxItems = useMemo<LightboxImageItem[]>(() => {
+    const items: LightboxImageItem[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (src?: string, caption?: string) => {
+      if (!src || seen.has(src)) return;
+      seen.add(src);
+      items.push({ src, caption });
+    };
+    for (const img of userImages) {
+      pushUnique(img.url, img.name);
+    }
+    for (const img of detail.images || []) {
+      pushUnique(img.proxyUrl, img.name);
+    }
+    for (const att of detail.attachments || []) {
+      const ext = (att.suffix || att.name.split('.').pop() || '').toLowerCase();
+      if (/^(png|jpe?g|gif|webp|bmp|svg)$/.test(ext)) {
+        pushUnique(att.proxyUrl || att.url, att.name);
+      }
+    }
+    for (const c of detail.comments || []) {
+      for (const img of c.images || []) {
+        pushUnique(img.proxyUrl, img.name);
+      }
+    }
+    return items;
+  }, [userImages, detail.images, detail.attachments, detail.comments]);
   const [previewDoc, setPreviewDoc] = useState<{
     name: string;
     charCount: number;
@@ -987,7 +1041,9 @@ export const TaskDetailPane = memo(function TaskDetailPane({
     }
   };
 
-  const allPresets = quickPromptPresets ?? DEFAULT_QUICK_PROMPT_PRESETS;
+  const allPresets =
+    quickPromptPresets ??
+    (detail.isTestcase ? DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS : DEFAULT_QUICK_PROMPT_PRESETS);
   const visiblePresets = showAllPresets ? allPresets : allPresets.slice(0, 6);
   const supplementsTotal =
     (notesDraft.trim() ? 1 : 0) + userImages.length + userAttachments.length;
@@ -1299,15 +1355,13 @@ export const TaskDetailPane = memo(function TaskDetailPane({
             {/* Quick Prompt Presets */}
             <div className="flex items-center gap-1 flex-wrap">
               {visiblePresets.map((preset, idx) => {
-                const alreadyAdded = notesDraft.includes(preset.text);
+                const alreadyAdded = hasPresetInText(notesDraft, preset.text);
                 return (
                   <button
                     key={`${preset.label}-${idx}`}
                     type="button"
                     onClick={() => {
-                      if (alreadyAdded) return;
-                      const trimmed = notesDraft.trim();
-                      const next = trimmed ? `${trimmed}\n- ${preset.text}` : `- ${preset.text}`;
+                      const { next } = togglePresetInText(notesDraft, preset.text);
                       setNotesDraft(next);
                       flushNotes(next, true);
                     }}
@@ -1326,7 +1380,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
                             color: 'var(--ink-secondary)',
                           }
                     }
-                    title={preset.text}
+                    title={alreadyAdded ? `再次点击移除：${preset.text}` : preset.text}
                   >
                     {alreadyAdded ? `✓ ${preset.label}` : `+ ${preset.label}`}
                   </button>
@@ -1560,8 +1614,12 @@ export const TaskDetailPane = memo(function TaskDetailPane({
           document.body
         )}
 
-      {/* Image lightbox with wheel zoom & drag pan */}
-      <ImageLightbox src={previewImg} onClose={() => setPreviewImg(null)} />
+      {/* Image lightbox with wheel zoom, drag pan & prev/next navigation */}
+      <ImageLightbox
+        src={previewImg}
+        items={lightboxItems}
+        onClose={() => setPreviewImg(null)}
+      />
     </div>
   );
 });

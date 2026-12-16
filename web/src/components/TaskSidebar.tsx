@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Bug,
   Check,
   CheckCircle2,
@@ -10,8 +11,9 @@ import {
   Sparkles,
   Wrench,
   X,
+  XCircle,
 } from 'lucide-react';
-import type { RepoRecord, RunRecord, WorkitemSummary } from '../types';
+import { SCRATCH_REPO_ID, type RepoRecord, type RunRecord, type WorkitemSummary } from '../types';
 import {
   formatCompactDate,
   formatItemTimestampsTooltip,
@@ -58,26 +60,63 @@ function getStatusColor(name: string): string {
   return 'bg-[#F4F4F5] text-[#52525B]';
 }
 
-function renderRunBadge(run: RunRecord | null | undefined) {
+function renderRunBadge(run: RunRecord | null | undefined, latestTestRun?: RunRecord | null) {
   if (!run) return null;
+  const isScratch = run.repo_id === SCRATCH_REPO_ID;
   if (run.status === 'running') {
+    const runningLabel =
+      run.mode === 'plan'
+        ? isScratch
+          ? '分析中'
+          : '规划中'
+        : isScratch
+          ? '实测中'
+          : '编码中';
     return (
       <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#EFF6FF] text-[#2563EB] text-[10px] font-medium shrink-0">
         <Loader2 className="w-2.5 h-2.5 animate-spin" />
-        {run.mode === 'plan' ? '规划中' : '编码中'}
+        {runningLabel}
       </span>
     );
   }
+  const verdict = run.test_verdict || (isScratch ? latestTestRun?.test_verdict : '');
   if (run.status === 'waiting_review') {
-    return run.mode === 'plan' ? (
-      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 text-[10px] font-medium shrink-0">
-        <Sparkles className="w-2.5 h-2.5" />
-        方案待确认
-      </span>
-    ) : (
+    if (run.mode === 'plan') {
+      return (
+        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 text-[10px] font-medium shrink-0">
+          <Sparkles className="w-2.5 h-2.5" />
+          {isScratch ? '分析待确认' : '方案待确认'}
+        </span>
+      );
+    }
+    if (verdict === 'fail') {
+      return (
+        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 text-[10px] font-medium shrink-0">
+          <XCircle className="w-2.5 h-2.5" />
+          实测失败
+        </span>
+      );
+    }
+    if (verdict === 'pass') {
+      return (
+        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-medium shrink-0">
+          <CheckCircle2 className="w-2.5 h-2.5" />
+          实测通过
+        </span>
+      );
+    }
+    if (verdict === 'blocked') {
+      return (
+        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 text-[10px] font-medium shrink-0">
+          <AlertTriangle className="w-2.5 h-2.5" />
+          实测阻塞
+        </span>
+      );
+    }
+    return (
       <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-medium shrink-0">
         <Sparkles className="w-2.5 h-2.5" />
-        Diff 待验收
+        {isScratch ? '实测待确认' : 'Diff 待验收'}
       </span>
     );
   }
@@ -664,7 +703,7 @@ export const TaskSidebar = memo(function TaskSidebar({
                     )}
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
-                    {renderRunBadge(item.latestRun) ||
+                    {renderRunBadge(item.latestRun, item.latestTestRun) ||
                       ((item.updatedAt > 0 || item.createdAt > 0) && (
                         <span
                           className="text-[10.5px] font-mono tabular-nums text-[#71717A]"

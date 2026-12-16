@@ -9,6 +9,7 @@ import {
 import { api } from './api';
 import { ActivityRail } from './components/ActivityRail';
 import { confirmDialog } from './components/ConfirmDialogHost';
+import { CreateBugModal } from './components/CreateBugModal';
 import { clearRunDeliveryDraft, DiffDeliveryPane } from './components/DiffDeliveryPane';
 import { HelpGuideModal, type HelpGuideSection } from './components/HelpGuideModal';
 import { LocalTaskModal } from './components/LocalTaskModal';
@@ -21,7 +22,7 @@ import {
 } from './components/RunLaunchControls';
 import { RunsDrawer } from './components/RunsDrawer';
 import { clearRunComposerDraft, RunStreamPane } from './components/RunStreamPane';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsModal, type PresetGroupType, type SettingsTab } from './components/SettingsModal';
 import { TaskDetailPane } from './components/TaskDetailPane';
 import { TaskSidebar } from './components/TaskSidebar';
 import { TesthubSidebar, type SidebarMode } from './components/TesthubSidebar';
@@ -42,6 +43,7 @@ import {
   type PermissionMode,
   type QueuedFollowupItem,
   type RepoRecord,
+  type RunBugRecord,
   type RunEventRecord,
   type RunEventsMeta,
   type RunMode,
@@ -50,8 +52,10 @@ import {
   type RunRecord,
   type RunStatus,
   type SafeSettings,
+  type SafeTestEnvProfile,
   type SafeYunxiaoProfile,
   type StreamDeltaState,
+  type TestVerdict,
   type ThemeMode,
   type UpdateCheckResult,
   type UpdateJobState,
@@ -101,6 +105,9 @@ function readStoredNum(key: string, fallback: number, min: number, max: number):
 export default function App() {
   const [settings, setSettings] = useState<SafeSettings | null>(null);
   const [yunxiaoProfiles, setYunxiaoProfiles] = useState<SafeYunxiaoProfile[]>([]);
+  const [testEnvProfiles, setTestEnvProfiles] = useState<SafeTestEnvProfile[]>([]);
+  const testEnvProfilesRef = useRef<SafeTestEnvProfile[]>(testEnvProfiles);
+  testEnvProfilesRef.current = testEnvProfiles;
   const [clis, setClis] = useState<CliInfo[]>([]);
   const [modelsCatalog, setModelsCatalog] = useState<RunnerModelsCatalog | null>(null);
   const [repos, setRepos] = useState<RepoRecord[]>([]);
@@ -520,6 +527,8 @@ export default function App() {
   const [taskRuns, setTaskRuns] = useState<RunRecord[]>([]);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeRun, setActiveRun] = useState<RunRecord | null>(null);
+  const [activeRunBugs, setActiveRunBugs] = useState<RunBugRecord[]>([]);
+  const [workitemBugs, setWorkitemBugs] = useState<RunBugRecord[]>([]);
   const [serverCrossCheckpoint, setServerCrossCheckpoint] = useState<{
     runId: string;
     cp: CrossReviewCheckpoint | null;
@@ -562,6 +571,7 @@ export default function App() {
 
   // Launcher controls (hydrated per workitem from SQLite workitem_prefs, falling back to last_used_*)
   const [selectedRepoId, setSelectedRepoId] = useState('');
+  const [selectedTestEnvId, setSelectedTestEnvId] = useState('');
   const [selectedRunner, setSelectedRunner] = useState<RunnerType>('agy');
   const [selectedModel, setSelectedModel] = useState('');
   const [selectedEffort, setSelectedEffort] = useState('');
@@ -576,15 +586,24 @@ export default function App() {
   const [launching, setLaunching] = useState(false);
   const [workspaceTab, setWorkspaceTab] = useState<'context' | 'stream' | 'diff'>('context');
   const [newRunModalOpen, setNewRunModalOpen] = useState(false);
+  const [bugModalState, setBugModalState] = useState<{
+    open: boolean;
+    reportMarkdown?: string;
+    reportEventSeq?: number;
+  }>({
+    open: false,
+  });
 
   useEffect(() => {
     setNewRunModalOpen(false);
+    setBugModalState({ open: false });
+    setActiveRunBugs([]);
   }, [selectedWorkitemId]);
 
   // Modals & notifications
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'repos' | 'yunxiao' | 'ai' | 'storage'>('repos');
-  const [settingsPresetGroup, setSettingsPresetGroup] = useState<'task' | 'review'>('task');
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('repos');
+  const [settingsPresetGroup, setSettingsPresetGroup] = useState<PresetGroupType>('task');
   const [focusPresetsToken, setFocusPresetsToken] = useState(0);
   const [helpOpen, setHelpOpen] = useState(false);
   const [helpSection, setHelpSection] = useState<HelpGuideSection>('quickstart');
@@ -597,7 +616,13 @@ export default function App() {
     readStoredBool('codeup_onboardingDismissed', false)
   );
   hasOpenOverlayRef.current =
-    settingsOpen || helpOpen || updateModalOpen || localTaskOpen || runsDrawerOpen || newRunModalOpen;
+    settingsOpen ||
+    helpOpen ||
+    updateModalOpen ||
+    localTaskOpen ||
+    runsDrawerOpen ||
+    newRunModalOpen ||
+    bugModalState.open;
 
   // Keep refs to latest settings/repos/filters for clean hydration & stable callbacks
   const projectIdRef = useRef(projectId);
@@ -614,6 +639,7 @@ export default function App() {
   userAttachmentsMapRef.current = userAttachmentsMap;
   const latestLaunchCfgRef = useRef({
     repoId: selectedRepoId,
+    testEnvId: selectedTestEnvId,
     workspaceMode: selectedWorkspaceMode,
     baseBranch: baseBranchOverride,
     runner: selectedRunner,
@@ -623,6 +649,7 @@ export default function App() {
   });
   latestLaunchCfgRef.current = {
     repoId: selectedRepoId,
+    testEnvId: selectedTestEnvId,
     workspaceMode: selectedWorkspaceMode,
     baseBranch: baseBranchOverride,
     runner: selectedRunner,
@@ -900,7 +927,7 @@ export default function App() {
         setSidebarMode('projex');
       }
       const effectiveTab: 'stream' | 'diff' =
-        tab === 'diff' && isTc && (!run.repo_id || run.repo_id === SCRATCH_REPO_ID)
+        tab === 'diff' && (!run.repo_id || run.repo_id === SCRATCH_REPO_ID)
           ? 'stream'
           : tab;
       if (selectedWorkitemId === run.workitem_id) {
@@ -941,7 +968,12 @@ export default function App() {
           prev
             ? {
                 ...prev,
-                ...(patch.repo_id ? { last_used_repo_id: patch.repo_id } : {}),
+                ...(patch.repo_id && patch.repo_id !== SCRATCH_REPO_ID
+                  ? { last_used_repo_id: patch.repo_id }
+                  : {}),
+                ...(patch.test_env_id !== undefined
+                  ? { last_used_test_env_id: patch.test_env_id }
+                  : {}),
                 ...(patch.runner ? { last_used_runner: patch.runner } : {}),
                 ...(patch.model !== undefined ? { last_used_model: patch.model } : {}),
                 ...(patch.effort !== undefined ? { last_used_effort: patch.effort } : {}),
@@ -970,6 +1002,7 @@ export default function App() {
       if (bootSeq !== bootstrapSeqRef.current) return;
       setSettings(settingsRes.settings);
       setYunxiaoProfiles(settingsRes.yunxiaoProfiles || []);
+      setTestEnvProfiles(settingsRes.testEnvProfiles || []);
       setClis(settingsRes.clis);
       setRepos(reposRes.repos);
       setAllRuns(runsRes.runs);
@@ -1023,8 +1056,11 @@ export default function App() {
           return reposRes.repos[0].id;
         });
       } else {
-        setSelectedRepoId((prev) => (prev === SCRATCH_REPO_ID ? prev : ''));
+        setSelectedRepoId(SCRATCH_REPO_ID);
       }
+      setSelectedTestEnvId((prev) =>
+        prev && (settingsRes.testEnvProfiles || []).some((e) => e.id === prev) ? prev : ''
+      );
 
       let idRes: YunxiaoIdentity | null = null;
       let projList: YunxiaoProject[] = [];
@@ -1252,7 +1288,8 @@ export default function App() {
         )
       );
 
-      // Hydrate per-task cached preferences (repo, branch, engine, model, effort, permission, notes, images, attachments)
+      // Hydrate persisted workitem bugs + per-task cached preferences
+      setWorkitemBugs(Array.isArray(res.runBugs) ? res.runBugs : []);
       const latestRun = res.runs[0];
       const curSettings = settingsRef.current;
       const curRepos = reposRef.current;
@@ -1260,7 +1297,7 @@ export default function App() {
 
       const isValidRepoChoice = (id?: string) => {
         if (!id) return false;
-        if (id === SCRATCH_REPO_ID) return isTestcase;
+        if (id === SCRATCH_REPO_ID) return true;
         return curRepos.some((r) => r.id === id);
       };
 
@@ -1274,8 +1311,25 @@ export default function App() {
             ? curSettings!.last_used_repo_id
             : '') ||
           curRepos[0]?.id ||
-          '';
+          SCRATCH_REPO_ID;
       setSelectedRepoId(resolvedRepoId);
+
+      const curTestEnvs = testEnvProfilesRef.current;
+      const isValidEnvId = (id?: string) =>
+        Boolean(id && curTestEnvs.some((env) => env.id === id));
+      const resolvedTestEnvId =
+        (prefs?.test_env_id !== undefined
+          ? isValidEnvId(prefs.test_env_id)
+            ? prefs.test_env_id
+            : ''
+          : isValidEnvId(latestRun?.test_env_id)
+            ? latestRun!.test_env_id!
+            : isTestcase || resolvedRepoId === SCRATCH_REPO_ID
+              ? isValidEnvId(curSettings?.last_used_test_env_id)
+                ? curSettings!.last_used_test_env_id!
+                : ''
+              : '');
+      setSelectedTestEnvId(resolvedTestEnvId);
 
       const resolvedRepoObj =
         resolvedRepoId === SCRATCH_REPO_ID
@@ -1428,34 +1482,55 @@ export default function App() {
           : [updated, ...prev]
       );
       setTaskRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      const pickNextLatestTestRun = (
+        existing: RunRecord | null | undefined,
+        candidate: RunRecord
+      ): RunRecord | null | undefined => {
+        const candExec = candidate.test_executed_at || 0;
+        if (candExec <= 0) {
+          return existing?.id === candidate.id ? candidate : existing;
+        }
+        if (!existing || existing.id === candidate.id) return candidate;
+        const existExec = existing.test_executed_at || 0;
+        if (candExec > existExec) return candidate;
+        if (candExec === existExec && candidate.created_at > existing.created_at) return candidate;
+        if (candExec === existExec && candidate.created_at === existing.created_at && candidate.id > existing.id) {
+          return candidate;
+        }
+        return existing;
+      };
       setWorkitems((prev) =>
         prev.map((item) => {
           if (item.id !== updated.workitem_id) return item;
-          if (
+          const nextLatestTest = pickNextLatestTestRun(item.latestTestRun, updated);
+          const keepOldLatest =
             item.latestRun &&
             item.latestRun.id !== updated.id &&
             (updated.updated_at < item.latestRun.updated_at ||
               (updated.updated_at === item.latestRun.updated_at &&
-                updated.created_at <= item.latestRun.created_at))
-          ) {
-            return item;
-          }
-          return { ...item, latestRun: updated };
+                updated.created_at <= item.latestRun.created_at));
+          return {
+            ...item,
+            latestRun: keepOldLatest ? item.latestRun : updated,
+            latestTestRun: nextLatestTest,
+          };
         })
       );
       setTestcases((prev) =>
         prev.map((item) => {
           if (item.workitemId !== updated.workitem_id) return item;
-          if (
+          const nextLatestTest = pickNextLatestTestRun(item.latestTestRun, updated);
+          const keepOldLatest =
             item.latestRun &&
             item.latestRun.id !== updated.id &&
             (updated.updated_at < item.latestRun.updated_at ||
               (updated.updated_at === item.latestRun.updated_at &&
-                updated.created_at <= item.latestRun.created_at))
-          ) {
-            return item;
-          }
-          return { ...item, latestRun: updated };
+                updated.created_at <= item.latestRun.created_at));
+          return {
+            ...item,
+            latestRun: keepOldLatest ? item.latestRun : updated,
+            latestTestRun: nextLatestTest,
+          };
         })
       );
       setGlobalRunningIds((prev) => {
@@ -1495,6 +1570,10 @@ export default function App() {
         }
         setActiveRun(res.run);
         setActiveRunWorktreeExists(res.worktreeExists !== false);
+        setActiveRunBugs(Array.isArray(res.runBugs) ? res.runBugs : []);
+        if (Array.isArray(res.workitemBugs)) {
+          setWorkitemBugs(res.workitemBugs);
+        }
         setRunLoadError('');
         setLoadingActiveRun(false);
         setServerCrossCheckpoint({ runId: res.run.id, cp: res.crossCheckpoint ?? null });
@@ -2179,9 +2258,13 @@ export default function App() {
   }, []);
   const handleManageQuickPrompts = useCallback(() => {
     setSettingsTab('ai');
-    setSettingsPresetGroup('task');
+    setSettingsPresetGroup(detailRef.current?.isTestcase ? 'testcase' : 'task');
     setFocusPresetsToken((n) => n + 1);
     setSettingsOpen(true);
+  }, []);
+  const handleTestEnvProfilesChange = useCallback((next: SafeTestEnvProfile[]) => {
+    setTestEnvProfiles(next);
+    setSelectedTestEnvId((prev) => (prev && next.some((e) => e.id === prev) ? prev : ''));
   }, []);
   const handleManageReviewPrompts = useCallback(() => {
     setSettingsTab('ai');
@@ -2214,7 +2297,9 @@ export default function App() {
     const isTestcaseLaunch = Boolean(detail.isTestcase);
     const preCfg = latestLaunchCfgRef.current;
     const preIsScratch = Boolean(
-      isTestcaseLaunch && (!preCfg.repoId || preCfg.repoId === SCRATCH_REPO_ID)
+      preCfg.repoId === SCRATCH_REPO_ID ||
+        (isTestcaseLaunch && !preCfg.repoId) ||
+        (!preCfg.repoId && reposRef.current.length === 0)
     );
     if (!preIsScratch && !preCfg.repoId) {
       setSettingsTab('repos');
@@ -2233,12 +2318,21 @@ export default function App() {
         return;
       }
       const cfg = latestLaunchCfgRef.current;
-      const isScratch = Boolean(isTestcaseLaunch && (!cfg.repoId || cfg.repoId === SCRATCH_REPO_ID));
+      const isScratch = Boolean(
+        cfg.repoId === SCRATCH_REPO_ID ||
+          (isTestcaseLaunch && !cfg.repoId) ||
+          (!cfg.repoId && reposRef.current.length === 0)
+      );
       const targetRepoObj = isScratch ? undefined : reposRef.current.find((r) => r.id === cfg.repoId);
       const isNonGit = isScratch || targetRepoObj?.is_git === false;
+      const validTestEnvId =
+        cfg.testEnvId && testEnvProfilesRef.current.some((e) => e.id === cfg.testEnvId)
+          ? cfg.testEnvId
+          : '';
       const { run } = await api.startRun({
         workitemId: launchWid,
-        repoId: isScratch ? '' : cfg.repoId,
+        repoId: isScratch ? SCRATCH_REPO_ID : cfg.repoId,
+        testEnvId: validTestEnvId || undefined,
         runner: cfg.runner,
         model: cfg.model || undefined,
         effort: cfg.effort || undefined,
@@ -2308,15 +2402,6 @@ export default function App() {
       }
     },
     [loadWorkitemDetail]
-  );
-
-  const handlePostPlanToYunxiao = useCallback(
-    async (content: string) => {
-      const targetWid = activeRun?.workitem_id || detail?.id;
-      if (!targetWid) return;
-      await handlePostComment(targetWid, content);
-    },
-    [activeRun?.workitem_id, detail?.id, handlePostComment]
   );
 
   const handleContinueRun = useCallback(
@@ -2514,6 +2599,87 @@ export default function App() {
         setBannerError(e instanceof Error ? e.message : String(e));
       }
     }
+  }, []);
+
+  const handleUpdateRunVerdict = useCallback(
+    async (runId: string, verdict: TestVerdict) => {
+      try {
+        const res = await api.updateRunVerdict(runId, verdict);
+        syncRunSnapshotToLists(res.run);
+        if (activeRunIdRef.current === runId) {
+          setActiveRun(res.run);
+        }
+      } catch (e) {
+        setBannerError(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [syncRunSnapshotToLists]
+  );
+
+  const handleRetestRun = useCallback(
+    async (sourceRun: RunRecord) => {
+      const targetWid = sourceRun.workitem_id;
+      setBannerError('');
+      try {
+        await flushWorkitemPrefs();
+        const cfg = latestLaunchCfgRef.current;
+        const preferredEnvId =
+          (cfg.testEnvId && testEnvProfilesRef.current.some((e) => e.id === cfg.testEnvId)
+            ? cfg.testEnvId
+            : '') ||
+          (sourceRun.test_env_id &&
+          testEnvProfilesRef.current.some((e) => e.id === sourceRun.test_env_id)
+            ? sourceRun.test_env_id
+            : '');
+        const isScratch = sourceRun.repo_id === SCRATCH_REPO_ID;
+        const targetRepoObj = isScratch
+          ? undefined
+          : reposRef.current.find((r) => r.id === sourceRun.repo_id);
+        const isNonGit = isScratch || targetRepoObj?.is_git === false;
+        const effectivePerm: PermissionMode =
+          sourceRun.permission_mode === 'readonly' ? 'workspace' : sourceRun.permission_mode || 'workspace';
+
+        const { run } = await api.startRun({
+          workitemId: targetWid,
+          repoId: sourceRun.repo_id || SCRATCH_REPO_ID,
+          testEnvId: preferredEnvId || undefined,
+          retestOfRunId: sourceRun.id,
+          runner: sourceRun.runner,
+          model: sourceRun.model || undefined,
+          effort: sourceRun.effort || undefined,
+          permissionMode: effectivePerm,
+          workspaceMode: isNonGit ? 'direct' : sourceRun.workspace_mode || 'worktree',
+          mode: 'execute',
+          baseBranch: isNonGit ? '' : sourceRun.base_branch || undefined,
+          userNotes: userNotesMapRef.current[targetWid] ?? sourceRun.user_notes ?? '',
+          userImageFiles: (userImagesMapRef.current[targetWid] || []).map((i) => i.filename),
+          userAttachmentFiles: (userAttachmentsMapRef.current[targetWid] || []).map((a) => a.filename),
+        });
+        syncRunSnapshotToLists(run);
+        if (selectedWorkitemIdRef.current === targetWid) {
+          setTaskRuns((prev) => [run, ...prev]);
+          setActiveRunId(run.id);
+          setActiveRun(run);
+          setActiveRunBugs([]);
+          setServerCrossCheckpoint(null);
+          setRunEvents([]);
+          setRunQueue([]);
+          setStreamingDelta(null);
+          setWorkspaceTab('stream');
+        }
+      } catch (e) {
+        setBannerError(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [flushWorkitemPrefs, syncRunSnapshotToLists]
+  );
+
+  const handleOpenCreateBug = useCallback((reportMarkdown?: string, reportEventSeq?: number) => {
+    setBugModalState({ open: true, reportMarkdown, reportEventSeq });
+  }, []);
+
+  const handleCloseCreateBug = useCallback(() => {
+    setBugModalState({ open: false });
   }, []);
 
   const handleResumeCrossReview = useCallback(async () => {
@@ -3037,8 +3203,12 @@ export default function App() {
     ? repos.find((r) => r.id === effectiveActiveRun.repo_id)
     : activeRepo;
   const showStep3Tab = Boolean(
-    !detail?.isTestcase ||
-      (effectiveActiveRun &&
+    (!detail?.isTestcase &&
+      (!effectiveActiveRun ||
+        (effectiveActiveRun.repo_id !== SCRATCH_REPO_ID &&
+          effectiveActiveRepo?.is_git !== false))) ||
+      (detail?.isTestcase &&
+        effectiveActiveRun &&
         effectiveActiveRun.repo_id &&
         effectiveActiveRun.repo_id !== SCRATCH_REPO_ID &&
         effectiveActiveRepo?.is_git !== false)
@@ -3115,10 +3285,13 @@ export default function App() {
     setRunsDrawerOpen(true);
     void topBarActionsRef.current.refreshAllRuns();
   }, []);
-  const onTopBarOpenSettings = useCallback((t: 'repos' | 'yunxiao' | 'ai' = 'repos') => {
-    setSettingsTab(t);
-    setSettingsOpen(true);
-  }, []);
+  const onTopBarOpenSettings = useCallback(
+    (t: 'repos' | 'test-envs' | 'yunxiao' | 'ai' = 'repos') => {
+      setSettingsTab(t);
+      setSettingsOpen(true);
+    },
+    []
+  );
   const handleOpenHelp = useCallback((section: HelpGuideSection = 'quickstart') => {
     setHelpSection(section);
     setHelpOpen(true);
@@ -3436,8 +3609,8 @@ export default function App() {
               <div className="text-xs max-w-md text-[#71717A] leading-relaxed">
                 {sidebarMode === 'testhub' ? (
                   <>
-                    支持直接读取云效用例库的前置条件、测试步骤与预期结果；默认在免绑仓库的独立测试工作区运行
-                    AI（只读不回写云效），也可按需绑定本地项目目录。
+                    支持直接读取云效用例库的前置条件、测试步骤与预期结果；默认在免绑仓库的独立测试沙盒运行
+                    AI（原测试用例保持只读，支持独立创建云效缺陷），也可按需绑定本地项目目录。
                   </>
                 ) : (
                   <>
@@ -3483,6 +3656,8 @@ export default function App() {
                   isTestcase: Boolean(detail.isTestcase),
                   selectedWorkspaceMode,
                   baseBranchOverride,
+                  testEnvProfiles,
+                  selectedTestEnvId,
                   clis,
                   selectedRunner,
                   selectedModel,
@@ -3534,6 +3709,14 @@ export default function App() {
                     persistPrefs(detail.id, {
                       base_branch: baseBranchOverride.trim() || 'develop',
                     }),
+                  onChangeTestEnv: (nextEnvId) => {
+                    setSelectedTestEnvId(nextEnvId);
+                    persistPrefs(detail.id, {
+                      test_env_id: nextEnvId,
+                      updateLastUsed: Boolean(nextEnvId),
+                    });
+                  },
+                  onTestEnvProfilesUpdated: handleTestEnvProfilesChange,
                   onChangeRunner: (r) => {
                     setSelectedRunner(r);
                     setSelectedModel('');
@@ -3575,6 +3758,10 @@ export default function App() {
                     setSettingsTab('repos');
                     setSettingsOpen(true);
                   },
+                  onOpenTestEnvSettings: () => {
+                    setSettingsTab('test-envs');
+                    setSettingsOpen(true);
+                  },
                   onLaunch: (mode) => {
                     void handleLaunchRun(mode);
                   },
@@ -3596,7 +3783,11 @@ export default function App() {
                         userImages={userImagesMap[detail.id] || []}
                         userAttachments={userAttachmentsMap[detail.id] || []}
                         hasPendingContextSync={hasPendingContextSync}
-                        quickPromptPresets={settings?.quick_prompt_presets}
+                        quickPromptPresets={
+                          detail.isTestcase || selectedRepoId === SCRATCH_REPO_ID
+                            ? settings?.testcase_quick_prompt_presets
+                            : settings?.quick_prompt_presets
+                        }
                         onManageQuickPrompts={handleManageQuickPrompts}
                         onUserNotesChange={handleUserNotesChange}
                         onAddUserImages={handleAddUserImages}
@@ -3611,7 +3802,14 @@ export default function App() {
                                 activeRun.branch_name ||
                                 (activeRun.repo_id === SCRATCH_REPO_ID ? '独立沙盒' : '普通目录')
                               }`
-                            : `${selectedRunner.toUpperCase()} · ${selectedRepoObj?.name || (detail.isTestcase ? '独立沙盒' : '未选目录')}`
+                            : `${selectedRunner.toUpperCase()} · ${
+                                selectedRepoObj?.name ||
+                                (selectedRepoId === SCRATCH_REPO_ID ||
+                                detail.isTestcase ||
+                                repos.length === 0
+                                  ? '独立沙盒'
+                                  : '未选目录')
+                              }`
                         }
                         commandDeckBody={
                           <StepOneCommandBody
@@ -3671,7 +3869,6 @@ export default function App() {
                         pendingYunxiaoSyncSummary={yunxiaoSyncInfo.summary}
                         crossCheckpoint={activeCrossCheckpoint}
                         queuedFollowups={runQueue}
-                        onPostPlanToYunxiao={handlePostPlanToYunxiao}
                         onContinue={handleContinueRun}
                         onEnqueue={handleEnqueueFollowup}
                         onSteer={handleSteerRun}
@@ -3685,6 +3882,11 @@ export default function App() {
                         onGoToContext={handleGoToContext}
                         onOpenNewRunModal={handleOpenNewRunModal}
                         onRecreateWorktree={handleRecreateWorktree}
+                        onUpdateVerdict={handleUpdateRunVerdict}
+                        onRetest={handleRetestRun}
+                        onCreateBug={handleOpenCreateBug}
+                        runBugs={activeRunBugs}
+                        workitemBugs={workitemBugs}
                       />
                     </div>
 
@@ -3756,6 +3958,7 @@ export default function App() {
           focusPresetsToken={focusPresetsToken}
           settings={settings}
           yunxiaoProfiles={yunxiaoProfiles}
+          testEnvProfiles={testEnvProfiles}
           clis={clis}
           modelsCatalog={modelsCatalog}
           repos={repos}
@@ -3766,6 +3969,7 @@ export default function App() {
           onOpenUpdateModal={onTopBarOpenUpdateModal}
           onClose={handleCloseSettings}
           onSaved={handleSettingsSaved}
+          onTestEnvProfilesChange={handleTestEnvProfilesChange}
           onModelsCatalogUpdated={setModelsCatalog}
           onStorageCleaned={handleStorageCleaned}
         />
@@ -3791,6 +3995,43 @@ export default function App() {
         open={localTaskOpen}
         onClose={handleCloseLocalTask}
         onCreate={handleCreateLocalTask}
+      />
+
+      <CreateBugModal
+        open={bugModalState.open}
+        run={activeRun}
+        workitem={detail}
+        testEnv={
+          activeRun
+            ? activeRun.test_env_id
+              ? testEnvProfiles.find((env) => env.id === activeRun.test_env_id) || null
+              : null
+            : testEnvProfiles.find((env) => env.id === selectedTestEnvId) || null
+        }
+        initialReportMarkdown={bugModalState.reportMarkdown}
+        reportEventSeq={bugModalState.reportEventSeq}
+        projects={projects}
+        defaultProjectId={projectId}
+        defaultSprintId={sprintId}
+        currentUserId={identity?.user?.id || ''}
+        onClose={handleCloseCreateBug}
+        onCreated={(_bug, runBug) => {
+          if (runBug) {
+            if (activeRun && runBug.run_id === activeRun.id) {
+              setActiveRunBugs((prev) => [
+                runBug,
+                ...prev.filter((b) => b.bug_id !== runBug.bug_id),
+              ]);
+            }
+            if (detail && runBug.workitem_id === detail.id) {
+              setWorkitemBugs((prev) => [
+                runBug,
+                ...prev.filter((b) => b.bug_id !== runBug.bug_id),
+              ]);
+            }
+          }
+          void handleRefreshWorkitems(false);
+        }}
       />
 
       {notifToast && (

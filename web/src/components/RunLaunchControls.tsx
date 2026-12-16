@@ -1,18 +1,29 @@
-import { useEffect } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AlertTriangle,
   ArrowRight,
+  CheckCircle2,
+  Chrome,
+  Clock,
   Compass,
   FlaskConical,
   FolderGit2,
+  KeyRound,
+  Loader2,
   Play,
   Plus,
+  RefreshCw,
+  Settings2,
+  ShieldCheck,
   Sparkles,
   X,
 } from 'lucide-react';
+import { api } from '../api';
 import { PermissionSelect } from './PermissionSelect';
 import {
   SCRATCH_REPO_ID,
+  type CdpStatusResult,
   type CliInfo,
   type ModelOption,
   type PermissionMode,
@@ -21,6 +32,7 @@ import {
   type RunnerModelsCatalog,
   type RunnerType,
   type RunRecord,
+  type SafeTestEnvProfile,
   type WorkspaceMode,
 } from '../types';
 
@@ -31,6 +43,8 @@ export interface LaunchConfigProps {
   selectedRepoObj?: RepoRecord;
   selectedWorkspaceMode: WorkspaceMode;
   baseBranchOverride: string;
+  testEnvProfiles: SafeTestEnvProfile[];
+  selectedTestEnvId: string;
   clis: CliInfo[];
   selectedRunner: RunnerType;
   selectedModel: string;
@@ -46,11 +60,14 @@ export interface LaunchConfigProps {
   onChangeWorkspaceMode: (mode: WorkspaceMode) => void;
   onChangeBaseBranch: (branch: string) => void;
   onBlurBaseBranch: () => void;
+  onChangeTestEnv: (envId: string) => void;
+  onTestEnvProfilesUpdated?: (next: SafeTestEnvProfile[]) => void;
   onChangeRunner: (runner: RunnerType) => void;
   onChangeModel: (model: string) => void;
   onChangeEffort: (effort: string) => void;
   onChangePermission: (perm: PermissionMode) => void;
   onOpenRepoSettings: () => void;
+  onOpenTestEnvSettings: () => void;
   onLaunch: (mode: RunMode) => void;
 }
 
@@ -65,6 +82,396 @@ export interface StepOneLaunchBarProps extends LaunchConfigProps {
 
 const DECK_FIELD_CLS =
   'w-full h-8 rounded-md px-2.5 text-[12px] wb-input cursor-pointer disabled:opacity-50';
+
+function formatShortMs(absMs: number): string {
+  const mins = Math.max(1, Math.round(absMs / 60_000));
+  if (mins < 60) return `${mins} 分钟`;
+  const hours = absMs / 3_600_000;
+  if (hours < 48) {
+    return `${hours >= 10 ? Math.round(hours) : Number(hours.toFixed(1))} 小时`;
+  }
+  const days = absMs / 86_400_000;
+  return `${days >= 10 ? Math.round(days) : Number(days.toFixed(1))} 天`;
+}
+
+function computeLiveJwtSummary(env: SafeTestEnvProfile, nowMs: number) {
+  const jwtEntries = env.storage_entries.filter((e) => e.jwt.isJwt);
+  if (jwtEntries.length === 0) return env.jwt_summary;
+  const expired: Array<{ expiresAt: number; remainingMs: number }> = [];
+  const soon: Array<{ expiresAt: number; remainingMs: number }> = [];
+  const valid: Array<{ expiresAt: number; remainingMs: number }> = [];
+  for (const e of jwtEntries) {
+    if (typeof e.jwt.expiresAt !== 'number') continue;
+    const rem = e.jwt.expiresAt - nowMs;
+    if (rem <= 0) expired.push({ expiresAt: e.jwt.expiresAt, remainingMs: rem });
+    else if (rem <= 30 * 60_000) soon.push({ expiresAt: e.jwt.expiresAt, remainingMs: rem });
+    else valid.push({ expiresAt: e.jwt.expiresAt, remainingMs: rem });
+  }
+  expired.sort((a, b) => a.expiresAt - b.expiresAt);
+  soon.sort((a, b) => a.expiresAt - b.expiresAt);
+  valid.sort((a, b) => a.expiresAt - b.expiresAt);
+  if (expired.length > 0) {
+    return {
+      ...env.jwt_summary,
+      status: 'expired' as const,
+      expiredCount: expired.length,
+      soonExpiringCount: soon.length,
+      label:
+        expired.length > 1
+          ? `${expired.length} 个 Token 已过期`
+          : `Token 已过期 ${formatShortMs(Math.abs(expired[0].remainingMs))}`,
+    };
+  }
+  if (soon.length > 0) {
+    return {
+      ...env.jwt_summary,
+      status: 'soon' as const,
+      expiredCount: 0,
+      soonExpiringCount: soon.length,
+      label: `Token 即将过期（剩 ${formatShortMs(soon[0].remainingMs)}）`,
+    };
+  }
+  if (valid.length > 0) {
+    return {
+      ...env.jwt_summary,
+      status: 'valid' as const,
+      expiredCount: 0,
+      soonExpiringCount: 0,
+      label: `Token 未到期（剩 ${formatShortMs(valid[0].remainingMs)}）`,
+    };
+  }
+  return {
+    ...env.jwt_summary,
+    status: 'unknown' as const,
+    label: '无法判断有效期（无 exp）',
+  };
+}
+
+function pickPreferredTokenEntryId(env: SafeTestEnvProfile, nowMs: number): string {
+  const entries = env.storage_entries;
+  if (entries.length === 0) return '';
+  const withLive = entries.map((e) => {
+    const exp = e.jwt.expiresAt;
+    const rem = typeof exp === 'number' ? exp - nowMs : undefined;
+    return { e, rem };
+  });
+  const expired = withLive
+    .filter((x) => x.rem !== undefined && x.rem <= 0)
+    .sort((a, b) => (a.rem ?? 0) - (b.rem ?? 0));
+  if (expired.length > 0) return expired[0].e.id;
+  const soon = withLive
+    .filter((x) => x.rem !== undefined && x.rem > 0 && x.rem <= 30 * 60_000)
+    .sort((a, b) => (a.rem ?? 0) - (b.rem ?? 0));
+  if (soon.length > 0) return soon[0].e.id;
+  const anyJwt = withLive.find((x) => x.e.jwt.isJwt);
+  return anyJwt?.e.id || entries[0].id;
+}
+
+function TestEnvInlineStatusCard({
+  env,
+  onTestEnvProfilesUpdated,
+}: {
+  env: SafeTestEnvProfile;
+  onTestEnvProfilesUpdated?: (next: SafeTestEnvProfile[]) => void;
+}) {
+  const [tokenEditorOpen, setTokenEditorOpen] = useState(false);
+  const [selectedEntryId, setSelectedEntryId] = useState('');
+  const [tokenDraft, setTokenDraft] = useState('');
+  const [savingToken, setSavingToken] = useState(false);
+  const [tokenMsg, setTokenMsg] = useState('');
+  const [tokenErr, setTokenErr] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const [cdpStatus, setCdpStatus] = useState<CdpStatusResult | null>(null);
+  const [probingCdp, setProbingCdp] = useState(false);
+  const [launchingCdp, setLaunchingCdp] = useState(false);
+  const [cdpErr, setCdpErr] = useState('');
+  const cdpSeqRef = useRef(0);
+
+  // Refresh JWT remaining countdown every minute and on window focus
+  useEffect(() => {
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    const onFocus = () => setNowMs(Date.now());
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [env.id, env.updated_at]);
+
+  useEffect(() => {
+    setTokenEditorOpen(false);
+    setSelectedEntryId(pickPreferredTokenEntryId(env, Date.now()));
+    setTokenDraft('');
+    setTokenMsg('');
+    setTokenErr('');
+    setCdpErr('');
+    setLaunchingCdp(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [env.id]);
+
+  const liveJwtSummary = computeLiveJwtSummary(env, nowMs);
+
+  const probeCdp = async (port: number) => {
+    const seq = ++cdpSeqRef.current;
+    setProbingCdp(true);
+    setCdpErr('');
+    try {
+      const res = await api.getCdpStatus(port);
+      if (seq !== cdpSeqRef.current) return;
+      setCdpStatus(res);
+    } catch (e) {
+      if (seq !== cdpSeqRef.current) return;
+      setCdpStatus({ reachable: false, port });
+      setCdpErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (seq === cdpSeqRef.current) {
+        setProbingCdp(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (env.browser_mode !== 'cdp_reuse') {
+      setCdpStatus(null);
+      return;
+    }
+    void probeCdp(env.cdp_port || 9222);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [env.id, env.browser_mode, env.cdp_port]);
+
+  const handleSaveToken = async () => {
+    const val = tokenDraft.trim();
+    if (!val || savingToken) return;
+    setSavingToken(true);
+    setTokenErr('');
+    setTokenMsg('');
+    try {
+      const entry =
+        env.storage_entries.find((e) => e.id === selectedEntryId) || env.storage_entries[0];
+      const res = await api.patchTestEnvToken(env.id, {
+        entryId: entry?.id,
+        key: entry?.key || 'token',
+        storage: entry?.storage || 'localStorage',
+        value: val,
+      });
+      onTestEnvProfilesUpdated?.(res.testEnvProfiles);
+      setTokenDraft('');
+      setTokenEditorOpen(false);
+      setTokenMsg('Token 已更新');
+      setTimeout(() => setTokenMsg(''), 2500);
+    } catch (e) {
+      setTokenErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSavingToken(false);
+    }
+  };
+
+  const handleLaunchCdp = async () => {
+    if (launchingCdp) return;
+    const seq = ++cdpSeqRef.current;
+    const targetPort = env.cdp_port || 9222;
+    setLaunchingCdp(true);
+    setCdpErr('');
+    try {
+      const res = await api.launchCdpBrowser({
+        port: targetPort,
+        initialUrl: env.base_url || undefined,
+      });
+      if (seq !== cdpSeqRef.current) return;
+      setCdpStatus(res);
+      if (!res.reachable && res.error) {
+        setCdpErr(res.error);
+      }
+    } catch (e) {
+      if (seq !== cdpSeqRef.current) return;
+      setCdpErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (seq === cdpSeqRef.current) {
+        setLaunchingCdp(false);
+      }
+    }
+  };
+
+  const modeBadge =
+    env.browser_mode === 'fresh_headed'
+      ? '独立可见浏览器 · 可并行'
+      : env.browser_mode === 'fresh_headless'
+        ? '独立无头浏览器 · 可并行'
+        : `复用 CDP :${env.cdp_port || 9222}`;
+
+  return (
+    <div
+      className="rounded-lg px-2.5 py-2 space-y-1.5 text-[11px]"
+      style={{
+        backgroundColor: 'var(--surface-editor)',
+        border:
+          liveJwtSummary.status === 'expired'
+            ? '1px solid #FECDD3'
+            : '1px solid var(--line)',
+      }}
+    >
+      <div className="flex items-center justify-between gap-1.5 flex-wrap">
+        <span
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-medium text-[10px]"
+          style={{
+            backgroundColor:
+              env.browser_mode === 'cdp_reuse' ? 'var(--surface-subtle)' : 'var(--running-soft)',
+            color: env.browser_mode === 'cdp_reuse' ? 'var(--ink-secondary)' : 'var(--running)',
+          }}
+        >
+          <Chrome className="w-2.5 h-2.5 shrink-0" />
+          <span>{modeBadge}</span>
+        </span>
+
+        {env.auth_type === 'storage' && env.storage_entries.length > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedEntryId(pickPreferredTokenEntryId(env, Date.now()));
+              setTokenEditorOpen((v) => !v);
+              setTokenErr('');
+            }}
+            className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[#2563EB] hover:underline cursor-pointer"
+          >
+            <KeyRound className="w-2.5 h-2.5" />
+            <span>{tokenEditorOpen ? '收起' : '更新 Token'}</span>
+          </button>
+        )}
+      </div>
+
+      {env.base_url && (
+        <div
+          className="font-mono text-[10.5px] truncate"
+          style={{ color: 'var(--ink-muted)' }}
+          title={env.base_url}
+        >
+          {env.base_url}
+        </div>
+      )}
+
+      {/* JWT Expiry Status */}
+      {liveJwtSummary.status !== 'none' && (
+        <div
+          className={`flex items-center gap-1 text-[10.5px] font-medium ${
+            liveJwtSummary.status === 'expired'
+              ? 'text-rose-600'
+              : liveJwtSummary.status === 'soon'
+                ? 'text-amber-700'
+                : liveJwtSummary.status === 'unknown'
+                  ? 'text-[#52525B]'
+                  : 'text-emerald-700'
+          }`}
+        >
+          {liveJwtSummary.status === 'expired' ? (
+            <AlertTriangle className="w-3 h-3 shrink-0" />
+          ) : liveJwtSummary.status === 'soon' || liveJwtSummary.status === 'unknown' ? (
+            <Clock className="w-3 h-3 shrink-0" />
+          ) : (
+            <ShieldCheck className="w-3 h-3 shrink-0" />
+          )}
+          <span>{liveJwtSummary.label}</span>
+          {tokenMsg && <span className="text-emerald-700 ml-1">· {tokenMsg}</span>}
+        </div>
+      )}
+
+      {/* CDP Probe & 1-Click Launch */}
+      {env.browser_mode === 'cdp_reuse' && (
+        <div className="flex items-center justify-between gap-1.5 flex-wrap pt-0.5">
+          <div className="flex items-center gap-1 text-[10.5px]">
+            {probingCdp ? (
+              <span className="inline-flex items-center gap-1 text-[#71717A]">
+                <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                <span>探测端口...</span>
+              </span>
+            ) : cdpStatus?.reachable ? (
+              <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
+                <CheckCircle2 className="w-3 h-3" />
+                <span>
+                  端口 :{env.cdp_port || 9222} 已就绪
+                  {typeof cdpStatus.tabsCount === 'number' ? ` (${cdpStatus.tabsCount}页)` : ''}
+                </span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 text-amber-700 font-medium">
+                <AlertTriangle className="w-3 h-3" />
+                <span>调试端口未开启</span>
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              disabled={probingCdp}
+              onClick={() => void probeCdp(env.cdp_port || 9222)}
+              className="p-1 rounded hover:bg-[var(--surface-hover)] text-[#71717A] cursor-pointer"
+              title="重新探测 CDP 端口"
+            >
+              <RefreshCw className={`w-2.5 h-2.5 ${probingCdp ? 'animate-spin' : ''}`} />
+            </button>
+            {!cdpStatus?.reachable && (
+              <button
+                type="button"
+                disabled={launchingCdp}
+                onClick={() => void handleLaunchCdp()}
+                className="px-2 py-0.5 rounded bg-[#18181B] hover:bg-[#27272A] text-white text-[10.5px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              >
+                {launchingCdp && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
+                <span>一键启动浏览器</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {cdpErr && <div className="text-[10.5px] text-rose-600">{cdpErr}</div>}
+
+      {/* Inline Token Quick Update */}
+      {tokenEditorOpen && (
+        <div className="pt-1 space-y-1.5 border-t border-[var(--line-subtle)]">
+          {env.storage_entries.length > 1 && (
+            <select
+              value={selectedEntryId}
+              onChange={(e) => setSelectedEntryId(e.target.value)}
+              className="w-full h-6.5 rounded px-1.5 text-[10.5px] font-mono wb-input"
+            >
+              {env.storage_entries.map((e) => (
+                <option key={e.id} value={e.id}>
+                  {e.storage}.{e.key}
+                </option>
+              ))}
+            </select>
+          )}
+          <div className="flex items-center gap-1">
+            <input
+              type="password"
+              value={tokenDraft}
+              onChange={(e) => setTokenDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleSaveToken();
+                }
+              }}
+              placeholder="粘贴新的 Token 值..."
+              className="flex-1 min-w-0 h-7 rounded px-2 text-[11px] font-mono wb-input"
+            />
+            <button
+              type="button"
+              disabled={savingToken || !tokenDraft.trim()}
+              onClick={() => void handleSaveToken()}
+              className="h-7 px-2 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[10.5px] font-medium cursor-pointer disabled:opacity-50 shrink-0"
+            >
+              {savingToken ? '...' : '保存'}
+            </button>
+          </div>
+          {tokenErr && <div className="text-[10.5px] text-rose-600">{tokenErr}</div>}
+        </div>
+      )}
+    </div>
+  );
+}
 
 /**
  * Vertical Launch Configuration & Active Session Card for the 356px Right Command Deck in View 01.
@@ -81,6 +488,8 @@ export function StepOneCommandBody(props: StepOneLaunchBarProps) {
     selectedRepoObj,
     selectedWorkspaceMode,
     baseBranchOverride,
+    testEnvProfiles,
+    selectedTestEnvId,
     clis,
     selectedRunner,
     selectedModel,
@@ -95,11 +504,14 @@ export function StepOneCommandBody(props: StepOneLaunchBarProps) {
     onChangeWorkspaceMode,
     onChangeBaseBranch,
     onBlurBaseBranch,
+    onChangeTestEnv,
+    onTestEnvProfilesUpdated,
     onChangeRunner,
     onChangeModel,
     onChangeEffort,
     onChangePermission,
     onOpenRepoSettings,
+    onOpenTestEnvSettings,
   } = props;
 
   if (activeRun) {
@@ -198,6 +610,17 @@ export function StepOneCommandBody(props: StepOneLaunchBarProps) {
             </div>
           )}
 
+          {activeRun.test_env_name && (
+            <div
+              className="text-[11px] truncate flex items-center gap-1"
+              style={{ color: 'var(--ink-secondary)' }}
+              title={`已应用测试环境：${activeRun.test_env_name}`}
+            >
+              <FlaskConical className="w-3 h-3 shrink-0 text-[#2563EB]" />
+              <span className="truncate">测试环境：{activeRun.test_env_name}</span>
+            </div>
+          )}
+
           {(hasPendingContextSync || hasPendingYunxiaoSync) && (
             <div className="space-y-1.5 pt-1">
               {hasPendingYunxiaoSync && (
@@ -235,8 +658,14 @@ export function StepOneCommandBody(props: StepOneLaunchBarProps) {
     );
   }
 
-  const isScratch = isTestcase && (!selectedRepoId || selectedRepoId === SCRATCH_REPO_ID);
+  const isScratch =
+    selectedRepoId === SCRATCH_REPO_ID ||
+    (isTestcase && !selectedRepoId) ||
+    (!selectedRepoId && repos.length === 0);
   const isNonGit = isScratch || Boolean(selectedRepoObj && selectedRepoObj.is_git === false);
+  const selectedTestEnv = selectedTestEnvId
+    ? testEnvProfiles.find((e) => e.id === selectedTestEnvId) || null
+    : null;
 
   return (
     <div className="space-y-3">
@@ -253,31 +682,14 @@ export function StepOneCommandBody(props: StepOneLaunchBarProps) {
           <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
             工作目录
           </span>
-          {!isTestcase && repos.length === 0 ? (
-            <button
-              type="button"
-              onClick={onOpenRepoSettings}
-              className="h-8 px-2.5 rounded-md text-left text-[12px] font-medium cursor-pointer transition"
-              style={{
-                backgroundColor: 'var(--warning-soft)',
-                border: '1px solid var(--warning-border)',
-                color: 'var(--warning)',
-              }}
-            >
-              + 绑定本地项目 / 目录 →
-            </button>
-          ) : (
+          <div className="flex items-center gap-1 min-w-0">
             <select
               value={isScratch ? SCRATCH_REPO_ID : selectedRepoId}
               onChange={(e) => onChangeRepo(e.target.value)}
-              className={DECK_FIELD_CLS}
-              title={
-                isTestcase
-                  ? '可免绑仓库直接测试，或选择本地项目/非 Git 目录'
-                  : '该任务绑定的本地项目/目录（自动记忆）'
-              }
+              className={`${DECK_FIELD_CLS} flex-1 min-w-0`}
+              title="可免绑仓库使用独立测试沙盒，或选择本地 Git 仓库 / 普通目录"
             >
-              {isTestcase && <option value={SCRATCH_REPO_ID}>免绑仓库（独立沙盒）</option>}
+              <option value={SCRATCH_REPO_ID}>免绑仓库（独立测试沙盒）</option>
               {repos.map((r) => (
                 <option key={r.id} value={r.id}>
                   {r.name}
@@ -285,7 +697,21 @@ export function StepOneCommandBody(props: StepOneLaunchBarProps) {
                 </option>
               ))}
             </select>
-          )}
+            {repos.length === 0 && (
+              <button
+                type="button"
+                onClick={onOpenRepoSettings}
+                className="h-8 w-8 shrink-0 rounded-md inline-flex items-center justify-center transition cursor-pointer hover:bg-[var(--surface-hover)]"
+                style={{
+                  border: '1px solid var(--line)',
+                  color: 'var(--ink-secondary)',
+                }}
+                title="添加本地代码仓库或非 Git 目录"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Workspace Isolation Mode & Base Branch */}
@@ -353,6 +779,53 @@ export function StepOneCommandBody(props: StepOneLaunchBarProps) {
                 </span>
               )}
             </div>
+          )}
+        </div>
+
+        {/* Test Environment Profile (Optional for workitems, super handy for QA / testcases) */}
+        <div className="space-y-1.5">
+          <div className="grid grid-cols-[68px_minmax(0,1fr)] items-center gap-2">
+            <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+              测试环境
+            </span>
+            <div className="flex items-center gap-1 min-w-0">
+              <select
+                value={selectedTestEnv ? selectedTestEnv.id : ''}
+                onChange={(e) => onChangeTestEnv(e.target.value)}
+                className={`${DECK_FIELD_CLS} flex-1 min-w-0`}
+                title="可选：注入预设的入口 URL、浏览器启动模式（独立窗口/CDP）与 Token 登录态"
+              >
+                <option value="">不使用（通用模式）</option>
+                {testEnvProfiles.map((env) => (
+                  <option key={env.id} value={env.id}>
+                    {env.name}
+                    {env.jwt_summary.status === 'expired'
+                      ? ' [Token已过期]'
+                      : env.jwt_summary.status === 'soon'
+                        ? ' [即将过期]'
+                        : ''}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={onOpenTestEnvSettings}
+                className="h-8 w-8 shrink-0 rounded-md inline-flex items-center justify-center transition cursor-pointer hover:bg-[var(--surface-hover)]"
+                style={{
+                  border: '1px solid var(--line)',
+                  color: 'var(--ink-secondary)',
+                }}
+                title="管理测试环境预设（URL / 独立浏览器 / Token 注入）"
+              >
+                <Settings2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+          {selectedTestEnv && (
+            <TestEnvInlineStatusCard
+              env={selectedTestEnv}
+              onTestEnvProfilesUpdated={onTestEnvProfilesUpdated}
+            />
           )}
         </div>
 
@@ -442,6 +915,14 @@ export function StepOneCommandBody(props: StepOneLaunchBarProps) {
             />
           </div>
         </div>
+        {selectedPermission === 'readonly' && (isTestcase || isScratch) && (
+          <div className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900 flex items-start gap-1.5 leading-snug">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+            <span>
+              当前执行权限为「严格只读」，启动实测时会禁用浏览器与 MCP 工具。如需 AI 操作浏览器实测，请先切换为「工作区可写」。
+            </span>
+          </div>
+        )}
       </fieldset>
     </div>
   );
@@ -453,6 +934,8 @@ export function StepOneCommandBody(props: StepOneLaunchBarProps) {
 export function StepOneCommandFooter(props: StepOneLaunchBarProps) {
   const {
     isTestcase = false,
+    repos,
+    selectedRepoId,
     activeRun,
     launching,
     launchDisabled,
@@ -460,6 +943,10 @@ export function StepOneCommandFooter(props: StepOneLaunchBarProps) {
     onOpenNewRunModal,
     onLaunch,
   } = props;
+  const isScratch =
+    selectedRepoId === SCRATCH_REPO_ID ||
+    (isTestcase && !selectedRepoId) ||
+    (!selectedRepoId && repos.length === 0);
 
   if (activeRun) {
     return (
@@ -495,11 +982,21 @@ export function StepOneCommandFooter(props: StepOneLaunchBarProps) {
         title={
           isTestcase
             ? '仅只读分析用例前置条件、步骤与检查点，不执行实测'
-            : '只读分析代码并输出改造方案，不会修改任何文件'
+            : isScratch
+              ? '免绑代码仓库，仅只读分析需求/缺陷、梳理测试点或设计测试用例'
+              : '只读分析代码并输出改造方案，不会修改任何文件'
         }
       >
         <Compass className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ink-muted)' }} />
-        <span>{launching ? '启动中...' : isTestcase ? '仅分析用例' : '只读出方案'}</span>
+        <span>
+          {launching
+            ? '启动中...'
+            : isTestcase
+              ? '仅分析用例'
+              : isScratch
+                ? '分析 / 出用例'
+                : '只读出方案'}
+        </span>
       </button>
       <button
         type="button"
@@ -509,11 +1006,13 @@ export function StepOneCommandFooter(props: StepOneLaunchBarProps) {
         title={
           isTestcase
             ? '让 AI 按前置条件与测试步骤执行实际验证并输出测试报告与截图'
-            : '立即让 AI 编写代码并自动执行校验'
+            : isScratch
+              ? '在独立测试沙盒中让 AI 按测试环境实测验收、复现缺陷或输出产物'
+              : '立即让 AI 编写代码并自动执行校验'
         }
       >
         <Play className="w-3 h-3 fill-current shrink-0" />
-        <span>{isTestcase ? '开始 AI 测试' : '开始编码'}</span>
+        <span>{isTestcase ? '开始 AI 测试' : isScratch ? '开始 AI 实测' : '开始编码'}</span>
       </button>
     </div>
   );
@@ -546,6 +1045,8 @@ export function NewRunModal(props: NewRunModalProps) {
     selectedRepoObj,
     selectedWorkspaceMode,
     baseBranchOverride,
+    testEnvProfiles,
+    selectedTestEnvId,
     clis,
     selectedRunner,
     selectedModel,
@@ -561,11 +1062,14 @@ export function NewRunModal(props: NewRunModalProps) {
     onChangeWorkspaceMode,
     onChangeBaseBranch,
     onBlurBaseBranch,
+    onChangeTestEnv,
+    onTestEnvProfilesUpdated,
     onChangeRunner,
     onChangeModel,
     onChangeEffort,
     onChangePermission,
     onOpenRepoSettings,
+    onOpenTestEnvSettings,
     onLaunch,
   } = props;
 
@@ -580,8 +1084,14 @@ export function NewRunModal(props: NewRunModalProps) {
 
   if (!open) return null;
 
-  const isScratch = isTestcase && (!selectedRepoId || selectedRepoId === SCRATCH_REPO_ID);
+  const isScratch =
+    selectedRepoId === SCRATCH_REPO_ID ||
+    (isTestcase && !selectedRepoId) ||
+    (!selectedRepoId && repos.length === 0);
   const isNonGit = isScratch || Boolean(selectedRepoObj && selectedRepoObj.is_git === false);
+  const selectedTestEnv = selectedTestEnvId
+    ? testEnvProfiles.find((e) => e.id === selectedTestEnvId) || null
+    : null;
 
   const content = (
     <div
@@ -617,28 +1127,15 @@ export function NewRunModal(props: NewRunModalProps) {
           <div className={isNonGit ? 'grid grid-cols-1 gap-3' : 'grid grid-cols-1 sm:grid-cols-2 gap-3'}>
             <div>
               <label className="block text-[11px] font-medium text-[#52525B] mb-1">
-                {isTestcase ? '测试工作区 / 关联目录（可选）' : '本地项目 / 目录'}
+                工作目录 / 独立测试沙盒
               </label>
-              {!isTestcase && repos.length === 0 ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    onOpenRepoSettings();
-                  }}
-                  className="w-full h-8 rounded-md border border-dashed border-[#CBD5E1] bg-[#FAFAFA] hover:bg-[#F4F4F5] text-xs font-medium text-[#2563EB] cursor-pointer transition"
-                >
-                  前往绑定项目/目录 →
-                </button>
-              ) : (
+              <div className="flex items-center gap-1.5">
                 <select
                   value={isScratch ? SCRATCH_REPO_ID : selectedRepoId}
                   onChange={(e) => onChangeRepo(e.target.value)}
-                  className={MODAL_FIELD_CLS}
+                  className={`${MODAL_FIELD_CLS} flex-1 min-w-0`}
                 >
-                  {isTestcase && (
-                    <option value={SCRATCH_REPO_ID}>免绑仓库（独立测试工作区）</option>
-                  )}
+                  <option value={SCRATCH_REPO_ID}>免绑仓库（独立测试沙盒）</option>
                   {repos.map((r) => (
                     <option key={r.id} value={r.id}>
                       {r.name}
@@ -646,7 +1143,19 @@ export function NewRunModal(props: NewRunModalProps) {
                     </option>
                   ))}
                 </select>
-              )}
+                {repos.length === 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenRepoSettings();
+                    }}
+                    className="h-8 px-2.5 rounded-md border border-[#E4E4E7] bg-[#FAFAFA] hover:bg-[#F4F4F5] text-[11px] font-medium text-[#2563EB] cursor-pointer shrink-0 transition"
+                  >
+                    + 项目
+                  </button>
+                )}
+              </div>
             </div>
 
             {!isNonGit && (
@@ -693,6 +1202,48 @@ export function NewRunModal(props: NewRunModalProps) {
               上工作，保留本地所有未入 Git 文件。
             </div>
           )}
+
+          {/* Test Environment Profile */}
+          <div className="space-y-1.5">
+            <label className="block text-[11px] font-medium text-[#52525B]">
+              测试环境预设（可选：自动注入入口 URL、独立浏览器模式与 Token 登录态）
+            </label>
+            <div className="flex items-center gap-1.5">
+              <select
+                value={selectedTestEnv ? selectedTestEnv.id : ''}
+                onChange={(e) => onChangeTestEnv(e.target.value)}
+                className={`${MODAL_FIELD_CLS} flex-1 min-w-0`}
+              >
+                <option value="">不使用（通用模式）</option>
+                {testEnvProfiles.map((env) => (
+                  <option key={env.id} value={env.id}>
+                    {env.name}
+                    {env.jwt_summary.status === 'expired'
+                      ? ' [Token已过期]'
+                      : env.jwt_summary.status === 'soon'
+                        ? ' [即将过期]'
+                        : ''}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenTestEnvSettings();
+                }}
+                className="h-8 px-2.5 rounded-md border border-[#E4E4E7] bg-[#FAFAFA] hover:bg-[#F4F4F5] text-[11px] font-medium text-[#52525B] hover:text-[#111113] cursor-pointer shrink-0 transition"
+              >
+                管理环境
+              </button>
+            </div>
+            {selectedTestEnv && (
+              <TestEnvInlineStatusCard
+                env={selectedTestEnv}
+                onTestEnvProfilesUpdated={onTestEnvProfilesUpdated}
+              />
+            )}
+          </div>
 
           {/* AI Engine & Model */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -775,6 +1326,14 @@ export function NewRunModal(props: NewRunModalProps) {
               />
             </div>
           </div>
+          {selectedPermission === 'readonly' && (isTestcase || isScratch) && (
+            <div className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900 flex items-start gap-1.5 leading-snug">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+              <span>
+                当前执行权限为「严格只读」，启动实测时会禁用浏览器与 MCP 工具。如需 AI 实际操作浏览器，请切回「工作区可写」。
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Footer */}
@@ -800,7 +1359,15 @@ export function NewRunModal(props: NewRunModalProps) {
               className="btn-secondary h-8 px-3 text-xs"
             >
               <Compass className="w-3.5 h-3.5 text-[#71717A]" />
-              <span>{launching ? '启动中...' : isTestcase ? '仅分析用例' : '只读出方案'}</span>
+              <span>
+                {launching
+                  ? '启动中...'
+                  : isTestcase
+                    ? '仅分析用例'
+                    : isScratch
+                      ? '分析 / 出用例'
+                      : '只读出方案'}
+              </span>
             </button>
             <button
               type="button"
@@ -812,7 +1379,7 @@ export function NewRunModal(props: NewRunModalProps) {
               className="btn-primary h-8 px-3.5 text-xs"
             >
               <Play className="w-3 h-3 fill-current" />
-              <span>{isTestcase ? '开始 AI 测试' : '开始编码'}</span>
+              <span>{isTestcase ? '开始 AI 测试' : isScratch ? '开始 AI 实测' : '开始编码'}</span>
             </button>
           </div>
         </div>

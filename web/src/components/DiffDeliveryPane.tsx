@@ -63,6 +63,7 @@ import {
   type YunxiaoResultState,
 } from './diff/deliveryHelpers';
 import { DiffViewerSection } from './diff/DiffViewerSection';
+import { hasPresetInText, togglePresetInText } from '../utils/quickPrompts';
 import {
   SCRATCH_REPO_ID,
   type CliInfo,
@@ -3095,29 +3096,14 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
                   <div className="flex items-center gap-1.5 flex-wrap">
                     {(reviewPromptPresets ?? REVIEW_PROMPT_PRESETS).map((preset, idx) => {
-                      const added = reviewCustomPrompt.includes(preset.text);
+                      const added = hasPresetInText(reviewCustomPrompt, preset.text);
                       return (
                         <button
                           key={`${preset.label}-${idx}`}
                           type="button"
                           disabled={startingReview || run.status === 'running'}
                           onClick={() => {
-                            if (added) {
-                              const normalizedPrompt = reviewCustomPrompt.replace(/\r\n/g, '\n');
-                              const normalizedPreset = preset.text.replace(/\r\n/g, '\n');
-                              const escaped = normalizedPreset.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                              const blockRe = new RegExp(`(?:^|\\n)(?:-\\s*)?${escaped}(?=\\n|$)`, 'g');
-                              const next = normalizedPrompt
-                                .replace(blockRe, '')
-                                .replace(/^\n+|\n+$/g, '')
-                                .replace(/\n{3,}/g, '\n\n')
-                                .trim();
-                              setReviewCustomPrompt(next);
-                              persistReviewPrompt(next, true);
-                              return;
-                            }
-                            const trimmed = reviewCustomPrompt.trim();
-                            const next = trimmed ? `${trimmed}\n- ${preset.text}` : `- ${preset.text}`;
+                            const { next } = togglePresetInText(reviewCustomPrompt, preset.text);
                             setReviewCustomPrompt(next);
                             persistReviewPrompt(next, true);
                           }}

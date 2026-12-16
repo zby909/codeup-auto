@@ -108,6 +108,66 @@ export interface SafeYunxiaoProfile {
   updated_at: number;
 }
 
+export type TestBrowserMode = 'fresh_headed' | 'fresh_headless' | 'cdp_reuse';
+export type TestAuthType = 'none' | 'storage' | 'credentials';
+export type TestStorageKind = 'localStorage' | 'sessionStorage' | 'cookie';
+export type TestVerdict = '' | 'pass' | 'fail' | 'blocked';
+
+export interface JwtInspectResult {
+  isJwt: boolean;
+  expired: boolean;
+  soonExpiring: boolean;
+  hasExp?: boolean;
+  expiresAt?: number;
+  remainingMs?: number;
+  label: string;
+}
+
+export interface SafeTestStorageEntry {
+  id: string;
+  storage: TestStorageKind;
+  key: string;
+  has_value: boolean;
+  value_masked: string;
+  jwt: JwtInspectResult;
+}
+
+export interface TestEnvJwtSummary {
+  totalJwts: number;
+  expiredCount: number;
+  soonExpiringCount: number;
+  nearestExpiresAt?: number;
+  label: string;
+  status: 'none' | 'valid' | 'soon' | 'expired' | 'unknown';
+}
+
+export interface SafeTestEnvProfile {
+  id: string;
+  name: string;
+  base_url: string;
+  browser_mode: TestBrowserMode;
+  cdp_port: number;
+  auth_type: TestAuthType;
+  storage_entries: SafeTestStorageEntry[];
+  login_url: string;
+  username: string;
+  has_password: boolean;
+  password_masked: string;
+  extra_notes: string;
+  jwt_summary: TestEnvJwtSummary;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CdpStatusResult {
+  reachable: boolean;
+  port: number;
+  browser?: string;
+  webSocketDebuggerUrl?: string;
+  tabsCount?: number;
+  error?: string;
+}
+
 export interface QuickPromptPreset {
   label: string;
   text: string;
@@ -126,6 +186,7 @@ export interface SafeSettings {
   default_runner: RunnerType;
   default_permission_mode?: PermissionMode;
   last_used_repo_id?: string;
+  last_used_test_env_id?: string;
   last_used_runner?: string;
   last_used_model?: string;
   last_used_effort?: string;
@@ -140,6 +201,7 @@ export interface SafeSettings {
   openai_api_key_masked: string;
   openai_model: string;
   quick_prompt_presets?: QuickPromptPreset[];
+  testcase_quick_prompt_presets?: QuickPromptPreset[];
   review_prompt_presets?: QuickPromptPreset[];
 }
 
@@ -313,11 +375,33 @@ export interface RunRecord {
   synced_user_attachments?: string | null;
   synced_yunxiao_state?: string | null;
   cross_state?: string;
+  test_env_id?: string;
+  test_env_name?: string;
+  test_verdict?: TestVerdict;
+  test_verdict_source?: '' | 'auto' | 'manual';
+  test_executed_at?: number;
+  test_env_snapshot?: string;
+  test_env_updated_at?: number;
+  retest_of_run_id?: string;
   summary: string;
   error_message: string;
   mr_url: string;
   created_at: number;
   updated_at: number;
+}
+
+export interface RunBugRecord {
+  id?: number;
+  run_id: string;
+  workitem_id: string;
+  profile_id: string;
+  org_id: string;
+  project_id: string;
+  bug_id: string;
+  serial_number: string;
+  subject: string;
+  web_url: string;
+  created_at: number;
 }
 
 export interface RunEventRecord {
@@ -458,6 +542,7 @@ export interface WorkitemSummary {
   isLocal?: boolean;
   webUrl?: string;
   latestRun?: RunRecord | null;
+  latestTestRun?: RunRecord | null;
   cachedRepoId?: string;
   hasCachedContext?: boolean;
 }
@@ -466,6 +551,7 @@ export interface WorkitemPrefs {
   repo_id: string;
   base_branch: string;
   workspace_mode?: WorkspaceMode;
+  test_env_id?: string;
   runner: string;
   model: string;
   effort: string;
@@ -536,8 +622,93 @@ export interface YunxiaoTestcaseSummary {
   isMine: boolean;
   webUrl?: string;
   latestRun?: RunRecord | null;
+  latestTestRun?: RunRecord | null;
   cachedRepoId?: string;
   hasCachedContext?: boolean;
+}
+
+export interface YunxiaoWorkitemTypeOption {
+  id: string;
+  name: string;
+  categoryId: string;
+  defaultType?: boolean;
+  enable?: boolean;
+}
+
+export interface YunxiaoWorkitemFieldOption {
+  id: string;
+  value: string;
+  displayValue: string;
+}
+
+export interface YunxiaoWorkitemField {
+  id: string;
+  name: string;
+  type: string;
+  format: string;
+  required: boolean;
+  showWhenCreate: boolean;
+  defaultValue: string;
+  options: YunxiaoWorkitemFieldOption[];
+}
+
+export interface YunxiaoProjectMember {
+  userId: string;
+  userName: string;
+  roleName?: string;
+}
+
+export type YunxiaoWorkitemRelationType =
+  | 'ASSOCIATED'
+  | 'PARENT'
+  | 'SUB'
+  | 'DEPEND_ON'
+  | 'DEPENDED_BY';
+
+export interface YunxiaoWorkitemBrief {
+  id: string;
+  serialNumber: string;
+  subject: string;
+  category: string;
+  workitemTypeName: string;
+  statusName: string;
+}
+
+export interface YunxiaoBugMetaResult {
+  bugTypes: YunxiaoWorkitemTypeOption[];
+  defaultBugTypeId: string;
+  fields: YunxiaoWorkitemField[];
+  fieldsError?: string;
+  members: YunxiaoProjectMember[];
+  sprints: YunxiaoSprint[];
+  profileId?: string;
+  orgId?: string;
+  mode: 'live' | 'mock';
+}
+
+export interface YunxiaoCreatedBugResult {
+  id: string;
+  serialNumber: string;
+  subject: string;
+  webUrl: string;
+  spaceId: string;
+  profileId?: string;
+  orgId?: string;
+  mock?: boolean;
+  skippedImages?: Array<{ name: string; reason: string }>;
+  linkedCount?: number;
+  relationWarnings?: Array<{ workitemId: string; label?: string; error: string }>;
+  storageWarning?: string;
+}
+
+export interface RunScreenshotItem {
+  name: string;
+  path: string;
+  size: number;
+  mtime: number;
+  previewUrl: string;
+  canEmbedBase64: boolean;
+  source?: 'referenced' | 'workspace';
 }
 
 export interface WorkitemDetail extends WorkitemSummary {

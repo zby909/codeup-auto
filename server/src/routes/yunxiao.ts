@@ -6,25 +6,36 @@ import {
   createLocalTask,
   deleteLocalTask,
   getLatestRunsByWorkitem,
+  getLatestTestRunsByWorkitem,
   getLocalTaskById,
+  getRepoById,
+  getRunById,
   getWorkitemPrefs,
   listAllWorkitemPrefs,
+  listRunBugsByWorkitemId,
   listRuns,
+  recordRunBug,
   saveSettings,
   upsertWorkitemPrefs,
 } from '../db/index.js';
+import { readEmbeddableRunScreenshots } from '../testing/service.js';
 import { resolveSafeUploadPath } from './uploads.js';
 import {
+  createYunxiaoBugWorkitem,
   getIdentity,
+  getProjectBugMeta,
   getWorkitemDetail,
   listProjects,
   listSprints,
+  listWorkitemTypeFields,
   listWorkitems,
   openWorkitemFileStream,
   postWorkitemComment,
   resolveYunxiaoAuth,
+  searchProjectWorkitemsBrief,
   updateWorkitemStatus,
 } from '../yunxiao/client.js';
+import type { YunxiaoWorkitemRelationType } from '../yunxiao/types.js';
 import {
   getTestcaseDetail,
   isTestcaseWorkitemId,
@@ -65,6 +76,162 @@ yunxiaoRouter.get('/projects/:projectId/sprints', async (req, res, next) => {
   }
 });
 
+yunxiaoRouter.get('/projects/:projectId/bug-meta', async (req, res, next) => {
+  try {
+    const meta = await getProjectBugMeta(req.params.projectId);
+    res.json(meta);
+  } catch (err) {
+    next(err);
+  }
+});
+
+yunxiaoRouter.get('/projects/:projectId/workitem-types/:typeId/fields', async (req, res, next) => {
+  try {
+    const fields = await listWorkitemTypeFields(req.params.projectId, req.params.typeId);
+    res.json({ fields });
+  } catch (err) {
+    next(err);
+  }
+});
+
+yunxiaoRouter.get('/projects/:projectId/workitems-brief', async (req, res, next) => {
+  try {
+    const category =
+      typeof req.query.category === 'string' && req.query.category.trim()
+        ? req.query.category.trim()
+        : 'Bug';
+    const keyword = typeof req.query.keyword === 'string' ? req.query.keyword.trim() : '';
+    const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 30;
+    const result = await searchProjectWorkitemsBrief(req.params.projectId, {
+      category,
+      keyword,
+      limit,
+    });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+yunxiaoRouter.post('/bugs', async (req, res, next) => {
+  try {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const spaceId = typeof body.spaceId === 'string' ? body.spaceId.trim() : '';
+    const workitemTypeId = typeof body.workitemTypeId === 'string' ? body.workitemTypeId.trim() : '';
+    const subject = typeof body.subject === 'string' ? body.subject.trim() : '';
+    const description = typeof body.description === 'string' ? body.description : '';
+    const assignedTo = typeof body.assignedTo === 'string' ? body.assignedTo.trim() : '';
+    const verifier = typeof body.verifier === 'string' ? body.verifier.trim() : undefined;
+    const participants = Array.isArray(body.participants)
+      ? body.participants.filter((p): p is string => typeof p === 'string' && Boolean(p.trim()))
+      : undefined;
+    const sprint = typeof body.sprint === 'string' ? body.sprint.trim() : undefined;
+    const rawRelated = Array.isArray(body.relatedWorkitems) ? body.relatedWorkitems : [];
+    const relatedWorkitems = rawRelated
+      .map((item) => {
+        if (!item || typeof item !== 'object') return null;
+        const r = item as Record<string, unknown>;
+        const workitemId = typeof r.workitemId === 'string' ? r.workitemId.trim() : '';
+        if (!workitemId) return null;
+        const relationType =
+          typeof r.relationType === 'string'
+            ? (r.relationType.trim() as YunxiaoWorkitemRelationType)
+            : 'ASSOCIATED';
+        const label = typeof r.label === 'string' ? r.label.trim() : undefined;
+        return { workitemId, relationType, label };
+      })
+      .filter((x): x is { workitemId: string; relationType: YunxiaoWorkitemRelationType; label: string | undefined } => x !== null);
+    const rawCustom = body.customFieldValues;
+    const customFieldValues: Record<string, string> = {};
+    if (rawCustom && typeof rawCustom === 'object' && !Array.isArray(rawCustom)) {
+      for (const [k, v] of Object.entries(rawCustom as Record<string, unknown>)) {
+        if (k && typeof v === 'string' && v.trim() !== '') {
+          customFieldValues[k] = v.trim();
+        }
+      }
+    }
+
+    const runId = typeof body.runId === 'string' ? body.runId.trim() : '';
+    const workitemId = typeof body.workitemId === 'string' ? body.workitemId.trim() : '';
+    const expectedProfileId =
+      typeof body.expectedProfileId === 'string' ? body.expectedProfileId.trim() : undefined;
+    const expectedOrgId =
+      typeof body.expectedOrgId === 'string' ? body.expectedOrgId.trim() : undefined;
+    const embedImagePaths = Array.isArray(body.embedImagePaths)
+      ? body.embedImagePaths.filter((p): p is string => typeof p === 'string' && Boolean(p.trim()))
+      : [];
+
+    const sourceRun = runId ? getRunById(runId) : undefined;
+    let inlineImages: Array<{ name: string; dataUri: string }> = [];
+    let skippedImages: Array<{ name: string; reason: string }> = [];
+    if (embedImagePaths.length > 0) {
+      if (!sourceRun) {
+        res.status(400).json({ error: '附带内嵌截图需要有效的 runId' });
+        return;
+      }
+      const repo = sourceRun.repo_id ? getRepoById(sourceRun.repo_id) : undefined;
+      const readRes = readEmbeddableRunScreenshots(sourceRun, embedImagePaths, repo?.local_path);
+      inlineImages = readRes.images;
+      skippedImages = readRes.skipped;
+    }
+
+    const created = await createYunxiaoBugWorkitem({
+      spaceId,
+      workitemTypeId,
+      subject,
+      description,
+      assignedTo,
+      verifier,
+      participants,
+      sprint,
+      customFieldValues,
+      inlineImages,
+      relatedWorkitems,
+      expectedProfileId,
+      expectedOrgId,
+    });
+
+    let storageWarning: string | undefined;
+    let recordedBug: ReturnType<typeof recordRunBug> | undefined;
+    const resolvedWorkitemId = workitemId || sourceRun?.workitem_id || '';
+    if (created.id && (runId || resolvedWorkitemId)) {
+      try {
+        recordedBug = recordRunBug({
+          run_id: runId || `direct-${resolvedWorkitemId}`,
+          workitem_id: resolvedWorkitemId,
+          profile_id: created.profileId || '',
+          org_id: created.orgId || '',
+          project_id: created.spaceId,
+          bug_id: created.id,
+          serial_number: created.serialNumber,
+          subject: created.subject,
+          web_url: created.webUrl,
+          created_at: Date.now(),
+        });
+      } catch (dbErr) {
+        storageWarning = `缺陷已在云效创建成功，但本地关联记录保存失败：${dbErr instanceof Error ? dbErr.message : String(dbErr)}`;
+      }
+    }
+
+    res.json({
+      ok: true,
+      bug: {
+        ...created,
+        ...(skippedImages.length > 0 ? { skippedImages } : {}),
+        ...(storageWarning ? { storageWarning } : {}),
+      },
+      ...(recordedBug ? { runBug: recordedBug } : {}),
+    });
+  } catch (err) {
+    const status = (err as { status?: number })?.status;
+    if (status && status >= 400 && status < 500) {
+      res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    next(err);
+  }
+});
+
 yunxiaoRouter.get('/workitems', async (req, res, next) => {
   try {
     const auth = resolveYunxiaoAuth();
@@ -79,6 +246,7 @@ yunxiaoRouter.get('/workitems', async (req, res, next) => {
 
     const result = await listWorkitems(projectId, sprintId || undefined);
     const latestRunByWorkitem = getLatestRunsByWorkitem();
+    const latestTestRunByWorkitem = getLatestTestRunsByWorkitem();
 
     const allPrefs = listAllWorkitemPrefs();
     const prefsByWorkitem = new Map(allPrefs.map((p) => [p.workitem_id, p]));
@@ -88,6 +256,7 @@ yunxiaoRouter.get('/workitems', async (req, res, next) => {
       return {
         ...item,
         latestRun: latestRunByWorkitem.get(item.id) || null,
+        latestTestRun: latestTestRunByWorkitem.get(item.id) || null,
         cachedRepoId: p?.repo_id || '',
         hasCachedContext: Boolean(
           p &&
@@ -155,6 +324,7 @@ yunxiaoRouter.get('/testhub/repos/:repoId/testcases', async (req, res, next) => 
       perPage,
     });
     const latestRunByWorkitem = getLatestRunsByWorkitem();
+    const latestTestRunByWorkitem = getLatestTestRunsByWorkitem();
     const allPrefs = listAllWorkitemPrefs();
     const prefsByWorkitem = new Map(allPrefs.map((p) => [p.workitem_id, p]));
 
@@ -163,6 +333,7 @@ yunxiaoRouter.get('/testhub/repos/:repoId/testcases', async (req, res, next) => 
       return {
         ...item,
         latestRun: latestRunByWorkitem.get(item.workitemId) || null,
+        latestTestRun: latestTestRunByWorkitem.get(item.workitemId) || null,
         cachedRepoId: p?.repo_id || '',
         hasCachedContext: Boolean(
           p &&
@@ -200,6 +371,7 @@ yunxiaoRouter.get('/workitems/:workitemId', async (req, res, next) => {
           repo_id: rawPrefs.repo_id,
           base_branch: rawPrefs.base_branch,
           workspace_mode: rawPrefs.workspace_mode === 'direct' ? 'direct' : 'worktree',
+          test_env_id: rawPrefs.test_env_id || '',
           runner: rawPrefs.runner,
           model: rawPrefs.model,
           effort: rawPrefs.effort,
@@ -215,7 +387,12 @@ yunxiaoRouter.get('/workitems/:workitemId', async (req, res, next) => {
           updated_at: rawPrefs.updated_at,
         }
       : null;
-    res.json({ workitem: detail, runs, prefs });
+    res.json({
+      workitem: detail,
+      runs,
+      prefs,
+      runBugs: listRunBugsByWorkitemId(req.params.workitemId),
+    });
   } catch (err) {
     next(err);
   }
@@ -232,6 +409,7 @@ yunxiaoRouter.put('/workitems/:workitemId/prefs', (req, res) => {
   for (const k of [
     'repo_id',
     'base_branch',
+    'test_env_id',
     'runner',
     'model',
     'effort',
@@ -266,6 +444,9 @@ yunxiaoRouter.put('/workitems/:workitemId/prefs', (req, res) => {
       body.repo_id !== '__testcase_scratch__'
     ) {
       lastPatch.last_used_repo_id = body.repo_id;
+    }
+    if (typeof body.test_env_id === 'string') {
+      lastPatch.last_used_test_env_id = body.test_env_id;
     }
     if (typeof body.runner === 'string' && body.runner) lastPatch.last_used_runner = body.runner;
     if (typeof body.model === 'string') lastPatch.last_used_model = body.model;

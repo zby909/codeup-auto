@@ -174,7 +174,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
             </span>
           )}
 
-          {!detail.isLocal && !detail.isTestcase && detail.workflowStatuses.length > 0 && (
+          {!detail.isLocal && !detail.isTestcase && detail.workflowStatuses.length > 0 ? (
             <select
               value={detail.statusId}
               disabled={updatingStatus}
@@ -190,7 +190,19 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
                 </option>
               ))}
             </select>
-          )}
+          ) : !detail.isLocal && !detail.isTestcase && detail.statusName ? (
+            <span
+              className="inline-flex h-7 items-center px-2.5 rounded-md text-[11.5px] font-medium"
+              style={{
+                backgroundColor: 'var(--surface-subtle)',
+                border: '1px solid var(--line)',
+                color: 'var(--ink-secondary)',
+              }}
+              title="工作流状态列表暂未拉取成功，可点击「原单」前往云效修改状态"
+            >
+              {detail.statusName}
+            </span>
+          ) : null}
 
           {detail.webUrl && (
             <a
@@ -558,10 +570,33 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
                     r.repo_id === SCRATCH_REPO_ID
                       ? '独立沙盒'
                       : repos.find((repo) => repo.id === r.repo_id)?.name;
+                  const dt = new Date(r.created_at);
+                  const ts = `${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')} ${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+                  const verdictTag =
+                    r.test_verdict === 'pass'
+                      ? '通过'
+                      : r.test_verdict === 'fail'
+                        ? '失败'
+                        : r.test_verdict === 'blocked'
+                          ? '阻塞'
+                          : '';
+                  const statusTag =
+                    verdictTag ||
+                    (r.status === 'running'
+                      ? '运行中'
+                      : r.status === 'waiting_review'
+                        ? '待验收'
+                        : r.status === 'completed'
+                          ? '已完成'
+                          : r.status === 'aborted'
+                            ? '已中止'
+                            : r.status === 'failed'
+                              ? '失败'
+                              : r.status);
+                  const envOrBranch = r.test_env_name || r.branch_name || runRepoName || r.id.slice(0, 6);
                   return (
                     <option key={r.id} value={r.id}>
-                      {r.runner.toUpperCase()} · {runRepoName ? `${runRepoName} · ` : ''}
-                      {r.branch_name || r.id.slice(0, 6)} ({r.status})
+                      {ts} · {r.runner.toUpperCase()} · {envOrBranch} ({statusTag})
                     </option>
                   );
                 })}

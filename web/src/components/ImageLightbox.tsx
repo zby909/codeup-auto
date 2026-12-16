@@ -1,10 +1,28 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertTriangle, Minus, Plus, RotateCcw, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
+  Minus,
+  Plus,
+  RotateCcw,
+  X,
+} from 'lucide-react';
+
+export interface LightboxImageItem {
+  src: string;
+  alt?: string;
+  caption?: string;
+}
 
 interface ImageLightboxProps {
   src: string | null;
   alt?: string;
+  /** Optional gallery list so users can switch prev/next with arrows or ArrowLeft/ArrowRight */
+  items?: LightboxImageItem[];
+  /** Optional explicit starting index when opening from a known gallery position */
+  initialIndex?: number;
   onClose: () => void;
 }
 
@@ -17,7 +35,56 @@ function clampScale(next: number): number {
   return Math.min(MAX_SCALE, Math.max(MIN_SCALE, Number(next.toFixed(3))));
 }
 
-export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLightboxProps) {
+function deriveCaptionFromSrc(src: string): string {
+  if (!src) return '';
+  try {
+    const url = new URL(src, typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
+    const localPath = url.searchParams.get('path');
+    if (localPath) {
+      const seg = localPath.split(/[\\/]/).filter(Boolean).pop();
+      if (seg) return seg;
+    }
+    const seg = decodeURIComponent(url.pathname.split('/').filter(Boolean).pop() || '');
+    if (seg && /\.(?:png|jpe?g|webp|gif|bmp|svg)$/i.test(seg)) return seg;
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+export function ImageLightbox({
+  src,
+  alt = '图片预览',
+  items,
+  initialIndex,
+  onClose,
+}: ImageLightboxProps) {
+  const { gallery, startIdx } = useMemo(() => {
+    if (!src) return { gallery: [] as LightboxImageItem[], startIdx: 0 };
+    const validItems = Array.isArray(items)
+      ? items.filter((it) => it && typeof it.src === 'string' && Boolean(it.src))
+      : [];
+    if (validItems.length > 0) {
+      if (
+        typeof initialIndex === 'number' &&
+        initialIndex >= 0 &&
+        initialIndex < validItems.length &&
+        validItems[initialIndex].src === src
+      ) {
+        return { gallery: validItems, startIdx: initialIndex };
+      }
+      const matchedIdx = validItems.findIndex((it) => it.src === src);
+      if (matchedIdx >= 0) {
+        return { gallery: validItems, startIdx: matchedIdx };
+      }
+    }
+    return {
+      gallery: [{ src, alt, caption: deriveCaptionFromSrc(src) || undefined }],
+      startIdx: 0,
+    };
+  }, [src, alt, items, initialIndex]);
+
+  const [currentIndex, setCurrentIndex] = useState(startIdx);
   const [scale, setScale] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
@@ -37,7 +104,20 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
   } | null>(null);
   const suppressBackdropClickRef = useRef(false);
 
-  // Reset zoom/pan whenever a new image opens
+  // Sync current index whenever a new lightbox session opens or target src changes
+  useEffect(() => {
+    setCurrentIndex(startIdx);
+  }, [src, initialIndex, startIdx]);
+
+  const safeIndex =
+    gallery.length > 0 ? Math.min(Math.max(0, currentIndex), gallery.length - 1) : 0;
+  const activeItem = gallery[safeIndex] || (src ? { src, alt } : null);
+  const activeSrc = activeItem?.src || null;
+  const activeAlt = activeItem?.alt || activeItem?.caption || alt;
+  const activeCaption = activeItem?.caption || (activeSrc ? deriveCaptionFromSrc(activeSrc) : '');
+  const hasMulti = gallery.length > 1;
+
+  // Reset zoom/pan whenever the displayed image changes
   useEffect(() => {
     setScale(1);
     setOffset({ x: 0, y: 0 });
@@ -45,12 +125,12 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
     setLoadFailed(false);
     setLoadErrorDetail('');
     dragStateRef.current = null;
-  }, [src]);
+  }, [activeSrc]);
 
   useEffect(() => {
-    if (!loadFailed || !src || !src.startsWith('/api/')) return;
+    if (!loadFailed || !activeSrc || !activeSrc.startsWith('/api/')) return;
     let cancelled = false;
-    void fetch(src)
+    void fetch(activeSrc)
       .then(async (res) => {
         if (cancelled || res.ok) return;
         const text = await res.text();
@@ -71,7 +151,7 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
     return () => {
       cancelled = true;
     };
-  }, [loadFailed, src]);
+  }, [loadFailed, activeSrc]);
 
   const applyScale = useCallback((computeNext: (prev: number) => number) => {
     setScale((prev) => {
@@ -88,9 +168,19 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
     setOffset({ x: 0, y: 0 });
   }, []);
 
+  const handlePrev = useCallback(() => {
+    if (gallery.length <= 1) return;
+    setCurrentIndex((prev) => (prev - 1 + gallery.length) % gallery.length);
+  }, [gallery.length]);
+
+  const handleNext = useCallback(() => {
+    if (gallery.length <= 1) return;
+    setCurrentIndex((prev) => (prev + 1) % gallery.length);
+  }, [gallery.length]);
+
   // Non-passive wheel listener so mouse-wheel zooms smoothly without scrolling background page
   useEffect(() => {
-    if (!src) return;
+    if (!activeSrc) return;
     const el = overlayRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
@@ -103,16 +193,24 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
     return () => {
       el.removeEventListener('wheel', onWheel);
     };
-  }, [src, applyScale]);
+  }, [activeSrc, applyScale]);
 
-  // Keyboard shortcuts: Escape close, +/- zoom, 0 reset
+  // Keyboard shortcuts: Escape close, ArrowLeft/ArrowRight switch, +/- zoom, 0 reset
   useEffect(() => {
-    if (!src) return;
+    if (!activeSrc) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         onClose();
+      } else if (e.key === 'ArrowLeft' && hasMulti) {
+        e.preventDefault();
+        e.stopPropagation();
+        handlePrev();
+      } else if (e.key === 'ArrowRight' && hasMulti) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleNext();
       } else if (e.key === '+' || e.key === '=') {
         e.preventDefault();
         applyScale((prev) => prev * BUTTON_STEP);
@@ -128,15 +226,15 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
     return () => {
       window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [src, onClose, applyScale, handleReset]);
+  }, [activeSrc, hasMulti, onClose, handlePrev, handleNext, applyScale, handleReset]);
 
-  if (!src || typeof document === 'undefined') return null;
+  if (!activeSrc || typeof document === 'undefined') return null;
 
   const pct = Math.round(scale * 100);
   const requestedLocalPath = (() => {
-    if (!src.startsWith('/api/')) return '';
+    if (!activeSrc.startsWith('/api/')) return '';
     try {
-      const url = new URL(src, window.location.origin);
+      const url = new URL(activeSrc, window.location.origin);
       return url.searchParams.get('path') || '';
     } catch {
       return '';
@@ -149,7 +247,8 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
       data-codeup-overlay="true"
       data-testid="image-lightbox"
       className="fixed inset-0 z-[80] bg-black/80 backdrop-blur-xs flex items-center justify-center p-6 select-none overflow-hidden"
-      onClick={() => {
+      onClick={(e) => {
+        e.stopPropagation();
         if (suppressBackdropClickRef.current) {
           suppressBackdropClickRef.current = false;
           return;
@@ -157,6 +256,29 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
         onClose();
       }}
     >
+      {/* Top Center Counter & Caption Pill */}
+      {(hasMulti || activeCaption) && (
+        <div
+          className="absolute top-4 left-1/2 -translate-x-1/2 z-10 inline-flex items-center gap-2 max-w-[72vw] rounded-full bg-zinc-900/90 text-zinc-100 border border-white/15 px-3.5 py-1.5 shadow-xl backdrop-blur-md text-xs"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {hasMulti && (
+            <span
+              data-testid="lightbox-counter"
+              className="font-mono tabular-nums text-[11.5px] font-semibold text-white shrink-0"
+            >
+              {safeIndex + 1} / {gallery.length}
+            </span>
+          )}
+          {hasMulti && activeCaption && <span className="w-px h-3 bg-white/20 shrink-0" />}
+          {activeCaption && (
+            <span className="truncate text-[11.5px] text-zinc-200" title={activeCaption}>
+              {activeCaption}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Top-right Close Button */}
       <button
         type="button"
@@ -170,6 +292,38 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
       >
         <X className="w-5 h-5" />
       </button>
+
+      {/* Left / Right Prev-Next Navigation Buttons */}
+      {hasMulti && (
+        <>
+          <button
+            type="button"
+            data-testid="lightbox-prev"
+            onClick={(e) => {
+              e.stopPropagation();
+              handlePrev();
+            }}
+            className="absolute left-4 sm:left-6 top-1/2 -translate-y-1/2 z-10 w-11 h-11 rounded-full bg-zinc-900/80 hover:bg-zinc-900 text-white border border-white/15 shadow-xl backdrop-blur-md flex items-center justify-center cursor-pointer transition"
+            aria-label="上一张截图"
+            title="上一张 (←)"
+          >
+            <ChevronLeft className="w-6 h-6" />
+          </button>
+          <button
+            type="button"
+            data-testid="lightbox-next"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleNext();
+            }}
+            className="absolute right-4 sm:right-6 top-1/2 -translate-y-1/2 z-10 w-11 h-11 rounded-full bg-zinc-900/80 hover:bg-zinc-900 text-white border border-white/15 shadow-xl backdrop-blur-md flex items-center justify-center cursor-pointer transition"
+            aria-label="下一张截图"
+            title="下一张 (→)"
+          >
+            <ChevronRight className="w-6 h-6" />
+          </button>
+        </>
+      )}
 
       {/* Zoomable & Pannable Image (or clean error fallback if local temp file was cleaned up) */}
       {loadFailed ? (
@@ -193,15 +347,15 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
         </div>
       ) : (
         <img
-          src={src}
-          alt={alt}
+          src={activeSrc}
+          alt={activeAlt}
           draggable={false}
           onError={() => setLoadFailed(true)}
           style={{
             transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
             transition: dragging ? 'none' : 'transform 120ms cubic-bezier(0.22, 1, 0.36, 1)',
           }}
-          className={`max-w-[92vw] max-h-[84vh] rounded-xl shadow-2xl border border-white/15 bg-white object-contain will-change-transform ${
+          className={`max-w-[84vw] max-h-[80vh] rounded-xl shadow-2xl border border-white/15 bg-white object-contain will-change-transform ${
             scale > 1
               ? dragging
                 ? 'cursor-grabbing'
@@ -260,11 +414,38 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
         />
       )}
 
-      {/* Bottom Floating Zoom Controls */}
+      {/* Bottom Floating Zoom & Gallery Controls */}
       <div
         className="absolute bottom-5 left-1/2 -translate-x-1/2 z-10 inline-flex items-center gap-1 rounded-full bg-zinc-900/90 text-zinc-100 border border-white/15 px-2.5 py-1.5 shadow-xl backdrop-blur-md text-xs"
         onClick={(e) => e.stopPropagation()}
       >
+        {hasMulti && (
+          <>
+            <button
+              type="button"
+              onClick={handlePrev}
+              className="p-1 rounded-full hover:bg-white/15 cursor-pointer transition"
+              title="上一张 (←)"
+              aria-label="上一张"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <span className="font-mono tabular-nums text-[11px] text-zinc-300 px-1">
+              {safeIndex + 1}/{gallery.length}
+            </span>
+            <button
+              type="button"
+              onClick={handleNext}
+              className="p-1 rounded-full hover:bg-white/15 cursor-pointer transition"
+              title="下一张 (→)"
+              aria-label="下一张"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+            <span className="w-px h-3.5 bg-white/20 mx-1" />
+          </>
+        )}
+
         <button
           type="button"
           disabled={scale <= MIN_SCALE}
@@ -311,7 +492,13 @@ export function ImageLightbox({ src, alt = '图片预览', onClose }: ImageLight
         </button>
 
         <span className="hidden sm:inline text-[10.5px] text-zinc-400 pl-1.5 pr-1">
-          {scale > 1 ? '滚轮缩放 · 拖拽平移' : '滚轮缩放 · 双击放大'}
+          {hasMulti
+            ? scale > 1
+              ? '←/→ 切换 · 拖拽平移'
+              : '←/→ 切换 · 滚轮缩放'
+            : scale > 1
+              ? '滚轮缩放 · 拖拽平移'
+              : '滚轮缩放 · 双击放大'}
         </span>
       </div>
     </div>,

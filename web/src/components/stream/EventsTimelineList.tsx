@@ -5,6 +5,7 @@ import {
   ArrowLeftRight,
   Bot,
   Brain,
+  Bug,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -14,7 +15,6 @@ import {
   Download,
   Image as ImageIcon,
   Loader2,
-  MessageSquarePlus,
   ScanSearch,
   SlidersHorizontal,
   Terminal,
@@ -22,7 +22,6 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { RunEventRecord } from '../../types';
-import { confirmDialog } from '../ConfirmDialogHost';
 import { MarkdownView } from '../MarkdownView';
 import {
   isIgnorableNoiseEvent,
@@ -86,22 +85,17 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
   ev,
   runId,
   serialNumber,
-  canPostYunxiao,
-  onPostYunxiao,
+  onCreateBug,
   onPreviewImage,
 }: {
   ev: RunEventRecord;
   runId?: string;
   serialNumber?: string;
-  canPostYunxiao?: boolean;
-  onPostYunxiao?: (markdown: string) => Promise<void>;
+  onCreateBug?: (markdown: string, reportEventSeq?: number) => void;
   onPreviewImage?: (url: string) => void;
 }) {
   const [showRaw, setShowRaw] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [posting, setPosting] = useState(false);
-  const [posted, setPosted] = useState(false);
-  const [postErr, setPostErr] = useState('');
 
   const handleCopy = async () => {
     try {
@@ -124,28 +118,6 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-  };
-
-  const handlePostToYunxiao = async () => {
-    if (!onPostYunxiao) return;
-    const ok = await confirmDialog({
-      title: '发表至云效评论',
-      message: `确认将这份 AI 输出（约 ${ev.content.length} 字）直接发表为 ${serialNumber || '当前工作项'} 的云效评论吗？`,
-      confirmLabel: '确认发表',
-      tone: 'default',
-    });
-    if (!ok) return;
-    setPosting(true);
-    setPostErr('');
-    try {
-      await onPostYunxiao(ev.content);
-      setPosted(true);
-      setTimeout(() => setPosted(false), 3000);
-    } catch (e) {
-      setPostErr(e instanceof Error ? e.message : String(e));
-    } finally {
-      setPosting(false);
-    }
   };
 
   const meta = useMemo(() => parseMeta(ev.meta), [ev.meta]);
@@ -252,22 +224,15 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
             <Download className="w-3 h-3" />
             <span>.md</span>
           </button>
-          {canPostYunxiao && onPostYunxiao && (
+          {onCreateBug && (
             <button
               type="button"
-              disabled={posting}
-              onClick={() => void handlePostToYunxiao()}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10.5px] text-[#2563EB] hover:bg-[#EFF6FF] font-medium cursor-pointer disabled:opacity-50 transition"
-              title="直接同步发表为当前云效工作项的评论"
+              onClick={() => onCreateBug(ev.content, ev.seq)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10.5px] text-rose-600 hover:bg-rose-50 font-medium cursor-pointer transition"
+              title="基于本条回复快速创建云效缺陷（Bug）"
             >
-              {posting ? (
-                <Loader2 className="w-3 h-3 animate-spin" />
-              ) : posted ? (
-                <Check className="w-3 h-3 text-emerald-600" />
-              ) : (
-                <MessageSquarePlus className="w-3 h-3" />
-              )}
-              <span>{posting ? '同步中...' : posted ? '已发云效' : '发到云效'}</span>
+              <Bug className="w-3 h-3" />
+              <span>提缺陷</span>
             </button>
           )}
           <span className="text-[#71717A] font-mono text-[10.5px] ml-1 tabular-nums">
@@ -275,12 +240,6 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
           </span>
         </div>
       </div>
-
-      {postErr && (
-        <div className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-1.5">
-          同步云效失败：{postErr}
-        </div>
-      )}
 
       {showRaw ? (
         <pre className="text-xs font-mono text-[#3F3F46] whitespace-pre-wrap break-words leading-relaxed bg-[#FAFAFA] p-3.5 rounded-lg border border-[#E4E4E7]">
@@ -519,8 +478,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
   runId,
   windowStartSeq = 0,
   serialNumber,
-  canPostYunxiao,
-  onPostYunxiao,
+  onCreateBug,
   onPreviewImage,
   isRunning = false,
   expandAllProcess = false,
@@ -529,8 +487,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
   runId?: string;
   windowStartSeq?: number;
   serialNumber: string;
-  canPostYunxiao: boolean;
-  onPostYunxiao?: (markdown: string) => Promise<void>;
+  onCreateBug?: (markdown: string, reportEventSeq?: number) => void;
   onPreviewImage?: (url: string) => void;
   isRunning?: boolean;
   expandAllProcess?: boolean;
@@ -808,8 +765,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
               ev={ev}
               runId={runId}
               serialNumber={serialNumber}
-              canPostYunxiao={canPostYunxiao}
-              onPostYunxiao={onPostYunxiao}
+              onCreateBug={onCreateBug}
               onPreviewImage={onPreviewImage}
             />
           );

@@ -118,6 +118,107 @@ function buildRunLocalImageUrl(runId: string, rawPath: string): string {
   return `/api/runs/${encodeURIComponent(runId)}/local-image?path=${encodeURIComponent(rawPath)}`;
 }
 
+/**
+ * Extract ordered, deduplicated previewable image items from Markdown content
+ * (both `![alt](url)` images and `[label](local/screenshot.png)` links when `runId` is given)
+ * so ImageLightbox can support prev/next navigation across all screenshots in a conversation.
+ */
+export function extractPreviewImagesFromMarkdown(
+  markdown: string,
+  runId?: string
+): Array<{ src: string; caption?: string }> {
+  if (!markdown) return [];
+  const normalized = normalizeWindowsMarkdownLinkPaths(markdown);
+  const results: Array<{ src: string; caption?: string }> = [];
+  const seen = new Set<string>();
+  const lines = normalized.split('\n');
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    const trimmed = line.trimStart();
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      continue;
+    }
+    if (inFence) continue;
+
+    // Strip inline code spans so code examples aren't misparsed as images;
+    // parse balanced parentheses inside destinations so paths like `./shot(1).png` work cleanly.
+    const parts = line.split(/(`+[^`]*`+)/g);
+    for (let pIdx = 0; pIdx < parts.length; pIdx += 2) {
+      const seg = parts[pIdx];
+      let pos = 0;
+      while (pos < seg.length) {
+        const openBracket = seg.indexOf('[', pos);
+        if (openBracket < 0) break;
+        const closeBracket = seg.indexOf(']', openBracket + 1);
+        if (closeBracket < 0) break;
+        if (seg[closeBracket + 1] !== '(') {
+          pos = closeBracket + 1;
+          continue;
+        }
+        const isImg = openBracket > 0 && seg[openBracket - 1] === '!';
+        const label = seg.slice(openBracket + 1, closeBracket).trim();
+        let j = closeBracket + 2;
+        let rawDest = '';
+        if (seg[j] === '<') {
+          const gt = seg.indexOf('>', j + 1);
+          const closeP = gt >= 0 ? seg.indexOf(')', gt + 1) : -1;
+          if (gt > j && closeP > gt) {
+            rawDest = seg.slice(j + 1, gt).trim();
+            pos = closeP + 1;
+          } else {
+            pos = closeBracket + 2;
+            continue;
+          }
+        } else {
+          let depth = 1;
+          while (j < seg.length && depth > 0) {
+            if (seg[j] === '(') depth++;
+            else if (seg[j] === ')') depth--;
+            if (depth > 0) rawDest += seg[j];
+            j++;
+          }
+          pos = j;
+          rawDest = rawDest.trim().replace(/\s+"[^"]*"$/, '').trim();
+        }
+        if (!rawDest) continue;
+        const safeDest = safeMarkdownUrlTransform(rawDest);
+        if (!safeDest) continue;
+
+        let resolved = '';
+        const kind = classifyHref(safeDest);
+        if (runId && kind === 'local-image') {
+          resolved = buildRunLocalImageUrl(runId, safeDest);
+        } else if (isImg) {
+          resolved = safeDest;
+        }
+        if (!resolved || seen.has(resolved)) continue;
+        seen.add(resolved);
+        const fileName = stripHrefSuffix(safeDest).split(/[\\/]/).filter(Boolean).pop() || '';
+        const caption =
+          label && fileName && label !== fileName
+            ? `${label} (${fileName})`
+            : label || fileName || undefined;
+        results.push({ src: resolved, caption });
+      }
+    }
+  }
+  return results;
+}
+
 function CodeBlock({
   className,
   children,

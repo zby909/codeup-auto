@@ -194,6 +194,14 @@ function overlapsRegisteredRepo(targetPath: string, registeredRepoPaths: Set<str
   return false;
 }
 
+function toWinExtendedPath(p: string): string {
+  if (process.platform !== 'win32') return p;
+  const resolved = path.resolve(p);
+  if (resolved.startsWith('\\\\?\\')) return resolved;
+  if (resolved.startsWith('\\\\')) return `\\\\?\\UNC\\${resolved.slice(2)}`;
+  return `\\\\?\\${resolved}`;
+}
+
 /**
  * Safely unlinks all nested symlinks and NTFS directory junctions inside `rootDir`
  * WITHOUT ever recursing into any symlink/junction target. Must run before any manual
@@ -202,9 +210,10 @@ function overlapsRegisteredRepo(targetPath: string, registeredRepoPaths: Set<str
  */
 async function unlinkNestedSymlinksSafe(rootDir: string, depth = 0): Promise<void> {
   if (depth > 20) return;
+  const scanDir = toWinExtendedPath(rootDir);
   let entries: fs.Dirent[];
   try {
-    entries = await fs.promises.readdir(rootDir, { withFileTypes: true });
+    entries = await fs.promises.readdir(scanDir, { withFileTypes: true });
   } catch {
     return;
   }
@@ -213,7 +222,7 @@ async function unlinkNestedSymlinksSafe(rootDir: string, depth = 0): Promise<voi
   for (const ent of entries) {
     // Only inspect symlinks and directories (skipping plain regular files keeps huge node_modules fast)
     if (!ent.isSymbolicLink() && !ent.isDirectory()) continue;
-    const child = path.join(rootDir, ent.name);
+    const child = path.join(scanDir, ent.name);
     let st: fs.Stats;
     try {
       st = await fs.promises.lstat(child);
@@ -1324,7 +1333,7 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
           throw new StorageActionError(403, '安全护栏拦截：检测到独立 Git 仓库，已中止删除');
         }
         try {
-          await fs.promises.rm(fullPath, {
+          await fs.promises.rm(toWinExtendedPath(fullPath), {
             recursive: true,
             force: true,
             maxRetries: 4,
@@ -1341,7 +1350,7 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
       // dotGitKind === 'missing' (broken / half-cleaned orphan directory)
       await unlinkNestedSymlinksSafe(fullPath);
       try {
-        await fs.promises.rm(fullPath, {
+        await fs.promises.rm(toWinExtendedPath(fullPath), {
           recursive: true,
           force: true,
           maxRetries: 4,
