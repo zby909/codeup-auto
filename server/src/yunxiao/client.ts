@@ -670,32 +670,55 @@ function parseTimestampMs(val: unknown): number {
 export async function listWorkitems(
   projectId: string,
   sprintId?: string
-): Promise<{ items: YunxiaoWorkitemSummary[]; total: number; mode: 'live' | 'mock' }> {
-  const id = await getIdentity();
+): Promise<{
+  items: YunxiaoWorkitemSummary[];
+  total: number;
+  mode: 'live' | 'mock';
+  yunxiaoError?: string;
+}> {
+  const buildLocalItems = (userId: string, userName: string): YunxiaoWorkitemSummary[] =>
+    listLocalTasks().map((t) => ({
+      id: t.id,
+      serialNumber: t.serial_number,
+      subject: t.subject,
+      category: t.category,
+      workitemTypeName: t.category === 'Bug' ? '缺陷' : t.category === 'Req' ? '需求' : '本地任务',
+      statusId: 'local',
+      statusName: t.status_name,
+      assignedToId: userId,
+      assignedToName: userName,
+      creatorName: userName,
+      verifierIds: [],
+      verifierNames: [],
+      verifierName: '',
+      participantIds: [userId],
+      participantNames: [userName],
+      priority: '中',
+      seriousLevel: '',
+      createdAt: t.created_at,
+      updatedAt: t.created_at,
+      isMine: true,
+      isLocal: true,
+    }));
 
-  const localItems: YunxiaoWorkitemSummary[] = listLocalTasks().map((t) => ({
-    id: t.id,
-    serialNumber: t.serial_number,
-    subject: t.subject,
-    category: t.category,
-    workitemTypeName: t.category === 'Bug' ? '缺陷' : t.category === 'Req' ? '需求' : '本地任务',
-    statusId: 'local',
-    statusName: t.status_name,
-    assignedToId: id.user.id,
-    assignedToName: id.user.name,
-    creatorName: id.user.name,
-    verifierIds: [],
-    verifierNames: [],
-    verifierName: '',
-    participantIds: [id.user.id],
-    participantNames: [id.user.name],
-    priority: '中',
-    seriousLevel: '',
-    createdAt: t.created_at,
-    updatedAt: t.created_at,
-    isMine: true,
-    isLocal: true,
-  }));
+  let id: Awaited<ReturnType<typeof getIdentity>>;
+  try {
+    id = await getIdentity();
+  } catch (err) {
+    const localItems = buildLocalItems('local', '我');
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (localItems.length > 0) {
+      return {
+        items: localItems,
+        total: localItems.length,
+        mode: 'live',
+        yunxiaoError: errMsg,
+      };
+    }
+    throw err;
+  }
+
+  const localItems = buildLocalItems(id.user.id, id.user.name);
 
   if (id.mode === 'mock') {
     const combined = [...localItems, ...MOCK_WORKITEMS.map(toSummary)];
@@ -737,7 +760,20 @@ export async function listWorkitems(
       }
     );
 
-  const first = await fetchPage(1);
+  let first: Awaited<ReturnType<typeof fetchPage>>;
+  try {
+    first = await fetchPage(1);
+  } catch (err) {
+    if (localItems.length > 0) {
+      return {
+        items: localItems,
+        total: localItems.length,
+        mode: 'live',
+        yunxiaoError: err instanceof Error ? err.message : String(err),
+      };
+    }
+    throw err;
+  }
   const rawList = Array.isArray(first.data) ? [...first.data] : [];
   const totalHeader = Number(first.headers.get('x-total') || rawList.length);
 

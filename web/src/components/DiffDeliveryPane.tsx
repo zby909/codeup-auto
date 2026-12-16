@@ -258,6 +258,11 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     latestDraftEntryRef.current = { commitMsg, mrTitle, commentBody, draftHint };
   }
 
+  const draftReqSeqRef = useRef(0);
+  const commitMsgEditSeqRef = useRef(0);
+  const mrTitleEditSeqRef = useRef(0);
+  const commentBodyEditSeqRef = useRef(0);
+
   // Persist user-edited Commit / MR / Comment drafts on unmount
   useEffect(() => {
     return () => {
@@ -585,6 +590,8 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     let latestRound = 0;
     let latestStagnated = false;
     let latestStaleVerdict = false;
+    let latestPassFullDiffFingerprint = '';
+    let hasCodingEventAfterPass = false;
     let latestReviewScope: CrossReviewScope = 'full';
 
     const resetSessionFields = () => {
@@ -594,13 +601,31 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       latestRound = 0;
       latestStagnated = false;
       latestStaleVerdict = false;
+      latestPassFullDiffFingerprint = '';
+      hasCodingEventAfterPass = false;
     };
 
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
-      if (!ev.meta || !ev.meta.includes('isCrossDialogue')) continue;
+      if (!ev.meta || !ev.meta.includes('isCrossDialogue')) {
+        if (
+          latestVerdict === 'PASS' &&
+          (ev.kind === 'tool_call' || ev.kind === 'command' || ev.kind === 'done')
+        ) {
+          hasCodingEventAfterPass = true;
+        }
+        continue;
+      }
       const m = parseEventMeta(ev.meta);
-      if (m.isCrossDialogue !== true) continue;
+      if (m.isCrossDialogue !== true) {
+        if (
+          latestVerdict === 'PASS' &&
+          (ev.kind === 'tool_call' || ev.kind === 'command' || ev.kind === 'done')
+        ) {
+          hasCodingEventAfterPass = true;
+        }
+        continue;
+      }
       const sid = typeof m.crossSessionId === 'string' ? m.crossSessionId : '';
       if (sid) {
         sessionIds.add(sid);
@@ -631,9 +656,20 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         }
         latestStagnated = m.stagnated === true;
         latestStaleVerdict = m.staleVerdict === true;
+        latestPassFullDiffFingerprint =
+          m.verdict === 'PASS'
+            ? typeof m.fullDiffFingerprint === 'string' && m.fullDiffFingerprint
+              ? m.fullDiffFingerprint
+              : m.reviewScope !== 'uncommitted' && typeof m.diffFingerprint === 'string'
+                ? m.diffFingerprint
+                : ''
+            : '';
+        hasCodingEventAfterPass = false;
       } else if (ev.kind === 'error') {
         latestVerdict = null;
         latestStoppedWithoutVerdict = true;
+        latestPassFullDiffFingerprint = '';
+        hasCodingEventAfterPass = false;
       }
     }
 
@@ -655,9 +691,30 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       latestRound,
       latestStagnated,
       latestStaleVerdict,
+      latestPassFullDiffFingerprint,
+      hasCodingEventAfterPass,
       latestReviewScope,
     };
   }, [events]);
+
+  const isPassVerifying = Boolean(
+    crossSummary.latestVerdict === 'PASS' &&
+      !crossSummary.latestStaleVerdict &&
+      !crossSummary.hasCodingEventAfterPass &&
+      loadingDiff &&
+      !diff
+  );
+
+  const isPassVerdictStale = Boolean(
+    crossSummary.latestStaleVerdict ||
+      (crossSummary.latestVerdict === 'PASS' &&
+        !isPassVerifying &&
+        (crossSummary.hasCodingEventAfterPass ||
+          !diff ||
+          !diff.fingerprint ||
+          !crossSummary.latestPassFullDiffFingerprint ||
+          crossSummary.latestPassFullDiffFingerprint !== diff.fingerprint))
+  );
 
   const isCrossRunning = Boolean(
     run?.status === 'running' &&
@@ -841,11 +898,15 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
   const handleGenerateDraft = async (target: 'commit' | 'comment') => {
     const requestRunId = run.id;
+    const reqSeq = ++draftReqSeqRef.current;
+    const startCommitEditSeq = commitMsgEditSeqRef.current;
+    const startMrTitleEditSeq = mrTitleEditSeqRef.current;
+    const startCommentEditSeq = commentBodyEditSeqRef.current;
     setDraftingTarget(target);
     setFeedback(null);
     try {
       const { draft } = await api.draftDelivery(requestRunId, target);
-      if (activeRunIdRef.current !== requestRunId) return;
+      if (activeRunIdRef.current !== requestRunId || reqSeq !== draftReqSeqRef.current) return;
 
       const sourceLabel =
         draft.source === 'pi'
@@ -859,38 +920,58 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 : '内置模板';
 
       if (target === 'commit') {
-        if (draft.commitMessage) setCommitMsg(draft.commitMessage);
-        if (draft.mrTitle) setMrTitle(draft.mrTitle);
+        const skippedEdited: string[] = [];
+        if (draft.commitMessage) {
+          if (commitMsgEditSeqRef.current === startCommitEditSeq) {
+            setCommitMsg(draft.commitMessage);
+          } else {
+            skippedEdited.push('Commit Message');
+          }
+        }
+        if (draft.mrTitle) {
+          if (mrTitleEditSeqRef.current === startMrTitleEditSeq) {
+            setMrTitle(draft.mrTitle);
+          } else {
+            skippedEdited.push('MR 标题');
+          }
+        }
         setDraftHint((prev) => ({
           ...prev,
           commit: { text: `已由 ${sourceLabel} 生成`, isAi: draft.usedLlm },
         }));
+        const keepNote = skippedEdited.length > 0 ? `（已保留你手动修改的 ${skippedEdited.join('、')}）` : '';
         setFeedback({
           type: 'ok',
           text:
             draft.source === 'template'
-              ? '已用内置模板生成 Commit Message（安装并配置本机 Pi / Codex / Claude Code CLI 可启用智能提炼）'
-              : `已通过 ${sourceLabel} 根据当前 Diff 生成 Commit Message 与 MR 标题`,
+              ? `已用内置模板生成 Commit Message（安装并配置本机 Pi / Codex / Claude Code CLI 可启用智能提炼）${keepNote}`
+              : `已通过 ${sourceLabel} 根据当前 Diff 生成 Commit Message 与 MR 标题${keepNote}`,
         });
       } else {
-        if (draft.commentBody) setCommentBody(draft.commentBody);
+        const keptManualComment = commentBodyEditSeqRef.current !== startCommentEditSeq;
+        if (draft.commentBody && !keptManualComment) {
+          setCommentBody(draft.commentBody);
+        }
         setDraftHint((prev) => ({
           ...prev,
           comment: { text: `已由 ${sourceLabel} 生成`, isAi: draft.usedLlm },
         }));
+        const keepNote = keptManualComment ? '（检测到你在等待期间已手动编辑，已保留你的正文）' : '';
         setFeedback({
           type: 'ok',
           text:
             draft.source === 'template'
-              ? '已用内置模板生成云效评论草稿（安装并配置本机 Pi / Codex / Claude Code CLI 可启用智能总结）'
-              : `已通过 ${sourceLabel} 生成云效工作项评论草稿`,
+              ? `已用内置模板生成云效评论草稿（安装并配置本机 Pi / Codex / Claude Code CLI 可启用智能总结）${keepNote}`
+              : `已通过 ${sourceLabel} 生成云效工作项评论草稿${keepNote}`,
         });
       }
     } catch (e) {
-      if (activeRunIdRef.current !== requestRunId) return;
+      if (activeRunIdRef.current !== requestRunId || reqSeq !== draftReqSeqRef.current) return;
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
     } finally {
-      setDraftingTarget((prev) => (prev === target ? null : prev));
+      if (reqSeq === draftReqSeqRef.current) {
+        setDraftingTarget((prev) => (prev === target ? null : prev));
+      }
     }
   };
 
@@ -1432,7 +1513,16 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           tone: 'warning',
           onClick: () => scrollToRef(reviewSectionRef),
         }
-      : crossSummary.latestStaleVerdict
+      : isPassVerifying
+        ? {
+            id: 'review',
+            label: '双 AI 互审',
+            value: 'PASS · 核验中...',
+            tone: 'muted',
+            spinning: true,
+            onClick: () => scrollToRef(reviewSectionRef),
+          }
+        : isPassVerdictStale
         ? {
             id: 'review',
             label: '双 AI 互审',
@@ -2028,7 +2118,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   <input
                     type="text"
                     value={commitMsg}
-                    onChange={(e) => setCommitMsg(e.target.value)}
+                    onChange={(e) => {
+                      commitMsgEditSeqRef.current += 1;
+                      setCommitMsg(e.target.value);
+                    }}
                     placeholder="feat(serial): ..."
                     className="wb-input w-full rounded-md px-3 py-1.5 text-xs font-mono"
                   />
@@ -2561,7 +2654,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       <input
                         type="text"
                         value={mrTitle}
-                        onChange={(e) => setMrTitle(e.target.value)}
+                        onChange={(e) => {
+                          mrTitleEditSeqRef.current += 1;
+                          setMrTitle(e.target.value);
+                        }}
                         placeholder="MR 标题"
                         className="wb-input flex-1 rounded-md px-3 py-1.5 text-xs"
                       />
@@ -2587,6 +2683,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       <textarea
                         value={commentBody}
                         onChange={(e) => {
+                          commentBodyEditSeqRef.current += 1;
                           const nextVal = e.target.value;
                           setCommentBody(nextVal);
                           setCommentSynced(
@@ -2727,6 +2824,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       <textarea
                         value={commentBody}
                         onChange={(e) => {
+                          commentBodyEditSeqRef.current += 1;
                           const nextVal = e.target.value;
                           setCommentBody(nextVal);
                           setCommentSynced(
@@ -3131,20 +3229,28 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                                 (R{crossSummary.latestRound})
                               </span>
                             )}
-                            {crossSummary.latestVerdict === 'PASS' && !crossSummary.latestStaleVerdict && (
-                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--success-soft)] border border-[var(--success-border)] text-[var(--success)] text-[10px] font-semibold">
-                                <CheckCircle2 className="w-2.5 h-2.5" />
-                                PASS
+                            {crossSummary.latestVerdict === 'PASS' && isPassVerifying && (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--surface-subtle)] border border-[var(--line)] text-[var(--ink-secondary)] text-[10px] font-medium">
+                                <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                核验中...
                               </span>
                             )}
-                            {crossSummary.latestStaleVerdict && (
+                            {crossSummary.latestVerdict === 'PASS' &&
+                              !isPassVerifying &&
+                              !isPassVerdictStale && (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--success-soft)] border border-[var(--success-border)] text-[var(--success)] text-[10px] font-semibold">
+                                  <CheckCircle2 className="w-2.5 h-2.5" />
+                                  PASS
+                                </span>
+                              )}
+                            {isPassVerdictStale && (
                               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--warning-soft)] border border-[var(--warning-border)] text-[var(--warning)] text-[10px] font-semibold">
                                 <AlertTriangle className="w-2.5 h-2.5" />
                                 结论已过期
                               </span>
                             )}
                             {crossSummary.latestVerdict === 'NEEDS_FIX' &&
-                              !crossSummary.latestStaleVerdict && (
+                              !isPassVerdictStale && (
                                 <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--warning-soft)] border border-[var(--warning-border)] text-[var(--warning)] text-[10px] font-semibold">
                                   <AlertTriangle className="w-2.5 h-2.5" />
                                   {crossSummary.latestStagnated ? '分歧熔断' : 'NEEDS_FIX'}

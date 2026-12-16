@@ -826,8 +826,87 @@ function resolvePnpmExec(): { command: string; prefixArgs: string[]; shell: bool
   return { command: isWin ? 'pnpm.cmd' : 'pnpm', prefixArgs: [], shell: isWin };
 }
 
+class UpdaterSecurityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UpdaterSecurityError';
+  }
+}
+
+function assertSafeSyncTargetPath(targetPath: string): void {
+  const realRoot = fs.realpathSync(ROOT_DIR);
+  const resolved = path.resolve(targetPath);
+  const rel = path.relative(ROOT_DIR, resolved);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new UpdaterSecurityError(`安全护栏拦截：更新目标路径越出安装目录 (${resolved})`);
+  }
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cursor = ROOT_DIR;
+  for (const part of parts) {
+    cursor = path.join(cursor, part);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(cursor);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') break;
+      throw new UpdaterSecurityError(
+        `安全护栏拦截：无法校验更新目标路径 (${cursor})：${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    if (st.isSymbolicLink()) {
+      throw new UpdaterSecurityError(
+        `安全护栏拦截：安装目录内存在符号链接/目录联接 (${cursor})，已中止更新以避免修改外部文件`
+      );
+    }
+    const realCursor = fs.realpathSync(cursor);
+    const rootPrefix = realRoot + path.sep;
+    const inside =
+      process.platform === 'win32'
+        ? realCursor.toLowerCase() === realRoot.toLowerCase() ||
+          realCursor.toLowerCase().startsWith(rootPrefix.toLowerCase())
+        : realCursor === realRoot || realCursor.startsWith(rootPrefix);
+    if (!inside) {
+      throw new UpdaterSecurityError(
+        `安全护栏拦截：目标路径实际指向安装目录外 (${realCursor})，已中止更新`
+      );
+    }
+  }
+}
+
+function assertDirectoryTreeNoSymlinks(dirPath: string): void {
+  assertSafeSyncTargetPath(dirPath);
+  let rootStat: fs.Stats;
+  try {
+    rootStat = fs.lstatSync(dirPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    throw new UpdaterSecurityError(
+      `安全护栏拦截：无法读取输出目录 (${dirPath})：${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (!rootStat.isDirectory()) return;
+  const stack = [dirPath];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+      const child = path.join(cur, entry.name);
+      const st = fs.lstatSync(child);
+      if (st.isSymbolicLink()) {
+        throw new UpdaterSecurityError(
+          `安全护栏拦截：构建输出目录内存在符号链接/目录联接 (${child})，已中止本地构建`
+        );
+      }
+      if (st.isDirectory()) {
+        stack.push(child);
+      }
+    }
+  }
+}
+
 function syncDirectoryTree(srcDir: string, dstDir: string, pruneStale: boolean): void {
+  assertSafeSyncTargetPath(dstDir);
   fs.mkdirSync(dstDir, { recursive: true });
+  assertSafeSyncTargetPath(dstDir);
   const srcEntries = fs.readdirSync(srcDir, { withFileTypes: true });
   const srcNames = new Set(srcEntries.map((e) => e.name));
 
@@ -835,7 +914,13 @@ function syncDirectoryTree(srcDir: string, dstDir: string, pruneStale: boolean):
     for (const existing of fs.readdirSync(dstDir, { withFileTypes: true })) {
       if (PROTECTED_NESTED_NAMES.has(existing.name)) continue;
       if (!srcNames.has(existing.name)) {
-        fs.rmSync(path.join(dstDir, existing.name), { recursive: true, force: true });
+        const stalePath = path.join(dstDir, existing.name);
+        if (existing.isSymbolicLink()) {
+          fs.unlinkSync(stalePath);
+        } else {
+          assertSafeSyncTargetPath(stalePath);
+          fs.rmSync(stalePath, { recursive: true, force: true });
+        }
       }
     }
   }
@@ -847,6 +932,7 @@ function syncDirectoryTree(srcDir: string, dstDir: string, pruneStale: boolean):
     if (entry.isDirectory()) {
       syncDirectoryTree(srcPath, dstPath, pruneStale);
     } else if (entry.isFile()) {
+      assertSafeSyncTargetPath(dstPath);
       fs.copyFileSync(srcPath, dstPath);
       if (
         process.platform !== 'win32' &&
@@ -873,6 +959,7 @@ function applyArchiveDirectory(extractedRoot: string, includeDist = false): void
 
     if (entry.isDirectory()) {
       if (entry.name === 'server' || entry.name === 'web') {
+        assertSafeSyncTargetPath(dstPath);
         fs.mkdirSync(dstPath, { recursive: true });
         for (const sub of fs.readdirSync(srcPath, { withFileTypes: true })) {
           if (PROTECTED_NESTED_NAMES.has(sub.name)) continue;
@@ -882,6 +969,7 @@ function applyArchiveDirectory(extractedRoot: string, includeDist = false): void
           if (sub.isDirectory()) {
             syncDirectoryTree(subSrc, subDst, sub.name === 'src' || sub.name === 'dist');
           } else if (sub.isFile()) {
+            assertSafeSyncTargetPath(subDst);
             fs.copyFileSync(subSrc, subDst);
           }
         }
@@ -889,6 +977,7 @@ function applyArchiveDirectory(extractedRoot: string, includeDist = false): void
         syncDirectoryTree(srcPath, dstPath, PRUNE_DIRS.has(entry.name));
       }
     } else if (entry.isFile()) {
+      assertSafeSyncTargetPath(dstPath);
       fs.copyFileSync(srcPath, dstPath);
       if (
         process.platform !== 'win32' &&
@@ -1129,6 +1218,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
 
       // Mark update transaction pending BEFORE modifying files so if install/build fails mid-way,
       // retries always know to re-run dependency installation and never skip pnpm install.
+      assertSafeSyncTargetPath(UPDATE_PENDING_FILE);
       try {
         fs.writeFileSync(
           UPDATE_PENDING_FILE,
@@ -1154,6 +1244,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
           try {
             prebuiltApplied = await applyPrebuiltReleaseZip(check, 'dist-only');
           } catch (prebuiltErr) {
+            if (prebuiltErr instanceof UpdaterSecurityError) throw prebuiltErr;
             const detail = prebuiltErr instanceof Error ? prebuiltErr.message : String(prebuiltErr);
             appendLog(`预编译包下载/校验失败（${detail}），自动回退为本机 pnpm build...`);
           }
@@ -1164,6 +1255,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
         try {
           prebuiltApplied = await applyPrebuiltReleaseZip(check, 'full');
         } catch (prebuiltErr) {
+          if (prebuiltErr instanceof UpdaterSecurityError) throw prebuiltErr;
           const detail = prebuiltErr instanceof Error ? prebuiltErr.message : String(prebuiltErr);
           appendLog(`预编译包下载/校验失败（${detail}），自动回退为源码包 + 本机 pnpm build...`);
           await applyArchiveUpdate(check);
@@ -1228,6 +1320,8 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
         }
 
         if (!prebuiltApplied) {
+          assertDirectoryTreeNoSymlinks(path.join(ROOT_DIR, 'server', 'dist'));
+          assertDirectoryTreeNoSymlinks(path.join(ROOT_DIR, 'web', 'dist'));
           setPhase('building', '正在重新构建前后端（pnpm build）...');
           await runCommandStreaming(pnpm.command, [...pnpm.prefixArgs, 'build'], {
             cwd: ROOT_DIR,
@@ -1240,6 +1334,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
 
       // Only persist .codeup-release.json & clear pending marker AFTER install & build succeed
       if (check.installMode === 'archive') {
+        assertSafeSyncTargetPath(RELEASE_META_FILE);
         fs.writeFileSync(
           RELEASE_META_FILE,
           JSON.stringify(

@@ -66,6 +66,10 @@ export { clearRunComposerDraft };
 
 interface RunStreamPaneProps {
   run: RunRecord | null;
+  worktreeExists?: boolean;
+  loadingRun?: boolean;
+  runLoadError?: string;
+  onRetryLoadRun?: () => void;
   repo?: RepoRecord;
   events: RunEventRecord[];
   eventsMeta?: RunEventsMeta | null;
@@ -105,8 +109,11 @@ interface RunStreamPaneProps {
  * Isolated floating bottom composer so typing, pasting, and vertical
  * drag-resizing NEVER trigger re-renders of the timeline events or MarkdownView cards above.
  */
+const MAX_FOLLOWUP_IMAGES = 8;
+
 const RunComposer = memo(function RunComposer({
   run,
+  worktreeExists = true,
   clis,
   modelsCatalog,
   wasCrossInterrupted,
@@ -130,6 +137,7 @@ const RunComposer = memo(function RunComposer({
   onPreviewImage,
 }: {
   run: RunRecord;
+  worktreeExists?: boolean;
   clis: CliInfo[];
   modelsCatalog: RunnerModelsCatalog | null;
   wasCrossInterrupted: boolean;
@@ -157,6 +165,7 @@ const RunComposer = memo(function RunComposer({
     () => composerDraftsByRun.get(run.id)?.images || []
   );
   const activeDraftRunIdRef = useRef<string>(run.id);
+  const draftVersionRef = useRef(0);
   const latestDraftRef = useRef<{ text: string; images: UploadedImage[] }>({
     text: followup,
     images: followupImages,
@@ -210,6 +219,7 @@ const RunComposer = memo(function RunComposer({
       latestDraftRef.current = { text: nextText, images: nextImages };
       setFollowup(nextText);
       setFollowupImages(nextImages);
+      setBusyQueueId(null);
       setErr('');
     }
   }, [run.id]);
@@ -345,11 +355,16 @@ const RunComposer = memo(function RunComposer({
   const isCrossReviewRunning = Boolean(activeCrossState);
 
   const handleInterjectCross = async (interruptCurrent: boolean) => {
-    if (!onInterjectCrossReview) return;
+    if (!onInterjectCrossReview || sending || busyQueueId) return;
     const text = followup.trim();
     const imgFiles = followupImages.map((i) => i.filename);
     if (!text && imgFiles.length === 0) return;
+    if (imgFiles.length > MAX_FOLLOWUP_IMAGES) {
+      setErr(`单次插话最多附带 ${MAX_FOLLOWUP_IMAGES} 张截图（当前 ${imgFiles.length} 张），请先移除多余截图后再发送。`);
+      return;
+    }
     const reqRunId = run.id;
+    const sentVersion = draftVersionRef.current;
     setSending(interruptCurrent ? 'interject_interrupt' : 'interject');
     setErr('');
     try {
@@ -358,7 +373,9 @@ const RunComposer = memo(function RunComposer({
         userImageFiles: imgFiles,
         interruptCurrent,
       });
-      clearComposerDraft(reqRunId);
+      if (activeDraftRunIdRef.current !== reqRunId || draftVersionRef.current === sentVersion) {
+        clearComposerDraft(reqRunId);
+      }
       onAfterSend();
     } catch (e) {
       if (activeDraftRunIdRef.current === reqRunId) {
@@ -373,11 +390,26 @@ const RunComposer = memo(function RunComposer({
     const imgFiles = files.filter((f) => f.type.startsWith('image/'));
     if (imgFiles.length === 0) return;
     const targetRunId = run.id;
+    const currentCount =
+      activeDraftRunIdRef.current === targetRunId
+        ? latestDraftRef.current.images.length
+        : (composerDraftsByRun.get(targetRunId)?.images.length ?? 0);
+    const remaining = Math.max(0, MAX_FOLLOWUP_IMAGES - currentCount);
+    if (remaining === 0) {
+      setErr(`单次追问最多附带 ${MAX_FOLLOWUP_IMAGES} 张截图，请先移除部分截图后再添加。`);
+      return;
+    }
+    const acceptedFiles = imgFiles.slice(0, remaining);
+    const overflowCount = imgFiles.length - acceptedFiles.length;
     setUploadingImgCount((c) => c + 1);
-    setErr('');
+    setErr(
+      overflowCount > 0
+        ? `单次追问最多附带 ${MAX_FOLLOWUP_IMAGES} 张截图，已自动忽略超出的 ${overflowCount} 张。`
+        : ''
+    );
     const added: UploadedImage[] = [];
     try {
-      for (const file of imgFiles) {
+      for (const file of acceptedFiles) {
         const dataUrl = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = () => resolve(String(reader.result || ''));
@@ -394,10 +426,20 @@ const RunComposer = memo(function RunComposer({
     } finally {
       if (added.length > 0) {
         if (isMountedRef.current && activeDraftRunIdRef.current === targetRunId) {
-          setFollowupImages((prev) => [...prev, ...added]);
+          draftVersionRef.current += 1;
+          setFollowupImages((prev) => {
+            const combined = [...prev, ...added];
+            if (combined.length > MAX_FOLLOWUP_IMAGES) {
+              setErr(`当前已附带 ${combined.length} 张截图，超过单次 ${MAX_FOLLOWUP_IMAGES} 张上限，发送前请移除多余截图。`);
+            }
+            return combined;
+          });
         } else {
           const prev = composerDraftsByRun.get(targetRunId) || { text: '', images: [] };
-          saveComposerDraft(targetRunId, { text: prev.text, images: [...prev.images, ...added] });
+          saveComposerDraft(targetRunId, {
+            text: prev.text,
+            images: [...prev.images, ...added],
+          });
         }
       }
       if (isMountedRef.current) {
@@ -410,6 +452,10 @@ const RunComposer = memo(function RunComposer({
     const text = (customMessage ?? followup).trim();
     const imgFiles = customMessage ? [] : followupImages.map((i) => i.filename);
     if (!text && imgFiles.length === 0) return null;
+    if (imgFiles.length > MAX_FOLLOWUP_IMAGES) {
+      setErr(`单次追问最多附带 ${MAX_FOLLOWUP_IMAGES} 张截图（当前 ${imgFiles.length} 张），请先移除多余截图后再发送。`);
+      return null;
+    }
     return {
       message: text || '请查看我附带的截图并按图调整。',
       mode: overrideMode ?? nextMode,
@@ -431,15 +477,19 @@ const RunComposer = memo(function RunComposer({
   };
 
   const handleSendFollowup = async (customMessage?: string, overrideMode?: RunMode) => {
+    if (sending || busyQueueId) return;
     const payload = buildCurrentPayload(customMessage, overrideMode);
     if (!payload) return;
     const reqRunId = run.id;
+    const sentVersion = draftVersionRef.current;
     setSending('send');
     setErr('');
     try {
       await onContinue(payload);
       userTouchedConfigRef.current = false;
-      if (!customMessage) clearComposerDraft(reqRunId);
+      if (!customMessage && (activeDraftRunIdRef.current !== reqRunId || draftVersionRef.current === sentVersion)) {
+        clearComposerDraft(reqRunId);
+      }
       onAfterSend();
     } catch (e) {
       if (activeDraftRunIdRef.current === reqRunId) {
@@ -451,9 +501,11 @@ const RunComposer = memo(function RunComposer({
   };
 
   const handleQueueFollowup = async () => {
+    if (sending || busyQueueId) return;
     const payload = buildCurrentPayload();
     if (!payload) return;
     const reqRunId = run.id;
+    const sentVersion = draftVersionRef.current;
     setSending('queue');
     setErr('');
     try {
@@ -462,7 +514,9 @@ const RunComposer = memo(function RunComposer({
       } else {
         await onContinue(payload);
       }
-      clearComposerDraft(reqRunId);
+      if (activeDraftRunIdRef.current !== reqRunId || draftVersionRef.current === sentVersion) {
+        clearComposerDraft(reqRunId);
+      }
     } catch (e) {
       if (activeDraftRunIdRef.current === reqRunId) {
         setErr(e instanceof Error ? e.message : String(e));
@@ -473,9 +527,11 @@ const RunComposer = memo(function RunComposer({
   };
 
   const handleSteerNow = async () => {
+    if (sending || busyQueueId) return;
     const payload = buildCurrentPayload();
     if (!payload) return;
     const reqRunId = run.id;
+    const sentVersion = draftVersionRef.current;
     setSending('steer');
     setErr('');
     try {
@@ -485,7 +541,9 @@ const RunComposer = memo(function RunComposer({
         await onContinue(payload);
       }
       userTouchedConfigRef.current = false;
-      clearComposerDraft(reqRunId);
+      if (activeDraftRunIdRef.current !== reqRunId || draftVersionRef.current === sentVersion) {
+        clearComposerDraft(reqRunId);
+      }
       onAfterSend();
     } catch (e) {
       if (activeDraftRunIdRef.current === reqRunId) {
@@ -549,6 +607,7 @@ const RunComposer = memo(function RunComposer({
         });
         return;
       }
+      draftVersionRef.current += 1;
       setFollowup((prev) => (prev.trim() ? `${removed.message}\n${prev}` : removed.message));
       if (removed.userImageFiles && removed.userImageFiles.length > 0) {
         setFollowupImages((prev) => {
@@ -652,13 +711,15 @@ const RunComposer = memo(function RunComposer({
         })()}
 
         {!isRunning &&
-          !run.worktree_path &&
+          (!run.worktree_path || worktreeExists === false) &&
           run.workspace_mode !== 'direct' &&
           onRecreateWorktree &&
           (run.status !== 'failed' || Boolean(run.summary)) && (
             <div className="flex items-center justify-between gap-3 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-2.5 flex-wrap">
               <div className="text-xs text-[#111113] min-w-0">
-                隔离 Worktree 已清理，当前完整历史对话上下文仍保留；可基于最新{' '}
+                {run.worktree_path && worktreeExists === false
+                  ? '检测到该会话的隔离 Worktree 目录已从磁盘移除，当前完整历史对话上下文仍保留；可基于最新 '
+                  : '隔离 Worktree 已清理，当前完整历史对话上下文仍保留；可基于最新 '}
                 <span className="font-mono font-medium">{run.base_branch || 'develop'}</span>{' '}
                 一键重建 Worktree 继续追问或返工。
               </div>
@@ -1045,6 +1106,7 @@ const RunComposer = memo(function RunComposer({
                   <button
                     type="button"
                     onClick={() => {
+                      draftVersionRef.current += 1;
                       setFollowupImages((prev) => prev.filter((x) => x.filename !== img.filename));
                       void api.deleteUploadedImage(img.filename).catch(() => {});
                     }}
@@ -1061,8 +1123,11 @@ const RunComposer = memo(function RunComposer({
             value={followup}
             rows={2}
             style={{ height: `${inputHeight}px`, maxHeight: '32vh' }}
-            disabled={Boolean(sending) || !run.worktree_path}
-            onChange={(e) => setFollowup(e.target.value)}
+            disabled={Boolean(sending) || !run.worktree_path || worktreeExists === false}
+            onChange={(e) => {
+              draftVersionRef.current += 1;
+              setFollowup(e.target.value);
+            }}
             onPaste={(e) => {
               const items = Array.from(e.clipboardData?.items || []);
               const files: File[] = [];
@@ -1080,7 +1145,7 @@ const RunComposer = memo(function RunComposer({
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
-                if (uploadingImg) return;
+                if (uploadingImg || Boolean(busyQueueId) || Boolean(sending)) return;
                 if (isCrossReviewRunning && onInterjectCrossReview) {
                   void handleInterjectCross(Boolean(e.ctrlKey || e.metaKey));
                 } else if (isRunning) {
@@ -1095,12 +1160,12 @@ const RunComposer = memo(function RunComposer({
               }
             }}
             placeholder={
-              !run.worktree_path
+              !run.worktree_path || worktreeExists === false
                 ? isRunning
                   ? '正在准备工作目录并启动 AI 会话，就绪后可随时输入追问或点击右下角「中止」...'
                   : run.status === 'failed' && !run.summary
                     ? '该任务初始化失败（未生成工作目录），请返回「01 需求与补充」调整配置后重新启动'
-                    : '该任务 Worktree 已清理，可点击上方「重建 Worktree 继续此会话」保留上下文继续，或右上角新建会话'
+                    : '该任务 Worktree 已清理或不存在，可点击上方「重建 Worktree 继续此会话」保留上下文继续，或右上角新建会话'
                 : isCrossReviewRunning
                   ? '双 AI 互审中：随时输入指导意见或人工裁决（Enter 下一棒注入继续互审 · Ctrl+Enter 打断当前棒并继续互审 · Shift+Enter 换行）...'
                   : isRunning
@@ -1326,7 +1391,13 @@ const RunComposer = memo(function RunComposer({
                       <>
                         <button
                           type="button"
-                          disabled={Boolean(sending) || uploadingImg || !run.worktree_path}
+                          disabled={
+                            Boolean(sending) ||
+                            Boolean(busyQueueId) ||
+                            uploadingImg ||
+                            !run.worktree_path ||
+                            worktreeExists === false
+                          }
                           onClick={() => void handleSteerNow()}
                           title="安全中止当前轮并立即按此指令续跑 (Ctrl+Enter)"
                           className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-medium cursor-pointer transition shrink-0"
@@ -1340,7 +1411,13 @@ const RunComposer = memo(function RunComposer({
                         </button>
                         <button
                           type="button"
-                          disabled={Boolean(sending) || uploadingImg || !run.worktree_path}
+                          disabled={
+                            Boolean(sending) ||
+                            Boolean(busyQueueId) ||
+                            uploadingImg ||
+                            !run.worktree_path ||
+                            worktreeExists === false
+                          }
                           onClick={() => void handleQueueFollowup()}
                           title="加入待发送队列，当前轮结束后自动按序执行 (Enter)"
                           className="btn-primary px-3 py-1 text-xs shrink-0"
@@ -1362,7 +1439,14 @@ const RunComposer = memo(function RunComposer({
               return (
                 <button
                   type="button"
-                  disabled={Boolean(sending) || uploadingImg || !hasDraft || !run.worktree_path}
+                  disabled={
+                    Boolean(sending) ||
+                    Boolean(busyQueueId) ||
+                    uploadingImg ||
+                    !hasDraft ||
+                    !run.worktree_path ||
+                    worktreeExists === false
+                  }
                   onClick={() => void handleSendFollowup()}
                   className="btn-primary px-3.5 py-1 text-xs shrink-0"
                 >
@@ -1382,6 +1466,10 @@ const RunComposer = memo(function RunComposer({
 
 export const RunStreamPane = memo(function RunStreamPane({
   run,
+  worktreeExists = true,
+  loadingRun = false,
+  runLoadError = '',
+  onRetryLoadRun,
   repo,
   events,
   eventsMeta = null,
@@ -1593,6 +1681,38 @@ export const RunStreamPane = memo(function RunStreamPane({
 
   if (!run) {
     const isTestcase = Boolean(workitem?.isTestcase);
+    if (loadingRun && !runLoadError) {
+      return (
+        <div className="flex-1 flex flex-col items-center justify-center p-10 text-center bg-[#FAFAFA] space-y-2.5">
+          <Loader2 className="w-5 h-5 animate-spin text-[var(--accent)]" />
+          <div className="text-xs text-[#71717A]">正在加载会话记录...</div>
+        </div>
+      );
+    }
+    if (runLoadError) {
+      return (
+        <div className="flex-1 flex flex-col items-center justify-center p-10 text-center bg-[#FAFAFA] space-y-3">
+          <div className="w-11 h-11 rounded-xl bg-rose-50 border border-rose-200 flex items-center justify-center">
+            <AlertCircle className="w-5 h-5 text-rose-600" />
+          </div>
+          <div className="text-[15px] font-semibold tracking-[-0.015em] text-[#111113]">
+            加载会话记录失败
+          </div>
+          <div className="text-xs text-[#71717A] max-w-md leading-relaxed break-words">
+            {runLoadError}
+          </div>
+          {onRetryLoadRun && (
+            <button
+              type="button"
+              onClick={onRetryLoadRun}
+              className="btn-primary h-8 px-3.5 text-xs"
+            >
+              重新加载
+            </button>
+          )}
+        </div>
+      );
+    }
     return (
       <div className="flex-1 flex flex-col items-center justify-center p-10 text-center bg-[#FAFAFA] space-y-3.5">
         <div className="w-11 h-11 rounded-xl bg-white border border-[#E4E4E7] flex items-center justify-center shadow-xs">
@@ -2054,6 +2174,7 @@ export const RunStreamPane = memo(function RunStreamPane({
       {/* Isolated Floating Composer */}
       <RunComposer
         run={run}
+        worktreeExists={worktreeExists}
         clis={clis}
         modelsCatalog={modelsCatalog}
         wasCrossInterrupted={wasCrossInterrupted}

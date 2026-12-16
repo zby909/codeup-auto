@@ -90,6 +90,7 @@ export function StepOneCommandBody(props: StepOneLaunchBarProps) {
     selectedRunnerModels,
     selectedRunnerEfforts,
     effectiveDefaultEffort,
+    launching,
     onChangeRepo,
     onChangeWorkspaceMode,
     onChangeBaseBranch,
@@ -246,7 +247,7 @@ export function StepOneCommandBody(props: StepOneLaunchBarProps) {
         执行环境与 AI 引擎
       </div>
 
-      <div className="space-y-2.5 text-[12px]">
+      <fieldset disabled={launching} className="space-y-2.5 text-[12px] min-w-0 disabled:opacity-65">
         {/* Repo / Workspace */}
         <div className="grid grid-cols-[68px_minmax(0,1fr)] items-center gap-2">
           <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
@@ -441,7 +442,7 @@ export function StepOneCommandBody(props: StepOneLaunchBarProps) {
             />
           </div>
         </div>
-      </div>
+      </fieldset>
     </div>
   );
 }

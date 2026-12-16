@@ -117,18 +117,7 @@ export function interjectCrossReviewSession(input: {
 }
 
 function hashDiffState(diff: WorktreeDiffResult): string {
-  const fileManifest = [...diff.files]
-    .sort((a, b) => a.path.localeCompare(b.path))
-    .map((f) => `${f.status}\t${f.oldPath || ''}\t${f.path}\t+${f.additions}/-${f.deletions}`)
-    .join('\n');
-  return crypto
-    .createHash('sha256')
-    .update(fileManifest)
-    .update('\0')
-    .update((diff.statusText || '').trim())
-    .update('\0')
-    .update((diff.patch || '').trim())
-    .digest('hex');
+  return diff.fingerprint || '';
 }
 
 export function extractIncrementalContext(runId: string): CrossReviewIncrementalContext {
@@ -1114,10 +1103,13 @@ async function launchCrossReviewLoop(
       const hardMaxPasses = baseMaxReviewPasses + 3;
       let effectiveMaxPasses = Math.min(
         hardMaxPasses,
-        Math.max(baseMaxReviewPasses, checkpoint.pass || 1)
+        Math.max(baseMaxReviewPasses, checkpoint.effectiveMaxPasses || 0, checkpoint.pass || 1)
       );
       const startPass = Math.min(effectiveMaxPasses, Math.max(1, checkpoint.pass || 1));
       let resumeDirectlyIntoCoder = isResume && checkpoint.stage === 'coder';
+      if (resumeDirectlyIntoCoder && autoFix) {
+        effectiveMaxPasses = Math.min(hardMaxPasses, Math.max(effectiveMaxPasses, startPass + 1));
+      }
       let lastReviewDiffHash = checkpoint.lastDiffHash || '';
       let userFollowupReadonlyPass = !autoFix && startPass > 1;
 
@@ -1196,9 +1188,8 @@ async function launchCrossReviewLoop(
               return;
             }
 
-            curDiffHash = curDiff.truncated ? '' : hashDiffState(curDiff);
+            curDiffHash = hashDiffState(curDiff);
             unchangedSinceLastReview =
-              !curDiff.truncated &&
               pass >= 2 &&
               !userFollowupReadonlyPass &&
               Boolean(lastReviewDiffHash) &&
@@ -1380,19 +1371,51 @@ async function launchCrossReviewLoop(
           const brandNewInterjections = getBrandNewInterjections();
 
           let staleVerdict = false;
-          if (verdict === 'PASS' && curDiffHash) {
-            const postDiff = await getWorktreeDiff(existing.worktree_path, existing.base_branch, {
-              scope: reviewScope,
-              baseHeadOid: checkpoint.baseHeadOid,
-            });
-            if (!postDiff.truncated && hashDiffState(postDiff) !== curDiffHash) {
+          let passDiffFingerprint = '';
+          let passFullDiffFingerprint = '';
+          if (verdict === 'PASS') {
+            if (!curDiffHash) {
+              // Content could not be reliably hashed (e.g. git diff exceeded 10MB buffer)
               staleVerdict = true;
+            } else {
+              const postDiff = await getWorktreeDiff(existing.worktree_path, existing.base_branch, {
+                scope: reviewScope,
+                baseHeadOid: checkpoint.baseHeadOid,
+              });
+              if (aborted) break;
+              const postHash = hashDiffState(postDiff);
+              if (!postHash || postHash !== curDiffHash) {
+                staleVerdict = true;
+              } else {
+                passDiffFingerprint = postHash;
+                if (reviewScope === 'full') {
+                  passFullDiffFingerprint = postHash;
+                } else {
+                  const fullPostDiff = await getWorktreeDiff(
+                    existing.worktree_path,
+                    existing.base_branch,
+                    { scope: 'full' }
+                  );
+                  if (aborted) break;
+                  passFullDiffFingerprint = hashDiffState(fullPostDiff);
+                  if (!passFullDiffFingerprint) {
+                    staleVerdict = true;
+                  }
+                }
+              }
             }
           }
+          // Re-read interjections AFTER async postDiff check so instructions sent during verification are never swallowed
+          const latestBrandNewInterjections = getBrandNewInterjections();
+          const effectiveNewInterjections =
+            latestBrandNewInterjections.length > 0
+              ? latestBrandNewInterjections
+              : brandNewInterjections;
 
           if (!autoFix) {
-            if (brandNewInterjections.length > 0 && pass < hardMaxPasses) {
+            if (effectiveNewInterjections.length > 0 && pass < hardMaxPasses) {
               effectiveMaxPasses = Math.min(hardMaxPasses, Math.max(effectiveMaxPasses, pass + 1));
+              persistCheckpoint({ effectiveMaxPasses });
               userFollowupReadonlyPass = true;
               recordAndEmit(existing.id, {
                 kind: 'system',
@@ -1424,6 +1447,12 @@ async function launchCrossReviewLoop(
                 crossSessionId,
                 verdict,
                 reviewScope,
+                ...(verdict === 'PASS' && passDiffFingerprint
+                  ? {
+                      diffFingerprint: passDiffFingerprint,
+                      ...(passFullDiffFingerprint ? { fullDiffFingerprint: passFullDiffFingerprint } : {}),
+                    }
+                  : {}),
                 ...(staleVerdict ? { staleVerdict: true } : {}),
               },
             });
@@ -1438,9 +1467,10 @@ async function launchCrossReviewLoop(
           }
 
           if (verdict === 'PASS') {
-            if (brandNewInterjections.length > 0 && pass < hardMaxPasses) {
+            if (effectiveNewInterjections.length > 0 && pass < hardMaxPasses) {
               passedDiffHashBeforeInterjection = curDiffHash;
               effectiveMaxPasses = Math.min(hardMaxPasses, Math.max(effectiveMaxPasses, pass + 1));
+              persistCheckpoint({ effectiveMaxPasses });
               recordAndEmit(existing.id, {
                 kind: 'system',
                 title: `Reviewer 本轮给出 PASS，检测到开发者中途插话 → 交由 Coder (${existing.runner.toUpperCase()}) 按人工指令处理`,
@@ -1468,6 +1498,8 @@ async function launchCrossReviewLoop(
                   crossSessionId,
                   verdict: 'PASS',
                   reviewScope,
+                  ...(passDiffFingerprint ? { diffFingerprint: passDiffFingerprint } : {}),
+                  ...(passFullDiffFingerprint ? { fullDiffFingerprint: passFullDiffFingerprint } : {}),
                   ...(staleVerdict ? { staleVerdict: true } : {}),
                 },
               });
@@ -1501,8 +1533,9 @@ async function launchCrossReviewLoop(
             }
 
             if (pass >= effectiveMaxPasses) {
-              if (brandNewInterjections.length > 0 && pass < hardMaxPasses) {
+              if (effectiveNewInterjections.length > 0 && pass < hardMaxPasses) {
                 effectiveMaxPasses = Math.min(hardMaxPasses, pass + 1);
+                persistCheckpoint({ effectiveMaxPasses });
               } else {
                 recordAndEmit(existing.id, {
                   kind: 'done',
@@ -1772,26 +1805,53 @@ async function launchCrossReviewLoop(
             scope: reviewScope,
             baseHeadOid: checkpoint.baseHeadOid,
           });
-          if (!postCoderDiff.truncated && hashDiffState(postCoderDiff) === passedDiffHashBeforeInterjection) {
-            recordAndEmit(existing.id, {
-              kind: 'done',
-              title: `双 AI 交叉验证通过（第 ${pass} 轮 PASS · Coder 已确认人工插话无需改码）`,
-              content: `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 已确认通过，且 Coder 核实开发者中途插话无需修改代码，当前改动可直接验收提交。`,
-              meta: {
-                isCrossDialogue: true,
-                crossSessionId,
-                verdict: 'PASS',
-                reviewScope,
-              },
-            });
-            updateAndBroadcastRun(existing.id, {
-              status: 'waiting_review',
-              error_message: '',
-              cross_state: '',
-            });
-            completedNormally = true;
-            resolveLoopDone({ exitCode: 0, summary: lastSummary });
-            return;
+          if (aborted) break;
+          const postCoderHash = hashDiffState(postCoderDiff);
+          if (
+            getBrandNewInterjections().length === 0 &&
+            Boolean(postCoderHash) &&
+            postCoderHash === passedDiffHashBeforeInterjection
+          ) {
+            let fullPassFp = reviewScope === 'full' ? postCoderHash : '';
+            if (!fullPassFp) {
+              const fullPostDiff = await getWorktreeDiff(
+                existing.worktree_path,
+                existing.base_branch,
+                { scope: 'full' }
+              );
+              if (aborted) break;
+              fullPassFp = hashDiffState(fullPostDiff);
+            }
+            // Re-check interjections AFTER the final async full-diff fetch so instructions accepted mid-await are never swallowed
+            if (getBrandNewInterjections().length === 0) {
+              const fastPassStale = !fullPassFp;
+              recordAndEmit(existing.id, {
+                kind: 'done',
+                title: fastPassStale
+                  ? `双 AI 交叉验证通过（第 ${pass} 轮 PASS · 无法生成完整全量指纹，建议人工复核）`
+                  : `双 AI 交叉验证通过（第 ${pass} 轮 PASS · Coder 已确认人工插话无需改码）`,
+                content: fastPassStale
+                  ? `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 已确认通过且 Coder 核实无需改码，但全量 Diff 指纹不可用，建议人工核对后再提交。`
+                  : `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 已确认通过，且 Coder 核实开发者中途插话无需修改代码，当前改动可直接验收提交。`,
+                meta: {
+                  isCrossDialogue: true,
+                  crossSessionId,
+                  verdict: 'PASS',
+                  reviewScope,
+                  diffFingerprint: postCoderHash,
+                  ...(fullPassFp ? { fullDiffFingerprint: fullPassFp } : {}),
+                  ...(fastPassStale ? { staleVerdict: true } : {}),
+                },
+              });
+              updateAndBroadcastRun(existing.id, {
+                status: 'waiting_review',
+                error_message: '',
+                cross_state: '',
+              });
+              completedNormally = true;
+              resolveLoopDone({ exitCode: 0, summary: lastSummary });
+              return;
+            }
           }
         }
 

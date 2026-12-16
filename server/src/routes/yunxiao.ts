@@ -98,7 +98,12 @@ yunxiaoRouter.get('/workitems', async (req, res, next) => {
       };
     });
 
-    res.json({ items, total: result.total, mode: result.mode });
+    res.json({
+      items,
+      total: result.total,
+      mode: result.mode,
+      ...(result.yunxiaoError ? { yunxiaoError: result.yunxiaoError } : {}),
+    });
   } catch (err) {
     next(err);
   }

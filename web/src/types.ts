@@ -581,6 +581,7 @@ export interface WorktreeDiffResult {
   files: DiffFileItem[];
   patch: string;
   statusText: string;
+  fingerprint?: string;
   truncated?: boolean;
   hasLinkedNodeModules?: boolean;
 }

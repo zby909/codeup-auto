@@ -606,10 +606,30 @@ export default function App() {
   sprintIdRef.current = sprintId;
   const settingsRef = useRef<SafeSettings | null>(null);
   const reposRef = useRef<RepoRecord[]>([]);
+  const userNotesMapRef = useRef<Record<string, string>>(userNotesMap);
   const userImagesMapRef = useRef<Record<string, UploadedImage[]>>(userImagesMap);
   const userAttachmentsMapRef = useRef<Record<string, UploadedAttachment[]>>(userAttachmentsMap);
+  userNotesMapRef.current = userNotesMap;
   userImagesMapRef.current = userImagesMap;
   userAttachmentsMapRef.current = userAttachmentsMap;
+  const latestLaunchCfgRef = useRef({
+    repoId: selectedRepoId,
+    workspaceMode: selectedWorkspaceMode,
+    baseBranch: baseBranchOverride,
+    runner: selectedRunner,
+    model: selectedModel,
+    effort: selectedEffort,
+    permissionMode: selectedPermission,
+  });
+  latestLaunchCfgRef.current = {
+    repoId: selectedRepoId,
+    workspaceMode: selectedWorkspaceMode,
+    baseBranch: baseBranchOverride,
+    runner: selectedRunner,
+    model: selectedModel,
+    effort: selectedEffort,
+    permissionMode: selectedPermission,
+  };
   const detailReqSeqRef = useRef(0);
   const listReqSeqRef = useRef(0);
   const loadingListRef = useRef(loadingList);
@@ -628,18 +648,46 @@ export default function App() {
   const globalRunningIdsRef = useRef<string[]>(globalRunningIds);
   globalRunningIdsRef.current = globalRunningIds;
   const [notifToast, setNotifToast] = useState<{
-    tone: 'ok' | 'warn';
+    tone: 'ok' | 'warn' | 'info';
     text: string;
+    loading?: boolean;
   } | null>(null);
   const notifToastTimerRef = useRef<number | null>(null);
-  const showNotifToast = useCallback((tone: 'ok' | 'warn', text: string, durationMs = 5000) => {
-    setNotifToast({ tone, text });
-    if (notifToastTimerRef.current) window.clearTimeout(notifToastTimerRef.current);
-    notifToastTimerRef.current = window.setTimeout(() => {
-      setNotifToast(null);
+  const clearNotifToast = useCallback(() => {
+    if (notifToastTimerRef.current) {
+      window.clearTimeout(notifToastTimerRef.current);
       notifToastTimerRef.current = null;
-    }, durationMs);
+    }
+    setNotifToast(null);
   }, []);
+  const showNotifToast = useCallback(
+    (tone: 'ok' | 'warn' | 'info', text: string, durationMs = 5000, loading = false) => {
+      setNotifToast({ tone, text, loading });
+      if (notifToastTimerRef.current) {
+        window.clearTimeout(notifToastTimerRef.current);
+        notifToastTimerRef.current = null;
+      }
+      if (durationMs > 0) {
+        notifToastTimerRef.current = window.setTimeout(() => {
+          setNotifToast(null);
+          notifToastTimerRef.current = null;
+        }, durationMs);
+      }
+    },
+    []
+  );
+  const [deletingRunIds, setDeletingRunIds] = useState<string[]>([]);
+  const deletingRunIdsRef = useRef<Set<string>>(new Set());
+  const [deletingTaskIds, setDeletingTaskIds] = useState<string[]>([]);
+  const deletingTaskIdsRef = useRef<Set<string>>(new Set());
+  const [updatingStatusIds, setUpdatingStatusIds] = useState<string[]>([]);
+  const updatingStatusIdsRef = useRef<Set<string>>(new Set());
+  const [uploadingDetailFiles, setUploadingDetailFiles] = useState(false);
+  const [activeRunWorktreeExists, setActiveRunWorktreeExists] = useState(true);
+  const [loadingActiveRun, setLoadingActiveRun] = useState(false);
+  const [runLoadError, setRunLoadError] = useState('');
+  const activeRunRef = useRef<RunRecord | null>(null);
+  activeRunRef.current = activeRun;
   useEffect(() => {
     return () => {
       if (notifToastTimerRef.current) window.clearTimeout(notifToastTimerRef.current);
@@ -908,7 +956,9 @@ export default function App() {
     [prefsWriter]
   );
 
+  const bootstrapSeqRef = useRef(0);
   const loadBootstrap = useCallback(async () => {
+    const bootSeq = ++bootstrapSeqRef.current;
     setLoadingList(true);
     setListError('');
     try {
@@ -917,6 +967,7 @@ export default function App() {
         api.listRepos(true),
         api.listRuns(),
       ]);
+      if (bootSeq !== bootstrapSeqRef.current) return;
       setSettings(settingsRes.settings);
       setYunxiaoProfiles(settingsRes.yunxiaoProfiles || []);
       setClis(settingsRes.clis);
@@ -975,37 +1026,61 @@ export default function App() {
         setSelectedRepoId((prev) => (prev === SCRATCH_REPO_ID ? prev : ''));
       }
 
-      const idRes = await api.getIdentity();
-      setIdentity(idRes);
-
-      const projRes = await api.listProjects();
-      setProjects(projRes.projects);
+      let idRes: YunxiaoIdentity | null = null;
+      let projList: YunxiaoProject[] = [];
+      let yunxiaoBootError = '';
+      try {
+        idRes = await api.getIdentity();
+        if (bootSeq !== bootstrapSeqRef.current) return;
+        setIdentity(idRes);
+        const projRes = await api.listProjects();
+        if (bootSeq !== bootstrapSeqRef.current) return;
+        projList = projRes.projects;
+        setProjects(projList);
+      } catch (e) {
+        if (bootSeq !== bootstrapSeqRef.current) return;
+        yunxiaoBootError = e instanceof Error ? e.message : String(e);
+        setIdentity(null);
+        setProjects([]);
+      }
 
       const savedProj = settingsRes.settings.yunxiao_project_id;
       const targetProj =
-        (savedProj && projRes.projects.some((p) => p.id === savedProj) ? savedProj : '') ||
-        projRes.projects[0]?.id ||
+        (savedProj && projList.some((p) => p.id === savedProj) ? savedProj : '') ||
+        projList[0]?.id ||
         '';
       setProjectId(targetProj);
 
       const seq = ++listReqSeqRef.current;
       let targetSprint = settingsRes.settings.yunxiao_sprint_id || '';
+      let sprintsOk = false;
       if (targetProj) {
-        const sprRes = await api.listSprints(targetProj);
-        if (seq !== listReqSeqRef.current) return;
-        setSprints(sprRes.sprints);
-        if (!targetSprint || !sprRes.sprints.some((s) => s.id === targetSprint)) {
-          const activeSprint = sprRes.sprints.find((s) =>
-            /doing|running|in_progress|进行/i.test(s.status || '')
-          );
-          targetSprint = activeSprint?.id || sprRes.sprints[0]?.id || '';
+        try {
+          const sprRes = await api.listSprints(targetProj);
+          if (bootSeq !== bootstrapSeqRef.current || seq !== listReqSeqRef.current) return;
+          setSprints(sprRes.sprints);
+          if (!targetSprint || !sprRes.sprints.some((s) => s.id === targetSprint)) {
+            const activeSprint = sprRes.sprints.find((s) =>
+              /doing|running|in_progress|进行/i.test(s.status || '')
+            );
+            targetSprint = activeSprint?.id || sprRes.sprints[0]?.id || '';
+          }
+          setSprintId(targetSprint);
+          sprintsOk = true;
+        } catch (sprErr) {
+          if (bootSeq !== bootstrapSeqRef.current || seq !== listReqSeqRef.current) return;
+          yunxiaoBootError = sprErr instanceof Error ? sprErr.message : String(sprErr);
+          setSprints([]);
+          setSprintId('');
         }
-        setSprintId(targetSprint);
+      }
 
+      if (targetProj && sprintsOk) {
         const wiRes = await api.listWorkitems(targetProj, targetSprint);
-        if (seq !== listReqSeqRef.current) return;
+        if (bootSeq !== bootstrapSeqRef.current || seq !== listReqSeqRef.current) return;
         lastWorkitemsSyncAtRef.current = Date.now();
         setWorkitems(wiRes.items);
+        if (wiRes.yunxiaoError) setListError(wiRes.yunxiaoError);
         if (sidebarModeRef.current === 'projex') {
           setSelectedWorkitemId((prev) => {
             if (prev && wiRes.items.some((i) => i.id === prev)) return prev;
@@ -1018,25 +1093,36 @@ export default function App() {
       } else {
         setSprints([]);
         setSprintId('');
-        const wiRes = await api.listWorkitems('', '');
-        if (seq !== listReqSeqRef.current) return;
-        lastWorkitemsSyncAtRef.current = Date.now();
-        setWorkitems(wiRes.items);
-        if (sidebarModeRef.current === 'projex') {
-          setSelectedWorkitemId((prev) =>
-            prev && wiRes.items.some((i) => i.id === prev) ? prev : wiRes.items[0]?.id || null
-          );
-        } else {
-          setSelectedWorkitemId((prev) => (prev && prev.startsWith('tc:') ? prev : null));
+        try {
+          const wiRes = await api.listWorkitems('', '');
+          if (bootSeq !== bootstrapSeqRef.current || seq !== listReqSeqRef.current) return;
+          lastWorkitemsSyncAtRef.current = Date.now();
+          setWorkitems(wiRes.items);
+          if (yunxiaoBootError || wiRes.yunxiaoError) {
+            setListError(yunxiaoBootError || wiRes.yunxiaoError || '');
+          }
+          if (sidebarModeRef.current === 'projex') {
+            setSelectedWorkitemId((prev) =>
+              prev && wiRes.items.some((i) => i.id === prev) ? prev : wiRes.items[0]?.id || null
+            );
+          } else {
+            setSelectedWorkitemId((prev) => (prev && prev.startsWith('tc:') ? prev : null));
+          }
+        } catch (wiErr) {
+          if (bootSeq !== bootstrapSeqRef.current || seq !== listReqSeqRef.current) return;
+          setListError(yunxiaoBootError || (wiErr instanceof Error ? wiErr.message : String(wiErr)));
         }
       }
       if (sidebarModeRef.current === 'testhub') {
         setTesthubReloadTick((n) => n + 1);
       }
     } catch (e) {
+      if (bootSeq !== bootstrapSeqRef.current) return;
       setListError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoadingList(false);
+      if (bootSeq === bootstrapSeqRef.current) {
+        setLoadingList(false);
+      }
     }
   }, []);
 
@@ -1408,6 +1494,9 @@ export default function App() {
           for (const ev of res.events) opts.seenSeqs.add(ev.seq);
         }
         setActiveRun(res.run);
+        setActiveRunWorktreeExists(res.worktreeExists !== false);
+        setRunLoadError('');
+        setLoadingActiveRun(false);
         setServerCrossCheckpoint({ runId: res.run.id, cp: res.crossCheckpoint ?? null });
         // A slow detail request may predate a queue update or a completed run-now request.
         if (latestQueueSnapshotRef.current === queueBeforeFetch) {
@@ -1513,8 +1602,13 @@ export default function App() {
             };
           });
         }
-      } catch {
-        // ignore transient resync errors; next watchdog tick or SSE reconnect will retry
+      } catch (e) {
+        if (activeRunIdRef.current === reqRunId) {
+          setLoadingActiveRun(false);
+          if (!activeRunRef.current || activeRunRef.current.id !== reqRunId) {
+            setRunLoadError(e instanceof Error ? e.message : String(e));
+          }
+        }
       } finally {
         resyncInFlightRef.current.delete(reqRunId);
         if (resyncPendingRef.current.has(reqRunId)) {
@@ -1535,6 +1629,9 @@ export default function App() {
     if (!activeRunId) {
       prevStreamingRunIdRef.current = null;
       setActiveRun(null);
+      setActiveRunWorktreeExists(true);
+      setLoadingActiveRun(false);
+      setRunLoadError('');
       setServerCrossCheckpoint(null);
       runEventsRef.current = [];
       setRunEvents([]);
@@ -1545,6 +1642,9 @@ export default function App() {
       return;
     }
     setActiveRun((prev) => (prev?.id === activeRunId ? prev : null));
+    setActiveRunWorktreeExists(true);
+    setRunLoadError('');
+    setLoadingActiveRun(true);
     setServerCrossCheckpoint(null);
     runEventsRef.current = [];
     setRunEvents([]);
@@ -1740,6 +1840,9 @@ export default function App() {
         const updated = JSON.parse((e as MessageEvent).data) as RunRecord;
         currentRunStatus = updated.status;
         observeRunStatus(updated);
+        if (updated.worktree_path && !activeRunRef.current?.worktree_path) {
+          setActiveRunWorktreeExists(true);
+        }
         setActiveRun(updated);
         if (updated.status !== 'running') {
           if (deltaFlushTimer) {
@@ -1778,7 +1881,17 @@ export default function App() {
   }, [activeRunId, isActiveRunStreaming, observeRunStatus, resyncActiveRun]);
 
   const resetYunxiaoWorkspaceContext = useCallback(() => {
+    bootstrapSeqRef.current += 1;
+    listReqSeqRef.current += 1;
+    detailReqSeqRef.current += 1;
+    testhubReposSeqRef.current += 1;
+    testhubDirSeqRef.current += 1;
+    testhubSearchSeqRef.current += 1;
     lastSelectedByModeRef.current = { projex: null, testhub: null };
+    setIdentity(null);
+    setProjects([]);
+    setSprints([]);
+    setWorkitems([]);
     setSelectedWorkitemId(null);
     setDetail(null);
     setDetailLoadError('');
@@ -1794,6 +1907,8 @@ export default function App() {
     setTestcases([]);
     setTestcasesTotal(0);
     setTestcasesPage(1);
+    setLoadingTestRepos(false);
+    setLoadingTestcases(false);
     setTesthubError('');
   }, []);
 
@@ -1842,7 +1957,10 @@ export default function App() {
       if (seq !== listReqSeqRef.current) return;
       lastWorkitemsSyncAtRef.current = Date.now();
       setWorkitems(wiRes.items);
-      setSelectedWorkitemId(wiRes.items[0]?.id || null);
+      if (wiRes.yunxiaoError) setListError(wiRes.yunxiaoError);
+      if (sidebarModeRef.current === 'projex') {
+        setSelectedWorkitemId(wiRes.items[0]?.id || null);
+      }
     } catch (e) {
       if (seq !== listReqSeqRef.current) return;
       setListError(e instanceof Error ? e.message : String(e));
@@ -1867,7 +1985,10 @@ export default function App() {
       if (seq !== listReqSeqRef.current) return;
       lastWorkitemsSyncAtRef.current = Date.now();
       setWorkitems(wiRes.items);
-      setSelectedWorkitemId(wiRes.items[0]?.id || null);
+      if (wiRes.yunxiaoError) setListError(wiRes.yunxiaoError);
+      if (sidebarModeRef.current === 'projex') {
+        setSelectedWorkitemId(wiRes.items[0]?.id || null);
+      }
     } catch (e) {
       if (seq !== listReqSeqRef.current) return;
       setListError(e instanceof Error ? e.message : String(e));
@@ -1886,6 +2007,11 @@ export default function App() {
       }
       if (parsed.workitemId) {
         setSelectedWorkitemId(parsed.workitemId);
+      } else if (
+        selectedWorkitemIdRef.current &&
+        !selectedWorkitemIdRef.current.startsWith(`tc:${parsed.testRepoId}:`)
+      ) {
+        setSelectedWorkitemId(null);
       }
       return;
     }
@@ -1920,7 +2046,8 @@ export default function App() {
       if (seq !== listReqSeqRef.current) return;
       lastWorkitemsSyncAtRef.current = Date.now();
       setWorkitems(wiRes.items);
-      if (parsed.workitemId && wiRes.items.some((i) => i.id === parsed.workitemId)) {
+      if (wiRes.yunxiaoError) setListError(wiRes.yunxiaoError);
+      if (parsed.workitemId) {
         setSelectedWorkitemId(parsed.workitemId);
       } else {
         setSelectedWorkitemId(wiRes.items[0]?.id || null);
@@ -1951,6 +2078,7 @@ export default function App() {
         if (seq !== listReqSeqRef.current) return;
         lastWorkitemsSyncAtRef.current = Date.now();
         setWorkitems(wiRes.items);
+        if (wiRes.yunxiaoError) setListError(wiRes.yunxiaoError);
         if (reloadDetail && selectedWorkitemIdRef.current) {
           await loadWorkitemDetail(selectedWorkitemIdRef.current);
         }
@@ -2079,36 +2207,48 @@ export default function App() {
   }, [prefsWriter]);
 
   const handleLaunchRun = async (mode: RunMode) => {
-    if (!detail) return;
+    if (!detail || launching) return;
     if (selectedWorkitemId && detail.id !== selectedWorkitemId) return;
-    const isScratch = Boolean(
-      detail.isTestcase && (!selectedRepoId || selectedRepoId === SCRATCH_REPO_ID)
+    const launchWid = detail.id;
+    const launchDetailSeq = detailReqSeqRef.current;
+    const isTestcaseLaunch = Boolean(detail.isTestcase);
+    const preCfg = latestLaunchCfgRef.current;
+    const preIsScratch = Boolean(
+      isTestcaseLaunch && (!preCfg.repoId || preCfg.repoId === SCRATCH_REPO_ID)
     );
-    if (!isScratch && !selectedRepoId) {
+    if (!preIsScratch && !preCfg.repoId) {
       setSettingsTab('repos');
       setSettingsOpen(true);
       return;
     }
-    const targetRepoObj = isScratch ? undefined : repos.find((r) => r.id === selectedRepoId);
-    const isNonGit = isScratch || targetRepoObj?.is_git === false;
-    const launchWid = detail.id;
     setLaunching(true);
     setBannerError('');
     try {
       await flushWorkitemPrefs();
+      // Cancel launch if user switched tasks or detail reloaded while waiting for prefs flush
+      if (
+        selectedWorkitemIdRef.current !== launchWid ||
+        detailReqSeqRef.current !== launchDetailSeq
+      ) {
+        return;
+      }
+      const cfg = latestLaunchCfgRef.current;
+      const isScratch = Boolean(isTestcaseLaunch && (!cfg.repoId || cfg.repoId === SCRATCH_REPO_ID));
+      const targetRepoObj = isScratch ? undefined : reposRef.current.find((r) => r.id === cfg.repoId);
+      const isNonGit = isScratch || targetRepoObj?.is_git === false;
       const { run } = await api.startRun({
         workitemId: launchWid,
-        repoId: isScratch ? '' : selectedRepoId,
-        runner: selectedRunner,
-        model: selectedModel || undefined,
-        effort: selectedEffort || undefined,
-        permissionMode: selectedPermission,
-        workspaceMode: isNonGit ? 'direct' : selectedWorkspaceMode,
+        repoId: isScratch ? '' : cfg.repoId,
+        runner: cfg.runner,
+        model: cfg.model || undefined,
+        effort: cfg.effort || undefined,
+        permissionMode: cfg.permissionMode,
+        workspaceMode: isNonGit ? 'direct' : cfg.workspaceMode,
         mode,
-        baseBranch: isNonGit ? '' : baseBranchOverride,
-        userNotes: userNotesMap[launchWid] || '',
-        userImageFiles: (userImagesMap[launchWid] || []).map((i) => i.filename),
-        userAttachmentFiles: (userAttachmentsMap[launchWid] || []).map((a) => a.filename),
+        baseBranch: isNonGit ? '' : cfg.baseBranch,
+        userNotes: userNotesMapRef.current[launchWid] || '',
+        userImageFiles: (userImagesMapRef.current[launchWid] || []).map((i) => i.filename),
+        userAttachmentFiles: (userAttachmentsMapRef.current[launchWid] || []).map((a) => a.filename),
       });
       setAllRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
       observeRunStatus(run);
@@ -2140,16 +2280,22 @@ export default function App() {
   const handleStatusChange = async (newStatusId: string) => {
     if (!detail || !newStatusId) return;
     const targetWid = detail.id;
+    if (updatingStatusIdsRef.current.has(targetWid)) return;
+    updatingStatusIdsRef.current.add(targetWid);
+    setUpdatingStatusIds(Array.from(updatingStatusIdsRef.current));
     try {
       await api.updateWorkitemStatus(targetWid, newStatusId);
       if (selectedWorkitemIdRef.current === targetWid) {
         await loadWorkitemDetail(targetWid);
       }
-      await handleRefreshWorkitems(false);
+      void handleRefreshWorkitems(false);
     } catch (e) {
       if (selectedWorkitemIdRef.current === targetWid) {
         setBannerError(e instanceof Error ? e.message : String(e));
       }
+    } finally {
+      updatingStatusIdsRef.current.delete(targetWid);
+      setUpdatingStatusIds(Array.from(updatingStatusIdsRef.current));
     }
   };
 
@@ -2499,24 +2645,41 @@ export default function App() {
 
   const handleDeleteLocalTask = async (task: WorkitemDetail) => {
     if (!task.isLocal) return;
+    if (deletingTaskIdsRef.current.has(task.id)) {
+      showNotifToast('info', '正在删除本地任务，请稍候...', 2500, true);
+      return;
+    }
     const ok = await confirmDialog({
       title: '删除本地任务',
       message: `确认删除本地任务「${task.subject}」吗？\n\n若该任务已有运行记录，请先在运行记录中按需清理；主代码仓库不受影响。`,
       confirmLabel: '确认删除',
       tone: 'danger',
     });
-    if (!ok) {
+    if (!ok || deletingTaskIdsRef.current.has(task.id)) {
       return;
     }
+    deletingTaskIdsRef.current.add(task.id);
+    setDeletingTaskIds(Array.from(deletingTaskIdsRef.current));
+    showNotifToast('info', `正在删除本地任务「${task.subject}」...`, 0, true);
     try {
       await api.deleteLocalTask(task.id);
-      if (selectedWorkitemId === task.id) {
+      setWorkitems((prev) => prev.filter((item) => item.id !== task.id));
+      if (lastSelectedByModeRef.current.projex === task.id) {
+        lastSelectedByModeRef.current.projex = null;
+      }
+      if (selectedWorkitemIdRef.current === task.id) {
         setSelectedWorkitemId(null);
       }
       await refreshAllRuns();
-      await handleRefreshWorkitems(false);
+      void handleRefreshWorkitems(false);
+      showNotifToast('ok', `已删除本地任务「${task.subject}」`, 3000);
     } catch (e) {
-      setBannerError(e instanceof Error ? e.message : String(e));
+      const errMsg = e instanceof Error ? e.message : String(e);
+      showNotifToast('warn', `删除本地任务失败：${errMsg}`, 6000);
+      setBannerError(errMsg);
+    } finally {
+      deletingTaskIdsRef.current.delete(task.id);
+      setDeletingTaskIds(Array.from(deletingTaskIdsRef.current));
     }
   };
 
@@ -2593,23 +2756,57 @@ export default function App() {
   );
 
   const handleDeleteRun = async (runId: string) => {
+    if (deletingRunIdsRef.current.has(runId)) {
+      showNotifToast('info', '正在删除运行记录并清理目录，请稍候...', 2500, true);
+      return;
+    }
     const targetRun = taskRuns.find((r) => r.id === runId) || allRuns.find((r) => r.id === runId);
-    const confirmMsg =
-      targetRun?.repo_id === SCRATCH_REPO_ID
-        ? '确认删除该次测试用例运行记录并清理其独立临时测试目录吗？'
-        : targetRun?.workspace_mode === 'direct'
-          ? '确认删除该次运行记录吗？\n\n直连模式：仅删除运行记录，绝不会删除你的本地代码目录与文件。'
-          : '确认删除该次运行记录并清理其临时 Worktree 目录吗？\n\n若该 Worktree 仍有未提交改动，系统会再次提醒确认；绝不会影响你的主代码仓库。';
+    const isScratch = targetRun?.repo_id === SCRATCH_REPO_ID;
+    const isDirect = targetRun?.workspace_mode === 'direct';
+    const confirmMsg = isScratch
+      ? '确认删除该次测试用例运行记录并清理其独立临时测试目录吗？'
+      : isDirect
+        ? '确认删除该次运行记录吗？\n\n直连模式：仅删除运行记录，绝不会删除你的本地代码目录与文件。'
+        : '确认删除该次运行记录并清理其临时 Worktree 目录吗？\n\n若该 Worktree 仍有未提交改动，系统会再次提醒确认；绝不会影响你的主代码仓库。';
     const ok = await confirmDialog({
       title: '删除运行记录',
       message: confirmMsg,
       confirmLabel: '确认删除',
       tone: 'danger',
     });
-    if (!ok) return;
-    const afterDeleted = async () => {
+    if (!ok || deletingRunIdsRef.current.has(runId)) return;
+
+    deletingRunIdsRef.current.add(runId);
+    setDeletingRunIds(Array.from(deletingRunIdsRef.current));
+    setBannerError('');
+    const pendingMsg = isScratch
+      ? '正在删除测试运行记录并清理独立目录...'
+      : isDirect
+        ? '正在删除运行记录...'
+        : '正在删除运行记录并清理临时 Worktree 目录，请稍候...';
+    showNotifToast('info', pendingMsg, 0, true);
+
+    const afterDeleted = async (worktreeWarning?: string) => {
       clearRunComposerDraft(runId);
       clearRunDeliveryDraft(runId);
+      // Immediately evict deleted run from local React state so UI stays accurate even if remote Yunxiao refresh fails
+      const remainingTaskRuns = taskRuns.filter((r) => r.id !== runId);
+      setAllRuns((prev) => prev.filter((r) => r.id !== runId));
+      setTaskRuns((prev) => prev.filter((r) => r.id !== runId));
+      if (activeRunIdRef.current === runId) {
+        const fallbackRun = remainingTaskRuns[0] || null;
+        setActiveRunId(fallbackRun ? fallbackRun.id : null);
+        if (!fallbackRun) {
+          setActiveRun(null);
+          setServerCrossCheckpoint(null);
+          runEventsRef.current = [];
+          setRunEvents([]);
+          setRunEventsMeta(null);
+          setRunQueue([]);
+          setStreamingDelta(null);
+          setWorkspaceTab('context');
+        }
+      }
       await refreshAllRuns();
       const curWid = selectedWorkitemIdRef.current;
       if (curWid) {
@@ -2618,14 +2815,21 @@ export default function App() {
       if (curWid?.startsWith('tc:') || sidebarModeRef.current === 'testhub') {
         setTesthubReloadTick((n) => n + 1);
       }
-      await handleRefreshWorkitems(false);
+      void handleRefreshWorkitems(false);
+      if (worktreeWarning) {
+        showNotifToast('warn', worktreeWarning, 7500);
+      }
     };
     try {
-      await api.deleteRun(runId, false);
-      await afterDeleted();
+      const res = await api.deleteRun(runId, false);
+      await afterDeleted(res?.worktreeWarning);
+      if (!res?.worktreeWarning) {
+        showNotifToast('ok', '已删除运行记录', 3000);
+      }
     } catch (e) {
       const apiErr = e as Error & { code?: string };
       if (apiErr?.code === 'WORKTREE_DIRTY') {
+        clearNotifToast();
         const forceOk = await confirmDialog({
           title: 'Worktree 存在未提交改动',
           message:
@@ -2634,15 +2838,26 @@ export default function App() {
           tone: 'danger',
         });
         if (!forceOk) return;
+        showNotifToast('info', '正在强制清理 Worktree 并删除运行记录，请稍候...', 0, true);
         try {
-          await api.deleteRun(runId, true);
-          await afterDeleted();
+          const forceRes = await api.deleteRun(runId, true);
+          await afterDeleted(forceRes?.worktreeWarning);
+          if (!forceRes?.worktreeWarning) {
+            showNotifToast('ok', '已强制清理 Worktree 并删除运行记录', 3500);
+          }
         } catch (forceErr) {
-          setBannerError(forceErr instanceof Error ? forceErr.message : String(forceErr));
+          const errMsg = forceErr instanceof Error ? forceErr.message : String(forceErr);
+          showNotifToast('warn', `强制删除运行记录失败：${errMsg}`, 6000);
+          setBannerError(errMsg);
         }
         return;
       }
-      setBannerError(e instanceof Error ? e.message : String(e));
+      const errMsg = e instanceof Error ? e.message : String(e);
+      showNotifToast('warn', `删除运行记录失败：${errMsg}`, 6000);
+      setBannerError(errMsg);
+    } finally {
+      deletingRunIdsRef.current.delete(runId);
+      setDeletingRunIds(Array.from(deletingRunIdsRef.current));
     }
   };
 
@@ -3077,7 +3292,7 @@ export default function App() {
           </div>
         )}
 
-      {sidebarMode === 'projex' && listError && (
+      {listError && (
         <div className="mx-5 mt-2 px-3.5 py-2 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700 flex items-center justify-between">
           <span>云效数据加载异常：{listError}</span>
           <button
@@ -3252,6 +3467,9 @@ export default function App() {
                 onChangeStatus={(stId) => void handleStatusChange(stId)}
                 onSelectRunId={setActiveRunId}
                 onOpenNewRunModal={handleOpenNewRunModal}
+                updatingStatus={updatingStatusIds.includes(detail.id)}
+                deletingRun={Boolean(activeRunId && deletingRunIds.includes(activeRunId))}
+                deletingLocalTask={Boolean(detail.isLocal && deletingTaskIds.includes(detail.id))}
                 onDeleteRun={(rid) => void handleDeleteRun(rid)}
                 onDeleteLocalTask={(d) => void handleDeleteLocalTask(d)}
               />
@@ -3278,6 +3496,7 @@ export default function App() {
                   launchDisabled:
                     launching ||
                     loadingDetail ||
+                    uploadingDetailFiles ||
                     Boolean(selectedWorkitemId && detail.id !== selectedWorkitemId),
                   onChangeRepo: (nextRepoId) => {
                     const prevWasNonGit =
@@ -3385,6 +3604,7 @@ export default function App() {
                         onAddUserAttachments={handleAddUserAttachments}
                         onRemoveUserAttachment={handleRemoveUserAttachment}
                         onPostComment={handlePostComment}
+                        onUploadingChange={setUploadingDetailFiles}
                         narrowSummaryLabel={
                           activeRun
                             ? `${activeRun.runner.toUpperCase()} · ${
@@ -3427,6 +3647,15 @@ export default function App() {
                     >
                       <RunStreamPane
                         run={activeRun}
+                        worktreeExists={activeRunWorktreeExists}
+                        loadingRun={loadingActiveRun}
+                        runLoadError={runLoadError}
+                        onRetryLoadRun={() => {
+                          if (!activeRunId) return;
+                          setRunLoadError('');
+                          setLoadingActiveRun(true);
+                          void resyncActiveRun(activeRunId);
+                        }}
                         repo={activeRepo}
                         visible={workspaceTab === 'stream'}
                         events={runEvents}
@@ -3569,14 +3798,19 @@ export default function App() {
           className={`fixed top-14 right-4 z-50 max-w-md rounded-lg border px-3.5 py-2.5 text-xs shadow-lg flex items-start gap-2.5 animate-panel-enter ${
             notifToast.tone === 'warn'
               ? 'border-amber-300 bg-amber-50 text-amber-900'
-              : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+              : notifToast.tone === 'info'
+                ? 'border-[var(--line)] bg-[var(--surface-raised)] text-[var(--ink-primary)]'
+                : 'border-emerald-200 bg-emerald-50 text-emerald-800'
           }`}
           role="status"
         >
+          {notifToast.loading && (
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 mt-0.5 text-[var(--accent)]" />
+          )}
           <span className="leading-relaxed">{notifToast.text}</span>
           <button
             type="button"
-            onClick={() => setNotifToast(null)}
+            onClick={clearNotifToast}
             className="p-0.5 rounded opacity-70 hover:opacity-100 cursor-pointer shrink-0"
             aria-label="关闭提示"
           >

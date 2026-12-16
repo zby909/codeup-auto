@@ -92,6 +92,7 @@ export const TopBar = memo(function TopBar({
   const [urlInput, setUrlInput] = useState('');
   const [urlError, setUrlError] = useState('');
   const [parsing, setParsing] = useState(false);
+  const parseSeqRef = useRef(0);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [switchingProfile, setSwitchingProfile] = useState(false);
   const profileMenuRef = useRef<HTMLDivElement>(null);
@@ -155,17 +156,23 @@ export const TopBar = memo(function TopBar({
   };
 
   const handleParse = async () => {
-    if (!urlInput.trim()) return;
+    const trimmed = urlInput.trim();
+    if (parsing || !trimmed) return;
+    const seq = ++parseSeqRef.current;
     setParsing(true);
     setUrlError('');
     try {
-      await onParseUrl(urlInput.trim());
+      await onParseUrl(trimmed);
+      if (seq !== parseSeqRef.current) return;
       setUrlInput('');
       setUrlOpen(false);
     } catch (e) {
+      if (seq !== parseSeqRef.current) return;
       setUrlError(e instanceof Error ? e.message : String(e));
     } finally {
-      setParsing(false);
+      if (seq === parseSeqRef.current) {
+        setParsing(false);
+      }
     }
   };
 
@@ -333,13 +340,17 @@ export const TopBar = memo(function TopBar({
                 <input
                   type="text"
                   value={urlInput}
+                  disabled={parsing}
                   onChange={(e) => setUrlInput(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') void handleParse();
-                    if (e.key === 'Escape') setUrlOpen(false);
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void handleParse();
+                    }
+                    if (e.key === 'Escape' && !parsing) setUrlOpen(false);
                   }}
                   placeholder="https://devops.aliyun.com/projex/... 或 /testhub/repo/..."
-                  className="w-full rounded-md px-3 py-2 text-xs wb-input"
+                  className="w-full rounded-md px-3 py-2 text-xs wb-input disabled:opacity-60"
                   autoFocus
                 />
                 {urlError && (

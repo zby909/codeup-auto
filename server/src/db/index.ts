@@ -499,6 +499,7 @@ export interface CrossReviewCheckpoint {
   autoFix: boolean;
   untilPass?: boolean;
   maxFixRounds: number;
+  effectiveMaxPasses?: number;
   customPrompt: string;
   reviewScope?: CrossReviewScope;
   baseHeadOid?: string;
@@ -658,7 +659,13 @@ export function listRuns(workitemId?: string): RunRecord[] {
       .all(workitemId) as unknown as RunRecord[];
   }
   return db
-    .prepare('SELECT * FROM runs ORDER BY updated_at DESC LIMIT 100')
+    .prepare(
+      `SELECT * FROM (
+        SELECT * FROM runs WHERE status IN ('running', 'queued', 'waiting_review')
+        UNION
+        SELECT * FROM (SELECT * FROM runs ORDER BY updated_at DESC LIMIT 100)
+      ) ORDER BY updated_at DESC`
+    )
     .all() as unknown as RunRecord[];
 }
 

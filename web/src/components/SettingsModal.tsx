@@ -320,9 +320,15 @@ export function SettingsModal({
     );
   }, [settings, open]);
 
+  const profileTestSeqRef = useRef(0);
+  const profileFormKeyRef = useRef('');
+  profileFormKeyRef.current = `${editingProfileId}|${profileName.trim()}|${yunxiaoDomain.trim()}|${yunxiaoToken.trim()}|${yunxiaoOrgId.trim()}`;
+
   if (!open) return null;
 
   const resetProfileForm = () => {
+    profileTestSeqRef.current += 1;
+    setTestingProfile(false);
     setEditingProfileId('');
     setProfileName('');
     setYunxiaoDomain('https://openapi-rdc.aliyuncs.com');
@@ -332,6 +338,8 @@ export function SettingsModal({
   };
 
   const loadProfileToForm = (p: SafeYunxiaoProfile) => {
+    profileTestSeqRef.current += 1;
+    setTestingProfile(false);
     setEditingProfileId(p.id);
     setProfileName(p.name);
     setYunxiaoDomain(p.domain || 'https://openapi-rdc.aliyuncs.com');
@@ -466,6 +474,10 @@ export function SettingsModal({
   };
 
   const handleTestYunxiaoProfile = async () => {
+    const seq = ++profileTestSeqRef.current;
+    const reqKey = profileFormKeyRef.current;
+    const reqOrgId = yunxiaoOrgId.trim();
+    const reqName = profileName.trim();
     setTestingProfile(true);
     setProfileTestResult(null);
     setMsg(null);
@@ -474,13 +486,14 @@ export function SettingsModal({
         id: editingProfileId || undefined,
         domain: yunxiaoDomain.trim() || 'https://openapi-rdc.aliyuncs.com',
         token: yunxiaoToken.trim() || undefined,
-        org_id: yunxiaoOrgId.trim() || undefined,
+        org_id: reqOrgId || undefined,
       });
+      if (seq !== profileTestSeqRef.current || profileFormKeyRef.current !== reqKey) return;
       const orgName = res.orgs.find((o) => o.id === res.orgId)?.name || res.orgId;
-      if (!yunxiaoOrgId.trim() && res.orgId) {
+      if (!reqOrgId && res.orgId) {
         setYunxiaoOrgId(res.orgId);
       }
-      if (!profileName.trim() && orgName) {
+      if (!reqName && orgName) {
         setProfileName(orgName);
       }
       setProfileTestResult({
@@ -488,12 +501,15 @@ export function SettingsModal({
         text: `验证通过：${res.userName} · 组织 ${orgName}${res.orgs.length > 1 ? `（共 ${res.orgs.length} 个可选组织）` : ''}`,
       });
     } catch (e) {
+      if (seq !== profileTestSeqRef.current || profileFormKeyRef.current !== reqKey) return;
       setProfileTestResult({
         ok: false,
         text: e instanceof Error ? e.message : String(e),
       });
     } finally {
-      setTestingProfile(false);
+      if (seq === profileTestSeqRef.current) {
+        setTestingProfile(false);
+      }
     }
   };
 

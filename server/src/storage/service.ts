@@ -35,6 +35,7 @@ import {
   isManagedWorktreePath,
   isRegisteredWorktreeOfRepo,
   runGit,
+  unlinkRecordedWorktreeNodeModules,
 } from '../git/service.js';
 import {
   getActiveRunIds,
@@ -1199,38 +1200,126 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
 
     const beforeBytes = await calcEntryBytesSafe(fullPath);
 
-    // CRITICAL: Safely unlink ALL nested symlinks/junctions BEFORE removing files/directories
-    await unlinkNestedSymlinksSafe(fullPath);
-
     const registeredRepos = listRepos();
 
     if (dotGitKind === 'linked') {
       let ownerRepoPath = '';
+      let gitProbeFailed = false;
+      let isGitLocked = false;
+      const targetRealNorm = tryRealNormPath(fullPath);
+      const probeCandidateRepo = async (repoPath: string): Promise<boolean> => {
+        if (!repoPath || !fs.existsSync(repoPath)) return false;
+        const listRes = await runGit(repoPath, ['worktree', 'list', '--porcelain'], 10_000);
+        if (listRes.exitCode !== 0) {
+          gitProbeFailed = true;
+          return false;
+        }
+        const entries = listRes.stdout.split(/\r?\n\r?\n/);
+        for (let idx = 1; idx < entries.length; idx++) {
+          const block = entries[idx] || '';
+          const wtLine = block.split(/\r?\n/).find((l) => l.startsWith('worktree '));
+          const p = wtLine ? wtLine.slice('worktree '.length).trim() : '';
+          if (p && (tryRealNormPath(p) === targetRealNorm || normPath(p) === targetNorm)) {
+            if (block.split(/\r?\n/).some((l) => l === 'locked' || l.startsWith('locked '))) {
+              isGitLocked = true;
+            }
+            return true;
+          }
+        }
+        return false;
+      };
+
       for (const run of matchedRuns) {
         const repo = getRepoById(run.repo_id);
-        if (repo?.local_path && fs.existsSync(repo.local_path)) {
-          if (await isRegisteredWorktreeOfRepo(repo.local_path, fullPath)) {
-            ownerRepoPath = repo.local_path;
-            break;
-          }
+        if (repo?.local_path && (await probeCandidateRepo(repo.local_path))) {
+          ownerRepoPath = repo.local_path;
+          break;
         }
       }
       if (!ownerRepoPath) {
         for (const repo of registeredRepos) {
-          if (repo.local_path && (await isRegisteredWorktreeOfRepo(repo.local_path, fullPath))) {
+          if (repo.local_path && (await probeCandidateRepo(repo.local_path))) {
             ownerRepoPath = repo.local_path;
             break;
           }
         }
       }
 
-      if (ownerRepoPath) {
-        await runGit(ownerRepoPath, ['worktree', 'remove', '--force', fullPath], 60_000);
-        await runGit(ownerRepoPath, ['worktree', 'prune'], 15_000);
+      if (isGitLocked) {
+        throw new StorageActionError(
+          409,
+          `Worktree 目录 ${dirName} 已被 Git 锁定（git worktree lock），为保护数据安全已拒绝清理`
+        );
       }
 
-      if (fs.existsSync(fullPath)) {
-        // Re-verify still not a standalone repo before fallback cleanup (e.g. broken gitdir link or moved main repo)
+      if (!ownerRepoPath && gitProbeFailed) {
+        throw new StorageActionError(
+          409,
+          `无法可靠核验 Worktree 目录 ${dirName} 的仓库归属（git worktree list 执行失败），为保护数据安全已暂停清理`
+        );
+      }
+
+      if (ownerRepoPath) {
+        const rmRes = await runGit(ownerRepoPath, ['worktree', 'remove', '--force', fullPath], 60_000);
+        await runGit(ownerRepoPath, ['worktree', 'prune'], 15_000);
+        if (rmRes.exitCode !== 0 && fs.existsSync(fullPath)) {
+          // Only unlink explicitly workbench-recorded node_modules junctions (NEVER arbitrary user/tracked symlinks) and retry once
+          if (regEntry && regEntry.linkedNodeModules.length > 0) {
+            await unlinkRecordedWorktreeNodeModules(
+              fullPath,
+              regEntry.linkedNodeModules,
+              ownerRepoPath
+            );
+            const retryRes = await runGit(
+              ownerRepoPath,
+              ['worktree', 'remove', '--force', fullPath],
+              60_000
+            );
+            await runGit(ownerRepoPath, ['worktree', 'prune'], 15_000);
+            if (retryRes.exitCode === 0 && !fs.existsSync(fullPath)) {
+              // successfully removed on retry
+            } else {
+              throw new StorageActionError(
+                409,
+                `Git 拒绝移除 Worktree 目录 ${dirName}（可能已锁定或正被 VS Code/终端占用）：${retryRes.stderr.trim() || retryRes.stdout.trim() || `退出码 ${retryRes.exitCode}`}`
+              );
+            }
+          } else {
+            throw new StorageActionError(
+              409,
+              `Git 拒绝移除 Worktree 目录 ${dirName}（可能已锁定或正被 VS Code/终端占用）：${rmRes.stderr.trim() || rmRes.stdout.trim() || `退出码 ${rmRes.exitCode}`}`
+            );
+          }
+        }
+      } else if (fs.existsSync(fullPath)) {
+        // Only allow orphan recursive cleanup when `.git` gitdir target is EXPLICITLY confirmed ENOENT.
+        // Any read, parse, or permission error fails closed with 409.
+        let gitdirConfirmedMissing = false;
+        try {
+          const rawDotGit = fs.readFileSync(path.join(fullPath, '.git'), 'utf8').trim();
+          const m = rawDotGit.match(/^gitdir:\s*(.+)$/i);
+          const rawTarget = m?.[1]?.trim() || '';
+          if (rawTarget) {
+            const resolvedGitDir = path.resolve(fullPath, rawTarget);
+            try {
+              fs.lstatSync(resolvedGitDir);
+            } catch (statErr) {
+              if ((statErr as NodeJS.ErrnoException)?.code === 'ENOENT') {
+                gitdirConfirmedMissing = true;
+              }
+            }
+          }
+        } catch {
+          gitdirConfirmedMissing = false;
+        }
+        if (!gitdirConfirmedMissing) {
+          throw new StorageActionError(
+            409,
+            `安全护栏拦截：无法确认目录 ${dirName} 的 .git 指向已失效（可能归属仓库暂时不可访问或未注册），已拒绝递归删除`
+          );
+        }
+        // Confirmed orphaned linked worktree: safely unlink nested junctions then remove
+        await unlinkNestedSymlinksSafe(fullPath);
         if (inspectWorktreeDotGit(fullPath) === 'standalone_dir') {
           throw new StorageActionError(403, '安全护栏拦截：检测到独立 Git 仓库，已中止删除');
         }
@@ -1247,12 +1336,10 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
             `清理目录 ${dirName} 失败（可能正被 VS Code 或终端占用）：${err instanceof Error ? err.message : String(err)}`
           );
         }
-        if (ownerRepoPath) {
-          await runGit(ownerRepoPath, ['worktree', 'prune'], 15_000);
-        }
       }
     } else {
       // dotGitKind === 'missing' (broken / half-cleaned orphan directory)
+      await unlinkNestedSymlinksSafe(fullPath);
       try {
         await fs.promises.rm(fullPath, {
           recursive: true,

@@ -53,6 +53,7 @@ interface TaskDetailPaneProps {
   onAddUserAttachments: (workitemId: string, files: UploadedAttachment[]) => void;
   onRemoveUserAttachment: (workitemId: string, filename: string) => void;
   onPostComment: (workitemId: string, content: string) => Promise<void>;
+  onUploadingChange?: (uploading: boolean) => void;
   commandDeckBody?: ReactNode;
   commandDeckFooter?: ReactNode;
   narrowSummaryLabel?: string;
@@ -666,12 +667,13 @@ const CommentsSection = memo(function CommentsSection({
   const [commentErr, setCommentErr] = useState('');
 
   const handleSubmitComment = async () => {
-    if (!commentInput.trim()) return;
+    const submitted = commentInput.trim();
+    if (posting || !submitted) return;
     setPosting(true);
     setCommentErr('');
     try {
-      await onPostComment(workitemId, commentInput.trim());
-      setCommentInput('');
+      await onPostComment(workitemId, submitted);
+      setCommentInput((prev) => (prev.trim() === submitted ? '' : prev));
     } catch (e) {
       setCommentErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -732,6 +734,7 @@ const CommentsSection = memo(function CommentsSection({
             <input
               type="text"
               value={commentInput}
+              disabled={posting}
               onChange={(e) => setCommentInput(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -740,7 +743,7 @@ const CommentsSection = memo(function CommentsSection({
                 }
               }}
               placeholder="直接发表一条评论到云效工作项..."
-              className="flex-1 bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-3 py-1.5 text-xs text-[#111113] placeholder:text-[#71717A] focus:outline-none focus:border-[#18181B] focus:bg-white transition"
+              className="flex-1 bg-[#FAFAFA] border border-[#E4E4E7] rounded-md px-3 py-1.5 text-xs text-[#111113] placeholder:text-[#71717A] focus:outline-none focus:border-[#18181B] focus:bg-white transition disabled:opacity-60"
             />
             <button
               type="button"
@@ -774,6 +777,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   onAddUserAttachments,
   onRemoveUserAttachment,
   onPostComment,
+  onUploadingChange,
   commandDeckBody,
   commandDeckFooter,
   narrowSummaryLabel,
@@ -788,6 +792,9 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   const pendingNotesRef = useRef<{ wid: string; val: string } | null>(null);
   const activeWorkitemIdRef = useRef(detail.id);
   activeWorkitemIdRef.current = detail.id;
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const previewDocSeqRef = useRef(0);
   const onUserNotesChangeRef = useRef(onUserNotesChange);
   onUserNotesChangeRef.current = onUserNotesChange;
 
@@ -800,7 +807,16 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   } | null>(null);
   const [loadingDocPreview, setLoadingDocPreview] = useState(false);
 
-  const [uploading, setUploading] = useState(false);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const uploading = uploadingCount > 0;
+  useEffect(() => {
+    onUploadingChange?.(uploading);
+  }, [uploading, onUploadingChange]);
+  useEffect(() => {
+    return () => {
+      onUploadingChange?.(false);
+    };
+  }, [onUploadingChange]);
   const [uploadErr, setUploadErr] = useState('');
   const [dragOver, setDragOver] = useState(false);
   const imgInputRef = useRef<HTMLInputElement>(null);
@@ -840,8 +856,10 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   // Close portaled overlays when tab is hidden & restore scroll position when returning to Tab 01
   useEffect(() => {
     if (!visible) {
+      previewDocSeqRef.current += 1;
       setPreviewImg(null);
       setPreviewDoc(null);
+      setLoadingDocPreview(false);
       return;
     }
     requestAnimationFrame(() => {
@@ -888,7 +906,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   const handleMixedFiles = async (files: File[]) => {
     if (files.length === 0) return;
     const targetWid = detail.id;
-    setUploading(true);
+    setUploadingCount((c) => c + 1);
     setUploadErr('');
     const uploadedImgs: UploadedImage[] = [];
     const uploadedDocs: UploadedAttachment[] = [];
@@ -910,7 +928,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
     } finally {
       if (uploadedImgs.length > 0) onAddUserImages(targetWid, uploadedImgs);
       if (uploadedDocs.length > 0) onAddUserAttachments(targetWid, uploadedDocs);
-      setUploading(false);
+      setUploadingCount((c) => Math.max(0, c - 1));
     }
   };
 
@@ -939,10 +957,19 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   };
 
   const handlePreviewDoc = async (filename: string) => {
+    const seq = ++previewDocSeqRef.current;
+    const targetWid = detail.id;
     setLoadingDocPreview(true);
     setUploadErr('');
     try {
       const res = await api.previewUploadedFile(filename);
+      if (
+        seq !== previewDocSeqRef.current ||
+        activeWorkitemIdRef.current !== targetWid ||
+        !visibleRef.current
+      ) {
+        return;
+      }
       setPreviewDoc({
         name: res.name,
         charCount: res.charCount,
@@ -950,9 +977,13 @@ export const TaskDetailPane = memo(function TaskDetailPane({
         truncated: res.truncated,
       });
     } catch (e) {
-      setUploadErr(e instanceof Error ? e.message : String(e));
+      if (seq === previewDocSeqRef.current && activeWorkitemIdRef.current === targetWid) {
+        setUploadErr(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setLoadingDocPreview(false);
+      if (seq === previewDocSeqRef.current) {
+        setLoadingDocPreview(false);
+      }
     }
   };
 
@@ -1470,7 +1501,8 @@ export const TaskDetailPane = memo(function TaskDetailPane({
       )}
 
       {/* Extracted Document Preview Modal (portaled to body to escape scroll/transform ancestors) */}
-      {previewDoc &&
+      {visible &&
+        previewDoc &&
         typeof document !== 'undefined' &&
         createPortal(
           <div

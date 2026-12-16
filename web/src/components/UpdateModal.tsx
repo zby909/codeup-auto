@@ -63,10 +63,13 @@ export function UpdateModal({
   const [checking, setChecking] = useState(false);
   const [starting, setStarting] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
+  const [reconnectTimedOut, setReconnectTimedOut] = useState(false);
   const [localError, setLocalError] = useState('');
   const logEndRef = useRef<HTMLDivElement>(null);
 
-  const isBusy = Boolean(updateJob && BUSY_PHASES.includes(updateJob.phase)) || reconnecting;
+  const isBusy =
+    !reconnectTimedOut &&
+    (Boolean(updateJob && BUSY_PHASES.includes(updateJob.phase)) || reconnecting);
 
   // Escape to close when not mid-update
   useEffect(() => {
@@ -112,6 +115,7 @@ export function UpdateModal({
     if (!open) {
       sawServerDownRef.current = false;
       setReconnecting(false);
+      setReconnectTimedOut(false);
     }
   }, [open]);
 
@@ -131,12 +135,14 @@ export function UpdateModal({
   }, [open, updateJob?.phase, onUpdateState]);
 
   // Poll update status while job is running; once restarting or server drops, wait for real server restart & reload
-  const isPollingPhase = Boolean(updateJob && BUSY_PHASES.includes(updateJob.phase));
+  const isPollingPhase =
+    Boolean(updateJob && BUSY_PHASES.includes(updateJob.phase)) && !reconnectTimedOut && !starting;
   useEffect(() => {
     if (!open || !isPollingPhase) return;
 
     let cancelled = false;
     let restartAttempts = 0;
+    let statusFailCount = 0;
 
     const timer = setInterval(() => {
       if (cancelled) return;
@@ -144,6 +150,14 @@ export function UpdateModal({
       if (curPhase === 'restarting' || sawServerDownRef.current) {
         setReconnecting(true);
         restartAttempts += 1;
+        if (restartAttempts > 60) {
+          clearInterval(timer);
+          sawServerDownRef.current = false;
+          setReconnecting(false);
+          setReconnectTimedOut(true);
+          setLocalError('等待服务重启超时（已超过 60 秒）。请检查工作台后端窗口是否仍在运行，或手动刷新页面重试。');
+          return;
+        }
         void api
           .healthCheck()
           .then(() => {
@@ -166,6 +180,7 @@ export function UpdateModal({
         .getUpdateStatus()
         .then((res) => {
           if (cancelled) return;
+          statusFailCount = 0;
           if (sawServerDownRef.current) {
             clearInterval(timer);
             sawServerDownRef.current = false;
@@ -180,9 +195,12 @@ export function UpdateModal({
           }
         })
         .catch(() => {
-          // Server has started shutting down for restart
-          sawServerDownRef.current = true;
-          setReconnecting(true);
+          statusFailCount += 1;
+          // Require 3 consecutive poll failures before assuming server restart so a transient glitch never triggers premature reload
+          if (statusFailCount >= 3) {
+            sawServerDownRef.current = true;
+            setReconnecting(true);
+          }
         });
     }, 1000);
 
@@ -214,14 +232,19 @@ export function UpdateModal({
 
   const handleApply = async () => {
     if (starting || isBusy || activeRunCount > 0) return;
+    const wasTimedOut = reconnectTimedOut;
     setStarting(true);
     setLocalError('');
     sawServerDownRef.current = false;
     setReconnecting(false);
+    setReconnectTimedOut(false);
     try {
       const res = await api.applyUpdate();
       onUpdateState(updateInfo, res.job);
     } catch (e) {
+      if (wasTimedOut && updateJobRef.current && BUSY_PHASES.includes(updateJobRef.current.phase)) {
+        setReconnectTimedOut(true);
+      }
       setLocalError(e instanceof Error ? e.message : String(e));
     } finally {
       setStarting(false);

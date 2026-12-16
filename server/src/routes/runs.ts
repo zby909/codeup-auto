@@ -29,7 +29,7 @@ import {
 } from '../git/service.js';
 import { generateDeliveryDraft } from '../llm/openai.js';
 import { validateOptionalCliArg } from '../runners/context-sync.js';
-import { broadcastRunQueue } from '../runners/queue-store.js';
+import { broadcastRunQueue, hasQueuedFollowups } from '../runners/queue-store.js';
 import {
   acquireRunControlLock,
   acquireWorkspaceWriteLock,
@@ -208,6 +208,7 @@ runsRouter.get('/:id', (req, res) => {
     events: windowed.events,
     eventsMeta: windowed.meta,
     active: isRunActive(run.id),
+    worktreeExists: !run.worktree_path || fs.existsSync(run.worktree_path),
     crossCheckpoint,
     queue: getRunQueue(run.id),
   });
@@ -291,8 +292,14 @@ function parseFollowupBody(body: Record<string, unknown> | undefined) {
   const runner = (['agy', 'codex', 'claude', 'pi'].includes(rawRunner) ? rawRunner : undefined) as
     | RunnerType
     | undefined;
-  const model = validateOptionalCliArg('模型名称', body?.model);
-  const effort = validateOptionalCliArg('思考强度', body?.effort);
+  const model =
+    typeof body?.model === 'string' && body.model.trim() === ''
+      ? ''
+      : validateOptionalCliArg('模型名称', body?.model);
+  const effort =
+    typeof body?.effort === 'string' && body.effort.trim() === ''
+      ? ''
+      : validateOptionalCliArg('思考强度', body?.effort);
   const permissionMode = parseStrictPermissionMode(body?.permissionMode);
   const userImageFiles = Array.isArray(body?.userImageFiles)
     ? body.userImageFiles.filter((x: unknown): x is string => typeof x === 'string')
@@ -431,6 +438,10 @@ runsRouter.post('/:id/complete', (req, res) => {
   }
   if (isRunActive(run.id) || run.status === 'running' || run.status === 'queued') {
     res.status(409).json({ error: '任务仍在运行中，请等待本轮结束或先中止后再标记完成' });
+    return;
+  }
+  if (hasQueuedFollowups(run.id)) {
+    res.status(409).json({ error: '该会话仍有待执行的排队追问，请先清空或执行队列后再标记完成' });
     return;
   }
   if (run.status === 'completed') {
@@ -796,61 +807,73 @@ runsRouter.post('/:id/merge-local', async (req, res, next) => {
 
 runsRouter.post('/:id/create-mr', async (req, res, next) => {
   try {
-    const run = getRunById(req.params.id);
-    if (!run) {
+    const initialRun = getRunById(req.params.id);
+    if (!initialRun) {
       res.status(404).json({ error: '未找到执行记录' });
       return;
     }
-    if (isRunActive(run.id)) {
-      res.status(400).json({ error: 'AI 正在运行中，请等待本轮完成或先中止后再创建 MR' });
-      return;
-    }
-    const repo = getRepoById(run.repo_id);
-    if (isNonGitRun(run, repo)) {
-      res.status(400).json({ error: '当前会话运行在非 Git 目录或独立测试工作区，不支持创建 MR' });
-      return;
-    }
-    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
-    const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
-    const sourceBranch =
-      typeof req.body?.sourceBranch === 'string' && req.body.sourceBranch.trim()
-        ? req.body.sourceBranch.trim()
-        : run.branch_name;
-    const targetBranch =
-      typeof req.body?.targetBranch === 'string' && req.body.targetBranch.trim()
-        ? req.body.targetBranch.trim()
-        : run.base_branch;
-    if (!sourceBranch || !isSafeBranchName(sourceBranch) || !targetBranch || !isSafeBranchName(targetBranch)) {
-      res.status(400).json({ error: '源分支或目标分支名称无效' });
-      return;
-    }
-    const codeupRepoId =
-      (typeof req.body?.codeupRepoId === 'string' && req.body.codeupRepoId.trim()) ||
-      repo?.codeup_repo_id ||
-      '';
+    const releaseControl = acquireRunControlLock(initialRun.id, '创建合并请求');
+    try {
+      const run = getRunById(initialRun.id);
+      if (!run) {
+        res.status(404).json({ error: '未找到执行记录' });
+        return;
+      }
+      if (isRunActive(run.id) || run.status === 'running' || run.status === 'queued') {
+        res.status(400).json({ error: 'AI 正在运行中，请等待本轮完成或先中止后再创建 MR' });
+        return;
+      }
+      const repo = getRepoById(run.repo_id);
+      if (isNonGitRun(run, repo)) {
+        res.status(400).json({ error: '当前会话运行在非 Git 目录或独立测试工作区，不支持创建 MR' });
+        return;
+      }
+      const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+      const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+      const sourceBranch =
+        typeof req.body?.sourceBranch === 'string' && req.body.sourceBranch.trim()
+          ? req.body.sourceBranch.trim()
+          : run.branch_name;
+      const targetBranch =
+        typeof req.body?.targetBranch === 'string' && req.body.targetBranch.trim()
+          ? req.body.targetBranch.trim()
+          : run.base_branch;
+      if (!sourceBranch || !isSafeBranchName(sourceBranch) || !targetBranch || !isSafeBranchName(targetBranch)) {
+        res.status(400).json({ error: '源分支或目标分支名称无效' });
+        return;
+      }
+      const codeupRepoId =
+        (typeof req.body?.codeupRepoId === 'string' && req.body.codeupRepoId.trim()) ||
+        repo?.codeup_repo_id ||
+        '';
 
-    const mr = await createCodeupChangeRequest({
-      codeupRepoId,
-      sourceBranch,
-      targetBranch,
-      title: title || `[${run.workitem_serial}] ${run.workitem_subject}`,
-      description: description || run.summary,
-      workitemId: run.workitem_id,
-    });
+      const mr = await createCodeupChangeRequest({
+        codeupRepoId,
+        sourceBranch,
+        targetBranch,
+        title: title || `[${run.workitem_serial}] ${run.workitem_subject}`,
+        description: description || run.summary,
+        workitemId: run.workitem_id,
+      });
 
-    const legacyCp = !run.cross_state ? getResumableCrossCheckpoint(run) : null;
-    updateAndBroadcastRun(run.id, {
-      mr_url: mr.webUrl,
-      status: 'completed',
-      ...(legacyCp ? { cross_state: JSON.stringify(legacyCp) } : {}),
-    });
-    recordAndEmit(run.id, {
-      kind: 'system',
-      title: `已创建 Codeup MR (${sourceBranch} → ${targetBranch})`,
-      content: mr.webUrl || JSON.stringify(mr.raw),
-      meta: mr as unknown as Record<string, unknown>,
-    });
-    res.json({ mr });
+      const latestRun = getRunById(run.id) || run;
+      const stillIdle = !isRunActive(run.id) && latestRun.status !== 'running' && latestRun.status !== 'queued';
+      const legacyCp = !latestRun.cross_state ? getResumableCrossCheckpoint(latestRun) : null;
+      updateAndBroadcastRun(run.id, {
+        mr_url: mr.webUrl,
+        ...(stillIdle ? { status: 'completed' } : {}),
+        ...(legacyCp ? { cross_state: JSON.stringify(legacyCp) } : {}),
+      });
+      recordAndEmit(run.id, {
+        kind: 'system',
+        title: `已创建 Codeup MR (${sourceBranch} → ${targetBranch})`,
+        content: mr.webUrl || JSON.stringify(mr.raw),
+        meta: mr as unknown as Record<string, unknown>,
+      });
+      res.json({ mr });
+    } finally {
+      releaseControl();
+    }
   } catch (err) {
     next(err);
   }
@@ -1234,29 +1257,40 @@ runsRouter.delete('/:id', async (req, res, next) => {
           return;
         }
         assertUpdateIdle();
-        const repo = getRepoById(run.repo_id);
+        const latestRun = getRunById(run.id) || run;
+        const repo = getRepoById(latestRun.repo_id);
+        let worktreeWarning = '';
         if (
-          run.workspace_mode !== 'direct' &&
-          run.worktree_path &&
-          isManagedWorktreePath(run.worktree_path, repo?.local_path)
+          latestRun.workspace_mode !== 'direct' &&
+          latestRun.worktree_path &&
+          isManagedWorktreePath(latestRun.worktree_path, repo?.local_path)
         ) {
           // A conflicting write must reject deletion before any queue or run data is discarded.
-          const releaseWtLock = acquireWorkspaceWriteLock(run.worktree_path, '删除运行记录清理');
+          const releaseWtLock = acquireWorkspaceWriteLock(latestRun.worktree_path, '删除运行记录清理');
           let cleanRes: Awaited<ReturnType<typeof cleanupWorktree>> | null = null;
+          let cleanErrMsg = '';
           try {
-            const existingReg = getWorktreeRegistryEntry(run.worktree_path);
-            const wtBaseName = path.basename(run.worktree_path);
+            const existingReg = getWorktreeRegistryEntry(latestRun.worktree_path);
+            const wtBaseName = path.basename(latestRun.worktree_path);
             const isLegacyPreRegistryMatch =
               !existingReg &&
-              Boolean(run.id) &&
-              (wtBaseName.endsWith(`-${run.id}`) || wtBaseName.endsWith(`-${run.id.slice(0, 6)}`));
-            cleanRes = await cleanupWorktree(repo?.local_path || '', run.worktree_path, run.branch_name, false, {
-              force: forceDelete,
-              expectedRunId: run.id,
-              requireRegistry: !isLegacyPreRegistryMatch,
-            });
-          } catch {
+              Boolean(latestRun.id) &&
+              (wtBaseName.endsWith(`-${latestRun.id}`) ||
+                wtBaseName.endsWith(`-${latestRun.id.slice(0, 6)}`));
+            cleanRes = await cleanupWorktree(
+              repo?.local_path || '',
+              latestRun.worktree_path,
+              latestRun.branch_name,
+              false,
+              {
+                force: forceDelete,
+                expectedRunId: latestRun.id,
+                requireRegistry: !isLegacyPreRegistryMatch,
+              }
+            );
+          } catch (cleanErr) {
             // Do not block deleting DB record when Windows holds a lock (e.g. VS Code open)
+            cleanErrMsg = cleanErr instanceof Error ? cleanErr.message : String(cleanErr);
           } finally {
             releaseWtLock();
           }
@@ -1268,13 +1302,18 @@ runsRouter.delete('/:id', async (req, res, next) => {
             });
             return;
           }
-        } else if (run.worktree_path && isRepoMergeActive(run.worktree_path)) {
+          if (cleanErrMsg || (cleanRes && !cleanRes.removed)) {
+            worktreeWarning = `运行记录已删除，但临时目录未能完全清理（${cleanErrMsg || cleanRes?.reason || '可能正被 VS Code 或终端占用'}），稍后可在「设置 → 存储清理」中手动清理。`;
+          }
+        } else if (latestRun.worktree_path && isRepoMergeActive(latestRun.worktree_path)) {
           res.status(409).json({ error: '工作目录仍在执行写操作，请等待完成后再删除运行记录' });
           return;
         }
-        deleteRunRecord(run.id);
-        broadcastRunQueue(run.id, []);
-        cleanupRunDiskAssets(run.id);
+        deleteRunRecord(latestRun.id);
+        broadcastRunQueue(latestRun.id, []);
+        cleanupRunDiskAssets(latestRun.id);
+        res.json({ ok: true, ...(worktreeWarning ? { worktreeWarning } : {}) });
+        return;
       } finally {
         releaseControl();
       }

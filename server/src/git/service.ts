@@ -999,18 +999,29 @@ export async function hasLocalIgnoredChanges(worktreePath: string): Promise<bool
  * Unlinks ONLY the exact untracked `node_modules` symlinks/junctions that Codeup Auto itself
  * mounted when creating this worktree — NEVER touches git-tracked symlinks or user symlinks.
  */
-async function unlinkRecordedWorktreeNodeModules(
+export async function unlinkRecordedWorktreeNodeModules(
   worktreePath: string,
-  recordedRelPaths: string[]
+  recordedRelPaths: string[],
+  expectedRepoLocalPath?: string
 ): Promise<void> {
+  if (!expectedRepoLocalPath) return;
   for (const rel of recordedRelPaths) {
     if (!rel) continue;
     const full = path.join(worktreePath, rel);
     try {
       const st = fs.lstatSync(full);
       if (!st.isSymbolicLink()) continue;
-      const tracked = await runGit(worktreePath, ['ls-files', '--error-unmatch', '--', `:(literal)${rel}`], 5_000);
-      if (tracked.exitCode === 0) continue; // Never unlink git-tracked symlinks
+      const expectedTarget = normalizePathForCompare(path.join(expectedRepoLocalPath, rel));
+      let actualTarget = '';
+      try {
+        actualTarget = normalizePathForCompare(fs.realpathSync(full));
+      } catch {
+        const rawLink = fs.readlinkSync(full).replace(/^\\\\\?\\/, '');
+        actualTarget = normalizePathForCompare(path.resolve(path.dirname(full), rawLink));
+      }
+      if (!actualTarget || actualTarget !== expectedTarget) continue; // Preserve link if user replaced target
+      const tracked = await runGit(worktreePath, ['ls-files', '-z', '--', `:(literal)${rel}`], 5_000);
+      if (tracked.exitCode !== 0 || tracked.stdout.length > 0) continue; // Fail-closed: only unlink when Git succeeds AND explicitly reports untracked
       fs.unlinkSync(full);
     } catch {
       // ignore individual unlink errors
@@ -1733,6 +1744,7 @@ export interface WorktreeDiffResult {
   files: DiffFileItem[];
   patch: string;
   statusText: string;
+  fingerprint?: string;
   truncated?: boolean;
   hasLinkedNodeModules?: boolean;
 }
@@ -1917,22 +1929,37 @@ export async function getWorktreeDiff(
     patch = `... [Diff 过大或计算超时（${formatGitFailureOutput(diffRes, 300) || '超出 10MB 缓冲上限'}），完整改动请在 VS Code 或本地 Git 工具查看]`;
   }
 
+  // Content-accurate SHA-256 fingerprint computed BEFORE 250KB display truncation so even 1-line
+  // same-size replacements or edits beyond 250KB reliably invalidate prior review verdicts.
+  // When `git diff` or `git status` failed/exceeded buffer, leave fingerprint undefined so
+  // callers never falsely treat an unverified diff as unchanged.
+  let fingerprintReliable = diffRes.exitCode === 0 && statusRes.exitCode === 0;
+  const fpHash = crypto.createHash('sha256');
+  fpHash.update(`${scope}|${commitCountAhead}|${currentHeadOid}|${effectiveBaseHeadOid}\0`);
+  fpHash.update(statusText.trim());
+  fpHash.update('\0');
+  if (fingerprintReliable) {
+    fpHash.update(diffRes.stdout);
+  }
+
   // Include untracked files in file list & patch preview (losslessly from NUL-delimited status -z)
   for (const rel of untrackedPaths) {
     const full = path.join(worktreePath, rel);
     let lineCount = 0;
-    if (patch.length >= MAX_PATCH) {
-      truncated = true;
-    } else {
-      try {
-        const stat = fs.lstatSync(full);
-        if (stat.isFile() && !stat.isSymbolicLink() && stat.size < 200_000) {
-          const buf = fs.readFileSync(full);
-          const isBinary = buf.subarray(0, 8192).includes(0);
+    try {
+      const stat = fs.lstatSync(full);
+      fpHash.update(`\0U:${rel}:${stat.size}:${Math.floor(stat.mtimeMs)}:`);
+      if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 5_000_000) {
+        const rawBuf = fs.readFileSync(full);
+        fpHash.update(rawBuf);
+        if (patch.length >= MAX_PATCH) {
+          truncated = true;
+        } else if (stat.size < 200_000) {
+          const isBinary = rawBuf.subarray(0, 8192).includes(0);
           if (isBinary) {
             patch += `\ndiff --git a/${rel} b/${rel}\nnew file (binary)\n`;
           } else {
-            const content = buf.toString('utf8');
+            const content = rawBuf.toString('utf8');
             const lines = content.split(/\r?\n/);
             // A trailing newline terminates the last line. It does not add another one.
             if (lines.at(-1) === '') lines.pop();
@@ -1946,12 +1973,23 @@ export async function getWorktreeDiff(
         } else {
           patch += `\ndiff --git a/${rel} b/${rel}\nnew file (binary or >200KB)\n`;
         }
-      } catch {
-        // ignore unreadable file
+      } else {
+        if (stat.isFile() && stat.size > 5_000_000) {
+          fingerprintReliable = false;
+        }
+        if (patch.length >= MAX_PATCH) {
+          truncated = true;
+        } else {
+          patch += `\ndiff --git a/${rel} b/${rel}\nnew file (binary or >200KB)\n`;
+        }
       }
+    } catch {
+      fingerprintReliable = false;
+      fpHash.update(`\0U:${rel}:unreadable`);
     }
     filesMap.set(rel, { path: rel, status: 'A', additions: lineCount, deletions: 0 });
   }
+  const fingerprint = fingerprintReliable ? fpHash.digest('hex') : undefined;
 
   // Cap huge patches so browser stays snappy
   if (patch.length > MAX_PATCH) {
@@ -1996,6 +2034,7 @@ export async function getWorktreeDiff(
     files: Array.from(filesMap.values()),
     patch,
     statusText,
+    fingerprint,
     truncated,
     hasLinkedNodeModules:
       isManagedWorktreePath(worktreePath) &&
@@ -2169,7 +2208,12 @@ export async function commitAndPushWorktree(
   }
   if (statusRes.stdout.trim()) {
     const unmergedRes = await runGit(worktreePath, ['ls-files', '-u', '-z'], 10_000);
-    if (unmergedRes.exitCode === 0 && unmergedRes.stdout) {
+    if (unmergedRes.exitCode !== 0) {
+      throw new Error(
+        `核验工作区未解决冲突状态失败，已中止自动暂存与提交：${formatGitFailureOutput(unmergedRes) || unmergedRes.stderr}`
+      );
+    }
+    if (unmergedRes.stdout) {
       const conflictFiles = Array.from(
         new Set(
           unmergedRes.stdout
@@ -2308,7 +2352,11 @@ export async function commitAndPushWorktree(
               8_000
             );
             if (headBehindOnly.exitCode === 0) {
-              const ffRes = await runGit(worktreePath, ['merge', '--ff-only', remoteRef], 60_000);
+              const ffRes = await runGit(
+                worktreePath,
+                ['merge', '--ff-only', '--no-overwrite-ignore', remoteRef],
+                60_000
+              );
               if (ffRes.exitCode === 0) {
                 logs.push(`已快进同步远程 origin/${actualBranch} 最新提交`);
               }
@@ -2331,7 +2379,11 @@ export async function commitAndPushWorktree(
                 }
                 logs.push(`已自动同步远程 origin/${actualBranch} 最新提交（rebase，无多余 merge commit）`);
               } else {
-                const mergeRes = await runGit(worktreePath, ['merge', '--no-edit', remoteRef], 60_000);
+                const mergeRes = await runGit(
+                  worktreePath,
+                  ['merge', '--no-edit', '--no-overwrite-ignore', remoteRef],
+                  60_000
+                );
                 if (mergeRes.exitCode !== 0) {
                   await runGit(worktreePath, ['merge', '--abort'], 30_000);
                   throw new Error(
@@ -2584,7 +2636,12 @@ async function mergeBranchesLocalImpl(
 
     // Fast-forward local target with origin/<targetBranch> if available so push won't reject
     if (hasRemoteTarget.exitCode === 0) {
-      const ffRes = await runGit(repoLocalPath, ['merge', '--ff-only', `refs/remotes/origin/${targetBranch}`]);
+      const ffRes = await runGit(repoLocalPath, [
+        'merge',
+        '--ff-only',
+        '--no-overwrite-ignore',
+        `refs/remotes/origin/${targetBranch}`,
+      ]);
       if (ffRes.exitCode !== 0) {
         await restorePrevBranchIfNeeded();
         throw new Error(
@@ -2771,6 +2828,7 @@ async function mergeBranchesLocalImpl(
       [
         'merge',
         '--ff',
+        '--no-overwrite-ignore',
         effectiveSourceSha,
         '-m',
         `Merge branch '${sourceBranch}' into ${targetBranch}`,
@@ -2844,7 +2902,9 @@ function normalizeSafeWorktreeRelPath(
   worktreePath: string,
   relFilePath: string
 ): { cleanRel: string; resolvedTarget: string } {
-  const cleanRel = relFilePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const cleanRel = (
+    process.platform === 'win32' ? relFilePath.replace(/\\/g, '/') : relFilePath
+  ).replace(/^\.\//, '');
   const segments = cleanRel.split('/').filter((s) => s.length > 0);
   if (
     !cleanRel.trim() ||
@@ -3759,12 +3819,12 @@ export async function cleanupWorktree(
       return { removed: false, reason: 'dirty' };
     }
 
-    // Only unlink the exact untracked `node_modules` junctions that Codeup Auto mounted (NEVER tracked symlinks!)
+    // Only unlink the exact untracked `node_modules` junctions that Codeup Auto mounted (NEVER tracked or user-replaced symlinks!)
     if (regEntry && regEntry.linkedNodeModules.length > 0) {
-      await unlinkRecordedWorktreeNodeModules(worktreePath, regEntry.linkedNodeModules);
+      await unlinkRecordedWorktreeNodeModules(worktreePath, regEntry.linkedNodeModules, repoLocalPath);
     } else if (force && !regEntry) {
-      // Legacy pre-registry worktree explicit force cleanup: safely unlink untracked root node_modules junction if present
-      await unlinkRecordedWorktreeNodeModules(worktreePath, ['node_modules']);
+      // Legacy pre-registry worktree explicit force cleanup: safely unlink untracked root node_modules junction pointing to main repo
+      await unlinkRecordedWorktreeNodeModules(worktreePath, ['node_modules'], repoLocalPath);
     }
 
     const removeArgs = force

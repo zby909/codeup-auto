@@ -133,9 +133,12 @@ export const api = {
     const q = new URLSearchParams();
     if (projectId) q.set('projectId', projectId);
     if (sprintId !== undefined) q.set('sprintId', sprintId);
-    return request<{ items: WorkitemSummary[]; total: number; mode: 'live' | 'mock' }>(
-      `/api/yunxiao/workitems?${q.toString()}`
-    );
+    return request<{
+      items: WorkitemSummary[];
+      total: number;
+      mode: 'live' | 'mock';
+      yunxiaoError?: string;
+    }>(`/api/yunxiao/workitems?${q.toString()}`);
   },
   listTestRepos: () =>
     request<{ repos: YunxiaoTestRepo[]; mode: 'live' | 'mock' }>('/api/yunxiao/testhub/repos'),
@@ -281,6 +284,7 @@ export const api = {
       events: RunEventRecord[];
       eventsMeta?: RunEventsMeta;
       active: boolean;
+      worktreeExists?: boolean;
       crossCheckpoint?: CrossReviewCheckpoint | null;
       queue?: QueuedFollowupItem[];
     }>(`/api/runs/${encodeURIComponent(runId)}${qs ? `?${qs}` : ''}`);
@@ -548,7 +552,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   deleteRun: (runId: string, force = false) =>
-    request<{ ok: boolean }>(
+    request<{ ok: boolean; worktreeWarning?: string }>(
       `/api/runs/${encodeURIComponent(runId)}${force ? '?force=1' : ''}`,
       { method: 'DELETE' }
     ),

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -232,7 +233,7 @@ function extractTextFromMhtml(raw: string): { markdown: string; htmlPartCount: n
     const text = extractTextFromHtml(html);
     if (text.length < 20) continue;
 
-    const fp = text.slice(0, 200);
+    const fp = crypto.createHash('sha256').update(text).digest('hex');
     if (seenFingerprints.has(fp)) continue;
     seenFingerprints.add(fp);
 

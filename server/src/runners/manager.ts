@@ -172,6 +172,8 @@ async function startQueuedFollowup(
 
 async function drainNextQueuedFollowup(runId: string): Promise<void> {
   if (activeHandles.has(runId) || steeringRuns.has(runId) || drainingQueueRuns.has(runId)) return;
+  const curRun = getRunById(runId);
+  if (!curRun || curRun.status === 'completed') return;
   const next = peekQueuedFollowup(runId);
   if (!next) return;
 
@@ -261,7 +263,8 @@ export async function startNewTaskRun(input: {
       { status: 409 }
     );
   }
-  // Synchronously register pending start BEFORE the very first await or DB read so updater cannot race in
+  // Synchronously register pending start BEFORE the very first await so updater cannot race in.
+  // Any subsequent DB read stays inside `try { ... } finally { pendingRunStarts.delete(startToken); }`.
   const startToken = crypto.randomUUID();
   pendingRunStarts.add(startToken);
 
@@ -283,8 +286,10 @@ export async function startNewTaskRun(input: {
   let initialDirectBranch = '';
   let repoCommonDir = '';
   let pending!: PendingRunGuard;
+  let prevPrefsUpdatedAt = 0;
 
   try {
+    prevPrefsUpdatedAt = getWorkitemPrefs(input.workitemId)?.updated_at || 0;
     if (!isScratchTestcase) {
       const foundRepo = rawRepoId ? getRepoById(rawRepoId) : undefined;
       if (!foundRepo) {
@@ -312,9 +317,11 @@ export async function startNewTaskRun(input: {
         }
         if (requireWritable) {
           const liveInsp = await inspectGitRepo(repo.local_path);
-          if (liveInsp.isGitRepo) {
+          if (!liveInsp.valid || liveInsp.isGitRepo) {
             throw new Error(
-              `检测到目录 "${repo.name}" 已初始化为 Git 仓库，为确保分支保护与 Worktree 隔离生效，请先在「设置 → 本地项目」中重新检测并保存该目录。`
+              liveInsp.isGitRepo
+                ? `检测到目录 "${repo.name}" 已初始化为 Git 仓库，为确保分支保护与 Worktree 隔离生效，请先在「设置 → 本地项目」中重新检测并保存该目录。`
+                : `目录 "${repo.name}" Git 状态异常（${liveInsp.error || '无法探测'}），已阻止可写执行，请先在「设置 → 本地项目」中重新检测。`
             );
           }
         }
@@ -358,23 +365,29 @@ export async function startNewTaskRun(input: {
     const baseBranch = isNonGit ? '' : (input.baseBranch || repo?.base_branch || 'develop').trim();
     const now = Date.now();
 
-    upsertWorkitemPrefs(workitem.id, {
-      repo_id: effectiveRepoId,
-      base_branch: baseBranch,
-      workspace_mode: workspaceMode,
-      runner: input.runner,
-      model,
-      effort,
-      permission_mode: permissionMode,
-      user_notes: input.userNotes ?? '',
-    });
-    saveSettings({
-      ...(repo ? { last_used_repo_id: repo.id } : {}),
-      last_used_runner: input.runner,
-      last_used_model: model,
-      last_used_effort: effort,
-      last_used_permission_mode: permissionMode,
-    });
+    const latestPrefsBeforeWrite = getWorkitemPrefs(workitem.id);
+    const prefsEditedDuringStart = Boolean(
+      latestPrefsBeforeWrite && latestPrefsBeforeWrite.updated_at > prevPrefsUpdatedAt
+    );
+    if (!prefsEditedDuringStart) {
+      upsertWorkitemPrefs(workitem.id, {
+        repo_id: effectiveRepoId,
+        base_branch: baseBranch,
+        workspace_mode: workspaceMode,
+        runner: input.runner,
+        model,
+        effort,
+        permission_mode: permissionMode,
+        user_notes: input.userNotes ?? '',
+      });
+      saveSettings({
+        ...(repo ? { last_used_repo_id: repo.id } : {}),
+        last_used_runner: input.runner,
+        last_used_model: model,
+        last_used_effort: effort,
+        last_used_permission_mode: permissionMode,
+      });
+    }
 
     initialRun = createRunRecord({
       id: runId,
@@ -715,6 +728,21 @@ async function validateContinuePreconditions(
   }
 
   if (nonGit) {
+    if (
+      requireWritable &&
+      existing.repo_id &&
+      existing.repo_id !== SCRATCH_REPO_ID &&
+      existing.worktree_path
+    ) {
+      const liveInsp = await inspectGitRepo(existing.worktree_path);
+      if (!liveInsp.valid || liveInsp.isGitRepo) {
+        throw new Error(
+          liveInsp.isGitRepo
+            ? `安全护栏拦截：检测到目录 "${runRepo?.name || existing.worktree_path}" 已变为 Git 仓库，为避免绕过分支保护与 Worktree 隔离，请先在「设置 → 本地项目」中重新检测该目录并开启新会话。`
+            : `安全护栏拦截：目录 "${runRepo?.name || existing.worktree_path}" Git 状态异常（${liveInsp.error || '无法探测'}），已阻止可写续跑，请先在「设置 → 本地项目」中重新检测。`
+        );
+      }
+    }
     return {};
   }
 
@@ -1384,6 +1412,28 @@ async function executeTurn(opts: {
       opts.expectedPending?.finish({ exitCode: 1, summary: '' });
       const msg = err instanceof Error ? err.message : String(err);
       recordAndEmit(opts.runId, { kind: 'error', title: '分支一致性校验未通过', content: msg });
+      updateAndBroadcastRun(opts.runId, { status: 'failed', error_message: msg });
+      return;
+    }
+  } else if (requireWritable) {
+    // Final live check right before spawning writable CLI for non-scratch non-Git directories
+    try {
+      const runRecForGuard = getRunById(opts.runId);
+      if (runRecForGuard && runRecForGuard.repo_id && runRecForGuard.repo_id !== SCRATCH_REPO_ID) {
+        const liveInsp = await inspectGitRepo(opts.worktreePath);
+        if (!liveInsp.valid || liveInsp.isGitRepo) {
+          throw new Error(
+            liveInsp.isGitRepo
+              ? '安全护栏拦截：目录已变为 Git 仓库，已阻止可写 CLI 启动，请先在「设置 → 本地项目」重新检测。'
+              : `安全护栏拦截：工作目录 Git 状态异常（${liveInsp.error || '无法探测'}），已阻止可写 CLI 启动。`
+          );
+        }
+      }
+    } catch (err: unknown) {
+      releaseWriteLock?.();
+      opts.expectedPending?.finish({ exitCode: 1, summary: '' });
+      const msg = err instanceof Error ? err.message : String(err);
+      recordAndEmit(opts.runId, { kind: 'error', title: '目录安全校验未通过', content: msg });
       updateAndBroadcastRun(opts.runId, { status: 'failed', error_message: msg });
       return;
     }

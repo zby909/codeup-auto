@@ -399,20 +399,21 @@ async function probeBinary(
     return { available: false, version: '', commandPath: '' };
   }
 
+  const spec = resolveCliSpawnSpec(bin, commandPath);
+  if (!spec || spec.shell) {
+    return { available: false, version: '', commandPath };
+  }
+
   const fastVersion = readFastNpmVersion(commandPath, npmPkgs);
   if (fastVersion) {
     return { available: true, version: fastVersion, commandPath };
   }
 
   try {
-    const spec = resolveCliSpawnSpec(bin, commandPath);
-    if (!spec) {
-      return { available: true, version: 'installed', commandPath };
-    }
     const { stdout, stderr } = await execFileAsync(spec.command, [...spec.prefixArgs, '--version'], {
       timeout: 15_000,
       windowsHide: shouldHideChildWindow(),
-      shell: spec.shell,
+      shell: false,
     });
     const firstLine =
       (stdout || stderr)

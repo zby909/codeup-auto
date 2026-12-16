@@ -3,6 +3,7 @@ import {
   ExternalLink,
   FlaskConical,
   Folder,
+  Loader2,
   MoreHorizontal,
   Plus,
   Trash2,
@@ -34,6 +35,9 @@ interface WorkspaceHeaderProps {
   onChangeStatus: (statusId: string) => void;
   onSelectRunId: (runId: string) => void;
   onOpenNewRunModal: () => void;
+  updatingStatus?: boolean;
+  deletingRun?: boolean;
+  deletingLocalTask?: boolean;
   onDeleteRun: (runId: string) => void;
   onDeleteLocalTask: (detail: WorkitemDetail) => void;
 }
@@ -53,6 +57,9 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
   onChangeStatus,
   onSelectRunId,
   onOpenNewRunModal,
+  updatingStatus = false,
+  deletingRun = false,
+  deletingLocalTask = false,
   onDeleteRun,
   onDeleteLocalTask,
 }: WorkspaceHeaderProps) {
@@ -170,13 +177,16 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
           {!detail.isLocal && !detail.isTestcase && detail.workflowStatuses.length > 0 && (
             <select
               value={detail.statusId}
+              disabled={updatingStatus}
               onChange={(e) => onChangeStatus(e.target.value)}
-              className="h-7 rounded-md px-2 text-[12px] font-medium cursor-pointer wb-input"
-              title="直接切换云效任务状态"
+              className="h-7 rounded-md px-2 text-[12px] font-medium cursor-pointer wb-input disabled:opacity-60 disabled:cursor-wait"
+              title={updatingStatus ? '正在同步云效任务状态...' : '直接切换云效任务状态'}
             >
               {detail.workflowStatuses.map((st) => (
                 <option key={st.id} value={st.id}>
-                  {st.displayName}
+                  {updatingStatus && st.id === detail.statusId
+                    ? `${st.displayName} (更新中...)`
+                    : st.displayName}
                 </option>
               ))}
             </select>
@@ -201,6 +211,20 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
             </a>
           )}
 
+          {(deletingRun || deletingLocalTask) && (
+            <span
+              className="inline-flex h-7 items-center gap-1.5 px-2.5 rounded-md text-[11.5px] font-medium shrink-0"
+              style={{
+                backgroundColor: 'var(--warning-soft)',
+                border: '1px solid var(--warning-border)',
+                color: 'var(--warning)',
+              }}
+            >
+              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+              <span>{deletingRun ? '正在删除会话...' : '正在删除任务...'}</span>
+            </span>
+          )}
+
           {/* Object More Menu (Full Metadata + Danger Actions) */}
           <div ref={moreRef} className="relative">
             <button
@@ -219,7 +243,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
 
             {moreOpen && (
               <div
-                className="absolute right-0 top-8 w-72 rounded-xl shadow-xl z-40 overflow-hidden animate-panel-enter"
+                className="absolute right-0 top-8 w-72 max-h-[min(75vh,calc(100vh-110px))] overflow-y-auto rounded-xl shadow-xl z-40 animate-panel-enter"
                 style={{
                   backgroundColor: 'var(--surface-raised)',
                   border: '1px solid var(--line)',
@@ -305,29 +329,41 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
                     {activeRunId && (
                       <button
                         type="button"
+                        disabled={deletingRun}
                         onClick={() => {
+                          if (deletingRun) return;
                           setMoreOpen(false);
                           onDeleteRun(activeRunId);
                         }}
-                        className="w-full px-2.5 py-1.5 rounded-md text-left text-[12px] font-medium inline-flex items-center gap-2 transition-colors cursor-pointer hover:bg-[var(--danger-soft)]"
+                        className="w-full px-2.5 py-1.5 rounded-md text-left text-[12px] font-medium inline-flex items-center gap-2 transition-colors cursor-pointer hover:bg-[var(--danger-soft)] disabled:opacity-55 disabled:cursor-not-allowed"
                         style={{ color: 'var(--danger)' }}
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>删除当前运行会话</span>
+                        {deletingRun ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" />
+                        )}
+                        <span>{deletingRun ? '正在删除当前会话...' : '删除当前运行会话'}</span>
                       </button>
                     )}
                     {detail.isLocal && (
                       <button
                         type="button"
+                        disabled={deletingLocalTask}
                         onClick={() => {
+                          if (deletingLocalTask) return;
                           setMoreOpen(false);
                           onDeleteLocalTask(detail);
                         }}
-                        className="w-full px-2.5 py-1.5 rounded-md text-left text-[12px] font-medium inline-flex items-center gap-2 transition-colors cursor-pointer hover:bg-[var(--danger-soft)]"
+                        className="w-full px-2.5 py-1.5 rounded-md text-left text-[12px] font-medium inline-flex items-center gap-2 transition-colors cursor-pointer hover:bg-[var(--danger-soft)] disabled:opacity-55 disabled:cursor-not-allowed"
                         style={{ color: 'var(--danger)' }}
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>删除此本地任务</span>
+                        {deletingLocalTask ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" />
+                        )}
+                        <span>{deletingLocalTask ? '正在删除此本地任务...' : '删除此本地任务'}</span>
                       </button>
                     )}
                   </div>

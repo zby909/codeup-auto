@@ -189,7 +189,12 @@ export function resolvePiConfigDefaultModel(
   piModels: ModelOption[],
   homeDir = os.homedir()
 ): string {
-  const piAgentDir = path.join(homeDir, '.pi', 'agent');
+  const envAgentDir = process.env.PI_CODING_AGENT_DIR?.trim();
+  const piAgentDir = envAgentDir
+    ? envAgentDir.startsWith('~/') || envAgentDir.startsWith('~\\')
+      ? path.join(homeDir, envAgentDir.slice(2))
+      : path.resolve(envAgentDir)
+    : path.join(homeDir, '.pi', 'agent');
   let defaultProvider = '';
   let defaultModel = '';
 
