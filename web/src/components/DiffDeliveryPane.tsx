@@ -1377,7 +1377,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     const isScratch = run.repo_id === SCRATCH_REPO_ID;
     return (
       <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-[var(--canvas)]">
-        <div className="h-9 px-4 border-b border-[var(--line)] bg-[var(--surface-editor)] flex items-center justify-between gap-3 shrink-0 text-[11px]">
+        <div className="h-9 px-3 md:px-4 border-b border-[var(--line)] bg-[var(--surface-editor)] flex items-center justify-between gap-2 md:gap-3 shrink-0 text-[11px]">
           <div className="flex items-center gap-2 text-[var(--ink-secondary)] min-w-0">
             {isScratch ? (
               <span
@@ -1400,7 +1400,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
             )}
           </div>
           {run.worktree_path && (
-            <div className="flex items-center gap-0.5 shrink-0">
+            <div className="hidden md:flex items-center gap-0.5 shrink-0">
               <button
                 type="button"
                 disabled={openingTarget !== null}
@@ -1431,8 +1431,8 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
             </div>
           )}
         </div>
-        <div className="flex-1 overflow-y-auto p-6">
-          <div className="max-w-2xl mx-auto rounded-lg border border-[var(--line)] bg-[var(--surface-editor)] p-6 space-y-4">
+        <div className="flex-1 overflow-y-auto p-3.5 md:p-6">
+          <div className="max-w-2xl mx-auto rounded-lg border border-[var(--line)] bg-[var(--surface-editor)] p-4 md:p-6 space-y-4">
             <div className="space-y-1.5">
               <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
                 {isScratch ? '独立测试工作区（免 Git 交付）' : '非 Git 普通目录（免 Git 交付）'}
@@ -1461,7 +1461,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   type="button"
                   disabled={openingTarget !== null}
                   onClick={() => void handleOpenExternal('explorer')}
-                  className="btn-secondary h-8 px-3 text-xs"
+                  className="hidden md:inline-flex btn-secondary h-8 px-3 text-xs"
                 >
                   <FolderOpen className="w-3.5 h-3.5" />
                   <span>打开工作目录</span>
@@ -1784,7 +1784,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-[var(--canvas)]">
       {/* Crisp 36px Top Delivery Context Ribbon */}
-      <div className="h-9 px-5 border-b border-[var(--line)] bg-[var(--surface-editor)] flex items-center justify-between gap-2 shrink-0 text-[11px]">
+      <div className="h-9 px-3 md:px-5 border-b border-[var(--line)] bg-[var(--surface-editor)] flex items-center justify-between gap-2 shrink-0 text-[11px]">
         <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden text-[var(--ink-secondary)]">
           {repoDisplayName && (
             <>
@@ -1862,7 +1862,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 type="button"
                 disabled={openingTarget !== null}
                 onClick={() => void handleOpenExternal('vscode')}
-                className="inline-flex items-center gap-1 h-7 px-2 rounded text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition cursor-pointer disabled:opacity-45"
+                className="hidden md:inline-flex items-center gap-1 h-7 px-2 rounded text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition cursor-pointer disabled:opacity-45"
                 title={`在 VS Code 中打开 ${run.worktree_path}`}
               >
                 <Code2 className="w-3 h-3 text-[var(--ink-muted)]" />
@@ -1872,7 +1872,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 type="button"
                 disabled={openingTarget !== null}
                 onClick={() => void handleOpenExternal('explorer')}
-                className="inline-flex items-center gap-1 h-7 px-2 rounded text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition cursor-pointer disabled:opacity-45"
+                className="hidden md:inline-flex items-center gap-1 h-7 px-2 rounded text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition cursor-pointer disabled:opacity-45"
                 title={`在资源管理器中打开 ${run.worktree_path}`}
               >
                 <FolderOpen className="w-3 h-3 text-[var(--ink-muted)]" />
@@ -1882,7 +1882,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 type="button"
                 disabled={openingTarget !== null}
                 onClick={() => void handleOpenExternal('terminal')}
-                className="inline-flex items-center gap-1 h-7 px-2 rounded text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition cursor-pointer disabled:opacity-45"
+                className="hidden md:inline-flex items-center gap-1 h-7 px-2 rounded text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition cursor-pointer disabled:opacity-45"
                 title={`在终端中打开 ${run.worktree_path}`}
               >
                 <TerminalSquare className="w-3 h-3 text-[var(--ink-muted)]" />
@@ -1995,7 +1995,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       {/* Pinned Global Feedback Strip */}
       {feedback && (
         <div
-          className={`shrink-0 border-b px-5 py-1.5 text-xs font-medium flex items-start justify-between gap-3 ${
+          className={`shrink-0 border-b px-3 md:px-5 py-1.5 text-xs font-medium flex items-start justify-between gap-3 ${
             feedback.type === 'ok'
               ? 'border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]'
               : 'border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger)]'
@@ -2022,7 +2022,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       )}
 
       {/* Delivery-First Main Workspace */}
-      <div className="flex-1 overflow-y-auto px-5 py-4">
+      <div className="flex-1 overflow-y-auto px-3 py-3 md:px-5 md:py-4">
         <div className="max-w-[1320px] mx-auto space-y-3.5 animate-panel-enter">
           {/* Row 1: 3-Chip Live Status Overview */}
           <div className="grid grid-cols-1 @[560px]:grid-cols-3 gap-2">

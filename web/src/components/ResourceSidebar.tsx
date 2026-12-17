@@ -1,4 +1,4 @@
-import { memo, useMemo, useState, type ReactNode } from 'react';
+import { memo, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   Activity,
   ChevronDown,
@@ -11,6 +11,7 @@ import { SCRATCH_REPO_ID, type RunRecord } from '../types';
 interface ResourceSidebarProps {
   width: number;
   collapsed: boolean;
+  mobileVisible?: boolean;
   isResizing: boolean;
   allRuns: RunRecord[];
   activeRunId: string | null;
@@ -38,6 +39,7 @@ function getMiniRunLabel(run: RunRecord): string {
 export const ResourceSidebar = memo(function ResourceSidebar({
   width,
   collapsed,
+  mobileVisible = true,
   isResizing,
   allRuns,
   activeRunId,
@@ -73,25 +75,26 @@ export const ResourceSidebar = memo(function ResourceSidebar({
 
   const visibleMiniRuns = liveRuns.slice(0, 3);
 
+  const sidebarStyle: CSSProperties = {
+    ['--sidebar-w' as string]: collapsed ? '0px' : `${width}px`,
+    backgroundColor: 'var(--surface-nav)',
+  };
+
   return (
     <aside
-      style={{
-        width: collapsed ? 0 : width,
-        backgroundColor: 'var(--surface-nav)',
-        borderRight: collapsed ? 'none' : '1px solid var(--line)',
-      }}
-      className={`relative shrink-0 h-full flex flex-col min-h-0 overflow-hidden ${
-        collapsed ? 'pointer-events-none' : ''
-      }`}
-      aria-hidden={collapsed}
+      style={sidebarStyle}
+      className={`relative shrink-0 h-full flex-col min-h-0 overflow-hidden w-full md:w-[var(--sidebar-w)] ${
+        collapsed ? 'md:border-r-0 md:pointer-events-none' : 'md:border-r md:border-[var(--line)]'
+      } ${mobileVisible ? 'flex' : 'hidden md:flex'}`}
+      aria-hidden={collapsed && !mobileVisible}
     >
       {/* Main Sidebar List Content (kept mounted even while collapsed to preserve local filter state) */}
       <div className="flex-1 flex flex-col min-h-0 overflow-hidden">{children}</div>
 
       {/* Collapsible Mini Parallel Runs Dock — hidden cleanly when zero active/review runs */}
-      {liveRuns.length > 0 && !collapsed && (
+      {liveRuns.length > 0 && (
         <div
-          className="shrink-0"
+          className={`shrink-0 ${collapsed ? 'md:hidden' : ''}`}
           style={{
             borderTop: '1px solid var(--line)',
             backgroundColor: 'var(--surface-editor)',
@@ -223,7 +226,7 @@ export const ResourceSidebar = memo(function ResourceSidebar({
         </div>
       )}
 
-      {/* Draggable Right Resizer Handle */}
+      {/* Draggable Right Resizer Handle (desktop only) */}
       {!collapsed && (
         <div
           role="separator"
@@ -231,7 +234,7 @@ export const ResourceSidebar = memo(function ResourceSidebar({
           onMouseDown={onStartResize}
           onDoubleClick={onResetWidth}
           title="左右拖动调整资源栏宽度（双击恢复默认 304px）"
-          className="absolute top-0 right-0 bottom-0 w-1.5 translate-x-1/2 z-20 cursor-col-resize transition-colors"
+          className="hidden md:block absolute top-0 right-0 bottom-0 w-1.5 translate-x-1/2 z-20 cursor-col-resize transition-colors"
           style={{
             backgroundColor: isResizing ? 'var(--accent)' : 'transparent',
             opacity: isResizing ? 0.55 : 1,

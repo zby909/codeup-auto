@@ -255,17 +255,18 @@ export function UpdateModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/30 backdrop-blur-[2px] flex items-center justify-center p-4"
+      data-codeup-overlay="true"
+      className="fixed inset-0 z-50 bg-slate-950/30 backdrop-blur-[2px] flex items-center justify-center p-0 sm:p-4"
       onClick={() => {
         if (!isBusy) onClose();
       }}
     >
       <div
-        className="w-full max-w-2xl max-h-[86vh] rounded-xl border border-[#E4E4E7] bg-white shadow-2xl flex flex-col overflow-hidden"
+        className="w-full h-dvh sm:h-auto sm:max-w-2xl sm:max-h-[88dvh] rounded-none sm:rounded-xl border-0 sm:border border-[#E4E4E7] bg-white shadow-2xl flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-6 py-3.5 border-b border-[#E4E4E7] bg-white flex items-center justify-between gap-3 shrink-0">
+        <div className="px-4 sm:px-6 py-3.5 border-b border-[#E4E4E7] bg-white flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[#111113]">
               工作台版本与在线更新
@@ -298,7 +299,7 @@ export function UpdateModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-4 text-xs">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 text-xs">
           {/* Version Summary Card */}
           <div className="rounded-2xl border border-[#E5E7EB] bg-[#F8FAFC] p-4 flex items-center justify-between gap-4 flex-wrap">
             <div className="space-y-1.5 min-w-0">
@@ -513,7 +514,7 @@ export function UpdateModal({
         </div>
 
         {/* Footer */}
-        <div className="px-6 py-3.5 border-t border-[#F1F5F9] bg-[#F8FAFC] flex items-center justify-between gap-3 shrink-0">
+        <div className="px-4 sm:px-6 pt-3 pb-[max(0.875rem,env(safe-area-inset-bottom))] sm:py-3.5 border-t border-[#F1F5F9] bg-[#F8FAFC] flex items-center justify-between gap-3 flex-wrap shrink-0">
           <span className="text-[11px] text-[#71717A]">
             {updateInfo?.checkedAt
               ? `上次检查：${new Date(updateInfo.checkedAt).toLocaleTimeString('zh-CN', { hour12: false })}`

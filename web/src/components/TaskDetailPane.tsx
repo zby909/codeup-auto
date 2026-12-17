@@ -324,7 +324,7 @@ const YunxiaoAttachmentsSection = memo(function YunxiaoAttachmentsSection({
   });
 
   return (
-    <section className="rounded-xl border border-[#E4E4E7] bg-white p-5 space-y-3.5">
+    <section className="rounded-xl border border-[#E4E4E7] bg-white p-3.5 md:p-5 space-y-3.5">
       <div className="flex items-center justify-between gap-2 flex-wrap border-b border-[#F0F0F2] pb-2.5">
         <div className="flex items-center gap-2">
           <Paperclip className="w-3.5 h-3.5 text-[#52525B]" />
@@ -493,7 +493,7 @@ const DescriptionSection = memo(function DescriptionSection({
     const labels = detail.testcaseLabels || [];
     const steps = detail.testcaseSteps || [];
     return (
-      <section className="rounded-xl border border-[#E4E4E7] bg-white p-5 space-y-4">
+      <section className="rounded-xl border border-[#E4E4E7] bg-white p-3.5 md:p-5 space-y-4">
         <div className="flex items-center justify-between gap-2 flex-wrap border-b border-[#F0F0F2] pb-2.5">
           <div className="flex items-center gap-2">
             <h3 className="text-[13.5px] font-semibold text-[#111113] tracking-[-0.01em]">
@@ -539,8 +539,8 @@ const DescriptionSection = memo(function DescriptionSection({
         {detail.stepsMode === 'STEP' && steps.length > 0 ? (
           <div className="space-y-1.5">
             <div className="text-xs font-semibold text-[#3F3F46]">测试步骤与预期结果</div>
-            <div className="rounded-lg border border-[#E4E4E7] overflow-hidden">
-              <table className="w-full text-xs border-collapse">
+            <div className="rounded-lg border border-[#E4E4E7] overflow-x-auto">
+              <table className="w-full min-w-[440px] sm:min-w-0 text-xs border-collapse">
                 <thead>
                   <tr className="bg-[#FAFAFA] border-b border-[#E4E4E7] text-left text-[11px] font-semibold text-[#52525B]">
                     <th className="w-10 px-3 py-2 text-center">#</th>
@@ -598,7 +598,7 @@ const DescriptionSection = memo(function DescriptionSection({
   }
 
   return (
-    <section className="rounded-xl border border-[#E4E4E7] bg-white p-5 space-y-3.5">
+    <section className="rounded-xl border border-[#E4E4E7] bg-white p-3.5 md:p-5 space-y-3.5">
       <div className="flex items-center justify-between gap-2 flex-wrap border-b border-[#F0F0F2] pb-2.5">
         <h3 className="text-[13.5px] font-semibold text-[#111113] tracking-[-0.01em]">
           需求 / 缺陷描述
@@ -709,7 +709,7 @@ const CommentsSection = memo(function CommentsSection({
   };
 
   return (
-    <section className="rounded-xl border border-[#E4E4E7] bg-white p-5 space-y-3.5">
+    <section className="rounded-xl border border-[#E4E4E7] bg-white p-3.5 md:p-5 space-y-3.5">
       <div className="flex items-center justify-between border-b border-[#F0F0F2] pb-2.5">
         <h3 className="text-[13.5px] font-semibold text-[#111113] tracking-[-0.01em]">
           云效评论
@@ -1059,7 +1059,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
             savedScrollTopRef.current = el.scrollTop;
           }
         }}
-        className="flex-1 min-w-0 overflow-y-auto px-6 py-5"
+        className="flex-1 min-w-0 overflow-y-auto px-3.5 py-3.5 md:px-6 md:py-5"
         style={{ backgroundColor: 'var(--surface-editor)' }}
       >
         <div className="max-w-[920px] space-y-5 animate-panel-enter">
@@ -1178,7 +1178,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
           }
         }}
         onDrop={handleDrop}
-        className={`w-[348px] max-w-full shrink-0 flex flex-col min-h-0 transition-transform duration-150 ${
+        className={`w-full sm:w-[360px] @[900px]:w-[348px] max-w-full shrink-0 flex flex-col min-h-0 transition-transform duration-150 ${
           drawerOpen
             ? 'absolute inset-y-0 right-0 z-30 shadow-2xl translate-x-0 @[900px]:static @[900px]:shadow-none'
             : 'hidden @[900px]:flex'
@@ -1518,7 +1518,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
         {/* Fixed Bottom Command Deck Footer (58px) */}
         {commandDeckFooter && (
           <div
-            className="shrink-0 px-4 py-3"
+            className="shrink-0 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] @[900px]:py-3"
             style={{
               backgroundColor: 'var(--surface-editor)',
               borderTop: '1px solid var(--line)',
@@ -1532,7 +1532,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
       {/* Narrow-Screen Bottom Summary Bar (<900px workspace width) */}
       {commandDeckFooter && (
         <div
-          className="@[900px]:hidden h-12 shrink-0 px-4 flex items-center justify-between gap-3"
+          className="@[900px]:hidden shrink-0 px-3 @[560px]:px-4 py-2 @[560px]:py-0 @[560px]:h-12 flex flex-col @[560px]:flex-row @[560px]:items-center @[560px]:justify-between gap-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] @[560px]:pb-0"
           style={{
             backgroundColor: 'var(--surface-editor)',
             borderTop: '1px solid var(--line)',
@@ -1541,16 +1541,24 @@ export const TaskDetailPane = memo(function TaskDetailPane({
           <button
             type="button"
             onClick={() => setDrawerOpen(true)}
-            className="inline-flex items-center gap-2 text-[12px] font-medium cursor-pointer min-w-0"
+            className="inline-flex items-center justify-between @[560px]:justify-start gap-2 text-[12px] font-medium cursor-pointer min-w-0 w-full @[560px]:w-auto"
             style={{ color: 'var(--ink-primary)' }}
           >
-            <PanelRightOpen className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
-            <span className="truncate">
-              {narrowSummaryLabel || 'AI 补充与启动配置'}
-              {supplementsTotal > 0 ? ` · 补充 +${supplementsTotal}` : ''}
+            <span className="inline-flex items-center gap-2 min-w-0">
+              <PanelRightOpen className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
+              <span className="truncate">
+                {narrowSummaryLabel || 'AI 补充与启动配置'}
+                {supplementsTotal > 0 ? ` · 补充 +${supplementsTotal}` : ''}
+              </span>
+            </span>
+            <span
+              className="@[560px]:hidden text-[11px] font-medium shrink-0"
+              style={{ color: 'var(--accent)' }}
+            >
+              展开配置
             </span>
           </button>
-          <div className="shrink-0">{commandDeckFooter}</div>
+          <div className="w-full @[560px]:w-auto shrink-0">{commandDeckFooter}</div>
         </div>
       )}
 
@@ -1561,11 +1569,11 @@ export const TaskDetailPane = memo(function TaskDetailPane({
         createPortal(
           <div
             data-codeup-overlay="true"
-            className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-6"
+            className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-6"
             onClick={() => setPreviewDoc(null)}
           >
             <div
-              className="w-full max-w-3xl max-h-[82vh] rounded-xl shadow-2xl flex flex-col overflow-hidden"
+              className="w-full max-w-3xl max-h-[90dvh] sm:max-h-[82vh] rounded-xl shadow-2xl flex flex-col overflow-hidden"
               style={{
                 backgroundColor: 'var(--surface-raised)',
                 border: '1px solid var(--line)',

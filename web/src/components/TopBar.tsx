@@ -4,13 +4,16 @@ import {
   ArrowUpCircle,
   Bell,
   BellOff,
+  BookOpen,
   Building2,
   Check,
   ChevronDown,
   FlaskConical,
   Link2,
+  Moon,
   Plus,
   RefreshCw,
+  Sun,
 } from 'lucide-react';
 import type {
   SafeYunxiaoProfile,
@@ -42,6 +45,9 @@ interface TopBarProps {
   hasUpdate: boolean;
   updateBusy: boolean;
   updateLatestVersion?: string;
+  isDark?: boolean;
+  onToggleTheme?: () => void;
+  onOpenHelp?: () => void;
   onSwitchYunxiaoProfile: (profileId: string) => Promise<void>;
   onChangeProject: (projectId: string) => void;
   onChangeSprint: (sprintId: string) => void;
@@ -76,6 +82,9 @@ export const TopBar = memo(function TopBar({
   hasUpdate,
   updateBusy,
   updateLatestVersion,
+  isDark = false,
+  onToggleTheme,
+  onOpenHelp,
   onSwitchYunxiaoProfile,
   onChangeProject,
   onChangeSprint,
@@ -180,15 +189,15 @@ export const TopBar = memo(function TopBar({
 
   return (
     <header
-      className="h-10 shrink-0 px-3 flex items-center justify-between gap-3 relative z-30 select-none"
+      className="h-11 md:h-10 shrink-0 px-2.5 md:px-3 flex items-center justify-between gap-1.5 md:gap-3 relative z-30 select-none"
       style={{
         backgroundColor: 'var(--surface-editor)',
         borderBottom: '1px solid var(--line)',
       }}
     >
       {/* Left: Crisp Monochrome Brand Mark + Source Context Breadcrumb */}
-      <div className="flex items-center gap-1.5 min-w-0">
-        <div className="flex items-center gap-2 shrink-0 pr-1.5">
+      <div className="flex items-center gap-1 md:gap-1.5 min-w-0 flex-1">
+        <div className="flex items-center gap-2 shrink-0 md:pr-1.5">
           <span
             className="w-5 h-5 rounded-[5px] flex items-center justify-center text-[10px] font-mono font-bold shrink-0"
             style={{
@@ -199,24 +208,24 @@ export const TopBar = memo(function TopBar({
             C
           </span>
           <span
-            className="text-[13px] font-bold tracking-[-0.025em] leading-none"
+            className="hidden sm:inline text-[13px] font-bold tracking-[-0.025em] leading-none"
             style={{ color: 'var(--ink-primary)' }}
           >
             CODEUP
           </span>
         </div>
 
-        <span className="h-3.5 w-px shrink-0" style={{ backgroundColor: 'var(--line)' }} />
+        <span className="hidden sm:inline-block h-3.5 w-px shrink-0" style={{ backgroundColor: 'var(--line)' }} />
 
         {/* Dynamic Source Breadcrumb (Projex: Profile/Project/Sprint | Testhub: Profile/TestRepo) */}
-        <div className="flex items-center gap-0.5 min-w-0">
+        <div className="flex items-center gap-0.5 min-w-0 flex-1 sm:flex-initial">
           {yunxiaoProfiles.length > 1 && (
             <>
               <select
                 value={activeProfile?.id || ''}
                 disabled={switchingProfile || loading}
                 onChange={(e) => void handleSelectProfile(e.target.value)}
-                className="bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-2 py-1 text-[12.5px] font-medium focus:outline-none max-w-[130px] truncate transition cursor-pointer disabled:opacity-50"
+                className="hidden md:block bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-2 py-1 text-[12.5px] font-medium focus:outline-none max-w-[130px] truncate transition cursor-pointer disabled:opacity-50"
                 style={{ color: 'var(--ink-primary)' }}
                 title="切换公司云效主体"
               >
@@ -226,23 +235,23 @@ export const TopBar = memo(function TopBar({
                   </option>
                 ))}
               </select>
-              <span className="text-xs select-none" style={{ color: 'var(--border-strong)' }}>
+              <span className="hidden md:inline text-xs select-none" style={{ color: 'var(--border-strong)' }}>
                 /
               </span>
             </>
           )}
 
           {sidebarMode === 'testhub' ? (
-            <div className="inline-flex items-center gap-1 min-w-0">
+            <div className="inline-flex items-center gap-1 min-w-0 flex-1 sm:flex-initial">
               <FlaskConical
-                className="w-3.5 h-3.5 shrink-0 ml-1"
+                className="w-3.5 h-3.5 shrink-0 ml-0.5 sm:ml-1"
                 style={{ color: 'var(--accent)' }}
               />
               <select
                 value={selectedTestRepoId}
                 disabled={loadingTestRepos || testRepos.length === 0}
                 onChange={(e) => onSelectTestRepo(e.target.value)}
-                className="bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-1.5 py-1 text-[12.5px] font-medium focus:outline-none max-w-[240px] truncate transition cursor-pointer disabled:opacity-50"
+                className="bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-1 sm:px-1.5 py-1 text-[12px] sm:text-[12.5px] font-medium focus:outline-none max-w-[165px] sm:max-w-[240px] truncate transition cursor-pointer disabled:opacity-50"
                 style={{ color: 'var(--ink-primary)' }}
                 title="选择云效测试用例库"
               >
@@ -262,7 +271,7 @@ export const TopBar = memo(function TopBar({
               <select
                 value={projectId}
                 onChange={(e) => onChangeProject(e.target.value)}
-                className="bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-2 py-1 text-[12.5px] font-medium focus:outline-none max-w-[175px] truncate transition cursor-pointer"
+                className="bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-1 sm:px-2 py-1 text-[12px] sm:text-[12.5px] font-medium focus:outline-none max-w-[105px] sm:max-w-[175px] truncate transition cursor-pointer"
                 style={{ color: 'var(--ink-primary)' }}
                 title="选择云效项目"
               >
@@ -276,14 +285,14 @@ export const TopBar = memo(function TopBar({
                 ))}
               </select>
 
-              <span className="text-xs select-none" style={{ color: 'var(--border-strong)' }}>
+              <span className="text-xs select-none shrink-0" style={{ color: 'var(--border-strong)' }}>
                 /
               </span>
 
               <select
                 value={sprintId}
                 onChange={(e) => onChangeSprint(e.target.value)}
-                className="bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-2 py-1 text-[12.5px] font-normal focus:outline-none max-w-[170px] truncate transition cursor-pointer"
+                className="bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-1 sm:px-2 py-1 text-[12px] sm:text-[12.5px] font-normal focus:outline-none max-w-[92px] sm:max-w-[170px] truncate transition cursor-pointer"
                 style={{ color: 'var(--ink-secondary)' }}
                 title="选择云效迭代"
               >
@@ -304,7 +313,7 @@ export const TopBar = memo(function TopBar({
         />
 
         {/* Source Utility Actions */}
-        <div className="flex items-center gap-0.5">
+        <div className="flex items-center gap-0.5 shrink-0">
           <div className="relative" ref={urlMenuRef}>
             <button
               type="button"
@@ -312,12 +321,13 @@ export const TopBar = memo(function TopBar({
                 setUrlOpen((v) => !v);
                 setUrlError('');
               }}
-              className="inline-flex h-7 items-center gap-1.5 px-2 rounded-md text-[12px] font-medium transition cursor-pointer hover:bg-[var(--surface-hover)]"
+              className="inline-flex h-7 items-center gap-1.5 px-1.5 sm:px-2 rounded-md text-[12px] font-medium transition cursor-pointer hover:bg-[var(--surface-hover)]"
               style={{
                 backgroundColor: urlOpen ? 'var(--surface-hover)' : 'transparent',
                 color: urlOpen ? 'var(--ink-primary)' : 'var(--ink-secondary)',
               }}
               title="粘贴云效迭代、工作项或测试用例链接快速定位"
+              aria-label="粘贴云效链接"
             >
               <Link2 className="w-3.5 h-3.5" />
               <span className="hidden md:inline">粘贴链接</span>
@@ -325,7 +335,7 @@ export const TopBar = memo(function TopBar({
 
             {urlOpen && (
               <div
-                className="absolute left-0 top-9 w-96 rounded-xl shadow-xl p-4 z-50 animate-panel-enter"
+                className="fixed inset-x-3 top-12 sm:absolute sm:inset-x-auto sm:left-0 sm:top-9 sm:w-96 rounded-xl shadow-xl p-4 z-50 animate-panel-enter"
                 style={{
                   backgroundColor: 'var(--surface-raised)',
                   border: '1px solid var(--line)',
@@ -404,14 +414,14 @@ export const TopBar = memo(function TopBar({
       </div>
 
       {/* Right: Simultaneous Parallel Status Chips + Local Task + Notifications + Account */}
-      <div className="flex items-center gap-1.5 shrink-0">
-        {/* Parallel Run & Review Status Chips — simultaneously visible! */}
+      <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+        {/* Parallel Run & Review Status Chips — compact on mobile, full on desktop */}
         <div className="flex items-center gap-1">
           {activeRunCount > 0 && (
             <button
               type="button"
               onClick={onOpenRunsDrawer}
-              className="inline-flex h-7 items-center gap-1.5 px-2.5 rounded-md text-[12px] font-medium transition cursor-pointer"
+              className="inline-flex h-7 items-center gap-1 sm:gap-1.5 px-1.5 sm:px-2.5 rounded-md text-[11.5px] sm:text-[12px] font-medium transition cursor-pointer"
               style={{
                 backgroundColor: 'var(--running-soft)',
                 color: 'var(--running)',
@@ -423,7 +433,10 @@ export const TopBar = memo(function TopBar({
                 className="w-1.5 h-1.5 rounded-full animate-pulse"
                 style={{ backgroundColor: 'var(--running)' }}
               />
-              <span className="tabular-nums">运行 {activeRunCount}</span>
+              <span className="tabular-nums">
+                <span className="hidden sm:inline">运行 </span>
+                {activeRunCount}
+              </span>
             </button>
           )}
 
@@ -431,7 +444,7 @@ export const TopBar = memo(function TopBar({
             <button
               type="button"
               onClick={onOpenRunsDrawer}
-              className="inline-flex h-7 items-center gap-1.5 px-2.5 rounded-md text-[12px] font-medium transition cursor-pointer hover:bg-[var(--surface-hover)]"
+              className="hidden sm:inline-flex h-7 items-center gap-1.5 px-2.5 rounded-md text-[12px] font-medium transition cursor-pointer hover:bg-[var(--surface-hover)]"
               style={{
                 backgroundColor: 'var(--surface-subtle)',
                 color: 'var(--ink-primary)',
@@ -451,7 +464,7 @@ export const TopBar = memo(function TopBar({
             <button
               type="button"
               onClick={onOpenRunsDrawer}
-              className="inline-flex h-7 items-center gap-1.5 px-2 rounded-md text-[12px] font-medium transition cursor-pointer hover:bg-[var(--surface-hover)]"
+              className="hidden md:inline-flex h-7 items-center gap-1.5 px-2 rounded-md text-[12px] font-medium transition cursor-pointer hover:bg-[var(--surface-hover)]"
               style={{ color: 'var(--ink-secondary)' }}
               title="打开全局运行中心：查看所有历史会话与清理 Worktree"
             >
@@ -473,7 +486,7 @@ export const TopBar = memo(function TopBar({
           <button
             type="button"
             onClick={() => onOpenSettings('repos')}
-            className="inline-flex h-7 items-center gap-1 px-2.5 rounded-md text-[12px] font-medium transition cursor-pointer"
+            className="hidden md:inline-flex h-7 items-center gap-1 px-2.5 rounded-md text-[12px] font-medium transition cursor-pointer"
             style={{
               backgroundColor: 'var(--warning-soft)',
               border: '1px solid var(--warning-border)',
@@ -488,22 +501,23 @@ export const TopBar = memo(function TopBar({
         <button
           type="button"
           onClick={onOpenNewLocalTask}
-          className="inline-flex h-7 items-center gap-1 px-2 rounded-md text-[12px] font-medium transition cursor-pointer hover:bg-[var(--surface-hover)]"
+          className="inline-flex h-7 items-center gap-1 px-1.5 sm:px-2 rounded-md text-[12px] font-medium transition cursor-pointer hover:bg-[var(--surface-hover)]"
           style={{ color: 'var(--ink-secondary)' }}
           title="新建本地自定义任务"
+          aria-label="新建本地自定义任务"
         >
           <Plus className="w-3.5 h-3.5" />
           <span className="hidden lg:inline">本地任务</span>
         </button>
 
-        <span className="h-3.5 w-px mx-0.5" style={{ backgroundColor: 'var(--line)' }} />
+        <span className="hidden sm:inline-block h-3.5 w-px mx-0.5" style={{ backgroundColor: 'var(--line)' }} />
 
         {notificationSupported && (
           <button
             type="button"
             onClick={onToggleNotifications}
             aria-label={notificationsEnabled ? '关闭桌面通知' : '开启桌面通知'}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md transition cursor-pointer hover:bg-[var(--surface-hover)]"
+            className="hidden sm:inline-flex h-7 w-7 items-center justify-center rounded-md transition cursor-pointer hover:bg-[var(--surface-hover)]"
             style={
               notificationsEnabled
                 ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }
@@ -584,7 +598,7 @@ export const TopBar = memo(function TopBar({
             </button>
 
             {profileMenuOpen && (
-              <div className="absolute right-0 top-9 w-72 rounded-xl border border-[#E4E4E7] bg-white shadow-xl p-1.5 z-50 space-y-1">
+              <div className="absolute right-0 top-9 w-72 max-w-[calc(100vw-24px)] rounded-xl border border-[#E4E4E7] bg-white shadow-xl p-1.5 z-50 space-y-1">
                 <div className="px-2.5 py-1.5 border-b border-[#F0F0F2]">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-[#111113] truncate">
@@ -651,7 +665,7 @@ export const TopBar = memo(function TopBar({
                   </div>
                 )}
 
-                <div className="pt-1 border-t border-[#F0F0F2]">
+                <div className="pt-1 border-t border-[#F0F0F2] space-y-0.5">
                   <button
                     type="button"
                     onClick={() => {
@@ -663,6 +677,32 @@ export const TopBar = memo(function TopBar({
                     <Plus className="w-3.5 h-3.5" />
                     <span>管理 / 新增其他公司主体...</span>
                   </button>
+                  {onToggleTheme && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onToggleTheme();
+                        setProfileMenuOpen(false);
+                      }}
+                      className="md:hidden w-full px-2.5 py-1.5 rounded-lg text-left text-[11.5px] font-medium text-[#3F3F46] hover:bg-[#F4F4F5] flex items-center gap-1.5 transition cursor-pointer"
+                    >
+                      {isDark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+                      <span>{isDark ? '切换为浅色模式' : '切换为暗色模式'}</span>
+                    </button>
+                  )}
+                  {onOpenHelp && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        onOpenHelp();
+                      }}
+                      className="md:hidden w-full px-2.5 py-1.5 rounded-lg text-left text-[11.5px] font-medium text-[#3F3F46] hover:bg-[#F4F4F5] flex items-center gap-1.5 transition cursor-pointer"
+                    >
+                      <BookOpen className="w-3.5 h-3.5" />
+                      <span>使用说明与 Token 权限</span>
+                    </button>
+                  )}
                 </div>
               </div>
             )}

@@ -311,6 +311,9 @@ export function CreateBugModal({
     });
     setSubject(draft.subject);
     setDescription(draft.description);
+    setDescViewMode(
+      typeof window !== 'undefined' && window.innerWidth < 768 ? 'edit' : 'split'
+    );
     setCreatedBug(null);
     setSubmitErr('');
     setMetaErr('');
@@ -859,7 +862,7 @@ export function CreateBugModal({
 
   const modalNode = (
     <div
-      className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-5"
+      className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[2px] flex items-center justify-center p-0 sm:p-5"
       onClick={(e) => {
         if (e.target === e.currentTarget && !submitting) {
           handleSafeClose();
@@ -871,11 +874,11 @@ export function CreateBugModal({
         role="dialog"
         aria-modal="true"
         aria-label="提云效缺陷（Bug）"
-        className="w-[min(96vw,1080px)] max-w-5xl max-h-[92vh] rounded-xl border border-[#E4E4E7] bg-white shadow-2xl flex flex-col overflow-hidden"
+        className="w-full h-dvh sm:h-auto sm:w-[min(96vw,1080px)] sm:max-w-5xl sm:max-h-[92dvh] rounded-none sm:rounded-xl border-0 sm:border border-[#E4E4E7] bg-white shadow-2xl flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-5 py-3.5 border-b border-[#E4E4E7] flex items-center justify-between gap-3 shrink-0">
+        <div className="px-3.5 sm:px-5 py-3 sm:py-3.5 border-b border-[#E4E4E7] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <span className="w-7 h-7 rounded-md bg-rose-50 border border-rose-200 text-rose-600 inline-flex items-center justify-center shrink-0">
               <Bug className="w-4 h-4" />
@@ -884,7 +887,7 @@ export function CreateBugModal({
               <h3 className="text-sm font-semibold text-[#111113] leading-snug">
                 提云效缺陷（Bug）
               </h3>
-              <p className="text-[11px] text-[#71717A] truncate">
+              <p className="hidden sm:block text-[11px] text-[#71717A] truncate">
                 自动带入实测报告与工作区截图；支持 Markdown 实时预览、多人参与者与关联已有 Bug / 需求
               </p>
             </div>
@@ -901,7 +904,7 @@ export function CreateBugModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+        <div className="flex-1 overflow-y-auto px-3.5 sm:px-5 py-3.5 sm:py-4 space-y-4">
           {createdBug ? (
             <div className="rounded-xl border border-emerald-200 bg-emerald-50/75 p-4 space-y-3">
               <div className="flex items-start gap-2.5">
@@ -1527,7 +1530,7 @@ export function CreateBugModal({
                     <button
                       type="button"
                       onClick={() => setDescViewMode('split')}
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded cursor-pointer transition ${
+                      className={`hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded cursor-pointer transition ${
                         descViewMode === 'split'
                           ? 'bg-white text-[#111113] font-medium shadow-2xs border border-[#E4E4E7]'
                           : 'text-[#52525B] hover:text-[#111113]'
@@ -1745,7 +1748,7 @@ export function CreateBugModal({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3 border-t border-[#E4E4E7] bg-[#FAFAFA] flex items-center justify-between gap-2 flex-wrap shrink-0">
+        <div className="px-3.5 sm:px-5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:py-3 border-t border-[#E4E4E7] bg-[#FAFAFA] flex items-center justify-between gap-2 flex-wrap shrink-0">
           <div className="flex items-center gap-1.5 flex-wrap">
             <button
               type="button"
@@ -1765,7 +1768,7 @@ export function CreateBugModal({
                 type="button"
                 disabled={openingFolder}
                 onClick={() => void handleOpenFolder()}
-                className="btn-secondary h-8 px-2.5 text-xs"
+                className="hidden md:inline-flex btn-secondary h-8 px-2.5 text-xs"
                 title={`在资源管理器打开截图所在工作目录：${worktreePath}`}
               >
                 <FolderOpen className="w-3.5 h-3.5" />
@@ -1774,7 +1777,7 @@ export function CreateBugModal({
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 ml-auto">
             <button
               type="button"
               disabled={submitting}

@@ -61,7 +61,7 @@ export const ActivityRail = memo(function ActivityRail({
   return (
     <nav
       aria-label="主功能导航轨"
-      className="w-12 shrink-0 h-full flex flex-col items-center justify-between py-2.5 select-none z-20"
+      className="hidden md:flex w-12 shrink-0 h-full flex-col items-center justify-between py-2.5 select-none z-20"
       style={{
         backgroundColor: 'var(--rail)',
         borderRight: '1px solid var(--rail-border)',
@@ -211,6 +211,117 @@ export const ActivityRail = memo(function ActivityRail({
           )}
         </button>
       </div>
+    </nav>
+  );
+});
+
+interface MobileBottomNavProps {
+  sidebarMode: SidebarMode;
+  activeRunCount: number;
+  waitingReviewCount: number;
+  needsSetupDot: boolean;
+  onSelectMode: (mode: SidebarMode) => void;
+  onOpenRunsDrawer: () => void;
+  onOpenSettings: () => void;
+}
+
+export const MobileBottomNav = memo(function MobileBottomNav({
+  sidebarMode,
+  activeRunCount,
+  waitingReviewCount,
+  needsSetupDot,
+  onSelectMode,
+  onOpenRunsDrawer,
+  onOpenSettings,
+}: MobileBottomNavProps) {
+  const itemCls =
+    'relative flex-1 flex flex-col items-center justify-center gap-0.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer active:scale-95';
+
+  return (
+    <nav
+      aria-label="移动端底部导航"
+      data-testid="mobile-bottom-nav"
+      className="md:hidden shrink-0 flex items-stretch select-none pb-safe z-20"
+      style={{
+        backgroundColor: 'var(--surface-editor)',
+        borderTop: '1px solid var(--line)',
+      }}
+    >
+      <button
+        type="button"
+        onClick={() => onSelectMode('projex')}
+        className={itemCls}
+        style={{
+          color: sidebarMode === 'projex' ? 'var(--accent)' : 'var(--ink-muted)',
+        }}
+      >
+        <Layers className="w-[18px] h-[18px]" />
+        <span>工作项</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => onSelectMode('testhub')}
+        className={itemCls}
+        style={{
+          color: sidebarMode === 'testhub' ? 'var(--accent)' : 'var(--ink-muted)',
+        }}
+      >
+        <FlaskConical className="w-[18px] h-[18px]" />
+        <span>用例库</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={onOpenRunsDrawer}
+        className={itemCls}
+        style={{
+          color:
+            activeRunCount > 0
+              ? 'var(--running)'
+              : waitingReviewCount > 0
+                ? 'var(--success)'
+                : 'var(--ink-muted)',
+        }}
+      >
+        <span className="relative inline-flex">
+          <Activity className="w-[18px] h-[18px]" />
+          {activeRunCount > 0 ? (
+            <span
+              className="absolute -top-1 -right-2 min-w-[14px] h-[14px] px-0.5 rounded-full text-[9px] font-mono font-bold flex items-center justify-center leading-none"
+              style={{ backgroundColor: 'var(--running)', color: 'var(--primary-on)' }}
+            >
+              {activeRunCount > 9 ? '9+' : activeRunCount}
+            </span>
+          ) : waitingReviewCount > 0 ? (
+            <span
+              className="absolute -top-1 -right-2 min-w-[14px] h-[14px] px-0.5 rounded-full text-[9px] font-mono font-bold flex items-center justify-center leading-none"
+              style={{ backgroundColor: 'var(--success)', color: 'var(--primary-on)' }}
+            >
+              {waitingReviewCount > 9 ? '9+' : waitingReviewCount}
+            </span>
+          ) : null}
+        </span>
+        <span>运行</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={onOpenSettings}
+        className={itemCls}
+        style={{ color: 'var(--ink-muted)' }}
+      >
+        <span className="relative inline-flex">
+          <Settings className="w-[18px] h-[18px]" />
+          {needsSetupDot && (
+            <span
+              className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full"
+              style={{ backgroundColor: 'var(--warning)' }}
+            />
+          )}
+        </span>
+        <span>设置</span>
+      </button>
     </nav>
   );
 });

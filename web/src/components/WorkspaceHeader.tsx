@@ -1,5 +1,6 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   ExternalLink,
   FlaskConical,
   Folder,
@@ -31,6 +32,7 @@ interface WorkspaceHeaderProps {
   repos: RepoRecord[];
   runEventCount: number;
   bannerError: string;
+  onMobileBack?: () => void;
   onChangeTab: (tab: WorkspaceTab) => void;
   onChangeStatus: (statusId: string) => void;
   onSelectRunId: (runId: string) => void;
@@ -53,6 +55,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
   repos,
   runEventCount,
   bannerError,
+  onMobileBack,
   onChangeTab,
   onChangeStatus,
   onSelectRunId,
@@ -104,11 +107,25 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
         borderBottom: '1px solid var(--line)',
       }}
     >
-      {/* Row 1 (40px): Serial + Priority + Single-Line Title | Status + External Link + More Menu */}
-      <div className="h-10 px-4 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+      {/* Row 1 (40px): Mobile Back + Serial + Priority + Single-Line Title | Status + External Link + More Menu */}
+      <div className="h-11 md:h-10 px-2.5 md:px-4 flex items-center justify-between gap-2 md:gap-3">
+        <div className="flex items-center gap-1.5 md:gap-2.5 min-w-0 flex-1">
+          {onMobileBack && (
+            <button
+              type="button"
+              onClick={onMobileBack}
+              data-testid="mobile-back-btn"
+              aria-label="返回列表"
+              title="返回任务列表"
+              className="md:hidden h-8 w-8 -ml-1 inline-flex items-center justify-center rounded-md shrink-0 cursor-pointer transition-colors hover:bg-[var(--surface-hover)]"
+              style={{ color: 'var(--ink-primary)' }}
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+          )}
+
           <span
-            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded font-mono text-[12px] font-semibold shrink-0"
+            className="inline-flex items-center gap-1.5 px-1.5 md:px-2 py-0.5 rounded font-mono text-[11px] md:text-[12px] font-semibold shrink-0"
             style={{
               backgroundColor: 'var(--surface-subtle)',
               color: 'var(--ink-primary)',
@@ -126,7 +143,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
 
           {detail.isTestcase && detail.priority && detail.priority !== '-' && (
             <span
-              className="px-1.5 py-0.5 rounded font-mono text-[11px] font-semibold shrink-0"
+              className="hidden sm:inline-flex px-1.5 py-0.5 rounded font-mono text-[11px] font-semibold shrink-0"
               style={{
                 backgroundColor: 'var(--accent-soft)',
                 color: 'var(--accent)',
@@ -137,7 +154,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
           )}
 
           <h1
-            className="text-[16px] font-semibold leading-snug tracking-[-0.015em] truncate"
+            className="text-[14px] md:text-[16px] font-semibold leading-snug tracking-[-0.015em] truncate"
             style={{ color: 'var(--ink-primary)' }}
             title={detail.subject}
           >
@@ -146,10 +163,10 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
         </div>
 
         {/* Right Primary Object Controls */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 md:gap-1.5 shrink-0">
           {detail.isTestcase && (
             <span
-              className="inline-flex h-7 items-center gap-1 px-2.5 rounded-md text-[11.5px] font-medium"
+              className="hidden sm:inline-flex h-7 items-center gap-1 px-2.5 rounded-md text-[11.5px] font-medium"
               style={{
                 backgroundColor: 'var(--surface-subtle)',
                 border: '1px solid var(--line)',
@@ -164,7 +181,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
 
           {detail.isLocal && (
             <span
-              className="inline-flex h-7 items-center px-2.5 rounded-md text-[11.5px] font-medium"
+              className="hidden sm:inline-flex h-7 items-center px-2.5 rounded-md text-[11.5px] font-medium"
               style={{
                 backgroundColor: 'var(--accent-soft)',
                 color: 'var(--accent)',
@@ -179,7 +196,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
               value={detail.statusId}
               disabled={updatingStatus}
               onChange={(e) => onChangeStatus(e.target.value)}
-              className="h-7 rounded-md px-2 text-[12px] font-medium cursor-pointer wb-input disabled:opacity-60 disabled:cursor-wait"
+              className="h-7 max-w-[92px] sm:max-w-none truncate rounded-md px-1.5 sm:px-2 text-[11.5px] sm:text-[12px] font-medium cursor-pointer wb-input disabled:opacity-60 disabled:cursor-wait"
               title={updatingStatus ? '正在同步云效任务状态...' : '直接切换云效任务状态'}
             >
               {detail.workflowStatuses.map((st) => (
@@ -255,7 +272,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
 
             {moreOpen && (
               <div
-                className="absolute right-0 top-8 w-72 max-h-[min(75vh,calc(100vh-110px))] overflow-y-auto rounded-xl shadow-xl z-40 animate-panel-enter"
+                className="absolute right-0 top-8 w-72 max-w-[calc(100vw-24px)] max-h-[min(75vh,calc(100vh-110px))] overflow-y-auto rounded-xl shadow-xl z-40 animate-panel-enter"
                 style={{
                   backgroundColor: 'var(--surface-raised)',
                   border: '1px solid var(--line)',
@@ -387,14 +404,17 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
       </div>
 
       {/* Row 2 (36px): Object View Switcher Tabs + High-Signal Inline Meta + Session Picker */}
-      <div className="h-9 px-4 flex items-center justify-between gap-3">
-        <nav aria-label="工作区视图切换" className="flex items-center gap-4 h-full shrink-0">
+      <div className="h-9 px-2.5 md:px-4 flex items-center justify-between gap-2 md:gap-3">
+        <nav
+          aria-label="工作区视图切换"
+          className="flex items-center gap-3 md:gap-4 h-full min-w-0 overflow-x-auto no-scrollbar"
+        >
           {/* View 1: Task/Testcase Brief */}
           <button
             type="button"
             onClick={() => onChangeTab('context')}
             title={`${detail.isTestcase ? '用例简报' : '任务简报'} (Alt+1)`}
-            className="relative h-full inline-flex items-center gap-1.5 text-[13px] transition-colors cursor-pointer whitespace-nowrap"
+            className="relative h-full inline-flex items-center gap-1 md:gap-1.5 text-[12.5px] md:text-[13px] transition-colors cursor-pointer whitespace-nowrap shrink-0"
             style={{
               color: workspaceTab === 'context' ? 'var(--ink-primary)' : 'var(--ink-secondary)',
               fontWeight: workspaceTab === 'context' ? 600 : 500,
@@ -425,7 +445,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
             type="button"
             onClick={() => onChangeTab('stream')}
             title={`${detail.isTestcase ? '测试会话' : '执行会话'} (Alt+2)`}
-            className="relative h-full inline-flex items-center gap-1.5 text-[13px] transition-colors cursor-pointer whitespace-nowrap"
+            className="relative h-full inline-flex items-center gap-1 md:gap-1.5 text-[12.5px] md:text-[13px] transition-colors cursor-pointer whitespace-nowrap shrink-0"
             style={{
               color: workspaceTab === 'stream' ? 'var(--ink-primary)' : 'var(--ink-secondary)',
               fontWeight: workspaceTab === 'stream' ? 600 : 500,
@@ -479,7 +499,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
               type="button"
               onClick={() => onChangeTab('diff')}
               title="审阅交付 (Alt+3)"
-              className="relative h-full inline-flex items-center gap-1.5 text-[13px] transition-colors cursor-pointer whitespace-nowrap"
+              className="relative h-full inline-flex items-center gap-1 md:gap-1.5 text-[12.5px] md:text-[13px] transition-colors cursor-pointer whitespace-nowrap shrink-0"
               style={{
                 color: workspaceTab === 'diff' ? 'var(--ink-primary)' : 'var(--ink-secondary)',
                 fontWeight: workspaceTab === 'diff' ? 600 : 500,
@@ -562,7 +582,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
               <select
                 value={activeRunId || ''}
                 onChange={(e) => onSelectRunId(e.target.value)}
-                className="h-[26px] rounded-md px-2 text-[11.5px] font-mono max-w-[144px] @4xl:max-w-[212px] truncate cursor-pointer wb-input"
+                className="h-[26px] rounded-md px-1.5 sm:px-2 text-[11px] sm:text-[11.5px] font-mono max-w-[100px] sm:max-w-[144px] @4xl:max-w-[212px] truncate cursor-pointer wb-input"
                 title="切换当前任务的独立运行会话"
               >
                 {taskRuns.map((r) => {
@@ -617,7 +637,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
 
       {bannerError && (
         <div
-          className="mx-4 mb-2 rounded-lg px-3 py-1.5 text-xs"
+          className="mx-2.5 md:mx-4 mb-2 rounded-lg px-3 py-1.5 text-xs break-words"
           style={{
             backgroundColor: 'var(--danger-soft)',
             border: '1px solid var(--danger-border)',

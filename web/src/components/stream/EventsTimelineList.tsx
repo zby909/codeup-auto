@@ -194,7 +194,7 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
             </span>
           )}
         </span>
-        <div className="flex items-center gap-0.5 font-normal flex-wrap opacity-80 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+        <div className="flex items-center gap-0.5 font-normal flex-wrap opacity-100 md:opacity-80 md:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
           <button
             type="button"
             onClick={() => setShowRaw((v) => !v)}
@@ -672,7 +672,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
           return (
             <div
               key={ev.seq}
-              className="mr-auto w-full max-w-[92%] rounded-lg border border-[#E4E4E7] bg-white px-4 py-2.5 flex items-start justify-between gap-3 text-xs text-[#3F3F46]"
+              className="mr-auto w-full max-w-full sm:max-w-[92%] rounded-lg border border-[#E4E4E7] bg-white px-3.5 md:px-4 py-2.5 flex items-start justify-between gap-3 text-xs text-[#3F3F46]"
             >
               <div className="flex items-start gap-2">
                 <SlidersHorizontal className="w-3.5 h-3.5 text-[#71717A] shrink-0 mt-0.5" />
@@ -698,7 +698,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
           return (
             <div key={ev.seq} className="flex justify-end w-full">
               <div
-                className="jdix-cv-auto animate-msg-enter w-fit max-w-[76%] min-w-[220px] rounded-xl rounded-tr-[4px] px-3.5 py-2.5 space-y-1.5"
+                className="jdix-cv-auto animate-msg-enter w-fit max-w-[88%] sm:max-w-[76%] min-w-0 sm:min-w-[220px] rounded-xl rounded-tr-[4px] px-3.5 py-2.5 space-y-1.5"
                 style={
                   isCrossInterjection
                     ? {
@@ -773,7 +773,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
 
         if (ev.kind === 'thinking') {
           return (
-            <div key={ev.seq} className="mr-auto w-full max-w-[92%]">
+            <div key={ev.seq} className="mr-auto w-full max-w-full sm:max-w-[92%]">
               <CollapsibleBlock
                 iconKind="thinking"
                 title={ev.title || '思考过程'}
@@ -787,7 +787,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
 
         if (ev.kind === 'command') {
           return (
-            <div key={ev.seq} className="mr-auto w-full max-w-[92%]">
+            <div key={ev.seq} className="mr-auto w-full max-w-full sm:max-w-[92%]">
               <CollapsibleBlock
                 iconKind="command"
                 title={ev.title}
@@ -800,7 +800,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
 
         if (ev.kind === 'tool_call' || ev.kind === 'tool_result') {
           return (
-            <div key={ev.seq} className="mr-auto w-full max-w-[92%]">
+            <div key={ev.seq} className="mr-auto w-full max-w-full sm:max-w-[92%]">
               <CollapsibleBlock
                 iconKind="tool"
                 title={ev.title}
@@ -813,7 +813,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
 
         if (ev.kind === 'error') {
           return (
-            <div key={ev.seq} className="mr-auto w-full max-w-[92%]">
+            <div key={ev.seq} className="mr-auto w-full max-w-full sm:max-w-[92%]">
               <CollapsibleBlock
                 iconKind="error"
                 title={ev.title || '错误'}
@@ -833,7 +833,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
           return (
             <div
               key={ev.seq}
-              className={`mr-auto w-full max-w-[92%] rounded-xl border px-4 py-2.5 flex items-center justify-between gap-2 text-xs ${
+              className={`mr-auto w-full max-w-full sm:max-w-[92%] rounded-xl border px-3.5 md:px-4 py-2.5 flex items-center justify-between gap-2 text-xs ${
                 isWarnDone
                   ? 'border-amber-200 bg-amber-50/85 text-amber-900'
                   : 'border-emerald-200 bg-emerald-50/80 text-emerald-800'
@@ -870,7 +870,7 @@ export const EventsTimelineList = memo(function EventsTimelineList({
         return (
           <div
             key={ev.seq}
-            className="mr-auto w-full max-w-[92%] rounded-xl border border-[#E5E7EB] bg-white px-3.5 py-2 text-[11px] text-[#71717A]"
+            className="mr-auto w-full max-w-full sm:max-w-[92%] rounded-xl border border-[#E5E7EB] bg-white px-3.5 py-2 text-[11px] text-[#71717A]"
           >
             <span className="font-semibold text-[#3F3F46] mr-2">{ev.title}</span>
             <span className="whitespace-pre-wrap">{ev.content}</span>

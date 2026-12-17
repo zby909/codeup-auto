@@ -51,14 +51,15 @@ export function LocalTaskModal({ open, onClose, onCreate }: LocalTaskModalProps)
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-4"
+      data-codeup-overlay="true"
+      className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-4"
       onClick={handleCloseSafe}
     >
       <div
-        className="w-full max-w-lg rounded-xl border border-[#E4E4E7] bg-white shadow-2xl overflow-hidden"
+        className="w-full max-w-lg max-h-[92dvh] rounded-xl border border-[#E4E4E7] bg-white shadow-2xl flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 py-3.5 border-b border-[#E4E4E7] bg-white flex items-center justify-between">
+        <div className="px-4 sm:px-5 py-3.5 border-b border-[#E4E4E7] bg-white flex items-center justify-between shrink-0">
           <div className="text-[15px] font-semibold tracking-[-0.015em] text-[#111113]">
             新建本地研发任务
           </div>
@@ -72,7 +73,7 @@ export function LocalTaskModal({ open, onClose, onCreate }: LocalTaskModalProps)
           </button>
         </div>
 
-        <div className="p-5 space-y-3.5">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3.5">
           <div>
             <label className="block text-[11.5px] font-medium text-[#52525B] mb-1.5">任务类型</label>
             <select
@@ -112,7 +113,7 @@ export function LocalTaskModal({ open, onClose, onCreate }: LocalTaskModalProps)
           {err && <div className="text-xs text-rose-600">{err}</div>}
         </div>
 
-        <div className="px-5 py-3 border-t border-[#F0F0F2] bg-[#FAFAFA] flex justify-end gap-2">
+        <div className="px-4 sm:px-5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:py-3 border-t border-[#F0F0F2] bg-[#FAFAFA] flex justify-end gap-2 shrink-0">
           <button
             type="button"
             disabled={saving}

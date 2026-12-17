@@ -7,7 +7,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from './api';
-import { ActivityRail } from './components/ActivityRail';
+import { ActivityRail, MobileBottomNav } from './components/ActivityRail';
 import { confirmDialog } from './components/ConfirmDialogHost';
 import { CreateBugModal } from './components/CreateBugModal';
 import { clearRunDeliveryDraft, DiffDeliveryPane } from './components/DiffDeliveryPane';
@@ -525,8 +525,16 @@ export default function App() {
     }
   }, [onlyMine, hideClosed, categoryFilter, statusFilters]);
 
+  // Mobile single-column navigation state (< md): starts on full-width list view
+  const [mobilePane, setMobilePane] = useState<'list' | 'workspace'>('list');
+
   // Selected workitem & runs
   const [selectedWorkitemId, setSelectedWorkitemId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!selectedWorkitemId) {
+      setMobilePane('list');
+    }
+  }, [selectedWorkitemId]);
   const [detail, setDetail] = useState<WorkitemDetail | null>(null);
   const [workitemPrefs, setWorkitemPrefs] = useState<WorkitemPrefs | null>(null);
   const workitemPrefsRef = useRef<WorkitemPrefs | null>(null);
@@ -980,6 +988,7 @@ export default function App() {
         tab === 'diff' && (!run.repo_id || run.repo_id === SCRATCH_REPO_ID)
           ? 'stream'
           : tab;
+      setMobilePane('workspace');
       if (selectedWorkitemId === run.workitem_id) {
         setActiveRunId(run.id);
         setWorkspaceTab(effectiveTab);
@@ -2112,6 +2121,7 @@ export default function App() {
       }
       if (parsed.workitemId) {
         setSelectedWorkitemId(parsed.workitemId);
+        setMobilePane('workspace');
       } else if (
         selectedWorkitemIdRef.current &&
         !selectedWorkitemIdRef.current.startsWith(`tc:${parsed.testRepoId}:`)
@@ -2154,6 +2164,7 @@ export default function App() {
       if (wiRes.yunxiaoError) setListError(wiRes.yunxiaoError);
       if (parsed.workitemId) {
         setSelectedWorkitemId(parsed.workitemId);
+        setMobilePane('workspace');
       } else {
         setSelectedWorkitemId(wiRes.items[0]?.id || null);
       }
@@ -2779,6 +2790,7 @@ export default function App() {
 
   const handleUserNotesChange = useCallback(
     (wid: string, val: string) => {
+      userNotesMapRef.current = { ...userNotesMapRef.current, [wid]: val };
       setUserNotesMap((prev) => ({ ...prev, [wid]: val }));
       persistPrefs(wid, { user_notes: val });
     },
@@ -2788,6 +2800,7 @@ export default function App() {
   const handleAddUserImages = useCallback(
     (wid: string, imgs: UploadedImage[]) => {
       const next = [...(userImagesMapRef.current[wid] || []), ...imgs];
+      userImagesMapRef.current = { ...userImagesMapRef.current, [wid]: next };
       setUserImagesMap((prev) => ({ ...prev, [wid]: next }));
       persistPrefs(wid, { user_images: next });
     },
@@ -2797,6 +2810,7 @@ export default function App() {
   const handleRemoveUserImage = useCallback(
     (wid: string, filename: string) => {
       const next = (userImagesMapRef.current[wid] || []).filter((x) => x.filename !== filename);
+      userImagesMapRef.current = { ...userImagesMapRef.current, [wid]: next };
       setUserImagesMap((prev) => ({ ...prev, [wid]: next }));
       // Unbind from workitem_prefs only; physical cleanup is reference-checked via storage GC so historical timeline thumbnails stay intact
       persistPrefs(wid, { user_images: next });
@@ -2807,6 +2821,7 @@ export default function App() {
   const handleAddUserAttachments = useCallback(
     (wid: string, files: UploadedAttachment[]) => {
       const next = [...(userAttachmentsMapRef.current[wid] || []), ...files];
+      userAttachmentsMapRef.current = { ...userAttachmentsMapRef.current, [wid]: next };
       setUserAttachmentsMap((prev) => ({ ...prev, [wid]: next }));
       persistPrefs(wid, { user_attachments: next });
     },
@@ -2816,6 +2831,7 @@ export default function App() {
   const handleRemoveUserAttachment = useCallback(
     (wid: string, filename: string) => {
       const next = (userAttachmentsMapRef.current[wid] || []).filter((x) => x.filename !== filename);
+      userAttachmentsMapRef.current = { ...userAttachmentsMapRef.current, [wid]: next };
       setUserAttachmentsMap((prev) => ({ ...prev, [wid]: next }));
       // Unbind from workitem_prefs only; physical file & extracted markdown are reclaimed safely via reference-checked storage GC
       persistPrefs(wid, { user_attachments: next });
@@ -2832,6 +2848,7 @@ export default function App() {
     setSidebarMode('projex');
     await handleRefreshWorkitems(false);
     setSelectedWorkitemId(task.id);
+    setMobilePane('workspace');
   };
 
   const activeRunIdRef = useRef<string | null>(null);
@@ -3394,9 +3411,15 @@ export default function App() {
       )
   );
 
+  const needsSetupDot =
+    Boolean(identity) &&
+    (identity?.mode === 'mock' ||
+      (sidebarMode === 'projex' && repos.length === 0) ||
+      !clis.some((c) => c.available));
+
   return (
     <div
-      className="h-screen flex flex-col overflow-hidden"
+      className="h-dvh flex flex-col overflow-hidden"
       style={{ backgroundColor: 'var(--canvas)', color: 'var(--ink-primary)' }}
     >
       <TopBar
@@ -3420,6 +3443,9 @@ export default function App() {
         hasUpdate={Boolean(updateInfo?.hasUpdate)}
         updateBusy={isUpdateBusy}
         updateLatestVersion={updateInfo?.latestVersion}
+        isDark={isDark}
+        onToggleTheme={handleToggleTheme}
+        onOpenHelp={onTopBarOpenHelp}
         onSwitchYunxiaoProfile={onTopBarSwitchProfile}
         onChangeProject={onTopBarChangeProject}
         onChangeSprint={onTopBarChangeSprint}
@@ -3436,7 +3462,7 @@ export default function App() {
       {!onboardingDismissed &&
         identity &&
         (identity.mode === 'mock' || repos.length === 0 || !clis.some((c) => c.available)) && (
-          <div className="px-4 py-2 bg-[#FAFAFA] border-b border-[#E4E4E7] flex items-center justify-between gap-3 flex-wrap text-xs shrink-0">
+          <div className="px-3 py-1.5 md:px-4 md:py-2 bg-[#FAFAFA] border-b border-[#E4E4E7] flex items-center justify-between gap-2 md:gap-3 flex-wrap text-xs shrink-0">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="inline-flex items-center gap-1.5 font-medium text-[#111113]">
                 <Sparkles className="w-3.5 h-3.5 text-[#2563EB]" />
@@ -3523,15 +3549,15 @@ export default function App() {
         )}
 
       {listError && (
-        <div className="mx-5 mt-2 px-3.5 py-2 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700 flex items-center justify-between">
-          <span>云效数据加载异常：{listError}</span>
+        <div className="mx-3 md:mx-5 mt-2 px-3 md:px-3.5 py-2 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700 flex items-center justify-between gap-2">
+          <span className="break-words min-w-0">云效数据加载异常：{listError}</span>
           <button
             type="button"
             onClick={() => {
               setSettingsTab('yunxiao');
               setSettingsOpen(true);
             }}
-            className="underline font-medium cursor-pointer"
+            className="underline font-medium cursor-pointer shrink-0"
           >
             检查设置
           </button>
@@ -3539,18 +3565,13 @@ export default function App() {
       )}
 
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* 48px Obsidian-Pine Functional Activity Rail */}
+        {/* 48px Obsidian-Pine Functional Activity Rail (Desktop >= md) */}
         <ActivityRail
           sidebarMode={sidebarMode}
           sidebarCollapsed={sidebarCollapsed}
           activeRunCount={globalRunningIds.length}
           waitingReviewCount={waitingReviewCount}
-          needsSetupDot={
-            Boolean(identity) &&
-            (identity?.mode === 'mock' ||
-              (sidebarMode === 'projex' && repos.length === 0) ||
-              !clis.some((c) => c.available))
-          }
+          needsSetupDot={needsSetupDot}
           isDark={isDark}
           themeMode={themeMode}
           onSelectMode={handleSwitchSidebarMode}
@@ -3565,6 +3586,7 @@ export default function App() {
         <ResourceSidebar
           width={sidebarWidth}
           collapsed={sidebarCollapsed}
+          mobileVisible={mobilePane === 'list'}
           isResizing={isResizingSidebar}
           allRuns={allRuns}
           activeRunId={activeRunId}
@@ -3589,7 +3611,10 @@ export default function App() {
             onHideClosedChange={setHideClosed}
             onCategoryChange={setCategoryFilter}
             onStatusFiltersChange={setStatusFilters}
-            onSelect={setSelectedWorkitemId}
+            onSelect={(id) => {
+              setSelectedWorkitemId(id);
+              setMobilePane('workspace');
+            }}
           />
           <TesthubSidebar
             active={sidebarMode === 'testhub'}
@@ -3609,14 +3634,19 @@ export default function App() {
             onOnlyMineChange={handleTestcaseOnlyMineChange}
             onPageChange={setTestcasesPage}
             selectedWorkitemId={selectedWorkitemId || ''}
-            onSelectTestcase={(item) => setSelectedWorkitemId(item.workitemId)}
+            onSelectTestcase={(item) => {
+              setSelectedWorkitemId(item.workitemId);
+              setMobilePane('workspace');
+            }}
             searchInputRef={testhubSearchInputRef}
           />
         </ResourceSidebar>
 
         {/* Primary Object Workspace (Container Query Root) */}
         <main
-          className="@container relative flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden"
+          className={`@container relative flex-1 flex-col min-w-0 min-h-0 overflow-hidden ${
+            mobilePane === 'workspace' ? 'flex' : 'hidden md:flex'
+          }`}
           style={{ backgroundColor: 'var(--canvas)' }}
         >
           {selectedWorkitemId && detail?.id !== selectedWorkitemId ? (
@@ -3635,13 +3665,22 @@ export default function App() {
                 <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3.5 py-2 max-w-md break-words">
                   {detailLoadError}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void loadWorkitemDetail(selectedWorkitemId)}
-                  className="btn-secondary h-8 px-3.5 text-xs"
-                >
-                  重试加载
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMobilePane('list')}
+                    className="md:hidden btn-secondary h-8 px-3.5 text-xs"
+                  >
+                    返回列表
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void loadWorkitemDetail(selectedWorkitemId)}
+                    className="btn-secondary h-8 px-3.5 text-xs"
+                  >
+                    重试加载
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="flex-1 flex items-center justify-center gap-2 text-xs text-[#71717A] bg-[#FAFAFA]">
@@ -3693,6 +3732,7 @@ export default function App() {
                 repos={repos}
                 runEventCount={runEventsMeta?.total || runEvents.length}
                 bannerError={bannerError}
+                onMobileBack={() => setMobilePane('list')}
                 onChangeTab={setWorkspaceTab}
                 onChangeStatus={(stId) => void handleStatusChange(stId)}
                 onSelectRunId={setActiveRunId}
@@ -3999,7 +4039,22 @@ export default function App() {
                     <NewRunModal
                       {...launchConfig}
                       open={newRunModalOpen}
+                      workitemId={detail.id}
                       taskLabel={`${detail.serialNumber} · ${detail.subject}`}
+                      userNotes={userNotesMap[detail.id] || ''}
+                      userImages={userImagesMap[detail.id] || []}
+                      userAttachments={userAttachmentsMap[detail.id] || []}
+                      quickPromptPresets={
+                        detail.isTestcase || selectedRepoId === SCRATCH_REPO_ID
+                          ? settings?.testcase_quick_prompt_presets
+                          : settings?.quick_prompt_presets
+                      }
+                      onUserNotesChange={handleUserNotesChange}
+                      onAddUserImages={handleAddUserImages}
+                      onRemoveUserImage={handleRemoveUserImage}
+                      onAddUserAttachments={handleAddUserAttachments}
+                      onRemoveUserAttachment={handleRemoveUserAttachment}
+                      onManageQuickPrompts={handleManageQuickPrompts}
                       onClose={handleCloseNewRunModal}
                     />
                   </>
@@ -4009,6 +4064,22 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {/* Mobile Bottom Tab Navigation (< md, shown on task/testcase list view) */}
+      {mobilePane === 'list' && (
+        <MobileBottomNav
+          sidebarMode={sidebarMode}
+          activeRunCount={globalRunningIds.length}
+          waitingReviewCount={waitingReviewCount}
+          needsSetupDot={needsSetupDot}
+          onSelectMode={(mode) => {
+            handleSwitchSidebarMode(mode);
+            setMobilePane('list');
+          }}
+          onOpenRunsDrawer={onTopBarOpenRunsDrawer}
+          onOpenSettings={() => onTopBarOpenSettings('repos')}
+        />
+      )}
 
       <RunsDrawer
         open={runsDrawerOpen}
@@ -4106,7 +4177,7 @@ export default function App() {
 
       {notifToast && (
         <div
-          className={`fixed top-14 right-4 z-50 max-w-md rounded-lg border px-3.5 py-2.5 text-xs shadow-lg flex items-start gap-2.5 animate-panel-enter ${
+          className={`fixed top-12 sm:top-14 left-3 right-3 sm:left-auto sm:right-4 z-50 sm:max-w-md rounded-lg border px-3.5 py-2.5 text-xs shadow-lg flex items-start gap-2.5 animate-panel-enter ${
             notifToast.tone === 'warn'
               ? 'border-amber-300 bg-amber-50 text-amber-900'
               : notifToast.tone === 'info'

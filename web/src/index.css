@@ -200,12 +200,15 @@ html.dark {
   body,
   #root {
     height: 100%;
+    height: 100dvh;
     overflow: hidden;
+    overscroll-behavior: none;
     background-color: var(--canvas);
     color: var(--ink-primary);
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    -webkit-tap-highlight-color: transparent;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
@@ -243,6 +246,7 @@ html.theme-switching * {
    Core Action Buttons — Monochrome-Inverted Primary (AAA 17.7:1 / 16.4:1)
    ============================================================================ */
 
+@layer components {
 .btn-primary,
 .btn-jdix-primary {
   display: inline-flex;
@@ -347,6 +351,7 @@ html.theme-switching * {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent);
+}
 }
 
 /* Diff semantic line styles */
@@ -1059,5 +1064,32 @@ html.dark .yunxiao-html code {
   :where(html.dark) .shadow-\[0_1px_2px_rgba\(15\,23\,42\,0\.06\)\],
   :where(html.dark) .shadow-\[0_1px_3px_rgba\(15\,23\,42\,0\.06\)\] {
     box-shadow: 0 1px 2px var(--shadow-control);
+  }
+}
+
+/* ============================================================================
+   Mobile Touch & Viewport Ergonomics (frp remote mobile access)
+   ============================================================================ */
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Prevent iOS Safari auto-zoom on focus for real coarse-pointer mobile devices */
+@media (max-width: 767px) and (pointer: coarse) {
+  textarea,
+  input[type="text"],
+  input[type="search"],
+  input[type="url"],
+  input[type="password"] {
+    font-size: 16px !important;
   }
 }
