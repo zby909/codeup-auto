@@ -1,8 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { PI_SESSIONS_DIR, RUN_ASSETS_DIR } from '../config.js';
-import { getSettings, type RunRecord, type WorkitemPrefsRecord } from '../db/index.js';
+import {
+  getRunById,
+  getSettings,
+  getTestEnvProfileById,
+  type RunRecord,
+  type WorkitemPrefsRecord,
+} from '../db/index.js';
 import { resolveAttachmentMeta, resolveSafeUploadPath } from '../routes/uploads.js';
+import { collectTestEnvSecrets, createRunSecretRedactor } from '../testing/service.js';
 import { collectWorkitemImageRefs } from '../yunxiao/client.js';
 import type {
   YunxiaoAttachment,
@@ -72,10 +79,70 @@ export function launchRunnerProcess(
   runner: RunnerType,
   execParams: RunnerExecutionParams
 ): RunningHandle {
-  if (runner === 'codex') return startCodexRun(execParams);
-  if (runner === 'claude') return startClaudeRun(execParams);
-  if (runner === 'pi') return startPiRun(execParams);
-  return startAgyRun(execParams);
+  // Collect both explicitly delivered turn secrets AND current test env secrets on the run
+  // (so cross-review sessions resuming a test run are also covered automatically).
+  const secretPool: string[] = [...(execParams.redactSecrets || [])];
+  if (execParams.runId) {
+    try {
+      const runRec = getRunById(execParams.runId);
+      if (runRec?.test_env_id) {
+        const envRec = getTestEnvProfileById(runRec.test_env_id);
+        if (envRec) {
+          secretPool.push(...collectTestEnvSecrets(envRec));
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+  const redactor = createRunSecretRedactor(secretPool);
+
+  const wrappedParams: RunnerExecutionParams = !redactor.hasSecrets
+    ? execParams
+    : {
+        ...execParams,
+        redactText: redactor.redactText,
+        createStreamFilter: redactor.createStreamFilter,
+        onEvent: (ev) => {
+          execParams.onEvent({
+            ...ev,
+            title: redactor.redactText(ev.title),
+            content: redactor.redactText(ev.content),
+            ...(ev.meta !== undefined ? { meta: redactor.redactMeta(ev.meta) } : {}),
+          });
+        },
+        onSummary: (summary) => {
+          execParams.onSummary(redactor.redactText(summary));
+        },
+        onStreamDelta: execParams.onStreamDelta
+          ? (chunk) => {
+              execParams.onStreamDelta?.({
+                ...chunk,
+                text: redactor.redactStreamSnapshot(chunk.text, Boolean(chunk.done)),
+              });
+            }
+          : undefined,
+      };
+
+  const rawHandle =
+    runner === 'codex'
+      ? startCodexRun(wrappedParams)
+      : runner === 'claude'
+        ? startClaudeRun(wrappedParams)
+        : runner === 'pi'
+          ? startPiRun(wrappedParams)
+          : startAgyRun(wrappedParams);
+
+  if (!redactor.hasSecrets) return rawHandle;
+
+  return {
+    ...rawHandle,
+    done: rawHandle.done.then((res) => ({
+      ...res,
+      summary: redactor.redactText(res.summary || ''),
+      ...(res.error ? { error: redactor.redactText(res.error) } : {}),
+    })),
+  };
 }
 
 export function resolveValidUploadImageFilenames(

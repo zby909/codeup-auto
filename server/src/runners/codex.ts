@@ -212,12 +212,13 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
         return;
       }
 
+      const redact = params.redactText || ((s: string) => s);
       if (itemType === 'command_execution') {
-        const cmd = String(item.command || '');
+        const cmd = redact(String(item.command || ''));
         if (type === 'item.started') {
           params.onEvent({ kind: 'tool_call', title: '执行命令', content: cmd });
         } else {
-          const out = String(item.aggregated_output || '');
+          const out = redact(String(item.aggregated_output || ''));
           const exitCode = item.exit_code;
           params.onEvent({
             kind: 'command',
@@ -234,7 +235,7 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
           ? (item.changes as Array<{ path?: string; kind?: string }>)
               .map((c) => `${c.kind || 'edit'}: ${c.path || ''}`)
               .join('\n')
-          : JSON.stringify(item);
+          : redact(JSON.stringify(item));
         params.onEvent({ kind: 'tool_result', title: '文件已修改', content: changes });
         return;
       }
@@ -243,7 +244,7 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
         params.onEvent({
           kind: 'tool_result',
           title: `工具事件: ${itemType}`,
-          content: JSON.stringify(item).slice(0, 1500),
+          content: redact(JSON.stringify(item)).slice(0, 1500),
         });
       }
       return;
@@ -298,10 +299,11 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
       handleJsonLine(line);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const redact = params.redactText || ((s: string) => s);
       params.onEvent({
         kind: 'system',
         title: 'Codex 输出解析异常（已忽略单行）',
-        content: `${msg}\n${line.slice(0, 400)}`,
+        content: `${redact(msg)}\n${redact(line).slice(0, 400)}`,
       });
     }
   };
@@ -327,7 +329,8 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
       .map((l) => l.trim())
       .filter((l) => l && !HARMLESS_CODEX_STDERR_RE.test(l));
     if (meaningfulLines.length === 0) return;
-    const filtered = meaningfulLines.join('\n');
+    const redact = params.redactText || ((s: string) => s);
+    const filtered = redact(meaningfulLines.join('\n'));
     if (stderrText.length < 32_000) {
       stderrText += `${filtered}\n`;
     }

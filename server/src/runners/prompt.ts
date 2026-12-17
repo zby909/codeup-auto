@@ -11,7 +11,8 @@ export function buildTestEnvBlock(
   const includeSecrets = opts?.includeSecrets !== false;
   const lines: string[] = [`- **环境名称**：${env.name}`];
   if (env.base_url.trim()) {
-    const displayUrl = includeSecrets ? env.base_url.trim() : sanitizeUrlForDisplay(env.base_url);
+    // Always sanitize legacy DB URLs so embedded userinfo / sensitive query/fragment tokens never enter prompts
+    const displayUrl = sanitizeUrlForDisplay(env.base_url);
     lines.push(`- **测试入口地址**：${displayUrl}`);
   }
   if (env.browser_mode === 'fresh_headed') {
@@ -55,7 +56,7 @@ export function buildTestEnvBlock(
       );
     } else {
       const credParts: string[] = [];
-      if (env.login_url.trim()) credParts.push(`登录页：${env.login_url.trim()}`);
+      if (env.login_url.trim()) credParts.push(`登录页：${sanitizeUrlForDisplay(env.login_url)}`);
       if (env.username.trim()) credParts.push(`账号：\`${env.username.trim()}\``);
       if (env.password) {
         const safePwd = env.password.includes('`') ? JSON.stringify(env.password) : `\`${env.password}\``;

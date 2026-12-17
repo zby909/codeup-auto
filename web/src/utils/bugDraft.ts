@@ -34,17 +34,60 @@ export function sanitizeUrlForBugDraft(rawUrl: string | undefined | null): strin
         u.searchParams.delete(k);
       }
     }
-    if (u.hash && u.hash.includes('?')) {
-      const qIdx = u.hash.indexOf('?');
-      const hashPath = u.hash.slice(0, qIdx);
-      const hashQs = new URLSearchParams(u.hash.slice(qIdx + 1));
-      for (const k of Array.from(hashQs.keys())) {
-        if (SENSITIVE_QUERY_KEY_RE.test(k)) {
-          hashQs.delete(k);
+    if (u.hash) {
+      const body = u.hash.startsWith('#') ? u.hash.slice(1) : u.hash;
+      const eqIdx = body.indexOf('=');
+      const qIdxInBody = body.indexOf('?');
+      const isKvOAuthFragment =
+        Boolean(body) &&
+        !body.startsWith('/') &&
+        eqIdx > 0 &&
+        (qIdxInBody === -1 || eqIdx < qIdxInBody);
+      if (isKvOAuthFragment) {
+        const fragQs = new URLSearchParams(body);
+        let mutated = false;
+        const rebuilt: Array<[string, string]> = [];
+        for (const [k, v] of fragQs.entries()) {
+          if (SENSITIVE_QUERY_KEY_RE.test(k)) {
+            mutated = true;
+            continue;
+          }
+          const vq = v.indexOf('?');
+          if (vq >= 0) {
+            const subQs = new URLSearchParams(v.slice(vq + 1));
+            let subMut = false;
+            for (const sk of Array.from(subQs.keys())) {
+              if (SENSITIVE_QUERY_KEY_RE.test(sk)) {
+                subQs.delete(sk);
+                subMut = true;
+              }
+            }
+            if (subMut) {
+              mutated = true;
+              const nextSub = subQs.toString();
+              const prefix = v.slice(0, vq);
+              rebuilt.push([k, nextSub ? `${prefix}?${nextSub}` : prefix]);
+              continue;
+            }
+          }
+          rebuilt.push([k, v]);
         }
+        if (mutated) {
+          const nextFrag = new URLSearchParams(rebuilt).toString();
+          u.hash = nextFrag ? `#${nextFrag}` : '';
+        }
+      } else if (body.includes('?')) {
+        const qIdx = u.hash.indexOf('?');
+        const hashPath = u.hash.slice(0, qIdx);
+        const hashQs = new URLSearchParams(u.hash.slice(qIdx + 1));
+        for (const k of Array.from(hashQs.keys())) {
+          if (SENSITIVE_QUERY_KEY_RE.test(k)) {
+            hashQs.delete(k);
+          }
+        }
+        const nextHashQs = hashQs.toString();
+        u.hash = nextHashQs ? `${hashPath}?${nextHashQs}` : hashPath;
       }
-      const nextHashQs = hashQs.toString();
-      u.hash = nextHashQs ? `${hashPath}?${nextHashQs}` : hashPath;
     }
     return u.toString();
   } catch {

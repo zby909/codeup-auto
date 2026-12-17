@@ -40,11 +40,11 @@ export async function runGit(
   args: string[],
   timeoutMs = 30_000
 ): Promise<GitCommandResult> {
-  // On Windows, enable core.longpaths=true for all git subcommands so deeply nested
-  // paths (e.g. monorepo node_modules/.pnpm/... > 260 chars) never fail with "Filename too long"
-  // during `worktree remove`, `worktree add`, `checkout`, `status`, or `clean`.
+  // On Windows, unconditionally prepend `-c core.longpaths=true` (Git accepts multiple `-c`
+  // flags before subcommands, e.g. `-c core.quotepath=false status`), so deeply nested paths
+  // (>260 chars in monorepo node_modules/.pnpm) never fail during remove/status/diff/clean.
   const finalArgs =
-    process.platform === 'win32' && args.length > 0 && !args[0].startsWith('-')
+    process.platform === 'win32' && args.length > 0
       ? ['-c', 'core.longpaths=true', ...args]
       : args;
   try {

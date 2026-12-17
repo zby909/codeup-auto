@@ -248,8 +248,19 @@ function TestEnvInlineStatusCard({
     setTokenErr('');
     setTokenMsg('');
     try {
-      const entry =
-        env.storage_entries.find((e) => e.id === selectedEntryId) || env.storage_entries[0];
+      let entry = selectedEntryId
+        ? env.storage_entries.find((e) => e.id === selectedEntryId)
+        : env.storage_entries.length === 1
+          ? env.storage_entries[0]
+          : undefined;
+      if (selectedEntryId && !entry) {
+        setTokenErr('目标存储项已变更或已删除，请重新选择要更新的 Key');
+        return;
+      }
+      if (!entry && env.storage_entries.length > 1) {
+        setTokenErr('该环境包含多个存储项，请先选择要更新的 Key');
+        return;
+      }
       const res = await api.patchTestEnvToken(env.id, {
         entryId: entry?.id,
         key: entry?.key || 'token',

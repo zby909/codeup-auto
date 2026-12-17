@@ -114,6 +114,58 @@ export function parseStrictTestVerdict(raw: unknown): TestVerdict {
   return s as TestVerdict;
 }
 
+function hasSensitiveQueryString(qs: string): boolean {
+  if (!qs) return false;
+  const params = new URLSearchParams(qs);
+  for (const k of params.keys()) {
+    if (SENSITIVE_QUERY_KEY_RE.test(k)) return true;
+  }
+  return false;
+}
+
+function scrubSensitiveQueryString(qs: string): { next: string; mutated: boolean } {
+  const params = new URLSearchParams(qs);
+  let mutated = false;
+  for (const k of Array.from(params.keys())) {
+    if (SENSITIVE_QUERY_KEY_RE.test(k)) {
+      params.delete(k);
+      mutated = true;
+    }
+  }
+  return { next: params.toString(), mutated };
+}
+
+function isKeyValueOAuthFragment(body: string): boolean {
+  if (!body || body.startsWith('/')) return false;
+  const eqIdx = body.indexOf('=');
+  if (eqIdx <= 0) return false;
+  const qIdx = body.indexOf('?');
+  // Distinguish "#access_token=demo&next=/users?tab=active" (eqIdx < qIdx -> OAuth fragment)
+  // from "#login?token=demo" (qIdx < eqIdx -> hash route with query string)
+  return qIdx === -1 || eqIdx < qIdx;
+}
+
+function hasSensitiveHashParams(hash: string): boolean {
+  if (!hash) return false;
+  const body = hash.startsWith('#') ? hash.slice(1) : hash;
+  if (!body) return false;
+  // 1. Key-value OAuth fragment (including mixed ones like #access_token=demo&next=/users?tab=active)
+  if (isKeyValueOAuthFragment(body)) {
+    const fragQs = new URLSearchParams(body);
+    for (const [k, v] of fragQs.entries()) {
+      if (SENSITIVE_QUERY_KEY_RE.test(k)) return true;
+      const vq = v.indexOf('?');
+      if (vq >= 0 && hasSensitiveQueryString(v.slice(vq + 1))) return true;
+    }
+  }
+  // 2. Hash route with query string: #/users?token=abc or #login?token=demo
+  const qIdx = body.indexOf('?');
+  if (qIdx >= 0 && hasSensitiveQueryString(body.slice(qIdx + 1))) {
+    return true;
+  }
+  return false;
+}
+
 export function normalizeTestEnvUrl(raw: unknown, fieldLabel = '入口地址'): string {
   if (raw === undefined || raw === null) return '';
   if (typeof raw !== 'string') {
@@ -130,12 +182,27 @@ export function normalizeTestEnvUrl(raw: unknown, fieldLabel = '入口地址'): 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`${fieldLabel}仅支持 http:// 或 https:// 协议`);
   }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${fieldLabel}不能包含内嵌账号密码，请改用下方的账号密码或存储项认证配置`);
+  }
+  for (const k of parsed.searchParams.keys()) {
+    if (SENSITIVE_QUERY_KEY_RE.test(k)) {
+      throw new Error(
+        `${fieldLabel}不能携带敏感鉴权参数（${k}），请去掉该参数并改用下方的存储项或账号密码认证配置`
+      );
+    }
+  }
+  if (hasSensitiveHashParams(parsed.hash)) {
+    throw new Error(
+      `${fieldLabel}的 Hash / Fragment 不能携带敏感鉴权参数，请去掉后改用下方的认证配置`
+    );
+  }
   return trimmed;
 }
 
 /**
- * Strip embedded userinfo and sensitive auth query/hash parameters from URLs
- * before persisting into environment snapshots, prompts, or Yunxiao bug drafts.
+ * Strip embedded userinfo and sensitive auth query/hash/OAuth-fragment parameters from URLs
+ * before persisting into environment snapshots, prompts, API responses, or Yunxiao bug drafts.
  */
 export function sanitizeUrlForDisplay(rawUrl: string | undefined | null): string {
   const trimmed = (rawUrl || '').trim();
@@ -149,22 +216,204 @@ export function sanitizeUrlForDisplay(rawUrl: string | undefined | null): string
         u.searchParams.delete(k);
       }
     }
-    if (u.hash && u.hash.includes('?')) {
-      const qIdx = u.hash.indexOf('?');
-      const hashPath = u.hash.slice(0, qIdx);
-      const hashQs = new URLSearchParams(u.hash.slice(qIdx + 1));
-      for (const k of Array.from(hashQs.keys())) {
-        if (SENSITIVE_QUERY_KEY_RE.test(k)) {
-          hashQs.delete(k);
+    if (u.hash) {
+      const body = u.hash.startsWith('#') ? u.hash.slice(1) : u.hash;
+      if (isKeyValueOAuthFragment(body)) {
+        // Key-value OAuth fragment (including mixed #access_token=demo&next=/users?token=x&tab=active)
+        const fragQs = new URLSearchParams(body);
+        let mutated = false;
+        const rebuilt: Array<[string, string]> = [];
+        for (const [k, v] of fragQs.entries()) {
+          if (SENSITIVE_QUERY_KEY_RE.test(k)) {
+            mutated = true;
+            continue;
+          }
+          const vq = v.indexOf('?');
+          if (vq >= 0) {
+            const sub = scrubSensitiveQueryString(v.slice(vq + 1));
+            if (sub.mutated) {
+              mutated = true;
+              const prefix = v.slice(0, vq);
+              rebuilt.push([k, sub.next ? `${prefix}?${sub.next}` : prefix]);
+              continue;
+            }
+          }
+          rebuilt.push([k, v]);
+        }
+        if (mutated) {
+          const nextFrag = new URLSearchParams(rebuilt).toString();
+          u.hash = nextFrag ? `#${nextFrag}` : '';
+        }
+      } else if (body.includes('?')) {
+        // Hash route with query string: #/users?token=xxx&page=2
+        const qIdx = u.hash.indexOf('?');
+        const hashPath = u.hash.slice(0, qIdx);
+        const sub = scrubSensitiveQueryString(u.hash.slice(qIdx + 1));
+        if (sub.mutated) {
+          u.hash = sub.next ? `${hashPath}?${sub.next}` : hashPath;
         }
       }
-      const nextHashQs = hashQs.toString();
-      u.hash = nextHashQs ? `${hashPath}?${nextHashQs}` : hashPath;
     }
     return u.toString();
   } catch {
     return trimmed;
   }
+}
+
+export interface RunSecretRedactor {
+  hasSecrets: boolean;
+  redactText: (input: string) => string;
+  redactStreamSnapshot: (snapshot: string, isDone?: boolean) => string;
+  redactMeta: <T>(meta: T) => T;
+  createStreamFilter: (onEmit: (chunk: string) => void) => {
+    push: (chunk: string) => void;
+    flush: () => void;
+  };
+}
+
+export function collectTestEnvSecrets(env: TestEnvProfileRecord | null | undefined): string[] {
+  if (!env) return [];
+  const rawSet = new Set<string>();
+  const addVariants = (rawVal: string) => {
+    const trimmed = rawVal.trim();
+    if (!trimmed) return;
+    // Protect short non-empty secrets cleanly: >= 2 chars are redacted directly (plus encoded/escaped forms);
+    // 1-char edge-case secrets are redacted in structured quoted/key-value forms so normal prose isn't mangled.
+    if (trimmed.length === 1) {
+      rawSet.add(`"${trimmed}"`);
+      rawSet.add(`'${trimmed}'`);
+      rawSet.add(`\`${trimmed}\``);
+      rawSet.add(`=${trimmed}`);
+      return;
+    }
+    const candidates = new Set<string>([rawVal, trimmed]);
+    const unquoted = trimmed.replace(/^["']|["']$/g, '').trim();
+    if (unquoted.length >= 2) candidates.add(unquoted);
+    const noBearer = unquoted.replace(/^Bearer\s+/i, '').trim();
+    if (noBearer.length >= 2) candidates.add(noBearer);
+    for (const c of Array.from(candidates)) {
+      if (c.length < 2) continue;
+      rawSet.add(c);
+      try {
+        const enc = encodeURIComponent(c);
+        if (enc && enc !== c && enc.length >= 2) rawSet.add(enc);
+      } catch {
+        // ignore
+      }
+      try {
+        const jsonEsc = JSON.stringify(c).slice(1, -1);
+        if (jsonEsc && jsonEsc !== c && jsonEsc.length >= 2) rawSet.add(jsonEsc);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  if (env.password) {
+    addVariants(env.password);
+  }
+  for (const entry of parseStorageEntries(env.storage_entries)) {
+    if (entry.value) {
+      addVariants(entry.value);
+    }
+  }
+  // Longest first so full "Bearer <token>" or quoted values redact cleanly before shorter substrings
+  return Array.from(rawSet).sort((a, b) => b.length - a.length);
+}
+
+export function createRunSecretRedactor(secrets: string[]): RunSecretRedactor {
+  const unique = Array.from(new Set(secrets.filter((s) => typeof s === 'string' && s.length >= 2))).sort(
+    (a, b) => b.length - a.length
+  );
+  if (unique.length === 0) {
+    return {
+      hasSecrets: false,
+      redactText: (s) => s,
+      redactStreamSnapshot: (s) => s,
+      redactMeta: <T>(m: T) => m,
+      createStreamFilter: (onEmit) => ({
+        push: (chunk) => {
+          if (chunk) onEmit(chunk);
+        },
+        flush: () => {},
+      }),
+    };
+  }
+
+  const maxLen = unique[0].length;
+  const redactText = (input: string): string => {
+    if (!input) return input;
+    let out = input;
+    for (const secret of unique) {
+      if (out.includes(secret)) {
+        out = out.split(secret).join('[SECRET_REDACTED]');
+      }
+    }
+    return out;
+  };
+
+  const redactMetaDeep = (val: unknown, depth = 0): unknown => {
+    if (depth > 8 || val === null || val === undefined) return val;
+    if (typeof val === 'string') return redactText(val);
+    if (Array.isArray(val)) return val.map((item) => redactMetaDeep(item, depth + 1));
+    if (typeof val === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        out[k] = redactMetaDeep(v, depth + 1);
+      }
+      return out;
+    }
+    return val;
+  };
+
+  const longestPrefixHoldback = (buf: string): number => {
+    const checkLen = Math.min(buf.length, maxLen - 1);
+    if (checkLen <= 0) return 0;
+    const tail = buf.slice(buf.length - checkLen);
+    for (let len = checkLen; len >= 1; len -= 1) {
+      const suffix = tail.slice(tail.length - len);
+      for (const s of unique) {
+        if (s.length > len && s.startsWith(suffix)) {
+          return len;
+        }
+      }
+    }
+    return 0;
+  };
+
+  return {
+    hasSecrets: true,
+    redactText,
+    redactStreamSnapshot: (snapshot: string, isDone = false) => {
+      if (!snapshot) return snapshot;
+      const cleaned = redactText(snapshot);
+      if (isDone) return cleaned;
+      const hold = longestPrefixHoldback(cleaned);
+      return hold > 0 ? cleaned.slice(0, cleaned.length - hold) : cleaned;
+    },
+    redactMeta: <T>(m: T) => redactMetaDeep(m) as T,
+    createStreamFilter: (onEmit) => {
+      let pending = '';
+      return {
+        push: (chunk: string) => {
+          if (!chunk) return;
+          pending = redactText(pending + chunk);
+          const hold = longestPrefixHoldback(pending);
+          const emitLen = pending.length - hold;
+          if (emitLen > 0) {
+            onEmit(pending.slice(0, emitLen));
+            pending = pending.slice(emitLen);
+          }
+        },
+        flush: () => {
+          if (!pending) return;
+          const finalOut = redactText(pending);
+          pending = '';
+          if (finalOut) onEmit(finalOut);
+        },
+      };
+    },
+  };
 }
 
 export function buildTestEnvSnapshot(rec: TestEnvProfileRecord): string {
@@ -437,12 +686,12 @@ export function toSafeTestEnvProfile(
   return {
     id: rec.id,
     name: rec.name,
-    base_url: rec.base_url,
+    base_url: sanitizeUrlForDisplay(rec.base_url),
     browser_mode: normalizeTestBrowserMode(rec.browser_mode),
     cdp_port: Number(rec.cdp_port) || 9222,
     auth_type: normalizeTestAuthType(rec.auth_type),
     storage_entries: safeEntries,
-    login_url: rec.login_url,
+    login_url: sanitizeUrlForDisplay(rec.login_url),
     username: rec.username,
     has_password: Boolean(rec.password),
     password_masked: rec.password ? '••••••••' : '',
@@ -500,26 +749,68 @@ export function extractTestVerdict(text: string | undefined | null): TestVerdict
   const cleaned = stripCodeAndQuotes(raw);
   const rawLines = cleaned.split('\n');
 
-  // 1. Explicit bracketed tag (ignore inline format examples like "输出格式示例：[VERDICT: PASS]")
+  const HISTORY_PREFIX_RE = /(?:上次|此前|之前|历史|原单)/;
+  // Do NOT match bare "复测" so phrases like "上次复测通过" are NOT treated as current-turn verdicts
+  const CURRENT_MARKER_RE = /(?:本次|当前|此次|目前|本轮|本次复测|重新实测)/;
+
+  // 1. Explicit bracketed tag: prefer standalone `[VERDICT: ...]` lines first; for inline lines,
+  //    filter per clause so "上次 [VERDICT: PASS]，本次测试失败。" ignores the historical clause.
   const tagRe = /\[{1,2}\s*VERDICT\s*[:：]\s*(PASS|FAIL|BLOCKED)\s*\]{1,2}/gi;
+  const standaloneTagRe = /^\s*[*#_>\-\s]*\[{1,2}\s*VERDICT\s*[:：]\s*(PASS|FAIL|BLOCKED)\s*\]{1,2}[*_\s]*$/i;
   const EXAMPLE_HINT_RE = /(?:示例|格式|模板|例如|example|format)\s*[:：]?/i;
-  let lastTag: TestVerdict = '';
+  let lastStandaloneTag: TestVerdict = '';
+  let lastInlineTag: TestVerdict = '';
+  const toVerdict = (token: string): TestVerdict => {
+    const up = token.toUpperCase();
+    if (up === 'PASS') return 'pass';
+    if (up === 'FAIL') return 'fail';
+    if (up === 'BLOCKED') return 'blocked';
+    return '';
+  };
+
   for (const line of rawLines) {
-    const withoutInlineCode = line.replace(/`[^`]*`/g, '');
-    if (EXAMPLE_HINT_RE.test(withoutInlineCode.replace(tagRe, ''))) {
-      tagRe.lastIndex = 0;
+    const standaloneMatch = line.match(standaloneTagRe);
+    if (standaloneMatch) {
+      lastStandaloneTag = toVerdict(standaloneMatch[1]);
       continue;
     }
+    const withoutInlineCode = line.replace(/`[^`]*`/g, '');
+    const strippedLine = withoutInlineCode.replace(tagRe, '');
     tagRe.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = tagRe.exec(withoutInlineCode)) !== null) {
-      const token = match[1].toUpperCase();
-      if (token === 'PASS') lastTag = 'pass';
-      else if (token === 'FAIL') lastTag = 'fail';
-      else if (token === 'BLOCKED') lastTag = 'blocked';
+    if (EXAMPLE_HINT_RE.test(strippedLine)) {
+      continue;
+    }
+    // Filter whole pure-historical lines FIRST, then split by sentence delimiters so
+    // "上次测试，结论为 [VERDICT: PASS]。本次尚未执行。" drops the historical sentence cleanly
+    // before clause-level splitting handles "上次 [VERDICT: PASS]，本次测试失败。".
+    if (HISTORY_PREFIX_RE.test(strippedLine) && !CURRENT_MARKER_RE.test(strippedLine)) {
+      continue;
+    }
+    const sentences = withoutInlineCode.split(/[。！？!]+/);
+    for (const sentence of sentences) {
+      const strippedSentence = sentence.replace(tagRe, '');
+      tagRe.lastIndex = 0;
+      if (HISTORY_PREFIX_RE.test(strippedSentence) && !CURRENT_MARKER_RE.test(strippedSentence)) {
+        continue;
+      }
+      const clauses = sentence.split(/[，,；;]+/);
+      for (const clause of clauses) {
+        const strippedClause = clause.replace(tagRe, '');
+        tagRe.lastIndex = 0;
+        if (HISTORY_PREFIX_RE.test(strippedClause) && !CURRENT_MARKER_RE.test(strippedClause)) {
+          continue;
+        }
+        let match: RegExpExecArray | null;
+        while ((match = tagRe.exec(clause)) !== null) {
+          const v = toVerdict(match[1]);
+          if (v) lastInlineTag = v;
+        }
+        tagRe.lastIndex = 0;
+      }
     }
   }
-  if (lastTag) return lastTag;
+  if (lastStandaloneTag) return lastStandaloneTag;
+  if (lastInlineTag) return lastInlineTag;
 
   const lines = rawLines
     .map((l) => l.replace(/[*`#]/g, '').trim())
@@ -528,22 +819,27 @@ export function extractTestVerdict(text: string | undefined | null): TestVerdict
   const FAIL_RE = /(?:实测失败|测试失败|验证失败|执行失败|未通过|不通过|结果[:：]\s*失败|结论[:：]\s*失败)/i;
   const BLOCKED_RE = /(?:实测阻塞|测试阻塞|验证阻塞|已阻塞|被阻塞|无法验证|无法执行|环境不可用|结果[:：]\s*阻塞|结论[:：]\s*阻塞)/i;
   const PASS_RE = /(?:实测通过|测试通过|验证通过|全部通过|用例通过|结果[:：]\s*通过|结论[:：]\s*通过)/i;
-  const PARTIAL_PENDING_RE = /(?:尚未验证|未验证|待验证|部分通过|仅.*通过)/i;
-  const HISTORY_PREFIX_RE = /(?:上次|此前|之前|历史|原单)/;
-  const CURRENT_PASS_RE = /(?:本次|当前|此次|目前|重新实测|复测).*(?:实测通过|测试通过|验证通过|全部通过|通过)/;
+  const PARTIAL_PENDING_RE =
+    /(?:尚未验证|未验证|待验证|尚未执行|未执行|尚未实测|未实测|未开始|部分通过|仅.*通过)/i;
+
+  const classifySegment = (seg: string): TestVerdict => {
+    if (FAIL_RE.test(seg)) return 'fail';
+    if (BLOCKED_RE.test(seg)) return 'blocked';
+    if (PASS_RE.test(seg) && !PARTIAL_PENDING_RE.test(seg)) return 'pass';
+    return '';
+  };
 
   const classifyLine = (line: string): TestVerdict => {
-    // Handle contrast sentences like "上次测试失败，本次实测通过" or "此前环境不可用，目前已恢复，测试通过"
-    if (HISTORY_PREFIX_RE.test(line) && CURRENT_PASS_RE.test(line)) {
-      const tail = line.split(/[，,；;。]/).slice(-2).join('，');
-      if (PASS_RE.test(tail) && !FAIL_RE.test(tail) && !BLOCKED_RE.test(tail)) {
-        return 'pass';
-      }
+    // Pure historical lines (e.g. "上次测试通过。") must never become the current run's verdict
+    if (HISTORY_PREFIX_RE.test(line)) {
+      if (!CURRENT_MARKER_RE.test(line)) return '';
+      // Contrast sentence (e.g. "上次测试失败，本次实测通过" or "此前环境不可用，目前已恢复，测试通过")
+      const clauses = line.split(/[，,；;。]/).map((c) => c.trim()).filter(Boolean);
+      const curIdx = clauses.findIndex((c) => CURRENT_MARKER_RE.test(c));
+      const tail = curIdx >= 0 ? clauses.slice(curIdx).join('，') : clauses.slice(-1).join('，');
+      return classifySegment(tail);
     }
-    if (FAIL_RE.test(line)) return 'fail';
-    if (BLOCKED_RE.test(line)) return 'blocked';
-    if (PASS_RE.test(line) && !PARTIAL_PENDING_RE.test(line)) return 'pass';
-    return '';
+    return classifySegment(line);
   };
 
   // 2a. Explicit conclusion lines take precedence (check from last to first)
@@ -810,10 +1106,94 @@ function detectImageMimeFromMagicBytes(buf: Buffer): string | null {
   return null;
 }
 
+function isNonSymlinkDirectory(dirPath: string): boolean {
+  if (!dirPath) return false;
+  try {
+    const lst = fs.lstatSync(dirPath);
+    return !lst.isSymbolicLink() && lst.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve verified non-symlink screenshot root directories belonging strictly to THIS run
+ * (`worktree_path` + `run-assets/<runId>/screenshots`), rejecting root symlinks/junctions
+ * and verifying managed `run-assets` paths stay under `RUN_ASSETS_DIR`.
+ */
+function resolveStrictRunScreenshotRoots(run: RunRecord): {
+  worktreeRoot: string | null;
+  screenshotsRoot: string | null;
+  allRoots: string[];
+} {
+  let worktreeRoot: string | null = null;
+  let screenshotsRoot: string | null = null;
+  let realRunAssetsRoot: string | null = null;
+  if (fs.existsSync(RUN_ASSETS_DIR)) {
+    try {
+      realRunAssetsRoot = fs.realpathSync(RUN_ASSETS_DIR);
+    } catch {
+      realRunAssetsRoot = null;
+    }
+  }
+
+  const runAssetsRunDir = path.join(RUN_ASSETS_DIR, run.id);
+  const runScreenshotsDir = path.join(runAssetsRunDir, 'screenshots');
+
+  if (run.worktree_path && isNonSymlinkDirectory(run.worktree_path)) {
+    try {
+      const resolvedWt = path.resolve(run.worktree_path);
+      const wtParent = path.dirname(resolvedWt);
+      const isUnderRunAssets = isPathInsideRoot(resolvedWt, path.resolve(RUN_ASSETS_DIR));
+      const isScratch = run.repo_id === '__testcase_scratch__';
+      // For scratch sandboxes (which ALWAYS live under RUN_ASSETS_DIR/<runId>) and any path under
+      // RUN_ASSETS_DIR, strictly verify both parent & workspace are real non-symlink directories
+      // contained inside THIS run's managed asset directory (no external bypass).
+      const parentSafe =
+        !isScratch && !isUnderRunAssets
+          ? true
+          : isNonSymlinkDirectory(wtParent) &&
+            Boolean(realRunAssetsRoot) &&
+            isPathInsideRoot(fs.realpathSync(wtParent), path.join(realRunAssetsRoot!, run.id)) &&
+            isPathInsideRoot(fs.realpathSync(resolvedWt), path.join(realRunAssetsRoot!, run.id));
+      if (parentSafe) {
+        const realWt = fs.realpathSync(resolvedWt);
+        if (
+          (!isScratch && !isUnderRunAssets) ||
+          normalizePathForCompare(path.dirname(realWt)) ===
+            normalizePathForCompare(fs.realpathSync(wtParent))
+        ) {
+          worktreeRoot = realWt;
+        }
+      }
+    } catch {
+      worktreeRoot = null;
+    }
+  }
+
+  if (
+    isNonSymlinkDirectory(runAssetsRunDir) &&
+    isNonSymlinkDirectory(runScreenshotsDir) &&
+    realRunAssetsRoot
+  ) {
+    try {
+      const realShotDir = fs.realpathSync(runScreenshotsDir);
+      if (isPathInsideRoot(realShotDir, path.join(realRunAssetsRoot, run.id))) {
+        screenshotsRoot = realShotDir;
+      }
+    } catch {
+      screenshotsRoot = null;
+    }
+  }
+
+  const allRoots = [worktreeRoot, screenshotsRoot].filter((p): p is string => Boolean(p));
+  return { worktreeRoot, screenshotsRoot, allRoots };
+}
+
 /**
  * Strictly validate that a screenshot path belongs to THIS run's own execution workspace
  * or dedicated `run-assets/<runId>/screenshots` directory (never global uploads, system tmp,
- * original task input `images/`, `private/`, or symlinks escaping the run).
+ * original task input `images/`, `private/`, or symlinks/junctions escaping the run).
  */
 function resolveStrictRunScreenshotPath(
   run: RunRecord,
@@ -824,22 +1204,7 @@ function resolveStrictRunScreenshotPath(
     return { ok: false, error: '无效的本地截图路径' };
   }
   const cleanRaw = parsed.filePath;
-  const allowedRoots: string[] = [];
-  if (run.worktree_path && fs.existsSync(run.worktree_path)) {
-    try {
-      allowedRoots.push(fs.realpathSync(run.worktree_path));
-    } catch {
-      // skip
-    }
-  }
-  const runScreenshotsDir = path.join(RUN_ASSETS_DIR, run.id, 'screenshots');
-  if (fs.existsSync(runScreenshotsDir)) {
-    try {
-      allowedRoots.push(fs.realpathSync(runScreenshotsDir));
-    } catch {
-      // skip
-    }
-  }
+  const { worktreeRoot, screenshotsRoot, allRoots: allowedRoots } = resolveStrictRunScreenshotRoots(run);
   if (allowedRoots.length === 0) {
     return { ok: false, error: '当前运行工作目录不存在或已被清理' };
   }
@@ -848,8 +1213,8 @@ function resolveStrictRunScreenshotPath(
   if (path.isAbsolute(cleanRaw)) {
     candidatePaths.push(cleanRaw);
   } else {
-    if (run.worktree_path) candidatePaths.push(path.resolve(run.worktree_path, cleanRaw));
-    candidatePaths.push(path.resolve(runScreenshotsDir, cleanRaw));
+    if (worktreeRoot) candidatePaths.push(path.resolve(worktreeRoot, cleanRaw));
+    if (screenshotsRoot) candidatePaths.push(path.resolve(screenshotsRoot, cleanRaw));
   }
 
   // Excluded subdirectories inside run-assets/<runId> (original inputs / private auth)
@@ -946,7 +1311,7 @@ function scanDirForImages(
   seenNorm: Set<string>,
   maxFiles = 40
 ): void {
-  if (!rootDir || !fs.existsSync(rootDir) || collected.length >= maxFiles) return;
+  if (!rootDir || !isNonSymlinkDirectory(rootDir) || collected.length >= maxFiles) return;
   const walk = (dir: string, depth: number) => {
     if (depth > maxDepth || collected.length >= maxFiles) return;
     let entries: fs.Dirent[];
@@ -1003,22 +1368,28 @@ export function listRunScreenshots(
     }
   }
 
-  // 2. Files inside dedicated screenshots dir + run workspace directory (deduped before cap)
+  // 2. Files inside verified non-symlink screenshots dir + run workspace directory (deduped before cap)
   const scanSeen = new Set<string>();
-  const runScreenshotsDir = path.join(RUN_ASSETS_DIR, run.id, 'screenshots');
-  if (fs.existsSync(runScreenshotsDir)) {
-    scanDirForImages(runScreenshotsDir, 2, secondaryCandidates, scanSeen, 40);
+  const { worktreeRoot, screenshotsRoot } = resolveStrictRunScreenshotRoots(run);
+  if (screenshotsRoot) {
+    scanDirForImages(screenshotsRoot, 2, secondaryCandidates, scanSeen, 40);
   }
-  if (run.worktree_path && fs.existsSync(run.worktree_path)) {
+  if (worktreeRoot) {
     const isScratch = run.repo_id === '__testcase_scratch__';
-    // Scan dedicated screenshot subdirectories first so large repos don't exhaust cap on repo assets
+    // Scan dedicated screenshot subdirectories first (only if real non-symlink dirs inside worktreeRoot)
     for (const sub of ['screenshots', 'test-results', 'playwright-report', 'tmp']) {
-      const subDir = path.join(run.worktree_path, sub);
-      if (fs.existsSync(subDir)) {
-        scanDirForImages(subDir, 2, secondaryCandidates, scanSeen, 40);
+      const subDir = path.join(worktreeRoot, sub);
+      if (isNonSymlinkDirectory(subDir)) {
+        try {
+          if (isPathInsideRoot(fs.realpathSync(subDir), worktreeRoot)) {
+            scanDirForImages(subDir, 2, secondaryCandidates, scanSeen, 40);
+          }
+        } catch {
+          // skip
+        }
       }
     }
-    scanDirForImages(run.worktree_path, isScratch ? 2 : 1, secondaryCandidates, scanSeen, 40);
+    scanDirForImages(worktreeRoot, isScratch ? 2 : 1, secondaryCandidates, scanSeen, 40);
   }
 
   const seen = new Set<string>();

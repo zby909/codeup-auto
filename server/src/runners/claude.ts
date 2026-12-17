@@ -10,22 +10,26 @@ const CLAUDE_WORKSPACE_TOOLS =
   'Read,Glob,Grep,Edit,Write,MultiEdit,NotebookEdit,Bash,LS,WebFetch,WebSearch';
 const CLAUDE_READONLY_DISALLOWED_TOOLS = 'Edit,Write,MultiEdit,NotebookEdit,Bash,PowerShell';
 
-function summarizeClaudeToolInput(toolName: string, input: unknown): string {
+function summarizeClaudeToolInput(
+  toolName: string,
+  input: unknown,
+  redact: (s: string) => string = (s) => s
+): string {
   if (!input || typeof input !== 'object') return '';
   const p = input as Record<string, unknown>;
   const filePath = p.file_path || p.path || p.notebook_path || p.target_file;
   if (typeof filePath === 'string' && filePath.trim()) {
-    const clean = filePath.trim();
+    const clean = redact(filePath.trim());
     return path.basename(clean) || clean.slice(-48);
   }
   const cmd = p.command;
   if (typeof cmd === 'string' && cmd.trim()) {
-    const single = cmd.replace(/\s+/g, ' ').trim();
+    const single = redact(cmd.replace(/\s+/g, ' ').trim());
     return single.length > 64 ? `${single.slice(0, 64)}...` : single;
   }
   const query = p.pattern || p.query || p.url;
   if (typeof query === 'string' && query.trim()) {
-    return query.trim().slice(0, 48);
+    return redact(query.trim()).slice(0, 48);
   }
   if (toolName === 'TodoWrite' && Array.isArray(p.todos)) {
     return `${p.todos.length} 项待办`;
@@ -85,7 +89,10 @@ export function buildClaudeExecArgs(opts: {
   return args;
 }
 
-export function extractClaudeResultError(ev: Record<string, unknown>): string {
+export function extractClaudeResultError(
+  ev: Record<string, unknown>,
+  redact: (s: string) => string = (s) => s
+): string {
   const isErr =
     ev.is_error === true ||
     (typeof ev.subtype === 'string' && ev.subtype.toLowerCase().startsWith('error'));
@@ -94,13 +101,13 @@ export function extractClaudeResultError(ev: Record<string, unknown>): string {
     const msgs = ev.errors
       .map((x) => (typeof x === 'string' ? x.trim() : ''))
       .filter(Boolean);
-    if (msgs.length > 0) return msgs.join('\n').slice(0, 1200);
+    if (msgs.length > 0) return redact(msgs.join('\n')).slice(0, 1200);
   }
   if (typeof ev.result === 'string' && ev.result.trim()) {
-    return ev.result.trim().slice(0, 1200);
+    return redact(ev.result.trim()).slice(0, 1200);
   }
   if (typeof ev.error === 'string' && ev.error.trim()) {
-    return ev.error.trim().slice(0, 1200);
+    return redact(ev.error.trim()).slice(0, 1200);
   }
   return `Claude Code 执行失败（${String(ev.subtype || 'error')}）`;
 }
@@ -283,7 +290,8 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
           if (toolId && seenToolIds.has(toolId)) continue;
           if (toolId) seenToolIds.add(toolId);
           const toolName = String(b.name || 'Tool');
-          const target = summarizeClaudeToolInput(toolName, b.input);
+          const redact = params.redactText || ((s: string) => s);
+          const target = summarizeClaudeToolInput(toolName, b.input, redact);
           const isCmd = toolName === 'Bash';
           params.onEvent({
             kind: isCmd ? 'command' : 'tool_call',
@@ -296,10 +304,11 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
       }
 
       if (thinkingParts.length > 0) {
+        const redact = params.redactText || ((s: string) => s);
         params.onEvent({
           kind: 'thinking',
           title: 'Claude Code 思考过程',
-          content: thinkingParts.join('\n\n').slice(0, 4000),
+          content: redact(thinkingParts.join('\n\n')).slice(0, 4000),
         });
       }
       if (textParts.length > 0) {
@@ -338,7 +347,7 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
         });
       }
 
-      const errMsg = extractClaudeResultError(ev);
+      const errMsg = extractClaudeResultError(ev, params.redactText);
       if (errMsg) {
         terminalError = errMsg;
         params.onEvent({
@@ -380,11 +389,12 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
     }
   });
 
-  child.stderr.on('data', (text: string) => {
+  const emitCleanStderr = (safeChunk: string) => {
+    if (!safeChunk) return;
     if (stderrText.length < 32_768) {
-      stderrText += text.slice(0, 32_768 - stderrText.length);
+      stderrText += safeChunk.slice(0, 32_768 - stderrText.length);
     }
-    const clean = text.trim();
+    const clean = safeChunk.trim();
     if (clean && !/ExperimentalWarning|DeprecationWarning/i.test(clean)) {
       params.onEvent({
         kind: 'system',
@@ -392,11 +402,22 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
         content: clean.slice(0, 1000),
       });
     }
+  };
+  const stderrFilter = params.createStreamFilter
+    ? params.createStreamFilter(emitCleanStderr)
+    : {
+        push: emitCleanStderr,
+        flush: () => {},
+      };
+
+  child.stderr.on('data', (text: string) => {
+    stderrFilter.push(text);
   });
 
   const done = new Promise<{ exitCode: number; summary: string; error?: string }>((resolve) => {
     child.on('close', (code) => {
       if (buffer.trim()) safeHandleJsonLine(buffer);
+      stderrFilter.flush();
       if (streamingAcc) {
         params.onStreamDelta?.({ stepKey: streamKey, text: '', done: true });
       }

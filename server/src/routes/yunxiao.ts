@@ -195,21 +195,34 @@ yunxiaoRouter.post('/bugs', async (req, res, next) => {
     let recordedBug: ReturnType<typeof recordRunBug> | undefined;
     const resolvedWorkitemId = workitemId || sourceRun?.workitem_id || '';
     if (created.id && (runId || resolvedWorkitemId)) {
-      try {
-        recordedBug = recordRunBug({
-          run_id: runId || `direct-${resolvedWorkitemId}`,
-          workitem_id: resolvedWorkitemId,
-          profile_id: created.profileId || '',
-          org_id: created.orgId || '',
-          project_id: created.spaceId,
-          bug_id: created.id,
-          serial_number: created.serialNumber,
-          subject: created.subject,
-          web_url: created.webUrl,
-          created_at: Date.now(),
-        });
-      } catch (dbErr) {
-        storageWarning = `缺陷已在云效创建成功，但本地关联记录保存失败：${dbErr instanceof Error ? dbErr.message : String(dbErr)}`;
+      const liveRun = runId ? getRunById(runId) : undefined;
+      if (runId && !liveRun) {
+        storageWarning = '缺陷已在云效创建成功，但关联的本地运行记录在提交期间已被删除，未写入本地关联记录';
+      } else if (
+        runId &&
+        liveRun &&
+        workitemId &&
+        liveRun.workitem_id &&
+        liveRun.workitem_id !== workitemId
+      ) {
+        storageWarning = '缺陷已在云效创建成功，但来源运行记录与工作项不匹配，未写入本地关联记录';
+      } else {
+        try {
+          recordedBug = recordRunBug({
+            run_id: runId || `direct-${resolvedWorkitemId}`,
+            workitem_id: liveRun?.workitem_id || resolvedWorkitemId,
+            profile_id: created.profileId || '',
+            org_id: created.orgId || '',
+            project_id: created.spaceId,
+            bug_id: created.id,
+            serial_number: created.serialNumber,
+            subject: created.subject,
+            web_url: created.webUrl,
+            created_at: Date.now(),
+          });
+        } catch (dbErr) {
+          storageWarning = `缺陷已在云效创建成功，但本地关联记录保存失败：${dbErr instanceof Error ? dbErr.message : String(dbErr)}`;
+        }
       }
     }
 
@@ -371,7 +384,9 @@ yunxiaoRouter.get('/workitems/:workitemId', async (req, res, next) => {
           repo_id: rawPrefs.repo_id,
           base_branch: rawPrefs.base_branch,
           workspace_mode: rawPrefs.workspace_mode === 'direct' ? 'direct' : 'worktree',
-          test_env_id: rawPrefs.test_env_id || '',
+          ...(rawPrefs.test_env_id_set || rawPrefs.test_env_id
+            ? { test_env_id: rawPrefs.test_env_id || '' }
+            : {}),
           runner: rawPrefs.runner,
           model: rawPrefs.model,
           effort: rawPrefs.effort,

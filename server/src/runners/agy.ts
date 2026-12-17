@@ -10,23 +10,26 @@ import {
 } from './models.js';
 import type { RunnerExecutionParams, RunningHandle } from './types.js';
 
-function summarizeToolTarget(parameters: unknown): string {
+function summarizeToolTarget(
+  parameters: unknown,
+  redact: (s: string) => string = (s) => s
+): string {
   if (!parameters || typeof parameters !== 'object') return '';
   const p = parameters as Record<string, unknown>;
   const filePath = p.Path || p.TargetFile || p.AbsolutePath || p.DirectoryPath || p.SearchPath;
   if (typeof filePath === 'string' && filePath.trim()) {
-    const clean = filePath.trim();
+    const clean = redact(filePath.trim());
     const base = path.basename(clean);
     return base || clean.slice(-48);
   }
   const cmd = p.CommandLine || p.command;
   if (typeof cmd === 'string' && cmd.trim()) {
-    const single = cmd.replace(/\s+/g, ' ').trim();
+    const single = redact(cmd.replace(/\s+/g, ' ').trim());
     return single.length > 64 ? `${single.slice(0, 64)}...` : single;
   }
   const query = p.Query || p.Pattern;
   if (typeof query === 'string' && query.trim()) {
-    return query.trim().slice(0, 48);
+    return redact(query.trim()).slice(0, 48);
   }
   return '';
 }
@@ -265,13 +268,15 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
           output?: string;
           error?: { type?: string; message?: string };
         };
-        const targetHint = summarizeToolTarget(toolInfo.parameters);
+        const redact = params.redactText || ((s: string) => s);
+        const targetHint = summarizeToolTarget(toolInfo.parameters, redact);
         const suffix = targetHint ? ` · ${targetHint}` : '';
 
         if (state === 'ACTIVE' && !startedToolSteps.has(stepIdx)) {
           startedToolSteps.add(stepIdx);
+          // Redact secrets BEFORE slicing so truncated tokens never escape redaction
           const paramPreview = toolInfo.parameters
-            ? JSON.stringify(toolInfo.parameters, null, 2).slice(0, 1200)
+            ? redact(JSON.stringify(toolInfo.parameters, null, 2)).slice(0, 1200)
             : '';
           params.onEvent({
             kind: 'tool_call',
@@ -288,7 +293,7 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
             params.onEvent({
               kind: 'tool_result',
               title: `${toolName} 失败${suffix}`,
-              content: toolInfo.error.message.slice(0, 2000),
+              content: redact(toolInfo.error.message).slice(0, 2000),
               meta: { toolName, isToolError: true },
             });
             return;
@@ -302,7 +307,7 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
           params.onEvent({
             kind: isCmd ? 'command' : 'tool_result',
             title: `${toolName} 完成${suffix}${typeof su.duration_seconds === 'number' ? ` (${su.duration_seconds.toFixed(1)}s)` : ''}`,
-            content: (cmdLine ? `$ ${cmdLine}\n${out}` : out).slice(0, 3500).trim(),
+            content: redact(cmdLine ? `$ ${cmdLine}\n${out}` : out).slice(0, 3500).trim(),
             meta: { toolName },
           });
         }
@@ -369,10 +374,11 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
       handleJsonLine(line);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const redact = params.redactText || ((s: string) => s);
       params.onEvent({
         kind: 'system',
         title: 'Antigravity 输出解析异常（已忽略单行）',
-        content: `${msg}\n${line.slice(0, 400)}`,
+        content: `${redact(msg)}\n${redact(line).slice(0, 400)}`,
       });
     }
   };
@@ -398,7 +404,8 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
       .map((l) => l.trim())
       .filter((l) => l && !HARMLESS_STDERR_LINE_RE.test(l));
     if (meaningfulLines.length === 0) return;
-    const filtered = meaningfulLines.join('\n');
+    const redact = params.redactText || ((s: string) => s);
+    const filtered = redact(meaningfulLines.join('\n'));
     if (stderrText.length < 32_000) {
       stderrText += `${filtered}\n`;
     }

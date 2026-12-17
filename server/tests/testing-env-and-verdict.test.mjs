@@ -7,6 +7,8 @@ import http from 'node:http';
 import { execFileSync } from 'node:child_process';
 import {
   buildTestEnvSnapshot,
+  collectTestEnvSecrets,
+  createRunSecretRedactor,
   extractTestVerdict,
   inspectJwtToken,
   listRunScreenshots,
@@ -89,6 +91,42 @@ test('maskSecret & sanitizeUrlForDisplay protect short secrets, credentials, and
   assert.equal(
     sanitizeUrlForDisplay('https://qa:secret@staging.example.com/app?token=abc&env=staging#/user?api_key=xyz&page=1'),
     'https://staging.example.com/app?env=staging#/user?page=1'
+  );
+  // OAuth fragment without '?' and mixed fragment must be scrubbed while plain anchors & hash routes stay intact
+  assert.equal(
+    sanitizeUrlForDisplay('https://staging.example.com/#access_token=sec123&token_type=Bearer'),
+    'https://staging.example.com/#token_type=Bearer'
+  );
+  assert.equal(
+    sanitizeUrlForDisplay('https://staging.example.com/#access_token=demo&next=/users?tab=active'),
+    'https://staging.example.com/#next=%2Fusers%3Ftab%3Dactive'
+  );
+  assert.equal(
+    sanitizeUrlForDisplay('https://staging.example.com/#login?token=demo&tab=1'),
+    'https://staging.example.com/#login?tab=1'
+  );
+  assert.equal(
+    sanitizeUrlForDisplay('https://staging.example.com/#section-1'),
+    'https://staging.example.com/#section-1'
+  );
+  assert.equal(
+    sanitizeUrlForDisplay('https://staging.example.com/#/users?tab=active'),
+    'https://staging.example.com/#/users?tab=active'
+  );
+
+  // normalizeTestEnvUrl rejects embedded credentials & sensitive query/fragment parameters (including mixed fragments)
+  assert.throws(() => normalizeTestEnvUrl('https://user:pass@staging.example.com/'));
+  assert.throws(() => normalizeTestEnvUrl('https://staging.example.com/?token=abc'));
+  assert.throws(() => normalizeTestEnvUrl('https://staging.example.com/#access_token=abc&token_type=Bearer'));
+  assert.throws(() => normalizeTestEnvUrl('https://staging.example.com/#access_token=demo&next=/users?tab=active'));
+  assert.throws(() => normalizeTestEnvUrl('https://staging.example.com/#login?token=demo'));
+  assert.equal(
+    normalizeTestEnvUrl('https://staging.example.com/#/users?tab=active'),
+    'https://staging.example.com/#/users?tab=active'
+  );
+  assert.equal(
+    normalizeTestEnvUrl('https://staging.example.com/#section-1'),
+    'https://staging.example.com/#section-1'
   );
 });
 
@@ -192,10 +230,17 @@ test('extractTestVerdict handles explicit tags and real Chinese QA reports accur
     extractTestVerdict('说明：请在报告末尾输出 `[VERDICT: PASS]`。\n```\n[VERDICT: FAIL]\n```\n> [VERDICT: BLOCKED]'),
     ''
   );
-  // Contrast lines & partial pending lines
+  // Contrast lines, pure historical lines & partial pending lines
   assert.equal(extractTestVerdict('上次测试失败，本次实测通过。'), 'pass');
   assert.equal(extractTestVerdict('此前环境不可用，目前已恢复，测试通过。'), 'pass');
   assert.equal(extractTestVerdict('接口测试通过，但 UI 尚未验证，待确认。'), '');
+  assert.equal(extractTestVerdict('上次测试通过。\n本次尚未执行。'), '');
+  assert.equal(extractTestVerdict('上次测试，结论为 [VERDICT: PASS]。\n本次尚未执行。'), '');
+  assert.equal(extractTestVerdict('上次测试，结论为 [VERDICT: PASS]。本次尚未执行。'), '');
+  assert.equal(extractTestVerdict('上次 [VERDICT: PASS]\n本次测试失败。'), 'fail');
+  assert.equal(extractTestVerdict('上次 [VERDICT: PASS]，本次测试失败。'), 'fail');
+  assert.equal(extractTestVerdict('上次复测通过，本次未执行。'), '');
+  assert.equal(extractTestVerdict('上次 [VERDICT: PASS]\n\n[VERDICT: FAIL]'), 'fail');
   assert.equal(parseStrictTestVerdict('PASS'), 'pass');
   assert.equal(parseStrictTestVerdict(''), '');
   assert.throws(() => parseStrictTestVerdict('unknown'));
@@ -225,11 +270,15 @@ test('buildTestEnvBlock & prompts inject parallel isolated browser, storage toke
     updated_at: 1,
   };
 
-  const envBlockExec = buildTestEnvBlock(env, { includeSecrets: true });
+  const envBlockExec = buildTestEnvBlock(
+    { ...env, base_url: 'https://staging.example.com/#access_token=leaked999&token_type=Bearer' },
+    { includeSecrets: true }
+  );
   assert.ok(envBlockExec.includes('非无头 / 可见窗口'));
   assert.ok(envBlockExec.includes('不要复用本机共享调试端口'));
   assert.ok(envBlockExec.includes('DashboardAdmin_token'));
   assert.ok(envBlockExec.includes('eyJ.demo.token'));
+  assert.ok(!envBlockExec.includes('leaked999'), 'legacy URL tokens must be scrubbed even in execute prompt');
   assert.ok(envBlockExec.includes('使用 Vera 测试环境'));
 
   // Plan mode must NEVER include raw storage tokens or plaintext passwords
@@ -567,7 +616,7 @@ test('listRunScreenshots and readEmbeddableRunScreenshots scan safely and enforc
       workitem_serial: 'TC-1',
       workitem_subject: '测试',
       workitem_type: '功能测试',
-      repo_id: '__testcase_scratch__',
+      repo_id: 'repo-bound-1',
       runner: 'pi',
       model: '',
       effort: '',
@@ -849,5 +898,357 @@ test('createYunxiaoBugWorkitem sends real RICHTEXT table + screenshots, handles 
     assert.ok(out.includes('REAL_HTTP_BUG_OK'));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('createRunSecretRedactor scrubs raw/encoded/meta secrets and buffers partial streaming prefixes', () => {
+  const secretToken = 'eyJhbGciOiJIUzI1NiJ9.payload123.sig_secret_987';
+  const secrets = collectTestEnvSecrets({
+    id: 'env-sec',
+    name: 'Staging',
+    base_url: 'https://staging.example.com',
+    browser_mode: 'fresh_headed',
+    cdp_port: 9222,
+    auth_type: 'storage',
+    storage_entries: JSON.stringify([
+      { id: 's1', storage: 'localStorage', key: 'tk', value: `Bearer ${secretToken}` },
+    ]),
+    login_url: '',
+    username: 'qa',
+    password: 'P@ss/word!99',
+    extra_notes: '',
+    created_at: 1,
+    updated_at: 1,
+  });
+  const redactor = createRunSecretRedactor(secrets);
+  assert.equal(redactor.hasSecrets, true);
+  assert.equal(
+    redactor.redactText(`curl -H "Authorization: Bearer ${secretToken}" pwd=${encodeURIComponent('P@ss/word!99')}`),
+    'curl -H "Authorization: [SECRET_REDACTED]" pwd=[SECRET_REDACTED]'
+  );
+
+  // Recursive meta redaction preserves non-string fields while scrubbing nested strings
+  const cleanedMeta = redactor.redactMeta({
+    toolName: 'bash',
+    exitCode: 0,
+    ok: true,
+    nested: { command: `echo ${secretToken}` },
+  });
+  assert.equal(cleanedMeta.exitCode, 0);
+  assert.equal(cleanedMeta.ok, true);
+  assert.equal(cleanedMeta.nested.command, 'echo [SECRET_REDACTED]');
+
+  // Streaming snapshot holds back partial secret prefix until complete, then replaces cleanly
+  const partial1 = redactor.redactStreamSnapshot('Writing token: eyJhbGci', false);
+  assert.equal(partial1, 'Writing token: ');
+  const partial2 = redactor.redactStreamSnapshot(`Writing token: ${secretToken} done!`, false);
+  assert.equal(partial2, 'Writing token: [SECRET_REDACTED] done!');
+  const normal = redactor.redactStreamSnapshot('Normal text without secrets', false);
+  assert.equal(normal, 'Normal text without secrets');
+
+  // Chunked stream filter (used for stderr) scrubs a secret split across chunks
+  const emitted = [];
+  const sf = redactor.createStreamFilter((c) => emitted.push(c));
+  sf.push('stderr: Bearer eyJhbG');
+  sf.push(secretToken.slice(6) + ' failed');
+  sf.flush();
+  assert.equal(emitted.join(''), 'stderr: [SECRET_REDACTED] failed');
+
+  // Short 2-char password is also protected
+  const shortRed = createRunSecretRedactor(
+    collectTestEnvSecrets({
+      id: 'e2',
+      name: 'Short',
+      base_url: 'https://staging.example.com',
+      browser_mode: 'fresh_headed',
+      cdp_port: 9222,
+      auth_type: 'credentials',
+      storage_entries: '[]',
+      login_url: '',
+      username: 'qa',
+      password: 'xy',
+      extra_notes: '',
+      created_at: 1,
+      updated_at: 1,
+    })
+  );
+  assert.equal(shortRed.redactText('pwd=xy'), 'pwd=[SECRET_REDACTED]');
+});
+
+test('settingsRouter enforces cross-origin credential guards and strict PATCH token rules', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-settings-sec-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const script = `
+    import assert from 'node:assert/strict';
+    import express from 'express';
+    import http from 'node:http';
+    import { settingsRouter } from './dist/routes/settings.js';
+    import { createRunRecord, getLatestTestRunsByWorkitem, updateRunRecord } from './dist/db/index.js';
+
+    const app = express();
+    app.use(express.json());
+    app.use('/api/settings', settingsRouter);
+    const server = http.createServer(app);
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const base = 'http://127.0.0.1:' + server.address().port;
+
+    const reqJson = async (method, p, body) => {
+      const res = await fetch(base + p, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      return { status: res.status, data: await res.json() };
+    };
+
+    try {
+      // 1. Credentials env with empty login_url -> setting login_url to different origin while reusing password => 409
+      const c1 = await reqJson('POST', '/api/settings/test-envs', {
+        name: 'Site A Creds',
+        base_url: 'https://site-a.example.com/#/home',
+        browser_mode: 'fresh_headed',
+        auth_type: 'credentials',
+        username: 'qa',
+        password: 'SecretPassword123',
+      });
+      assert.equal(c1.status, 200);
+      const idA = c1.data.profile.id;
+      const u1 = await reqJson('PUT', '/api/settings/test-envs/' + idA, {
+        name: 'Site A Creds',
+        base_url: 'https://site-a.example.com/#/home',
+        login_url: 'https://site-b.example.com/login',
+        browser_mode: 'fresh_headed',
+        auth_type: 'credentials',
+        username: 'qa',
+        password: '',
+      });
+      assert.equal(u1.status, 409);
+
+      // 1b. Same-origin login_url added when previously blank must NOT falsely return 409
+      const u1Same = await reqJson('PUT', '/api/settings/test-envs/' + idA, {
+        name: 'Site A Creds',
+        base_url: 'https://site-a.example.com/#/home',
+        login_url: 'https://site-a.example.com/login',
+        browser_mode: 'fresh_headed',
+        auth_type: 'credentials',
+        username: 'qa',
+        password: '',
+      });
+      assert.equal(u1Same.status, 200);
+
+      // 2. Storage env PUT omitting storage_entries while changing base_url origin => 409
+      const c2 = await reqJson('POST', '/api/settings/test-envs', {
+        name: 'Site A Storage',
+        base_url: 'https://site-a.example.com/',
+        browser_mode: 'fresh_headed',
+        auth_type: 'storage',
+        storage_entries: [{ storage: 'localStorage', key: 'tk', value: 'secret-token-value' }],
+      });
+      assert.equal(c2.status, 200);
+      const idS = c2.data.profile.id;
+      const u2 = await reqJson('PUT', '/api/settings/test-envs/' + idS, {
+        name: 'Site A Storage',
+        base_url: 'https://site-b.example.com/',
+        browser_mode: 'fresh_headed',
+        auth_type: 'storage',
+      });
+      assert.equal(u2.status, 409);
+
+      // 3. PATCH token strictly matches storage + key AND validates entryId key/storage consistency
+      const p1 = await reqJson('PATCH', '/api/settings/test-envs/' + idS + '/token', {
+        storage: 'sessionStorage',
+        key: 'tk',
+        value: 'session-only-val',
+      });
+      assert.equal(p1.status, 200);
+      assert.equal(p1.data.profile.storage_entries.length, 2);
+      const firstEntryId = p1.data.profile.storage_entries[0].id;
+      const pMismatch = await reqJson('PATCH', '/api/settings/test-envs/' + idS + '/token', {
+        entryId: firstEntryId,
+        storage: 'cookie',
+        key: 'tk',
+        value: 'should-reject-409',
+      });
+      assert.equal(pMismatch.status, 409);
+
+      // 4. getLatestTestRunsByWorkitem keeps prior completed run while a new blank retest is running
+      const now = Date.now();
+      createRunRecord({
+        id: 'run-fail-1',
+        workitem_id: 'tc:r1:retest',
+        workitem_serial: 'TC-99',
+        workitem_subject: 'Retest check',
+        workitem_type: '功能测试',
+        repo_id: '__testcase_scratch__',
+        runner: 'pi',
+        model: '',
+        effort: '',
+        actual_model: '',
+        actual_effort: '',
+        last_usage: '{}',
+        permission_mode: 'workspace',
+        workspace_mode: 'direct',
+        mode: 'execute',
+        status: 'waiting_review',
+        branch_name: '',
+        base_branch: '',
+        worktree_path: '',
+        session_id: '',
+        user_notes: '',
+        test_verdict: 'fail',
+        test_verdict_source: 'auto',
+        test_executed_at: now - 5000,
+        summary: '',
+        error_message: '',
+        mr_url: '',
+        created_at: now - 5000,
+        updated_at: now - 4000,
+      });
+      createRunRecord({
+        id: 'run-retest-2',
+        workitem_id: 'tc:r1:retest',
+        workitem_serial: 'TC-99',
+        workitem_subject: 'Retest check',
+        workitem_type: '功能测试',
+        repo_id: '__testcase_scratch__',
+        runner: 'pi',
+        model: '',
+        effort: '',
+        actual_model: '',
+        actual_effort: '',
+        last_usage: '{}',
+        permission_mode: 'workspace',
+        workspace_mode: 'direct',
+        mode: 'execute',
+        status: 'running',
+        branch_name: '',
+        base_branch: '',
+        worktree_path: '',
+        session_id: '',
+        user_notes: '',
+        test_verdict: '',
+        test_verdict_source: '',
+        test_executed_at: now,
+        retest_of_run_id: 'run-fail-1',
+        summary: '',
+        error_message: '',
+        mr_url: '',
+        created_at: now,
+        updated_at: now,
+      });
+      assert.equal(getLatestTestRunsByWorkitem().get('tc:r1:retest')?.id, 'run-fail-1');
+      updateRunRecord('run-retest-2', { status: 'waiting_review', test_verdict: 'pass' });
+      assert.equal(getLatestTestRunsByWorkitem().get('tc:r1:retest')?.id, 'run-retest-2');
+
+      console.log('SETTINGS_AND_RETEST_SQL_OK');
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  `;
+  try {
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: path.resolve('server'),
+      env: { ...process.env, CODEUP_DATA_DIR: tmpDir, CODEUP_DB_PATH: dbPath },
+      encoding: 'utf8',
+    });
+    assert.ok(out.includes('SETTINGS_AND_RETEST_SQL_OK'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('listRunScreenshots and readEmbeddableRunScreenshots reject symlinked screenshots root directories', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-shot-sym-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-outside-shots-'));
+  const script = `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import path from 'node:path';
+    import { RUN_ASSETS_DIR } from './dist/config.js';
+    import { listRunScreenshots, readEmbeddableRunScreenshots } from './dist/testing/service.js';
+
+    const outsideDir = process.env.TEST_OUTSIDE_DIR;
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64'
+    );
+    const outsideShot = path.join(outsideDir, 'stolen.png');
+    fs.writeFileSync(outsideShot, pngBytes);
+
+    const runDir = path.join(RUN_ASSETS_DIR, 'run-sym-1');
+    fs.mkdirSync(runDir, { recursive: true });
+    const symShots = path.join(runDir, 'screenshots');
+    fs.symlinkSync(outsideDir, symShots, process.platform === 'win32' ? 'junction' : 'dir');
+
+    const run = {
+      id: 'run-sym-1',
+      workitem_id: 'tc:r1:c1',
+      workitem_serial: 'TC-1',
+      workitem_subject: 'Sym test',
+      workitem_type: '功能测试',
+      repo_id: '__testcase_scratch__',
+      runner: 'pi',
+      model: '',
+      effort: '',
+      actual_model: '',
+      actual_effort: '',
+      last_usage: '{}',
+      permission_mode: 'workspace',
+      workspace_mode: 'direct',
+      mode: 'execute',
+      status: 'waiting_review',
+      branch_name: '',
+      base_branch: '',
+      worktree_path: '',
+      session_id: '',
+      user_notes: '',
+      summary: '',
+      error_message: '',
+      mr_url: '',
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    };
+    assert.equal(listRunScreenshots(run, []).length, 0);
+    const emb = readEmbeddableRunScreenshots(run, [path.join(symShots, 'stolen.png'), outsideShot]);
+    assert.equal(emb.images.length, 0);
+    assert.equal(emb.skipped.length, 2);
+
+    // Also reject a scratch sandbox whose parent run-assets/<runId> directory is a symlink/junction to outsideDir
+    const outsideNestedWs = path.join(outsideDir, 'workspace');
+    fs.mkdirSync(outsideNestedWs, { recursive: true });
+    const outsideNestedShot = path.join(outsideNestedWs, 'escaped.png');
+    fs.writeFileSync(outsideNestedShot, pngBytes);
+    const symRunDir = path.join(RUN_ASSETS_DIR, 'run-sym-parent');
+    fs.symlinkSync(outsideDir, symRunDir, process.platform === 'win32' ? 'junction' : 'dir');
+    const symParentRun = {
+      ...run,
+      id: 'run-sym-parent',
+      worktree_path: path.join(symRunDir, 'workspace'),
+    };
+    assert.equal(listRunScreenshots(symParentRun, []).length, 0);
+    const embParent = readEmbeddableRunScreenshots(symParentRun, [path.join(symRunDir, 'workspace', 'escaped.png')]);
+    assert.equal(embParent.images.length, 0);
+
+    // Also reject a scratch run pointing directly to an outside directory not under RUN_ASSETS_DIR/<runId>
+    const externalScratchRun = {
+      ...run,
+      id: 'run-ext-scratch',
+      worktree_path: outsideNestedWs,
+    };
+    assert.equal(listRunScreenshots(externalScratchRun, []).length, 0);
+    assert.equal(readEmbeddableRunScreenshots(externalScratchRun, [outsideNestedShot]).images.length, 0);
+    console.log('SYMLINK_SHOT_GUARD_OK');
+  `;
+  try {
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: path.resolve('server'),
+      env: { ...process.env, CODEUP_DATA_DIR: tmpDir, CODEUP_DB_PATH: dbPath, TEST_OUTSIDE_DIR: outsideDir },
+      encoding: 'utf8',
+    });
+    assert.ok(out.includes('SYMLINK_SHOT_GUARD_OK'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
   }
 });

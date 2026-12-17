@@ -643,30 +643,44 @@ function saveTestEnvFromBody(
     });
   }
 
-  // Guard against silently carrying over old credentials when the site origin changes
+  // Guard against silently carrying over old credentials when the site origin (or effective login target origin) changes
   const oldBaseOrigin = existing ? safeUrlOrigin(existing.base_url) : '';
   const newBaseOrigin = safeUrlOrigin(baseUrl);
   const oldLoginOrigin = existing ? safeUrlOrigin(existing.login_url) : '';
   const newLoginOrigin = safeUrlOrigin(loginUrl);
+  const oldEffectiveLoginOrigin = oldLoginOrigin || oldBaseOrigin;
+  const newEffectiveLoginOrigin = newLoginOrigin || newBaseOrigin;
+  // Compare site base origin and effective login target origin (so adding a same-origin login_url
+  // to an env whose login_url was previously blank does NOT falsely trigger 409)
   const originChanged =
     Boolean(existing) &&
-    ((Boolean(oldBaseOrigin) && Boolean(newBaseOrigin) && oldBaseOrigin !== newBaseOrigin) ||
-      (Boolean(oldLoginOrigin) && Boolean(newLoginOrigin) && oldLoginOrigin !== newLoginOrigin));
+    (oldBaseOrigin !== newBaseOrigin || oldEffectiveLoginOrigin !== newEffectiveLoginOrigin);
 
   const rawPassword = typeof body.password === 'string' ? body.password : '';
   const clearPassword = body.clear_password === true;
-  const rawStorageInput = Array.isArray(body.storage_entries) ? body.storage_entries : null;
-  const wouldReuseStorageSecret =
-    authType === 'storage' &&
-    Boolean(
-      rawStorageInput?.some(
-        (it) =>
-          it &&
-          typeof it === 'object' &&
-          (it as Record<string, unknown>).keep_existing === true &&
-          !(typeof (it as Record<string, unknown>).value === 'string' && ((it as Record<string, unknown>).value as string) !== '')
-      )
-    );
+  const existingById = new Map(existingEntries.map((e) => [e.id, e]));
+  const existingByPair = new Map(existingEntries.map((e) => [`${e.storage}:${e.key}`, e]));
+
+  let wouldReuseStorageSecret = false;
+  if (authType === 'storage') {
+    if (body.storage_entries === undefined) {
+      // PUT omitting storage_entries carries over existingEntries verbatim
+      wouldReuseStorageSecret = existingEntries.some((e) => Boolean(e.value));
+    } else if (Array.isArray(body.storage_entries)) {
+      wouldReuseStorageSecret = body.storage_entries.some((it) => {
+        if (!it || typeof it !== 'object') return false;
+        const obj = it as Record<string, unknown>;
+        const explicitVal = typeof obj.value === 'string' ? obj.value : '';
+        if (explicitVal !== '') return false;
+        if (obj.keep_existing !== true) return false;
+        const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+        const storage = typeof obj.storage === 'string' ? obj.storage.trim() : 'localStorage';
+        const key = typeof obj.key === 'string' ? obj.key.trim() : '';
+        const prev = (id ? existingById.get(id) : undefined) || existingByPair.get(`${storage}:${key}`);
+        return Boolean(prev?.value);
+      });
+    }
+  }
   const wouldReusePassword =
     authType === 'credentials' &&
     Boolean(existing?.password) &&
@@ -676,7 +690,7 @@ function saveTestEnvFromBody(
   if (originChanged && body.confirm_origin_change !== true && (wouldReuseStorageSecret || wouldReusePassword)) {
     throw Object.assign(
       new Error(
-        '检测到测试环境站点域名（Origin）已变更，为防止旧环境凭据误发至新站点，请重新输入新站点的 Token / 密码或先清空旧凭据后再保存'
+        '检测到测试环境站点域名（Origin）或登录页地址已变更，为防止旧环境凭据误发至新站点，请重新输入新站点的 Token / 密码或先清空旧凭据后再保存'
       ),
       { status: 409 }
     );
@@ -793,6 +807,7 @@ settingsRouter.patch('/test-envs/:id/token', (req, res) => {
   }
   const entryId = typeof body.entryId === 'string' ? body.entryId.trim() : '';
   const entryKey = typeof body.key === 'string' ? body.key.trim() : '';
+  const hasExplicitStorage = typeof body.storage === 'string' && body.storage.trim() !== '';
   const rawStorage = typeof body.storage === 'string' ? body.storage.trim() : 'localStorage';
   const storage =
     rawStorage === 'sessionStorage' || rawStorage === 'cookie' ? rawStorage : 'localStorage';
@@ -805,10 +820,18 @@ settingsRouter.patch('/test-envs/:id/token', (req, res) => {
       res.status(409).json({ error: '目标存储项已不存在或已被修改，请刷新测试环境配置后重试' });
       return;
     }
+    if (
+      (entryKey && target.key !== entryKey) ||
+      (hasExplicitStorage && target.storage !== storage)
+    ) {
+      res
+        .status(409)
+        .json({ error: '目标存储项的 Key 或存储类型已被其他窗口修改，请刷新测试环境配置后重试' });
+      return;
+    }
   } else if (entryKey) {
-    target =
-      entries.find((e) => e.key === entryKey && e.storage === storage) ||
-      entries.find((e) => e.key === entryKey);
+    // Strictly match both storage type and key (never silently mutate another storage kind)
+    target = entries.find((e) => e.key === entryKey && e.storage === storage);
   } else if (entries.length === 1) {
     target = entries[0];
   } else if (entries.length > 1) {
@@ -819,6 +842,10 @@ settingsRouter.patch('/test-envs/:id/token', (req, res) => {
   if (target) {
     target.value = rawValue;
   } else {
+    if (entries.length >= 20) {
+      res.status(400).json({ error: '单个测试环境最多配置 20 条存储键值，请先删除旧项后再新增' });
+      return;
+    }
     const keyName = entryKey || 'token';
     entries.push({
       id: `se-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,

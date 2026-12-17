@@ -216,7 +216,6 @@ for (const [col, def] of [
   ['test_env_name', "TEXT NOT NULL DEFAULT ''"],
   ['test_verdict', "TEXT NOT NULL DEFAULT ''"],
   ['test_verdict_source', "TEXT NOT NULL DEFAULT ''"],
-  ['test_executed_at', 'INTEGER NOT NULL DEFAULT 0'],
   ['test_env_snapshot', "TEXT NOT NULL DEFAULT ''"],
   ['test_env_updated_at', 'INTEGER NOT NULL DEFAULT 0'],
   ['retest_of_run_id', "TEXT NOT NULL DEFAULT ''"],
@@ -226,15 +225,23 @@ for (const [col, def] of [
   }
 }
 
-// One-time safe backfill for legacy test runs so sidebar latestTestRun stays accurate across upgrades
+// Atomic schema migration + one-time backfill for test_executed_at so crash mid-upgrade never skips backfill
 if (!runCols.has('test_executed_at')) {
-  db.exec(`
-    UPDATE runs
-    SET test_executed_at = created_at
-    WHERE test_executed_at = 0
-      AND mode = 'execute'
-      AND (workitem_id LIKE 'tc:%' OR repo_id = '__testcase_scratch__' OR test_verdict != '' OR test_env_id != '');
-  `);
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    db.exec(`ALTER TABLE runs ADD COLUMN test_executed_at INTEGER NOT NULL DEFAULT 0;`);
+    db.exec(`
+      UPDATE runs
+      SET test_executed_at = created_at
+      WHERE test_executed_at = 0
+        AND mode = 'execute'
+        AND (workitem_id LIKE 'tc:%' OR repo_id = '__testcase_scratch__' OR test_verdict != '' OR test_env_id != '');
+    `);
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
 }
 
 const prefCols = new Set(
@@ -255,6 +262,17 @@ for (const col of [
 ] as const) {
   if (!prefCols.has(col)) {
     db.exec(`ALTER TABLE workitem_prefs ADD COLUMN ${col} TEXT NOT NULL DEFAULT '';`);
+  }
+}
+if (!prefCols.has('test_env_id_set')) {
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    db.exec(`ALTER TABLE workitem_prefs ADD COLUMN test_env_id_set INTEGER NOT NULL DEFAULT 0;`);
+    db.exec(`UPDATE workitem_prefs SET test_env_id_set = 1 WHERE test_env_id != '';`);
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
   }
 }
 
@@ -603,7 +621,9 @@ export function deleteTestEnvProfile(id: string): void {
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare('DELETE FROM test_env_profiles WHERE id = ?').run(id);
-    db.prepare("UPDATE workitem_prefs SET test_env_id = '' WHERE test_env_id = ?").run(id);
+    // Keep test_env_id_set = 1 so a task whose explicitly chosen env was deleted stays unset ('')
+    // instead of silently inheriting a different older run's environment.
+    db.prepare("UPDATE workitem_prefs SET test_env_id = '', test_env_id_set = 1 WHERE test_env_id = ?").run(id);
     db.prepare("UPDATE settings SET value = '' WHERE key = 'last_used_test_env_id' AND value = ?").run(id);
     db.exec('COMMIT');
   } catch (err) {
@@ -886,7 +906,7 @@ export function getLatestRunsByWorkitem(): Map<string, RunRecord> {
          FROM runs
          GROUP BY workitem_id
        ) latest ON r.workitem_id = latest.workitem_id AND r.updated_at = latest.max_u
-       ORDER BY r.updated_at DESC`
+       ORDER BY r.updated_at DESC, r.created_at DESC, r.id DESC`
     )
     .all() as unknown as RunRecord[];
   const map = new Map<string, RunRecord>();
@@ -897,10 +917,13 @@ export function getLatestRunsByWorkitem(): Map<string, RunRecord> {
 }
 
 export function getLatestTestRunsByWorkitem(): Map<string, RunRecord> {
+  // Exclude in-progress retests that have not yet produced a verdict so the sidebar can display
+  // "复测中 · 上次失败/通过" instead of immediately masking the previous completed verdict.
   const rows = db
     .prepare(
       `SELECT * FROM runs
        WHERE test_executed_at > 0
+         AND NOT (status IN ('running', 'queued') AND test_verdict = '')
        ORDER BY test_executed_at DESC, created_at DESC, id DESC`
     )
     .all() as unknown as RunRecord[];
@@ -1564,6 +1587,7 @@ export interface WorkitemPrefsRecord {
   base_branch: string;
   workspace_mode: string;
   test_env_id: string;
+  test_env_id_set?: number;
   runner: string;
   model: string;
   effort: string;
@@ -1600,6 +1624,10 @@ export function upsertWorkitemPrefs(
     base_branch: patch.base_branch ?? existing?.base_branch ?? '',
     workspace_mode: patch.workspace_mode ?? existing?.workspace_mode ?? 'worktree',
     test_env_id: patch.test_env_id ?? existing?.test_env_id ?? '',
+    test_env_id_set:
+      patch.test_env_id !== undefined
+        ? 1
+        : (patch.test_env_id_set ?? existing?.test_env_id_set ?? (existing?.test_env_id ? 1 : 0)),
     runner: patch.runner ?? existing?.runner ?? '',
     model: patch.model ?? existing?.model ?? '',
     effort: patch.effort ?? existing?.effort ?? '',
@@ -1617,15 +1645,16 @@ export function upsertWorkitemPrefs(
 
   db.prepare(`
     INSERT INTO workitem_prefs (
-      workitem_id, repo_id, base_branch, workspace_mode, test_env_id, runner, model, effort, permission_mode,
+      workitem_id, repo_id, base_branch, workspace_mode, test_env_id, test_env_id_set, runner, model, effort, permission_mode,
       review_runner, review_model, review_effort, review_dialogue_mode, review_custom_prompt,
       user_notes, user_images, user_attachments, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(workitem_id) DO UPDATE SET
       repo_id = excluded.repo_id,
       base_branch = excluded.base_branch,
       workspace_mode = excluded.workspace_mode,
       test_env_id = excluded.test_env_id,
+      test_env_id_set = excluded.test_env_id_set,
       runner = excluded.runner,
       model = excluded.model,
       effort = excluded.effort,
@@ -1645,6 +1674,7 @@ export function upsertWorkitemPrefs(
     next.base_branch,
     next.workspace_mode,
     next.test_env_id,
+    next.test_env_id_set ?? 0,
     next.runner,
     next.model,
     next.effort,

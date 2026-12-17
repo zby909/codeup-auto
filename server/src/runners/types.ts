@@ -51,6 +51,15 @@ export interface RunnerExecutionParams {
   provider?: string;
   resumeSessionId?: string;
   extraEnv?: Record<string, string>;
+  /** Exact secret values delivered to this turn (for unified output/event/stream redaction). */
+  redactSecrets?: string[];
+  /** Injected by launchRunnerProcess so runners can redact tool previews before slicing. */
+  redactText?: (input: string) => string;
+  /** Injected by launchRunnerProcess so chunked stderr streams can buffer partial secret prefixes. */
+  createStreamFilter?: (onEmit: (chunk: string) => void) => {
+    push: (chunk: string) => void;
+    flush: () => void;
+  };
   onSessionId: (sessionId: string) => void;
   onEvent: (event: NormalizedAgentEvent) => void;
   onSummary: (summary: string) => void;

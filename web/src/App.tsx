@@ -31,6 +31,12 @@ import { UpdateModal } from './components/UpdateModal';
 import { WorkspaceHeader } from './components/WorkspaceHeader';
 import { contiguousWindowEnd, mergeEventsBySeq } from './utils/runEvents';
 import {
+  applyRunUpdateToListItem,
+  pickNextLatestRun,
+  pickNextLatestTestRun,
+  resolveRetestTestEnvChoice,
+} from './utils/runListSync';
+import {
   observeRunStatusTransition,
   type RunNotificationPayload,
 } from './utils/runNotification';
@@ -523,6 +529,9 @@ export default function App() {
   const [selectedWorkitemId, setSelectedWorkitemId] = useState<string | null>(null);
   const [detail, setDetail] = useState<WorkitemDetail | null>(null);
   const [workitemPrefs, setWorkitemPrefs] = useState<WorkitemPrefs | null>(null);
+  const workitemPrefsRef = useRef<WorkitemPrefs | null>(null);
+  const workitemPrefsOwnerIdRef = useRef<string | null>(null);
+  const retestReqSeqRef = useRef(0);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [taskRuns, setTaskRuns] = useState<RunRecord[]>([]);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
@@ -557,6 +566,8 @@ export default function App() {
   const [streamingDelta, setStreamingDelta] = useState<StreamDeltaState | null>(null);
   const [diffRefreshSeq, setDiffRefreshSeq] = useState(0);
   const [allRuns, setAllRuns] = useState<RunRecord[]>([]);
+  const allRunsRef = useRef<RunRecord[]>(allRuns);
+  allRunsRef.current = allRuns;
   const [globalRunningIds, setGlobalRunningIds] = useState<string[]>([]);
   const [runsDrawerOpen, setRunsDrawerOpen] = useState(false);
 
@@ -781,16 +792,14 @@ export default function App() {
       setGlobalRunningIds(runsRes.activeRunIds);
       const seenIds = new Set<string>();
       const latestByWorkitem = new Map<string, RunRecord>();
+      const latestTestByWorkitem = new Map<string, RunRecord>();
       for (const r of runsRes.runs) {
         seenIds.add(r.id);
         observeRunStatus(r);
-        const existing = latestByWorkitem.get(r.workitem_id);
-        if (
-          !existing ||
-          r.updated_at > existing.updated_at ||
-          (r.updated_at === existing.updated_at && r.created_at > existing.created_at)
-        ) {
-          latestByWorkitem.set(r.workitem_id, r);
+        latestByWorkitem.set(r.workitem_id, pickNextLatestRun(latestByWorkitem.get(r.workitem_id), r));
+        const nextTest = pickNextLatestTestRun(latestTestByWorkitem.get(r.workitem_id), r);
+        if (nextTest) {
+          latestTestByWorkitem.set(r.workitem_id, nextTest);
         }
       }
       for (const id of Object.keys(runStatusMapRef.current)) {
@@ -798,22 +807,63 @@ export default function App() {
           delete runStatusMapRef.current[id];
         }
       }
-      setWorkitems((prev) =>
-        prev.map((item) => {
-          const latest = latestByWorkitem.get(item.id);
-          if (!latest) return item;
-          if (item.latestRun && item.latestRun.updated_at > latest.updated_at) return item;
-          return { ...item, latestRun: latest };
-        })
-      );
-      setTestcases((prev) =>
-        prev.map((item) => {
-          const latest = latestByWorkitem.get(item.workitemId);
-          if (!latest) return item;
-          if (item.latestRun && item.latestRun.updated_at > latest.updated_at) return item;
-          return { ...item, latestRun: latest };
-        })
-      );
+      const scheduledBackfills = new Set<string>();
+      const scheduleLatestTestBackfill = (wid: string) => {
+        if (scheduledBackfills.has(wid)) return;
+        scheduledBackfills.add(wid);
+        queueMicrotask(() => {
+          void api
+            .listRuns(wid)
+            .then((fullRes) => {
+              let bestTest: RunRecord | null = null;
+              for (const r of fullRes.runs) {
+                const next = pickNextLatestTestRun(bestTest, r, fullRes.runs);
+                if (next) bestTest = next;
+              }
+              if (!bestTest) return;
+              const resolvedBest = bestTest;
+              setWorkitems((prev) =>
+                prev.map((it) =>
+                  it.id === wid ? applyRunUpdateToListItem(it, resolvedBest, fullRes.runs) : it
+                )
+              );
+              setTestcases((prev) =>
+                prev.map((it) =>
+                  it.workitemId === wid
+                    ? applyRunUpdateToListItem(it, resolvedBest, fullRes.runs)
+                    : it
+                )
+              );
+            })
+            .catch(() => {});
+        });
+      };
+      const mergeRefreshItem = <
+        T extends { latestRun?: RunRecord | null; latestTestRun?: RunRecord | null }
+      >(
+        item: T,
+        wid: string
+      ): T => {
+        let nextItem = item;
+        const latest = latestByWorkitem.get(wid);
+        if (latest) nextItem = applyRunUpdateToListItem(nextItem, latest, runsRes.runs);
+        const latestTest = latestTestByWorkitem.get(wid);
+        if (latestTest && latestTest !== latest) {
+          nextItem = applyRunUpdateToListItem(nextItem, latestTest, runsRes.runs);
+        }
+        // If a different older latestTestRun wasn't invalidated by latest, preserve it across bounded fetches.
+        // If the same latestTestRun became ineligible (e.g. resumed running with empty verdict) and bounded
+        // runsRes.runs lacked an older replacement, DO NOT restore the ineligible run — query full history.
+        if (item.latestTestRun && !nextItem.latestTestRun) {
+          if (item.latestTestRun.id !== latest?.id) {
+            return { ...nextItem, latestTestRun: item.latestTestRun };
+          }
+          scheduleLatestTestBackfill(wid);
+        }
+        return nextItem;
+      };
+      setWorkitems((prev) => prev.map((item) => mergeRefreshItem(item, item.id)));
+      setTestcases((prev) => prev.map((item) => mergeRefreshItem(item, item.workitemId)));
       if (selectedWorkitemIdRef.current) {
         const byId = new Map(runsRes.runs.map((r) => [r.id, r]));
         setTaskRuns((prev) =>
@@ -954,7 +1004,12 @@ export default function App() {
       }
       void prefsWriter.write(workitemId, patch).catch((error) => setBannerError(error.message));
       if (selectedWorkitemIdRef.current === workitemId) {
-        setWorkitemPrefs((prev) => mergePrefs(prev, patch));
+        setWorkitemPrefs((prev) => {
+          const merged = mergePrefs(prev, patch);
+          workitemPrefsRef.current = merged;
+          workitemPrefsOwnerIdRef.current = workitemId;
+          return merged;
+        });
       }
       if (patch.repo_id !== undefined) {
         setWorkitems((prev) =>
@@ -1203,12 +1258,16 @@ export default function App() {
         });
         setWorkitems((prev) =>
           prev.map((item) =>
-            item.id === updated.workitem_id ? { ...item, latestRun: updated } : item
+            item.id === updated.workitem_id
+              ? applyRunUpdateToListItem(item, updated, allRunsRef.current)
+              : item
           )
         );
         setTestcases((prev) =>
           prev.map((item) =>
-            item.workitemId === updated.workitem_id ? { ...item, latestRun: updated } : item
+            item.workitemId === updated.workitem_id
+              ? applyRunUpdateToListItem(item, updated, allRunsRef.current)
+              : item
           )
         );
         setTaskRuns((prev) =>
@@ -1262,6 +1321,8 @@ export default function App() {
       setDetail(res.workitem);
       // A response may predate edits that were saved while this request was in flight.
       const prefs = Object.keys(edits.patch).length ? mergePrefs(res.prefs, edits.patch) : res.prefs;
+      workitemPrefsRef.current = prefs;
+      workitemPrefsOwnerIdRef.current = workitemId;
       setWorkitemPrefs(prefs);
       setTaskRuns(res.runs);
       setWorkitems((prev) =>
@@ -1444,6 +1505,8 @@ export default function App() {
       detailReqSeqRef.current++;
       setDetail(null);
       setDetailLoadError('');
+      workitemPrefsRef.current = null;
+      workitemPrefsOwnerIdRef.current = null;
       setWorkitemPrefs(null);
       setTaskRuns([]);
       setActiveRunId(null);
@@ -1482,56 +1545,19 @@ export default function App() {
           : [updated, ...prev]
       );
       setTaskRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
-      const pickNextLatestTestRun = (
-        existing: RunRecord | null | undefined,
-        candidate: RunRecord
-      ): RunRecord | null | undefined => {
-        const candExec = candidate.test_executed_at || 0;
-        if (candExec <= 0) {
-          return existing?.id === candidate.id ? candidate : existing;
-        }
-        if (!existing || existing.id === candidate.id) return candidate;
-        const existExec = existing.test_executed_at || 0;
-        if (candExec > existExec) return candidate;
-        if (candExec === existExec && candidate.created_at > existing.created_at) return candidate;
-        if (candExec === existExec && candidate.created_at === existing.created_at && candidate.id > existing.id) {
-          return candidate;
-        }
-        return existing;
-      };
       setWorkitems((prev) =>
-        prev.map((item) => {
-          if (item.id !== updated.workitem_id) return item;
-          const nextLatestTest = pickNextLatestTestRun(item.latestTestRun, updated);
-          const keepOldLatest =
-            item.latestRun &&
-            item.latestRun.id !== updated.id &&
-            (updated.updated_at < item.latestRun.updated_at ||
-              (updated.updated_at === item.latestRun.updated_at &&
-                updated.created_at <= item.latestRun.created_at));
-          return {
-            ...item,
-            latestRun: keepOldLatest ? item.latestRun : updated,
-            latestTestRun: nextLatestTest,
-          };
-        })
+        prev.map((item) =>
+          item.id === updated.workitem_id
+            ? applyRunUpdateToListItem(item, updated, allRunsRef.current)
+            : item
+        )
       );
       setTestcases((prev) =>
-        prev.map((item) => {
-          if (item.workitemId !== updated.workitem_id) return item;
-          const nextLatestTest = pickNextLatestTestRun(item.latestTestRun, updated);
-          const keepOldLatest =
-            item.latestRun &&
-            item.latestRun.id !== updated.id &&
-            (updated.updated_at < item.latestRun.updated_at ||
-              (updated.updated_at === item.latestRun.updated_at &&
-                updated.created_at <= item.latestRun.created_at));
-          return {
-            ...item,
-            latestRun: keepOldLatest ? item.latestRun : updated,
-            latestTestRun: nextLatestTest,
-          };
-        })
+        prev.map((item) =>
+          item.workitemId === updated.workitem_id
+            ? applyRunUpdateToListItem(item, updated, allRunsRef.current)
+            : item
+        )
       );
       setGlobalRunningIds((prev) => {
         const set = new Set(prev);
@@ -2619,30 +2645,56 @@ export default function App() {
   const handleRetestRun = useCallback(
     async (sourceRun: RunRecord) => {
       const targetWid = sourceRun.workitem_id;
+      const sourceRunId = sourceRun.id;
+      const retestSeq = ++retestReqSeqRef.current;
+      const launchDetailSeq = detailReqSeqRef.current;
+      const isStaleRetest = () =>
+        retestSeq !== retestReqSeqRef.current ||
+        selectedWorkitemIdRef.current !== targetWid ||
+        detailReqSeqRef.current !== launchDetailSeq ||
+        activeRunIdRef.current !== sourceRunId;
+
       setBannerError('');
+
+      // Never silently elevate strict readonly runs to writable workspace mode without explicit confirmation
+      let effectivePerm: PermissionMode = sourceRun.permission_mode || 'workspace';
+      if (sourceRun.permission_mode === 'readonly') {
+        const confirmed = await confirmDialog({
+          title: '重新实测需要工作区可写权限',
+          message:
+            '原会话使用严格只读权限，无法正常调用浏览器及 MCP 工具。是否授权本次复测使用工作区可写权限？',
+          confirmLabel: '授权并重新实测',
+          cancelLabel: '取消',
+        });
+        if (!confirmed || isStaleRetest()) return;
+        effectivePerm = 'workspace';
+      }
+
       try {
         await flushWorkitemPrefs();
-        const cfg = latestLaunchCfgRef.current;
-        const preferredEnvId =
-          (cfg.testEnvId && testEnvProfilesRef.current.some((e) => e.id === cfg.testEnvId)
-            ? cfg.testEnvId
-            : '') ||
-          (sourceRun.test_env_id &&
-          testEnvProfilesRef.current.some((e) => e.id === sourceRun.test_env_id)
-            ? sourceRun.test_env_id
-            : '');
+        if (isStaleRetest()) return;
+
+        const targetPrefs =
+          workitemPrefsOwnerIdRef.current === targetWid ? workitemPrefsRef.current : null;
+        const envChoice = resolveRetestTestEnvChoice({
+          workitemPrefs: targetPrefs,
+          sourceRun,
+          testEnvProfiles: testEnvProfilesRef.current,
+        });
+        if (envChoice.missingHint) {
+          setBannerError(envChoice.missingHint);
+        }
+
         const isScratch = sourceRun.repo_id === SCRATCH_REPO_ID;
         const targetRepoObj = isScratch
           ? undefined
           : reposRef.current.find((r) => r.id === sourceRun.repo_id);
         const isNonGit = isScratch || targetRepoObj?.is_git === false;
-        const effectivePerm: PermissionMode =
-          sourceRun.permission_mode === 'readonly' ? 'workspace' : sourceRun.permission_mode || 'workspace';
 
         const { run } = await api.startRun({
           workitemId: targetWid,
           repoId: sourceRun.repo_id || SCRATCH_REPO_ID,
-          testEnvId: preferredEnvId || undefined,
+          testEnvId: envChoice.envId || undefined,
           retestOfRunId: sourceRun.id,
           runner: sourceRun.runner,
           model: sourceRun.model || undefined,
@@ -2656,7 +2708,12 @@ export default function App() {
           userAttachmentFiles: (userAttachmentsMapRef.current[targetWid] || []).map((a) => a.filename),
         });
         syncRunSnapshotToLists(run);
-        if (selectedWorkitemIdRef.current === targetWid) {
+        if (
+          selectedWorkitemIdRef.current === targetWid &&
+          detailReqSeqRef.current === launchDetailSeq &&
+          activeRunIdRef.current === sourceRunId &&
+          retestSeq === retestReqSeqRef.current
+        ) {
           setTaskRuns((prev) => [run, ...prev]);
           setActiveRunId(run.id);
           setActiveRun(run);
@@ -3884,6 +3941,19 @@ export default function App() {
                         onRecreateWorktree={handleRecreateWorktree}
                         onUpdateVerdict={handleUpdateRunVerdict}
                         onRetest={handleRetestRun}
+                        retestTargetEnvLabel={(() => {
+                          if (!activeRun) return undefined;
+                          const targetPrefs =
+                            detail?.id === activeRun.workitem_id ? workitemPrefs : null;
+                          const choice = resolveRetestTestEnvChoice({
+                            workitemPrefs: targetPrefs,
+                            sourceRun: activeRun,
+                            testEnvProfiles,
+                          });
+                          return choice.envName
+                            ? `测试环境「${choice.envName}」`
+                            : '通用模式（不注入测试环境）';
+                        })()}
                         onCreateBug={handleOpenCreateBug}
                         runBugs={activeRunBugs}
                         workitemBugs={workitemBugs}

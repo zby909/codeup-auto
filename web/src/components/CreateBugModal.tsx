@@ -41,6 +41,11 @@ import {
   buildCopyableBugMarkdown,
   matchPriorityOptionRegex,
 } from '../utils/bugDraft';
+import {
+  MAX_BUG_EMBED_IMAGES,
+  MAX_BUG_TOTAL_EMBED_BYTES,
+  pickInitialBugScreenshots,
+} from '../utils/runListSync';
 export { matchPriorityOptionRegex };
 import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
 import { MarkdownView } from './MarkdownView';
@@ -73,8 +78,8 @@ type DescriptionViewMode = 'edit' | 'split' | 'preview';
 const INPUT_CLS =
   'w-full bg-white border border-[#E4E4E7] rounded-md px-2.5 py-1.5 text-xs text-[#111113] placeholder:text-[#71717A] focus:outline-none focus:border-[#18181B] transition';
 
-const MAX_EMBED_IMAGES = 4;
-const MAX_TOTAL_EMBED_BYTES = 3 * 1024 * 1024;
+const MAX_EMBED_IMAGES = MAX_BUG_EMBED_IMAGES;
+const MAX_TOTAL_EMBED_BYTES = MAX_BUG_TOTAL_EMBED_BYTES;
 
 const RELATION_TYPE_OPTIONS: Array<{ value: YunxiaoWorkitemRelationType; label: string }> = [
   { value: 'ASSOCIATED', label: '关联项' },
@@ -139,27 +144,6 @@ function resolveInitialCustomValues(
     }
   }
   return values;
-}
-
-function pickInitialScreenshots(
-  shots: RunScreenshotItem[],
-  isScratchRun: boolean
-): string[] {
-  // Bound code repos: auto-select ONLY screenshots explicitly referenced by the AI report (never random repo assets).
-  // Independent scratch sandboxes: prefer referenced screenshots first, then scratch workspace screenshots.
-  const ordered = isScratchRun
-    ? shots
-    : shots.filter((s) => s.source === 'referenced');
-  const picked: string[] = [];
-  let totalBytes = 0;
-  for (const shot of ordered) {
-    if (picked.length >= MAX_EMBED_IMAGES) break;
-    if (!shot.canEmbedBase64) continue;
-    if (totalBytes + shot.size > MAX_TOTAL_EMBED_BYTES) continue;
-    picked.push(shot.path);
-    totalBytes += shot.size;
-  }
-  return picked;
 }
 
 export function CreateBugModal({
@@ -250,7 +234,12 @@ export function CreateBugModal({
           const list = res.screenshots || [];
           setScreenshots(list);
           setWorktreePath(res.worktreePath || run?.worktree_path || '');
-          setSelectedShotPaths(pickInitialScreenshots(list, isScratchRun));
+          setSelectedShotPaths(
+            pickInitialBugScreenshots(list, {
+              isScratchRun,
+              hasReportEventSeq: typeof seqOverride === 'number',
+            })
+          );
         })
         .catch(() => {
           if (sSeq !== shotsSeqRef.current || openSession !== modalSessionRef.current) return;
@@ -401,6 +390,11 @@ export function CreateBugModal({
   useEffect(() => {
     if (!open || !spaceId) {
       setMeta(null);
+      setWorkitemTypeId('');
+      setAssignedTo('');
+      setVerifier('');
+      setSprintId('');
+      setParticipants([]);
       setFields([]);
       setCustomValues({});
       setFieldsErr('');
@@ -413,6 +407,11 @@ export function CreateBugModal({
     setMetaErr('');
     setFieldsErr('');
     setMeta(null);
+    setWorkitemTypeId('');
+    setAssignedTo('');
+    setVerifier('');
+    setSprintId('');
+    setParticipants([]);
     setFields([]);
     setCustomValues({});
     setRelationCandidates([]);
@@ -473,6 +472,11 @@ export function CreateBugModal({
       .catch((e) => {
         if (ctxSeq !== contextSeqRef.current || openSession !== modalSessionRef.current) return;
         setMeta(null);
+        setWorkitemTypeId('');
+        setAssignedTo('');
+        setVerifier('');
+        setSprintId('');
+        setParticipants([]);
         setFields([]);
         setCustomValues({});
         setMetaErr(e instanceof Error ? e.message : String(e));
@@ -749,6 +753,12 @@ export function CreateBugModal({
       setSubmitErr('请先选择目标云效项目（如未配置云效 Token，可先使用左下角「复制 Bug 模板」）');
       return;
     }
+    if (metaErr || !meta) {
+      setSubmitErr(
+        `当前项目元数据未就绪${metaErr ? `（${metaErr}）` : ''}，请点击重试或切换项目后再提交（仍可使用左下角「复制 Bug 模板」）`
+      );
+      return;
+    }
     if (!workitemTypeId) {
       setSubmitErr('未检测到当前项目的缺陷类型，请切换项目或点击刷新重试');
       return;
@@ -842,6 +852,8 @@ export function CreateBugModal({
     loadingMeta ||
     loadingFields ||
     loadingShots ||
+    !meta ||
+    Boolean(metaErr) ||
     Boolean(fieldsErr) ||
     unsupportedRequiredFields.length > 0;
 
@@ -1605,10 +1617,10 @@ export function CreateBugModal({
                         type="button"
                         onClick={() =>
                           setSelectedShotPaths(
-                            pickInitialScreenshots(
-                              screenshots.filter((s) => s.source === 'referenced'),
-                              true
-                            )
+                            pickInitialBugScreenshots(screenshots, {
+                              isScratchRun: false,
+                              hasReportEventSeq: true,
+                            })
                           )
                         }
                         className="text-[#2563EB] hover:underline cursor-pointer"
@@ -1639,6 +1651,14 @@ export function CreateBugModal({
                     )}
                   </div>
                 </div>
+
+                {typeof reportEventSeq === 'number' &&
+                  screenshots.length > 0 &&
+                  !screenshots.some((s) => s.source === 'referenced') && (
+                    <div className="text-[11px] text-[#71717A] bg-white border border-[#E4E4E7] rounded-md px-2.5 py-1.5">
+                      该条回复未直接引用截图，可手动勾选下方工作区截图。
+                    </div>
+                  )}
 
                 {screenshots.length === 0 ? (
                   <div className="text-[11px] text-[#71717A]">

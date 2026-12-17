@@ -340,6 +340,17 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   // Write prompt to file so Windows shell never hits escaping or 8KB arg limits
   const promptFile = path.join(assetsDir, `pi-prompt-${params.turnIndex}.md`);
   fs.writeFileSync(promptFile, params.prompt, 'utf8');
+  let promptCleaned = false;
+  const cleanupPromptFile = () => {
+    if (promptCleaned) return;
+    try {
+      fs.rmSync(promptFile, { force: true });
+      promptCleaned = true;
+    } catch {
+      // keep promptCleaned=false so subsequent close/error hooks can retry deletion
+    }
+  };
+  const redact = params.redactText || ((s: string) => s);
 
   const startedAt = Date.now();
   // Always generate a fresh unique session ID when not explicitly resuming, so independent
@@ -347,43 +358,52 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   const sessionId =
     params.resumeSessionId || `codeup-${params.runId}-t${params.turnIndex}-${startedAt.toString(36)}`;
 
-  const { args, unlockedTools } = buildPiExecArgs({
-    sessionId,
-    sessionDir: PI_SESSIONS_DIR,
-    mode: params.mode,
-    permissionMode: params.permissionMode,
-    model: params.model,
-    provider: params.provider,
-    effort: params.effort,
-    resumeSessionId: params.resumeSessionId,
-    promptFile,
-    imagePaths: params.imagePaths,
-  });
+  let unlockedTools: string[] = [];
+  let child: ReturnType<typeof spawn>;
+  try {
+    const built = buildPiExecArgs({
+      sessionId,
+      sessionDir: PI_SESSIONS_DIR,
+      mode: params.mode,
+      permissionMode: params.permissionMode,
+      model: params.model,
+      provider: params.provider,
+      effort: params.effort,
+      resumeSessionId: params.resumeSessionId,
+      promptFile,
+      imagePaths: params.imagePaths,
+    });
+    unlockedTools = built.unlockedTools;
 
-  const spec = resolveCliSpawnSpec('pi');
-  if (!spec || spec.shell) {
-    return {
-      abort: () => {},
-      failedBeforeSpawn: true,
-      done: Promise.resolve({
-        exitCode: 1,
-        summary: '',
-        error: !spec
-          ? '未找到 Pi CLI (pi) 可执行文件，请先安装并确认 PATH 配置正确'
-          : `检测到无法直接安全传递参数的 Windows 批处理封装（${spec.displayPath}），已拒绝通过 cmd.exe 启动 pi`,
-      }),
-    };
+    const spec = resolveCliSpawnSpec('pi');
+    if (!spec || spec.shell) {
+      cleanupPromptFile();
+      return {
+        abort: () => {},
+        failedBeforeSpawn: true,
+        done: Promise.resolve({
+          exitCode: 1,
+          summary: '',
+          error: !spec
+            ? '未找到 Pi CLI (pi) 可执行文件，请先安装并确认 PATH 配置正确'
+            : `检测到无法直接安全传递参数的 Windows 批处理封装（${spec.displayPath}），已拒绝通过 cmd.exe 启动 pi`,
+        }),
+      };
+    }
+    const spawnCmd = spec.command;
+    const spawnArgs = [...spec.prefixArgs, ...built.args];
+    child = spawn(spawnCmd, spawnArgs, {
+      cwd: params.worktreePath,
+      shell: false,
+      detached: !isWin,
+      windowsHide: shouldHideChildWindow(),
+      env: { ...process.env, ...params.extraEnv },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (err) {
+    cleanupPromptFile();
+    throw err;
   }
-  const spawnCmd = spec.command;
-  const spawnArgs = [...spec.prefixArgs, ...args];
-  const child = spawn(spawnCmd, spawnArgs, {
-    cwd: params.worktreePath,
-    shell: false,
-    detached: !isWin,
-    windowsHide: shouldHideChildWindow(),
-    env: { ...process.env, ...params.extraEnv },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
   child.once('spawn', () => {
     // Only persist session_id & confirm spawn AFTER OS process actually spawned without ENOENT/EACCES
     params.onSessionId(sessionId);
@@ -532,7 +552,8 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
 
     if (type === 'tool_execution_start') {
       const toolName = String(obj.toolName || 'tool');
-      const argsPreview = obj.args ? JSON.stringify(obj.args).slice(0, 1200) : '';
+      // Redact secrets BEFORE slicing so truncated partial tokens can never escape redaction
+      const argsPreview = obj.args ? redact(JSON.stringify(obj.args)).slice(0, 1200) : '';
       params.onEvent({
         kind: 'tool_call',
         title: `调用工具: ${toolName}`,
@@ -555,7 +576,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
       params.onEvent({
         kind: 'tool_result',
         title: `${toolName} ${isError ? '失败' : '完成'}`,
-        content: text.slice(0, 3000),
+        content: redact(text).slice(0, 3000),
         meta: { toolName, isToolError: isError },
       });
       return;
@@ -580,15 +601,15 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
       params.onEvent({
         kind: 'system',
         title: 'Pi 输出解析异常（已忽略单行）',
-        content: `${msg}\n${line.slice(0, 400)}`,
+        content: `${msg}\n${redact(line).slice(0, 400)}`,
       });
     }
   };
 
-  child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
+  child.stdout?.setEncoding('utf8');
+  child.stderr?.setEncoding('utf8');
 
-  child.stdout.on('data', (chunk: string) => {
+  child.stdout?.on('data', (chunk: string) => {
     buffer += chunk;
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? '';
@@ -606,7 +627,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
       .map((l) => l.trim())
       .filter((l) => l && !HARMLESS_PI_STDERR_RE.test(l));
     if (meaningfulLines.length === 0) return;
-    const filtered = meaningfulLines.join('\n');
+    const filtered = redact(meaningfulLines.join('\n'));
     if (stderrText.length < 32_000) {
       stderrText += `${filtered}\n`;
     }
@@ -618,13 +639,14 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
     });
   };
 
-  child.stderr.on('data', (chunk: string) => {
+  child.stderr?.on('data', (chunk: string) => {
     stderrBuf += chunk;
     flushStderrLines(false);
   });
 
   const done = new Promise<{ exitCode: number; summary: string; error?: string }>((resolve) => {
     child.on('close', (code) => {
+      cleanupPromptFile();
       if (buffer.trim()) safeHandleJsonLine(buffer);
       if (stderrBuf.trim()) flushStderrLines(true);
       const exitCode = code ?? 1;
@@ -642,6 +664,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
     });
 
     child.on('error', (err) => {
+      cleanupPromptFile();
       resolve({ exitCode: 1, summary: lastSummary, error: err.message });
     });
   });

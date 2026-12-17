@@ -313,8 +313,19 @@ export function TestEnvSettingsTab({
     setUpdatingToken(true);
     setErr('');
     try {
-      const entry =
-        env.storage_entries.find((e) => e.id === quickTokenEntryId) || env.storage_entries[0];
+      const entry = quickTokenEntryId
+        ? env.storage_entries.find((e) => e.id === quickTokenEntryId)
+        : env.storage_entries.length === 1
+          ? env.storage_entries[0]
+          : undefined;
+      if (quickTokenEntryId && !entry) {
+        setErr('目标存储项已变更或已删除，请刷新或重新选择要更新的 Key');
+        return;
+      }
+      if (!entry && env.storage_entries.length > 1) {
+        setErr('该环境包含多个存储项，请明确选择要更新的 Key');
+        return;
+      }
       const res = await api.patchTestEnvToken(env.id, {
         entryId: entry?.id,
         key: entry?.key || 'token',

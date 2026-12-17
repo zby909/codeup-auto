@@ -18,6 +18,7 @@ import {
 } from '../db/index.js';
 import {
   buildTestEnvSnapshot,
+  collectTestEnvSecrets,
   extractTestVerdict,
   parseStorageEntries,
   sanitizeUrlForDisplay,
@@ -446,7 +447,8 @@ export async function startNewTaskRun(input: {
       test_verdict_source: '',
       test_executed_at: isInitialTestExec ? now : 0,
       test_env_snapshot: testEnv ? buildTestEnvSnapshot(testEnv) : '',
-      test_env_updated_at: testEnv ? testEnv.updated_at : 0,
+      // Strictly tracks the env version whose execute credentials were delivered (confirmed in onLaunched)
+      test_env_updated_at: 0,
       retest_of_run_id: (input.retestOfRunId || '').trim(),
       summary: '',
       error_message: '',
@@ -729,6 +731,7 @@ export async function startNewTaskRun(input: {
         prompt,
         imagePaths,
         attachmentPaths: attachments.map((a) => a.localPath),
+        redactSecrets: input.mode === 'execute' && testEnv ? collectTestEnvSecrets(testEnv) : [],
         expectedPending: pending,
         onLaunched: () => {
           const yunxiaoStateJson =
@@ -744,6 +747,9 @@ export async function startNewTaskRun(input: {
             synced_user_notes: input.userNotes || '',
             synced_user_images: JSON.stringify(userImgCopy.copiedFilenames),
             synced_user_attachments: JSON.stringify(userAttCopy.copiedFilenames),
+            ...(input.mode === 'execute' && testEnv
+              ? { test_env_updated_at: testEnv.updated_at }
+              : {}),
             ...(yunxiaoStateJson ? { synced_yunxiao_state: yunxiaoStateJson } : {}),
           });
         },
@@ -958,11 +964,12 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       ...(isPlanToExecuteTest
         ? {
             test_executed_at: Date.now(),
+            // Clear any legacy unconfirmed Plan timestamp before spawn; confirmed strictly in onLaunched
+            test_env_updated_at: 0,
             ...(latestTestEnvForContinue
               ? {
                   test_env_name: latestTestEnvForContinue.name,
                   test_env_snapshot: buildTestEnvSnapshot(latestTestEnvForContinue),
-                  test_env_updated_at: latestTestEnvForContinue.updated_at,
                 }
               : {}),
           }
@@ -1221,6 +1228,8 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             prompt,
             imagePaths: allImagePaths,
             attachmentPaths: allAttachments.map((a) => a.localPath),
+            redactSecrets:
+              nextMode === 'execute' && handoffTestEnv ? collectTestEnvSecrets(handoffTestEnv) : [],
             resumeSessionId: undefined,
             expectedPending: capturedPending,
             onLaunched: () => {
@@ -1239,6 +1248,13 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
               }
               updateAndBroadcastRun(capturedExisting.id, {
                 ...yunxiaoPatch,
+                ...(nextMode === 'execute' && handoffTestEnv
+                  ? {
+                      test_env_name: handoffTestEnv.name,
+                      test_env_snapshot: buildTestEnvSnapshot(handoffTestEnv),
+                      test_env_updated_at: handoffTestEnv.updated_at,
+                    }
+                  : {}),
                 synced_user_notes: delta.latestNotes,
                 synced_user_images: JSON.stringify(nextSyncedImages),
                 synced_user_attachments: JSON.stringify(nextSyncedAttachments),
@@ -1420,6 +1436,10 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             prompt,
             imagePaths: allImagePaths,
             attachmentPaths: allAttachments.map((a) => a.localPath),
+            redactSecrets:
+              nextMode === 'execute' && latestTestEnvForContinue
+                ? collectTestEnvSecrets(latestTestEnvForContinue)
+                : [],
             resumeSessionId: capturedExisting.session_id || undefined,
             expectedPending: capturedPending,
             onLaunched: () => {
@@ -1439,7 +1459,11 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
               updateAndBroadcastRun(capturedExisting.id, {
                 ...yunxiaoPatch,
                 ...(testEnvUpdatedForContinue && latestTestEnvForContinue
-                  ? { test_env_updated_at: latestTestEnvForContinue.updated_at }
+                  ? {
+                      test_env_name: latestTestEnvForContinue.name,
+                      test_env_snapshot: buildTestEnvSnapshot(latestTestEnvForContinue),
+                      test_env_updated_at: latestTestEnvForContinue.updated_at,
+                    }
                   : {}),
                 synced_user_notes: delta.latestNotes,
                 synced_user_images: JSON.stringify(nextSyncedImages),
@@ -1499,6 +1523,7 @@ async function executeTurn(opts: {
   prompt: string;
   imagePaths: string[];
   attachmentPaths?: string[];
+  redactSecrets?: string[];
   resumeSessionId?: string;
   expectedPending?: PendingRunGuard;
   onLaunched?: () => void;
@@ -1601,6 +1626,7 @@ async function executeTurn(opts: {
       permissionMode: opts.permissionMode,
       provider: opts.provider || undefined,
       resumeSessionId: opts.resumeSessionId,
+      redactSecrets: opts.redactSecrets,
       extraEnv: buildExtraEnv(opts.runner),
       onSpawned: () => {
         // Fires ONLY AFTER OS child process actually spawns without ENOENT/EACCES

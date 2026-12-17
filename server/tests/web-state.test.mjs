@@ -274,6 +274,22 @@ test('buildBugDraft strips VERDICT, redacts JWTs, prefers immutable test_env_sna
     sanitizeUrlForBugDraft('https://user:pass@staging.example.com/#/users?token=secret123&page=2'),
     'https://staging.example.com/#/users?page=2'
   );
+  assert.equal(
+    sanitizeUrlForBugDraft('https://staging.example.com/#access_token=oauth123&token_type=Bearer'),
+    'https://staging.example.com/#token_type=Bearer'
+  );
+  assert.equal(
+    sanitizeUrlForBugDraft('https://staging.example.com/#access_token=demo&next=/users?tab=active'),
+    'https://staging.example.com/#next=%2Fusers%3Ftab%3Dactive'
+  );
+  assert.equal(
+    sanitizeUrlForBugDraft('https://staging.example.com/#login?token=demo&tab=1'),
+    'https://staging.example.com/#login?tab=1'
+  );
+  assert.equal(
+    sanitizeUrlForBugDraft('https://staging.example.com/#section-1'),
+    'https://staging.example.com/#section-1'
+  );
 
   const fakeJwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.signature_secret_part';
   const draft = buildBugDraft({
@@ -339,4 +355,148 @@ test('buildBugDraft strips VERDICT, redacts JWTs, prefers immutable test_env_sna
   assert.ok(emptyReportDraft.description.includes('1. 打开用户页'));
   assert.ok(emptyReportDraft.description.includes('1. 显示列表'));
   assert.ok(!emptyReportDraft.description.includes('Should Not Leak'));
+});
+
+test('applyRunUpdateToListItem preserves previous latestTestRun during running retest and blocks stale manual edits', async () => {
+  const { applyRunUpdateToListItem } = await tsImport(
+    '../../web/src/utils/runListSync.ts',
+    import.meta.url
+  );
+  const runA = {
+    id: 'run-a',
+    workitem_id: 'tc:r1:c1',
+    status: 'waiting_review',
+    test_verdict: 'fail',
+    test_executed_at: 1000,
+    created_at: 1000,
+    updated_at: 1100,
+  };
+  let item = applyRunUpdateToListItem({ workitemId: 'tc:r1:c1' }, runA);
+  assert.equal(item.latestRun?.id, 'run-a');
+  assert.equal(item.latestTestRun?.id, 'run-a');
+
+  // Retest B starts running with blank verdict -> latestRun switches to B, latestTestRun STAYS A
+  const runBRunning = {
+    id: 'run-b',
+    workitem_id: 'tc:r1:c1',
+    status: 'running',
+    test_verdict: '',
+    test_executed_at: 2000,
+    created_at: 2000,
+    updated_at: 2000,
+  };
+  item = applyRunUpdateToListItem(item, runBRunning);
+  assert.equal(item.latestRun?.id, 'run-b');
+  assert.equal(item.latestTestRun?.id, 'run-a');
+
+  // Retest B finishes with pass -> BOTH latestRun and latestTestRun update to B
+  const runBPass = {
+    ...runBRunning,
+    status: 'waiting_review',
+    test_verdict: 'pass',
+    updated_at: 2500,
+  };
+  item = applyRunUpdateToListItem(item, runBPass);
+  assert.equal(item.latestRun?.id, 'run-b');
+  assert.equal(item.latestTestRun?.id, 'run-b');
+  assert.equal(item.latestTestRun?.test_verdict, 'pass');
+
+  // Editing older run A with preserved updated_at (1100) must NOT hijack latestRun or latestTestRun
+  const runAManual = { ...runA, test_verdict: 'blocked', updated_at: 1100 };
+  item = applyRunUpdateToListItem(item, runAManual);
+  assert.equal(item.latestRun?.id, 'run-b');
+  assert.equal(item.latestTestRun?.id, 'run-b');
+
+  // Manually clearing verdict on winning run B MUST take effect immediately
+  const runBCleared = { ...runBPass, test_verdict: '', updated_at: 2500 };
+  item = applyRunUpdateToListItem(item, runBCleared, [runA, runBCleared]);
+  assert.equal(item.latestTestRun?.id, 'run-b');
+  assert.equal(item.latestTestRun?.test_verdict, '');
+
+  // If winning run B (with blank verdict) is continued back into `running`, latestTestRun falls back to eligible run A
+  const runBResumed = { ...runBCleared, status: 'running', updated_at: 2600 };
+  item = applyRunUpdateToListItem(item, runBResumed, [runA, runBResumed]);
+  assert.equal(item.latestRun?.id, 'run-b');
+  assert.equal(item.latestTestRun?.id, 'run-a');
+});
+
+test('resolveRetestTestEnvChoice honors explicit none preference, task override, source fallback, and deleted env hints', async () => {
+  const { resolveRetestTestEnvChoice } = await tsImport(
+    '../../web/src/utils/runListSync.ts',
+    import.meta.url
+  );
+  const envs = [
+    { id: 'env-1', name: 'Staging A' },
+    { id: 'env-2', name: 'Staging B' },
+  ];
+
+  // Explicit "不使用" ('') must NOT fall back to sourceRun.test_env_id
+  const explicitNone = resolveRetestTestEnvChoice({
+    workitemPrefs: { test_env_id: '' },
+    sourceRun: { test_env_id: 'env-1', test_env_name: 'Staging A' },
+    testEnvProfiles: envs,
+  });
+  assert.equal(explicitNone.envId, '');
+  assert.equal(explicitNone.missingHint, '');
+
+  // Explicit override env-2 wins over sourceRun env-1
+  const override = resolveRetestTestEnvChoice({
+    workitemPrefs: { test_env_id: 'env-2' },
+    sourceRun: { test_env_id: 'env-1', test_env_name: 'Staging A' },
+    testEnvProfiles: envs,
+  });
+  assert.equal(override.envId, 'env-2');
+  assert.equal(override.envName, 'Staging B');
+
+  // No saved task preference -> inherits sourceRun env
+  const inherited = resolveRetestTestEnvChoice({
+    workitemPrefs: null,
+    sourceRun: { test_env_id: 'env-1', test_env_name: 'Staging A' },
+    testEnvProfiles: envs,
+  });
+  assert.equal(inherited.envId, 'env-1');
+
+  // Deleted source env -> returns empty + friendly hint
+  const deleted = resolveRetestTestEnvChoice({
+    workitemPrefs: null,
+    sourceRun: { test_env_id: 'env-gone', test_env_name: 'Old Staging' },
+    testEnvProfiles: envs,
+  });
+  assert.equal(deleted.envId, '');
+  assert.match(deleted.missingHint, /Old Staging/);
+});
+
+test('pickInitialBugScreenshots restricts specific-report sandbox picks strictly to referenced screenshots', async () => {
+  const { pickInitialBugScreenshots } = await tsImport(
+    '../../web/src/utils/runListSync.ts',
+    import.meta.url
+  );
+  const shots = [
+    { name: 'r1.png', path: '/ws/r1.png', size: 1024, mtime: 10, previewUrl: '/1', canEmbedBase64: true, source: 'referenced' },
+    { name: 'r2-other.png', path: '/ws/r2-other.png', size: 1024, mtime: 20, previewUrl: '/2', canEmbedBase64: true, source: 'workspace' },
+  ];
+
+  // Specific reply card (hasReportEventSeq=true) on scratch run MUST select ONLY referenced shots
+  assert.deepEqual(
+    pickInitialBugScreenshots(shots, { isScratchRun: true, hasReportEventSeq: true }),
+    ['/ws/r1.png']
+  );
+
+  // Specific reply card with 0 referenced shots defaults to 0 selected (never leaks other-round shots)
+  assert.deepEqual(
+    pickInitialBugScreenshots([shots[1]], { isScratchRun: true, hasReportEventSeq: true }),
+    []
+  );
+
+  // Top-bar entry (hasReportEventSeq=false) on scratch run auto-selects referenced + workspace
+  assert.deepEqual(
+    pickInitialBugScreenshots(shots, { isScratchRun: true, hasReportEventSeq: false }),
+    ['/ws/r1.png', '/ws/r2-other.png']
+  );
+
+  // Bound code repo ALWAYS auto-selects referenced only
+  assert.deepEqual(
+    pickInitialBugScreenshots(shots, { isScratchRun: false, hasReportEventSeq: false }),
+    ['/ws/r1.png']
+  );
 });

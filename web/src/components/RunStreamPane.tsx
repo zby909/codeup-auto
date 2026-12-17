@@ -110,6 +110,7 @@ interface RunStreamPaneProps {
   onRecreateWorktree?: () => Promise<void>;
   onUpdateVerdict?: (runId: string, verdict: TestVerdict) => Promise<void>;
   onRetest?: (run: RunRecord) => Promise<void>;
+  retestTargetEnvLabel?: string;
   onCreateBug?: (reportMarkdown?: string, reportEventSeq?: number) => void;
   runBugs?: RunBugRecord[];
   workitemBugs?: RunBugRecord[];
@@ -1534,6 +1535,7 @@ export const RunStreamPane = memo(function RunStreamPane({
   onRecreateWorktree,
   onUpdateVerdict,
   onRetest,
+  retestTargetEnvLabel,
   onCreateBug,
   runBugs = [],
   workitemBugs = [],
@@ -2081,7 +2083,11 @@ export const RunStreamPane = memo(function RunStreamPane({
                   }
                 }}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[#111113] text-[11px] font-medium mr-1 transition cursor-pointer shrink-0 disabled:opacity-50"
-                title="使用最新测试环境配置另起一条独立新会话重新实测（保留当前历史证据与已提缺陷）"
+                title={
+                  retestTargetEnvLabel
+                    ? `将使用${retestTargetEnvLabel}另起一条独立新会话重新实测（保留当前历史证据与已提缺陷）`
+                    : '另起一条独立新会话重新实测（保留当前历史证据与已提缺陷）'
+                }
               >
                 {retesting ? (
                   <Loader2 className="w-3 h-3 animate-spin text-[#2563EB]" />
