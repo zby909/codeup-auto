@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -22,6 +23,7 @@ const { broadcastToRun, sanitizeRunForClient, subscribeRunStream } = await impor
 const { removeFileWithRetry } = await import('../dist/runners/detect.js');
 const {
   assertSafeAttachmentTargetUrl,
+  clearYunxiaoCache,
   fetchSafeYunxiaoAttachment,
   isPrivateOrReservedIp,
 } = await import('../dist/yunxiao/client.js');
@@ -30,8 +32,16 @@ const { resolveAttachmentMeta } = await import('../dist/routes/uploads.js');
 const { runsRouter } = await import('../dist/routes/runs.js');
 const { settingsRouter } = await import('../dist/routes/settings.js');
 const { yunxiaoRouter } = await import('../dist/routes/yunxiao.js');
-const { countRunUserEvents, createRunRecord, getRunById, upsertRepo, upsertTestEnvProfile } =
-  await import('../dist/db/index.js');
+const {
+  countRunUserEvents,
+  createRunRecord,
+  getRunById,
+  getSettings,
+  saveSettings,
+  upsertRepo,
+  upsertTestEnvProfile,
+  upsertYunxiaoProfile,
+} = await import('../dist/db/index.js');
 const {
   activeHandles,
   activeRepoCommonMerges,
@@ -82,6 +92,105 @@ function git(cwd, args) {
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
+}
+
+/**
+ * Deterministic pre-spawn barrier for pending-handle tests:
+ * starts a local mock Yunxiao server that holds `/workitems/:id` responses open until `release()`,
+ * keeping `continueTaskRun` parked cleanly inside `fetchLatestYunxiaoWorkitemQuiet` (PendingRunGuard)
+ * so tests never race with `launchRunnerProcess` / `ENOENT` on CI machines without AI CLIs installed.
+ */
+async function createPendingTurnBarrier() {
+  const heldResponses = [];
+  let onWorkitemReq = null;
+  let reqCount = 0;
+
+  const server = http.createServer((req, res) => {
+    const url = req.url || '';
+    if (url === '/oapi/v1/platform/user') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 'u-barrier', name: 'Barrier Test' }));
+      return;
+    }
+    if (url === '/oapi/v1/platform/organizations') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ id: 'org-barrier', name: 'Barrier Org' }]));
+      return;
+    }
+    if (url.includes('/workitems/') && !url.endsWith('/comments') && !url.endsWith('/attachments')) {
+      reqCount++;
+      heldResponses.push(res);
+      if (onWorkitemReq) {
+        const resolve = onWorkitemReq;
+        onWorkitemReq = null;
+        resolve();
+      }
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('[]');
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const prevSettings = getSettings();
+  const profileId = `prof-barrier-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  upsertYunxiaoProfile({
+    id: profileId,
+    name: 'Barrier Test Profile',
+    domain: `http://127.0.0.1:${port}`,
+    token: 'barrier-test-token-value',
+    org_id: 'org-barrier',
+    project_id: '',
+    sprint_id: '',
+    created_at: Date.now(),
+  });
+  saveSettings({
+    active_yunxiao_profile_id: profileId,
+    yunxiao_use_mock: 'false',
+  });
+  clearYunxiaoCache();
+
+  const releaseAll = () => {
+    while (heldResponses.length > 0) {
+      const res = heldResponses.shift();
+      if (res && !res.writableEnded) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'released-by-barrier' }));
+      }
+    }
+  };
+
+  return {
+    waitForParked: (expectedCount = 1) => {
+      if (reqCount >= expectedCount) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error(`barrier timed out waiting for parked turn #${expectedCount}`)),
+          3_000
+        );
+        const check = () => {
+          if (reqCount >= expectedCount) {
+            clearTimeout(timer);
+            resolve();
+          } else {
+            onWorkitemReq = check;
+          }
+        };
+        onWorkitemReq = check;
+      });
+    },
+    release: releaseAll,
+    close: async () => {
+      releaseAll();
+      saveSettings({
+        active_yunxiao_profile_id: prevSettings.active_yunxiao_profile_id || '',
+        yunxiao_use_mock: prevSettings.yunxiao_use_mock || '',
+      });
+      clearYunxiaoCache();
+      await new Promise((r) => server.close(r));
+    },
+  };
 }
 
 test('sweepStaleRunnerTempFiles removes pi-prompt and codex-last temp files while preserving attachments and symlinks', () => {
@@ -811,10 +920,11 @@ test('R3 P1-04: pre-spawn steer timeout transitions DB out of running while pres
   const now = Date.now();
   const runId = `run-r3-steer-timeout-${now}`;
   const scratchDir = fs.mkdtempSync(path.join(tmpDataDir, 'r3-steer-scratch-'));
+  const barrier = await createPendingTurnBarrier();
 
   createRunRecord({
     id: runId,
-    workitem_id: 'local-r3-steer-timeout',
+    workitem_id: `wi-r3-steer-${now}`,
     workitem_serial: 'LOCAL-R3',
     workitem_subject: 'Steer timeout recovery test',
     workitem_type: 'task',
@@ -891,13 +1001,15 @@ test('R3 P1-04: pre-spawn steer timeout transitions DB out of running while pres
       finishQueueDispatch,
     });
     assert.equal(started.status, 'running');
+    await barrier.waitForParked(1);
 
-    // Immediately simulate steerTaskRun aborting the in-flight pre-spawn pending handle and timing out
+    // Simulate steerTaskRun aborting the parked pre-spawn pending handle and timing out
     const handle = activeHandles.get(runId);
-    assert.ok(handle, 'expected pending handle to be active immediately after continueTaskRun');
+    assert.ok(handle, 'expected pending handle to be active while parked at barrier');
     steeredAbortHandles.add(handle);
     handle.abort('steer');
     steeredAbortHandles.delete(handle); // simulates steerTaskRun 409 timeout cleanup
+    barrier.release();
 
     const res = await handle.done;
     assert.equal(res.exitCode, 130);
@@ -927,6 +1039,7 @@ test('R3 P1-04: pre-spawn steer timeout transitions DB out of running while pres
     assert.ok(!allSse.includes('secretpass'));
   } finally {
     unsub();
+    await barrier.close();
   }
 });
 
@@ -941,11 +1054,12 @@ test('R4-T01: real steerTaskRun reverse race (old pending exits first, common-re
   const commonKey = resolveGitCommonDirSync(repoDir);
   assert.ok(commonKey);
 
+  const barrier = await createPendingTurnBarrier();
   const now = Date.now();
   const runId = `run-r4-steer-reverse-${now}`;
   createRunRecord({
     id: runId,
-    workitem_id: 'local-r4-steer-reverse',
+    workitem_id: `wi-r4-steer-${now}`,
     workitem_serial: 'LOCAL-R4-1',
     workitem_subject: 'Reverse steer timeout test',
     workitem_type: 'task',
@@ -986,61 +1100,68 @@ test('R4-T01: real steerTaskRun reverse race (old pending exits first, common-re
     updated_at: now,
   });
 
-  const queuedItem = {
-    id: `q-r4-rev-${now}`,
-    message: 'queued followup must survive reverse steer timeout',
-    mode: 'plan',
-    runner: 'codex',
-    createdAt: now,
-  };
-  enqueueQueuedFollowup(runId, queuedItem);
-  const finishQueueDispatch = reserveQueuedFollowup(runId, queuedItem.id);
-
-  const started = await continueTaskRun({
-    runId,
-    message: queuedItem.message,
-    mode: 'plan',
-    runner: 'codex',
-    fromQueue: true,
-    finishQueueDispatch,
-  });
-  assert.equal(started.status, 'running');
-  assert.equal(activeHandles.has(runId), true);
-
-  // Simulate exact T2 -> T3 -> T7 reverse race:
-  // steerTaskRun passes precheck, marks steeredAbortHandles & aborts the old pending handle,
-  // and another worktree in the same common repo acquires the merge lock right as abort fires.
-  // Old pending exits FIRST (suppressed by steeredAbortHandles), then steerTaskRun times out!
-  const origHandle = activeHandles.get(runId);
-  assert.ok(origHandle);
-  const origAbort = origHandle.abort;
-  origHandle.abort = (reason) => {
-    activeRepoCommonMerges.add(commonKey);
-    return origAbort(reason);
-  };
   try {
-    await assert.rejects(
-      steerTaskRun({
-        runId,
-        message: 'immediate steer during repo merge',
-        mode: 'plan',
-        runner: 'codex',
-      }),
-      (err) => err?.status === 409 && /仍在退出中/.test(err.message)
-    );
-  } finally {
-    activeRepoCommonMerges.delete(commonKey);
-  }
+    const queuedItem = {
+      id: `q-r4-rev-${now}`,
+      message: 'queued followup must survive reverse steer timeout',
+      mode: 'plan',
+      runner: 'codex',
+      createdAt: now,
+    };
+    enqueueQueuedFollowup(runId, queuedItem);
+    const finishQueueDispatch = reserveQueuedFollowup(runId, queuedItem.id);
 
-  await new Promise((r) => setTimeout(r, 40));
-  assert.equal(activeHandles.has(runId), false);
-  const after = getRunById(runId);
-  assert.equal(after?.status, 'aborted');
-  assert.match(after?.error_message || '', /插队切换等待超时/);
-  const remainingQueue = getRunQueue(runId);
-  assert.equal(remainingQueue.length, 1);
-  assert.equal(remainingQueue[0]?.id, queuedItem.id);
-  assert.equal(countRunUserEvents(runId), 0);
+    const started = await continueTaskRun({
+      runId,
+      message: queuedItem.message,
+      mode: 'plan',
+      runner: 'codex',
+      fromQueue: true,
+      finishQueueDispatch,
+    });
+    assert.equal(started.status, 'running');
+    await barrier.waitForParked(1);
+    assert.equal(activeHandles.has(runId), true);
+
+    // Simulate exact T2 -> T3 -> T7 reverse race:
+    // steerTaskRun passes precheck, marks steeredAbortHandles & aborts the old pending handle,
+    // and another worktree in the same common repo acquires the merge lock right as abort fires.
+    // Releasing the barrier lets old pending exit FIRST (suppressed by steeredAbortHandles),
+    // while activeRepoCommonMerges holds the lock until steerTaskRun times out!
+    const origHandle = activeHandles.get(runId);
+    assert.ok(origHandle);
+    const origAbort = origHandle.abort;
+    origHandle.abort = (reason) => {
+      activeRepoCommonMerges.add(commonKey);
+      barrier.release();
+      return origAbort(reason);
+    };
+    try {
+      await assert.rejects(
+        steerTaskRun({
+          runId,
+          message: 'immediate steer during repo merge',
+          mode: 'plan',
+          runner: 'codex',
+        }),
+        (err) => err?.status === 409 && /仍在退出中/.test(err.message)
+      );
+    } finally {
+      activeRepoCommonMerges.delete(commonKey);
+    }
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(activeHandles.has(runId), false);
+    const after = getRunById(runId);
+    assert.equal(after?.status, 'aborted');
+    assert.match(after?.error_message || '', /插队切换等待超时/);
+    const remainingQueue = getRunQueue(runId);
+    assert.equal(remainingQueue.length, 1);
+    assert.equal(remainingQueue[0]?.id, queuedItem.id);
+    assert.equal(countRunUserEvents(runId), 0);
+  } finally {
+    await barrier.close();
+  }
 });
 
 test('R4-T03 & R4-T04: DELETE /api/runs/:id dirty 409 and delayed delete-abort recovery never leave DB stuck in running', async () => {
@@ -1052,6 +1173,7 @@ test('R4-T03 & R4-T04: DELETE /api/runs/:id dirty 409 and delayed delete-abort r
   git(repoDir, ['add', '.']);
   git(repoDir, ['commit', '-m', 'chore: init']);
 
+  const barrier = await createPendingTurnBarrier();
   const now = Date.now();
   const repoId = `repo-r4-del-${now}`;
   upsertRepo({
@@ -1078,7 +1200,7 @@ test('R4-T03 & R4-T04: DELETE /api/runs/:id dirty 409 and delayed delete-abort r
 
   createRunRecord({
     id: runId,
-    workitem_id: 'local-r4-del-dirty',
+    workitem_id: `wi-r4-del-${now}`,
     workitem_serial: 'LOCAL-R4-DEL',
     workitem_subject: 'Delete dirty pending test',
     workitem_type: 'task',
@@ -1119,26 +1241,7 @@ test('R4-T03 & R4-T04: DELETE /api/runs/:id dirty 409 and delayed delete-abort r
     updated_at: now,
   });
 
-  const queuedItem = {
-    id: `q-r4-del-${now}`,
-    message: 'queued followup survives 409 dirty delete',
-    mode: 'plan',
-    runner: 'codex',
-    createdAt: now,
-  };
-  enqueueQueuedFollowup(runId, queuedItem);
-  const finishQueueDispatch = reserveQueuedFollowup(runId, queuedItem.id);
-
-  await continueTaskRun({
-    runId,
-    message: queuedItem.message,
-    mode: 'plan',
-    runner: 'codex',
-    fromQueue: true,
-    finishQueueDispatch,
-  });
-  assert.equal(getRunById(runId)?.status, 'running');
-
+  // Start Express server BEFORE continueTaskRun so no setup latency occurs while pending is active
   const app = express();
   app.use(express.json());
   app.use('/api/runs', runsRouter);
@@ -1147,6 +1250,36 @@ test('R4-T03 & R4-T04: DELETE /api/runs/:id dirty 409 and delayed delete-abort r
   const { port } = server.address();
 
   try {
+    const queuedItem = {
+      id: `q-r4-del-${now}`,
+      message: 'queued followup survives 409 dirty delete',
+      mode: 'plan',
+      runner: 'codex',
+      createdAt: now,
+    };
+    enqueueQueuedFollowup(runId, queuedItem);
+    const finishQueueDispatch = reserveQueuedFollowup(runId, queuedItem.id);
+
+    await continueTaskRun({
+      runId,
+      message: queuedItem.message,
+      mode: 'plan',
+      runner: 'codex',
+      fromQueue: true,
+      finishQueueDispatch,
+    });
+    assert.equal(getRunById(runId)?.status, 'running');
+    await barrier.waitForParked(1);
+
+    // Release the parked Yunxiao request right when DELETE calls abort('delete')
+    const delHandle = activeHandles.get(runId);
+    assert.ok(delHandle);
+    const origDelAbort = delHandle.abort;
+    delHandle.abort = (reason) => {
+      barrier.release();
+      return origDelAbort(reason);
+    };
+
     const delRes = await fetch(`http://127.0.0.1:${port}/api/runs/${runId}`, {
       method: 'DELETE',
     });
@@ -1163,12 +1296,13 @@ test('R4-T03 & R4-T04: DELETE /api/runs/:id dirty 409 and delayed delete-abort r
     assert.equal(getRunQueue(runId).length, 1);
     assert.equal(countRunUserEvents(runId), 0);
 
-    // R4-T04: Even if abortAndWaitRun(..., 'delete') returns early on timeout (0ms),
-    // the pending turn completing afterwards STILL clears activeHandles and sets DB to 'aborted'.
+    // R4-T04: While parked at the barrier, abortAndWaitRun(..., 0, 'delete') deterministically times out
+    // with exited === false; releasing the barrier afterwards MUST still clear activeHandles and set DB to 'aborted'.
     const runId2 = `r4deltimeout${now}`;
     createRunRecord({
       ...surviving,
       id: runId2,
+      workitem_id: `wi-r4-del-timeout-${now}`,
       status: 'waiting_review',
       error_message: '',
     });
@@ -1178,8 +1312,12 @@ test('R4-T03 & R4-T04: DELETE /api/runs/:id dirty 409 and delayed delete-abort r
       mode: 'plan',
       runner: 'codex',
     });
+    await barrier.waitForParked(2);
     const stopRes = await abortAndWaitRun(runId2, 0, 'delete');
     assert.equal(stopRes.aborted, true);
+    assert.equal(stopRes.exited, false);
+    // Now allow the delayed pending turn to finish its async pre-spawn step
+    barrier.release();
     const deadline = Date.now() + 2_000;
     while ((activeHandles.has(runId2) || getRunById(runId2)?.status === 'running') && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 15));
@@ -1188,6 +1326,7 @@ test('R4-T03 & R4-T04: DELETE /api/runs/:id dirty 409 and delayed delete-abort r
     assert.equal(getRunById(runId2)?.status, 'aborted');
   } finally {
     await new Promise((r) => server.close(r));
+    await barrier.close();
     git(repoDir, ['worktree', 'remove', '--force', wtPath]);
   }
 });

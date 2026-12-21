@@ -2541,8 +2541,11 @@ test('P0-4, P1-1, P1-2, P1-9, P1-10: never aborts foreign merge, truthful rollba
     fs.writeFileSync(path.join(wtPath, 'f1.txt'), 'f1\n', 'utf8');
     await commitAndPushWorktree(wtPath, wt.branchName, 'feat: f1', false);
     const origSha = git(wtPath, ['rev-parse', 'HEAD']);
-    // Push source ref straight to bareOrigin without creating refs/remotes/origin/<source>
+    // Push source ref straight to bareOrigin without keeping local refs/remotes/origin/<source>
+    // (Git 2.45+ on Linux may auto-update tracking refs when push URL matches remote.origin.url,
+    // so explicitly remove any local remote-tracking ref to strictly test the live ls-remote guard.)
     git(wtPath, ['push', bareOrigin, `${origSha}:refs/heads/${wt.branchName}`]);
+    git(mainRepo, ['update-ref', '-d', `refs/remotes/origin/${wt.branchName}`]);
     assert.throws(() => git(mainRepo, ['rev-parse', '--verify', `refs/remotes/origin/${wt.branchName}`]));
     // Advance develop on peer so merge diverges
     fs.writeFileSync(path.join(peerRepo, 'peer1.txt'), 'p1\n', 'utf8');
