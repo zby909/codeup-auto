@@ -306,7 +306,7 @@ export function UpdateModal({
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-[#52525B]">当前版本：</span>
                 <span className="font-mono font-semibold text-[#171717]">
-                  v{updateInfo?.currentVersion || '0.2.0'}
+                  {updateInfo?.currentVersion ? `v${updateInfo.currentVersion}` : '-'}
                 </span>
                 {updateInfo?.currentCommitShort && (
                   <span className="px-1.5 py-0.5 rounded-md bg-white border border-[#E5E7EB] font-mono text-[10.5px] text-[#52525B]">

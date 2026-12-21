@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { readLocalYunxiaoToken, RUN_ASSETS_DIR } from '../config.js';
 import { markdownToSimpleYunxiaoHtml } from '../testing/service.js';
@@ -657,7 +659,7 @@ export function normalizeWorkitemSummary(
   };
 }
 
-function parseTimestampMs(val: unknown): number {
+export function parseTimestampMs(val: unknown): number {
   if (typeof val === 'number') {
     if (!Number.isFinite(val) || val <= 0) return 0;
     return val < 1e12 ? Math.round(val * 1000) : Math.round(val);
@@ -1001,6 +1003,196 @@ export function resolveSafeMediaContentType(upstreamHeader: string | null, suffi
   return SUFFIX_MIME_MAP[cleanSuffix] || cleanHeader || 'application/octet-stream';
 }
 
+const YUNXIAO_ATTACHMENT_HOST_SUFFIXES = [
+  'aliyun.com',
+  'aliyuncs.com',
+  'alicdn.com',
+  'aliyun-inc.com',
+  'dingtalk.com',
+];
+
+function parseIpv4ToInt(ip: string): number | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    value = ((value << 8) | n) >>> 0;
+  }
+  return value;
+}
+
+function extractMappedIpv4FromIpv6(ip: string): string | null {
+  const lower = ip.toLowerCase();
+  const dottedMatch = lower.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (dottedMatch) return dottedMatch[1];
+  const hexMatch = lower.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (hexMatch) {
+    const hi = parseInt(hexMatch[1], 16);
+    const lo = parseInt(hexMatch[2], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  return null;
+}
+
+export function isPrivateOrReservedIp(rawIp: string): boolean {
+  const clean = rawIp.trim().replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
+  const ipVersion = net.isIP(clean);
+  if (ipVersion === 0) return true;
+
+  const ipv4Candidate = ipVersion === 4 ? clean : extractMappedIpv4FromIpv6(clean);
+  if (ipv4Candidate) {
+    const n = parseIpv4ToInt(ipv4Candidate);
+    if (n === null) return true;
+    const a = (n >>> 24) & 0xff;
+    const b = (n >>> 16) & 0xff;
+    const c = (n >>> 8) & 0xff;
+    if (a === 0) return true; // 0.0.0.0/8
+    if (a === 10) return true; // 10.0.0.0/8
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+    if (a === 127) return true; // 127.0.0.0/8 loopback
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+    if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+    if (a >= 224) return true; // multicast & reserved
+    return false;
+  }
+
+  // IPv6 private/reserved checks
+  if (clean === '::' || clean === '::1') return true;
+  if (/^f[cd][0-9a-f]{2}:/.test(clean) || /^f[cd][0-9a-f]{2}$/.test(clean)) return true; // fc00::/7 ULA
+  if (/^fe[89ab][0-9a-f]:/.test(clean)) return true; // fe80::/10 link-local
+  if (/^ff[0-9a-f]{2}:/.test(clean)) return true; // ff00::/8 multicast
+  if (/^::(?:0:)*0$/.test(clean) || /^0+(?::0+)*:0*1$/.test(clean)) return true;
+  return false;
+}
+
+function isAllowedAttachmentHost(hostname: string, configuredHost: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/\.$/, '');
+  if (!host) return false;
+  if (configuredHost && host === configuredHost) return true;
+  return YUNXIAO_ATTACHMENT_HOST_SUFFIXES.some(
+    (suffix) => host === suffix || host.endsWith(`.${suffix}`)
+  );
+}
+
+export async function assertSafeAttachmentTargetUrl(
+  rawUrl: string,
+  configuredDomain: string,
+  lookupImpl?: (hostname: string) => Promise<Array<{ address: string }>>
+): Promise<URL> {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    throw new Error('云效返回的文件链接无效');
+  }
+  if (parsedUrl.username || parsedUrl.password) {
+    throw new Error('云效附件链接不允许包含内嵌认证信息');
+  }
+
+  let configuredOrigin = '';
+  let configuredHost = '';
+  try {
+    const cfgUrl = new URL(configuredDomain || DEFAULT_YUNXIAO_ORIGIN);
+    configuredOrigin = cfgUrl.origin.toLowerCase();
+    configuredHost = cfgUrl.hostname.toLowerCase().replace(/\.$/, '');
+  } catch {
+    // keep empty
+  }
+
+  const isExactConfiguredOrigin =
+    Boolean(configuredOrigin) && parsedUrl.origin.toLowerCase() === configuredOrigin;
+  if (parsedUrl.protocol !== 'https:' && !(parsedUrl.protocol === 'http:' && isExactConfiguredOrigin)) {
+    throw new Error('云效附件链接仅允许 HTTPS 协议（或与当前云效配置同源）');
+  }
+
+  const hostname = parsedUrl.hostname.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (!isAllowedAttachmentHost(hostname, configuredHost)) {
+    throw new Error(`云效附件域名不在受信任白名单内：${hostname}`);
+  }
+
+  // Allow explicitly configured local/self-hosted origin (e.g. localhost mock or private Yunxiao host)
+  // without failing private-IP checks, while strictly guarding every external / redirect host.
+  if (isExactConfiguredOrigin) {
+    return parsedUrl;
+  }
+
+  if (net.isIP(hostname) !== 0) {
+    if (isPrivateOrReservedIp(hostname)) {
+      throw new Error(`已拦截指向内网或保留地址的附件下载链接：${hostname}`);
+    }
+    return parsedUrl;
+  }
+
+  const resolved = lookupImpl
+    ? await lookupImpl(hostname)
+    : await dns.promises.lookup(hostname, { all: true, verbatim: true });
+  if (!Array.isArray(resolved) || resolved.length === 0) {
+    throw new Error(`无法解析云效附件域名：${hostname}`);
+  }
+  for (const item of resolved) {
+    if (!item?.address || isPrivateOrReservedIp(item.address)) {
+      throw new Error(`已拦截解析到内网或保留地址的附件下载链接：${hostname}`);
+    }
+  }
+  return parsedUrl;
+}
+
+export async function fetchSafeYunxiaoAttachment(
+  rawUrl: string,
+  options: {
+    configuredDomain: string;
+    headers?: Record<string, string>;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    maxRedirects?: number;
+    fetchImpl?: typeof fetch;
+    lookupImpl?: (hostname: string) => Promise<Array<{ address: string }>>;
+  }
+): Promise<Response> {
+  const timeoutMs = Math.max(1000, options.timeoutMs ?? 30_000);
+  const maxRedirects = Math.max(0, Math.min(10, options.maxRedirects ?? 5));
+  const fetchFn = options.fetchImpl ?? fetch;
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const combinedSignal = options.signal
+    ? AbortSignal.any([options.signal, timeoutSignal])
+    : timeoutSignal;
+
+  let currentUrl = rawUrl;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const validated = await assertSafeAttachmentTargetUrl(
+      currentUrl,
+      options.configuredDomain,
+      options.lookupImpl
+    );
+    const res = await fetchFn(validated.toString(), {
+      headers: options.headers,
+      redirect: 'manual',
+      signal: combinedSignal,
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      await res.body?.cancel().catch(() => {});
+      if (!location) {
+        throw new Error(`云效附件重定向响应缺少 Location (${res.status})`);
+      }
+      if (hop === maxRedirects) {
+        throw new Error('云效附件重定向次数过多，已中止下载');
+      }
+      currentUrl = new URL(location, validated).toString();
+      continue;
+    }
+    return res;
+  }
+
+  throw new Error('云效附件重定向次数过多，已中止下载');
+}
+
 export async function getWorkitemFileMeta(
   workitemId: string,
   fileId: string,
@@ -1045,15 +1237,7 @@ export async function getWorkitemFileMeta(
   if (!data?.url) {
     throw new Error('未获取到文件下载链接');
   }
-  let parsedUrl: URL;
-  try {
-    parsedUrl = new URL(data.url);
-  } catch {
-    throw new Error('云效返回的文件链接无效');
-  }
-  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
-    throw new Error('云效返回了不支持的文件链接协议');
-  }
+  await assertSafeAttachmentTargetUrl(data.url, auth.domain);
 
   const rawName = (data.name || data.fileName || '').trim();
   const suffix = (
@@ -1088,14 +1272,17 @@ export async function openWorkitemFileStream(
     options?.range && /^bytes=\d*-\d*$/i.test(options.range.trim())
       ? options.range.trim()
       : undefined;
+  const auth = resolveYunxiaoAuth();
 
   const fetchFromMeta = async (forceRefresh: boolean) => {
     const meta = await getWorkitemFileMeta(workitemId, fileId, forceRefresh);
     const headers: Record<string, string> = {};
     if (cleanRange) headers.Range = cleanRange;
-    const response = await fetch(meta.url, {
+    const response = await fetchSafeYunxiaoAttachment(meta.url, {
+      configuredDomain: auth.domain,
       headers,
       signal: options?.signal,
+      timeoutMs: 30_000,
     });
     return { meta, response };
   };
@@ -1122,11 +1309,25 @@ export async function downloadWorkitemFile(
   workitemId: string,
   fileId: string
 ): Promise<{ buffer: Buffer; contentType: string; fileName: string }> {
-  const meta = await getWorkitemFileMeta(workitemId, fileId, false);
-
+  const auth = resolveYunxiaoAuth();
   const MAX_REMOTE_FILE_BYTES = 25 * 1024 * 1024;
-  const binRes = await fetch(meta.url, { signal: AbortSignal.timeout(30_000) });
+
+  const fetchFromMeta = async (forceRefresh: boolean) => {
+    const meta = await getWorkitemFileMeta(workitemId, fileId, forceRefresh);
+    const binRes = await fetchSafeYunxiaoAttachment(meta.url, {
+      configuredDomain: auth.domain,
+      timeoutMs: 30_000,
+    });
+    return { meta, binRes };
+  };
+
+  let { meta, binRes } = await fetchFromMeta(false);
+  if (binRes.status === 403 || binRes.status === 401) {
+    await binRes.body?.cancel().catch(() => {});
+    ({ meta, binRes } = await fetchFromMeta(true));
+  }
   if (!binRes.ok) {
+    await binRes.body?.cancel().catch(() => {});
     throw new Error(`下载云效附件失败 (${binRes.status})`);
   }
   const declaredLen = Number(binRes.headers.get('content-length') || 0);

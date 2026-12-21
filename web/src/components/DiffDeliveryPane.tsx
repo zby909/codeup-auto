@@ -36,10 +36,12 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { copyTextSafe } from '../utils/clipboard';
 import { confirmDialog } from './ConfirmDialogHost';
 import { ImageLightbox } from './ImageLightbox';
 import { MarkdownView } from './MarkdownView';
 import {
+  buildMergeResultState,
   clearRunDeliveryDraft,
   DEFAULT_PROTECTED_BRANCH_SPEC,
   DEFAULT_RELEASE_BRANCH_SPEC,
@@ -519,7 +521,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       ) {
         void loadDiff(id);
       }
-      if (prev.submitting === 'merge' && next.submitting === null && next.mergeResult?.type === 'ok') {
+      if (
+        prev.submitting === 'merge' &&
+        next.submitting === null &&
+        (next.mergeResult?.type === 'ok' ||
+          (next.mergeResult?.type === 'warn' && next.mergeResult.localMerged))
+      ) {
         const targetRepoId = repo?.id || run?.repo_id;
         if (targetRepoId) {
           setRecentMergeTargets(loadRecentMergeTargets(targetRepoId));
@@ -1037,15 +1044,17 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     }
 
     const isRelease = isReleaseBranchName(target, repo?.release_branches);
+    const behaviorNote =
+      '工作台不会切换主仓库当前分支：若目标分支未被任何工作区检出，将在独立临时工作区完成合并并自动清理；若已检出在安全工作区，将原地更新该目录文件。若源分支是未推送到远程的隔离任务分支且目标已前进，工作台会先尝试安全自动 rebase 以保持线性历史。';
     const confirmMsg = isRelease
-      ? `⚠️ 发布分支二次确认：\n\n即将执行本地合并：${source} → ${target}${
+      ? `⚠️ 发布分支二次确认：\n\n即将把已提交的 ${source} 合并到本地 ${target}${
           pushBaseOnMerge
-            ? `\n并推送远程：git push origin ${target}（可能触发自动发版/测试环境流水线）`
-            : '\n（仅本地合并，暂不推送远程）'
-        }\n\n合并完成后，主仓库会自动切回原分支。确认继续吗？`
-      : `确认执行本地合并：${source} → ${target}${
-          pushBaseOnMerge ? `，并执行 git push origin ${target}` : ''
-        } 吗？\n（若当前主仓库不在 ${target}，合并完成后将自动切回原分支）`;
+            ? `，并推送本次合并结果至 origin/${target}（可能触发自动发版/测试环境流水线）`
+            : '（仅本地合并，暂不推送远程）'
+        }。\n\n${behaviorNote}\n\n确认继续吗？`
+      : `确认将已提交的 ${source} 合并到本地 ${target}${
+          pushBaseOnMerge ? `，并推送本次合并结果至 origin/${target}` : '（不推送远程）'
+        } 吗？\n\n${behaviorNote}`;
 
     const ok = await confirmDialog({
       title: isRelease ? '发布分支合并二次确认' : '确认本地合并分支',
@@ -1060,6 +1069,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     const requestBaseBranch = run.base_branch;
     const targetRepoId = repo?.id || run.repo_id;
     patchRunDeliveryState(requestRunId, { submitting: 'merge', mergeResult: null });
+    let shouldRefresh = false;
     try {
       const res = await api.mergeLocal(requestRunId, {
         sourceBranch: source,
@@ -1068,25 +1078,28 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         allowReleaseTarget: isRelease,
       });
       rememberMergeTarget(targetRepoId, res.targetBranch);
-      const summaryText = `已将 ${res.sourceBranch} 合并到 ${res.targetBranch}${
-        res.pushed ? ` 并推送 origin/${res.targetBranch}` : ''
-      }${res.restoredBranch ? `（主仓库已切回 ${res.restoredBranch}）` : ''}`;
+      shouldRefresh = Boolean(res.localMerged || res.localResultPresent || res.pushed);
       patchRunDeliveryState(requestRunId, {
-        mergeResult: {
-          type: 'ok',
-          text: summaryText,
-          canPromoteFromBase:
-            res.sourceBranch === requestBranchName && res.targetBranch === requestBaseBranch,
-        },
+        mergeResult: buildMergeResultState(res, {
+          requestBranchName,
+          requestBaseBranch,
+        }),
         submitting: null,
       });
-      await onRunUpdated();
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       patchRunDeliveryState(requestRunId, {
         mergeResult: { type: 'err', text: msg },
         submitting: null,
       });
+      return;
+    }
+    if (shouldRefresh) {
+      try {
+        await onRunUpdated();
+      } catch (refreshErr) {
+        console.warn('[codeup-auto] Failed to refresh run state after merge:', refreshErr);
+      }
     }
   };
 
@@ -1263,10 +1276,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
   const handleOpenExternal = async (target: OpenWorktreeTarget) => {
     if (!run.worktree_path) return;
+    const requestRunId = run.id;
     setOpeningTarget(target);
     setFeedback(null);
     try {
-      await api.openRunWorktree(run.id, target);
+      await api.openRunWorktree(requestRunId, target);
+      if (activeRunIdRef.current !== requestRunId) return;
       setFeedback({
         type: 'ok',
         text:
@@ -1277,9 +1292,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
               : '已在终端中打开当前目录',
       });
     } catch (e) {
+      if (activeRunIdRef.current !== requestRunId) return;
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
     } finally {
-      setOpeningTarget(null);
+      if (activeRunIdRef.current === requestRunId) {
+        setOpeningTarget(null);
+      }
     }
   };
 
@@ -1303,6 +1321,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   };
 
   const handleCrossReview = async () => {
+    const requestRunId = run.id;
     setStartingReview(true);
     setFeedback(null);
     const trimmedPrompt = reviewCustomPrompt.trim();
@@ -1322,10 +1341,11 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       if (onBeforeCrossReview) {
         await onBeforeCrossReview();
       }
+      if (activeRunIdRef.current !== requestRunId) return;
       const autoFix = dialogueMode !== 'single';
       const untilPass = dialogueMode === 'until-pass';
       const maxFixRounds = untilPass ? 8 : 2;
-      await api.reviewRunDiff(run.id, {
+      await api.reviewRunDiff(requestRunId, {
         runner: reviewRunner,
         model: reviewModel || undefined,
         effort: reviewEffort || undefined,
@@ -1335,17 +1355,23 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         customPrompt: trimmedPrompt || undefined,
         reviewScope,
       });
+      if (activeRunIdRef.current !== requestRunId) return;
       // Jump straight to Tab 02 so the user watches the live Dual-AI dialogue full-screen with zero duplicate rendering!
       onGoToStream();
     } catch (e) {
-      setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      if (activeRunIdRef.current === requestRunId) {
+        setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      }
     } finally {
-      setStartingReview(false);
+      if (activeRunIdRef.current === requestRunId) {
+        setStartingReview(false);
+      }
     }
   };
 
   const handleSendReviewFix = async () => {
     if (!crossSummary.latestReviewerMarkdown) return;
+    const requestRunId = run.id;
     setSendingFix(true);
     setFeedback(null);
     const trimmedPrompt = reviewCustomPrompt.trim();
@@ -1353,9 +1379,13 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     try {
       await onSendReviewToFix(crossSummary.latestReviewerMarkdown, trimmedPrompt || undefined);
     } catch (e) {
-      setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      if (activeRunIdRef.current === requestRunId) {
+        setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      }
     } finally {
-      setSendingFix(false);
+      if (activeRunIdRef.current === requestRunId) {
+        setSendingFix(false);
+      }
     }
   };
 
@@ -1671,7 +1701,16 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           title: mergeResult.text,
           onClick: () => scrollToIntegrate(false),
         }
-      : mergeResult?.type === 'ok'
+      : mergeResult?.type === 'warn'
+        ? {
+            id: 'merge',
+            label: '分支集成',
+            value: mergeResult.chipLabel || '已合并 · 待处理',
+            tone: 'warning',
+            title: mergeResult.text,
+            onClick: () => scrollToIntegrate(false),
+          }
+        : mergeResult?.type === 'ok'
         ? {
             id: 'merge',
             label: '分支集成',
@@ -1891,14 +1930,16 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
               <button
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard
-                    .writeText(run.worktree_path)
-                    .then(() => {
-                      setFeedback({ type: 'ok', text: `已复制目录路径：${run.worktree_path}` });
-                    })
-                    .catch(() => {
-                      setFeedback({ type: 'err', text: '浏览器剪贴板写入失败，请手动复制路径' });
-                    });
+                  const targetPath = run.worktree_path;
+                  const requestRunId = run.id;
+                  void copyTextSafe(targetPath).then((ok) => {
+                    if (activeRunIdRef.current !== requestRunId) return;
+                    setFeedback(
+                      ok
+                        ? { type: 'ok', text: `已复制目录路径：${targetPath}` }
+                        : { type: 'err', text: '浏览器剪贴板写入失败，请手动复制路径' }
+                    );
+                  });
                 }}
                 className="h-7 w-7 inline-flex items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition cursor-pointer"
                 title={`复制目录路径：${run.worktree_path}`}
@@ -2283,6 +2324,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     </label>
                     <select
                       value={effectiveSourceBranch}
+                      disabled={submitting === 'merge'}
                       onChange={(e) => {
                         const nextSrc = e.target.value;
                         setMergeSourceBranch(nextSrc);
@@ -2330,6 +2372,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     <div className="relative">
                       <input
                         type="text"
+                        disabled={submitting === 'merge'}
                         value={targetDropdownOpen ? targetQuery : mergeTargetBranch}
                         placeholder="选择或输入，如 develop / uat / release/..."
                         onFocus={(e) => {
@@ -2372,6 +2415,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       <button
                         type="button"
                         tabIndex={-1}
+                        disabled={submitting === 'merge'}
                         onClick={() => {
                           setTargetDropdownOpen((open) => {
                             if (!open) {
@@ -2425,6 +2469,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                           <button
                             key={b.name}
                             type="button"
+                            disabled={submitting === 'merge'}
                             onClick={() => {
                               setMergeTargetBranch(b.name);
                               setTargetQuery(b.name);
@@ -2489,6 +2534,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                         <button
                           key={branchName}
                           type="button"
+                          disabled={submitting === 'merge'}
                           onClick={() => {
                             setMergeTargetBranch(branchName);
                             setTargetQuery(branchName);
@@ -2532,7 +2578,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                         <span>
                           <code className="font-mono font-semibold">{effectiveTargetBranch}</code>{' '}
-                          属于发布分支，合并并推送后可能触发流水线（需二次确认，完成后主仓库自动切回原分支）。
+                          属于发布分支，合并并推送后可能触发流水线（需二次确认，工作台不会切换主仓库当前分支）。
                         </span>
                       </div>
                     )}
@@ -2541,6 +2587,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       <label className="inline-flex items-center gap-1.5 text-xs text-[var(--ink-secondary)] cursor-pointer select-none">
                         <input
                           type="checkbox"
+                          disabled={submitting === 'merge'}
                           checked={pushBaseOnMerge}
                           onChange={(e) => setPushBaseOnMerge(e.target.checked)}
                           className="rounded border-[var(--line-control)] accent-[var(--accent)]"
@@ -2553,6 +2600,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                         disabled={
                           Boolean(submitting) ||
                           run.status === 'running' ||
+                          run.status === 'queued' ||
                           !effectiveSourceBranch ||
                           !effectiveTargetBranch ||
                           effectiveSourceBranch === effectiveTargetBranch ||
@@ -2584,31 +2632,38 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
                     {mergeResult && !dismissedBanners.merge && (
                       <div
-                        className={`animate-msg-enter rounded-md border px-3 py-2 text-[11px] flex items-center justify-between gap-2 flex-wrap ${
+                        className={`animate-msg-enter rounded-md border px-3 py-2 text-[11px] flex items-start justify-between gap-2 flex-wrap ${
                           mergeResult.type === 'ok'
                             ? 'border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]'
-                            : 'border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger)]'
+                            : mergeResult.type === 'warn'
+                              ? 'border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)]'
+                              : 'border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger)]'
                         }`}
                       >
-                        <span className="inline-flex items-center gap-1.5 min-w-0">
+                        <span className="inline-flex items-start gap-1.5 min-w-0 flex-1">
                           {mergeResult.type === 'ok' ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                           ) : (
-                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                           )}
-                          <span className="break-words">{mergeResult.text}</span>
+                          <span className="break-words [overflow-wrap:anywhere] whitespace-pre-wrap leading-relaxed min-w-0">
+                            {mergeResult.text}
+                          </span>
                         </span>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {mergeResult.type === 'ok' && mergeResult.canPromoteFromBase && (
-                            <button
-                              type="button"
-                              onClick={handlePromoteFromBase}
-                              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-[var(--surface-editor)] border border-[var(--success-border)] text-[var(--success)] hover:bg-[var(--surface-hover)] font-medium cursor-pointer transition"
-                            >
-                              <span>继续从 {run.base_branch} 合并到发版分支</span>
-                              <ArrowRight className="w-3 h-3" />
-                            </button>
-                          )}
+                        <div className="flex items-center flex-wrap gap-1.5">
+                          {(mergeResult.type === 'ok' || mergeResult.type === 'warn') &&
+                            mergeResult.canPromoteFromBase &&
+                            (!mergeResult.sourceBranch || mergeResult.sourceBranch === effectiveSourceBranch) &&
+                            (!mergeResult.targetBranch || mergeResult.targetBranch === effectiveTargetBranch) && (
+                              <button
+                                type="button"
+                                onClick={handlePromoteFromBase}
+                                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-[var(--surface-editor)] border border-[var(--success-border)] text-[var(--success)] hover:bg-[var(--surface-hover)] font-medium cursor-pointer transition"
+                              >
+                                <span>继续从 {run.base_branch} 合并到发版分支</span>
+                                <ArrowRight className="w-3 h-3" />
+                              </button>
+                            )}
                           <button
                             type="button"
                             onClick={() => {
@@ -3259,18 +3314,24 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                             type="button"
                             disabled={startingReview || run.status === 'running'}
                             onClick={async () => {
+                              const requestRunId = run.id;
                               setStartingReview(true);
                               setFeedback(null);
                               try {
                                 await onResumeCrossReview();
+                                if (activeRunIdRef.current !== requestRunId) return;
                                 onGoToStream();
                               } catch (e) {
-                                setFeedback({
-                                  type: 'err',
-                                  text: e instanceof Error ? e.message : String(e),
-                                });
+                                if (activeRunIdRef.current === requestRunId) {
+                                  setFeedback({
+                                    type: 'err',
+                                    text: e instanceof Error ? e.message : String(e),
+                                  });
+                                }
                               } finally {
-                                setStartingReview(false);
+                                if (activeRunIdRef.current === requestRunId) {
+                                  setStartingReview(false);
+                                }
                               }
                             }}
                             className="btn-primary h-7 px-2.5 text-[11px]"
@@ -3306,18 +3367,19 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                             <button
                               type="button"
                               onClick={() => {
-                                void navigator.clipboard
-                                  .writeText(crossSummary.latestReviewerMarkdown)
-                                  .then(() => {
+                                const requestRunId = run.id;
+                                void copyTextSafe(crossSummary.latestReviewerMarkdown).then((ok) => {
+                                  if (activeRunIdRef.current !== requestRunId) return;
+                                  if (ok) {
                                     setCopiedReview(true);
                                     setTimeout(() => setCopiedReview(false), 1500);
-                                  })
-                                  .catch(() => {
+                                  } else {
                                     setFeedback({
                                       type: 'err',
                                       text: '浏览器剪贴板写入失败，请手动复制',
                                     });
-                                  });
+                                  }
+                                });
                               }}
                               className="btn-secondary h-7 px-2 text-[11px]"
                               title="复制最新 Review 报告"

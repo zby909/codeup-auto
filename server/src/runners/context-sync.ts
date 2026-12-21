@@ -22,27 +22,20 @@ import { startCodexRun } from './codex.js';
 import { startPiRun } from './pi.js';
 import type { PromptAttachment } from './prompt.js';
 import { resolveSystemProxyEnv } from './proxy.js';
-import type { RunnerExecutionParams, RunnerType, RunningHandle } from './types.js';
+import {
+  SAFE_CLI_OPTION_RE,
+  validateOptionalCliArg,
+  type RunnerExecutionParams,
+  type RunnerType,
+  type RunningHandle,
+} from './types.js';
+
+export { SAFE_CLI_OPTION_RE, validateOptionalCliArg };
 
 export function buildExtraEnv(_runner: RunnerType): Record<string, string> {
   return {
     ...resolveSystemProxyEnv(),
   };
-}
-
-export const SAFE_CLI_OPTION_RE = /^[a-zA-Z0-9@][a-zA-Z0-9._/:@+-]{0,119}$/;
-
-export function validateOptionalCliArg(label: string, raw: unknown): string | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  if (typeof raw !== 'string') {
-    throw new Error(`${label} 参数类型无效，必须为字符串`);
-  }
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  if (!SAFE_CLI_OPTION_RE.test(trimmed)) {
-    throw new Error(`${label} 包含非法字符或不能以 - 开头：${trimmed.slice(0, 40)}`);
-  }
-  return trimmed;
 }
 
 export function resolveModelAndProvider(
@@ -586,4 +579,49 @@ export function cleanupRunDiskAssets(runId: string): void {
       // ignore
     }
   }
+}
+
+const STALE_RUNNER_TEMP_FILE_RE = /^(?:pi-prompt-\d+\.md|codex-last-\d+-\d+\.txt)$/;
+
+/**
+ * Sweep leftover plaintext runner temp files (`pi-prompt-*.md`, `codex-last-*.txt`)
+ * under RUN_ASSETS_DIR/<runId>/ on startup (e.g. after crash or Windows EBUSY).
+ * Strictly ignores symlinks, subdirectories, screenshots, and user/Yunxiao attachments.
+ */
+export function sweepStaleRunnerTempFiles(assetsRoot = RUN_ASSETS_DIR): {
+  removed: number;
+  failed: number;
+} {
+  let removed = 0;
+  let failed = 0;
+  if (!assetsRoot || !fs.existsSync(assetsRoot)) return { removed, failed };
+  let runDirs: fs.Dirent[] = [];
+  try {
+    runDirs = fs.readdirSync(assetsRoot, { withFileTypes: true });
+  } catch {
+    return { removed, failed };
+  }
+  for (const dirEnt of runDirs) {
+    if (!dirEnt.isDirectory() || dirEnt.isSymbolicLink()) continue;
+    const runDirPath = path.join(assetsRoot, dirEnt.name);
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(runDirPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (!STALE_RUNNER_TEMP_FILE_RE.test(ent.name)) continue;
+      const fullPath = path.join(runDirPath, ent.name);
+      try {
+        const st = fs.lstatSync(fullPath);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        fs.rmSync(fullPath, { force: true, maxRetries: 2, retryDelay: 50 });
+        removed++;
+      } catch {
+        failed++;
+      }
+    }
+  }
+  return { removed, failed };
 }

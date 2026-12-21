@@ -20,14 +20,26 @@ export const DB_PATH = explicitDbPath
   : path.join(DATA_DIR, 'workbench.db');
 export const DATA_OWNER_FILE = path.join(DATA_DIR, '.data-owner.json');
 export const WORKTREES_DIR = path.join(DATA_DIR, 'worktrees');
+export const MERGE_WORKTREES_DIR = path.join(DATA_DIR, 'merge-worktrees');
 export const RUN_ASSETS_DIR = path.join(DATA_DIR, 'run-assets');
 export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 export const PI_SESSIONS_DIR = path.join(DATA_DIR, 'pi-sessions');
 const LOCAL_SECRETS_DIR = path.join(ROOT_DIR, '.local');
 export const WEB_DIST_DIR = path.join(ROOT_DIR, 'web', 'dist');
 
+function stripWinVerbatimPrefix(p: string): string {
+  if (process.platform !== 'win32') return p;
+  if (p.startsWith('\\\\?\\UNC\\') || p.startsWith('\\\\?\\unc\\')) {
+    return `\\\\${p.slice('\\\\?\\UNC\\'.length)}`;
+  }
+  if (p.startsWith('\\\\?\\')) {
+    return p.slice('\\\\?\\'.length);
+  }
+  return p;
+}
+
 export function normalizePathForCompare(p: string): string {
-  const resolved = path.resolve(p);
+  const resolved = path.resolve(stripWinVerbatimPrefix(p));
   const realpathFn = fs.realpathSync.native ?? fs.realpathSync;
   let real = resolved;
   try {
@@ -40,11 +52,12 @@ export function normalizePathForCompare(p: string): string {
       // keep logical resolved path
     }
   }
-  return process.platform === 'win32' ? real.toLowerCase() : real;
+  const clean = path.resolve(stripWinVerbatimPrefix(real));
+  return process.platform === 'win32' ? clean.toLowerCase() : clean;
 }
 
 function hasExistingDataArtifacts(): boolean {
-  for (const sub of [WORKTREES_DIR, UPLOADS_DIR, PI_SESSIONS_DIR, RUN_ASSETS_DIR]) {
+  for (const sub of [WORKTREES_DIR, MERGE_WORKTREES_DIR, UPLOADS_DIR, PI_SESSIONS_DIR, RUN_ASSETS_DIR]) {
     try {
       if (fs.existsSync(sub) && fs.readdirSync(sub).length > 0) return true;
     } catch {
@@ -123,9 +136,6 @@ export interface BranchProtectionRules {
   release_branches?: string;
 }
 
-export const DEFAULT_PROTECTED_BRANCH_SPEC = 'main, master, prod/*, production';
-export const DEFAULT_RELEASE_BRANCH_SPEC = 'release/*';
-
 const HARD_PROTECTED_BRANCH_PATTERNS = [
   /^main$/i,
   /^master$/i,
@@ -150,7 +160,7 @@ function compileBranchPatternSpec(spec: string | undefined, defaultPatterns: Reg
 }
 
 export function ensureDataDirs(): void {
-  for (const dir of [DATA_DIR, WORKTREES_DIR, RUN_ASSETS_DIR, UPLOADS_DIR, PI_SESSIONS_DIR]) {
+  for (const dir of [DATA_DIR, WORKTREES_DIR, MERGE_WORKTREES_DIR, RUN_ASSETS_DIR, UPLOADS_DIR, PI_SESSIONS_DIR]) {
     fs.mkdirSync(dir, { recursive: true });
   }
 }
@@ -309,21 +319,6 @@ export const DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
   {
     label: '输出结构化缺陷复现说明',
     text: '若本条用例实测失败，请额外输出一段可直接提缺陷单的结构化复现说明（含测试环境、前置条件、复现步骤、预期结果、实际结果与关键截图路径）。',
-  },
-];
-
-export const QA_WORKITEM_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
-  {
-    label: '按需求生成测试用例',
-    text: '请基于当前需求正文、评论与附件，输出结构化测试用例清单（覆盖正向主流程、反向异常、边界值、权限与空态），包含：用例编号、标题、优先级、前置条件、操作步骤、预期结果。',
-  },
-  {
-    label: '按 Bug 步骤实测验收',
-    text: '请严格按该缺陷单的描述与最新评论，在测试环境中实际复现并验证是否已修复；附上关键截图与接口现象，并明确给出「验证通过 / 验证不通过（需打回）」结论。',
-  },
-  {
-    label: '浏览器测试复用调试端口',
-    text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
   },
 ];
 

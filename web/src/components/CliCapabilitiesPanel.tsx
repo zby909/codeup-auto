@@ -11,6 +11,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import type { CliInfo, CliPluginItem, CliSkillItem, RunnerType } from '../types';
+import { copyTextSafe } from '../utils/clipboard';
 
 interface CliCapabilitiesPanelProps {
   clis: CliInfo[];
@@ -81,8 +82,8 @@ export function CliCapabilitiesPanel({
   }, [plugins]);
 
   const copyPath = (fullPath: string, key: string) => {
-    if (!navigator.clipboard?.writeText) return;
-    void navigator.clipboard.writeText(fullPath).then(() => {
+    void copyTextSafe(fullPath).then((ok) => {
+      if (!ok) return;
       setCopiedKey(key);
       window.setTimeout(() => {
         setCopiedKey((prev) => (prev === key ? '' : prev));

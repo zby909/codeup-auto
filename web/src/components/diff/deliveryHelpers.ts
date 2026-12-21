@@ -1,3 +1,5 @@
+import { parseJsonMeta } from '../../utils/format';
+
 export const REVIEW_PROMPT_PRESETS: Array<{ label: string; text: string }> = [
   {
     label: '禁止过度防御',
@@ -22,12 +24,7 @@ export const REVIEW_PROMPT_PRESETS: Array<{ label: string; text: string }> = [
 ];
 
 export function parseEventMeta(raw?: string): Record<string, unknown> {
-  if (!raw) return {};
-  try {
-    return JSON.parse(raw) as Record<string, unknown>;
-  } catch {
-    return {};
-  }
+  return parseJsonMeta(raw);
 }
 
 export function loadRecentMergeTargets(repoId?: string): string[] {
@@ -136,9 +133,130 @@ export interface CommitResultState {
 }
 
 export interface MergeResultState {
-  type: 'ok' | 'err';
+  type: 'ok' | 'warn' | 'err';
   text: string;
+  chipLabel?: string;
+  localMerged?: boolean;
+  sourceBranch?: string;
+  targetBranch?: string;
+  targetSha?: string;
   canPromoteFromBase?: boolean;
+}
+
+export interface MergeApiResponseLike {
+  sourceBranch: string;
+  targetBranch: string;
+  pushed: boolean;
+  strategy?: 'existing-worktree' | 'temporary-worktree' | 'push-only';
+  localMerged?: boolean;
+  localResultPresent?: boolean;
+  pushPerformed?: boolean;
+  alreadyDelivered?: boolean;
+  pushStatus?: 'not-requested' | 'succeeded' | 'failed' | 'unknown';
+  targetWorktreePath?: string;
+  sourceSha?: string;
+  targetSha?: string;
+  retryablePush?: boolean;
+  pushError?: string;
+  warnings?: string[];
+  warningCodes?: string[];
+  output: string;
+}
+
+const PROMOTE_BLOCKING_WARNING_CODES = new Set(['LOCAL_TARGET_AHEAD', 'REMOTE_BASE_UNVERIFIED']);
+
+export function buildMergeResultState(
+  res: MergeApiResponseLike,
+  ctx: { requestBranchName?: string; requestBaseBranch?: string }
+): MergeResultState {
+  const isPushFailed = res.pushStatus === 'failed';
+  const isPushUnknown = res.pushStatus === 'unknown';
+  const isPushIncomplete = isPushFailed || isPushUnknown;
+  const warningList = Array.isArray(res.warnings) ? res.warnings.filter(Boolean) : [];
+  const warningCodes = Array.isArray(res.warningCodes) ? res.warningCodes : [];
+  const localPresent = Boolean(res.localMerged || res.localResultPresent);
+  const shaSuffix = res.targetSha ? `（${res.targetSha.slice(0, 7)}）` : '';
+
+  let baseSummary: string;
+  if (res.strategy === 'push-only') {
+    if (isPushUnknown) {
+      baseSummary = `本地 ${res.targetBranch}${shaSuffix} 已保留，但补推 origin/${res.targetBranch} 结果待确认，请检查远程后重试。`;
+    } else if (isPushFailed) {
+      baseSummary = `本地 ${res.targetBranch}${shaSuffix} 已保留，但补推 origin/${res.targetBranch} 失败（${
+        res.retryablePush ? '可稍后重试「合并并推送」补推' : '请核对远程状态后手动处理'
+      }）`;
+    } else if (res.alreadyDelivered) {
+      baseSummary = `远程 origin/${res.targetBranch} 已包含 ${res.sourceBranch}${shaSuffix}，无需重复推送`;
+    } else {
+      baseSummary = `已补推 origin/${res.targetBranch}（含 ${res.sourceBranch}${
+        res.targetSha ? `，${res.targetSha.slice(0, 7)}` : ''
+      }）`;
+    }
+  } else if (isPushUnknown) {
+    baseSummary = `已本地合并 ${res.sourceBranch} → ${res.targetBranch}${shaSuffix}，但推送 origin/${res.targetBranch} 结果未知（连接中断或超时），请先确认远程状态再决定是否重试。`;
+  } else if (isPushFailed) {
+    baseSummary = `已本地合并 ${res.sourceBranch} → ${res.targetBranch}${shaSuffix}，但推送 origin/${res.targetBranch} 失败（${
+      res.retryablePush ? '本地合并已保留，可重试「合并并推送」补推' : '请检查后手动推送'
+    }）`;
+  } else {
+    const locNote =
+      res.strategy === 'temporary-worktree'
+        ? '（独立临时工作区完成，未切换主仓库）'
+        : res.targetWorktreePath
+          ? `（已原地更新：${res.targetWorktreePath}）`
+          : '';
+    baseSummary = `已将 ${res.sourceBranch} 合并到 ${res.targetBranch}${shaSuffix}${
+      res.pushed ? ` 并推送 origin/${res.targetBranch}` : ''
+    }${locNote}`;
+  }
+
+  const detailLines = [baseSummary];
+  const rebaseLine = (res.output || '')
+    .split(/\r?\n/)
+    .find((line) => line.includes('已自动将隔离分支') && line.includes('rebase'));
+  if (rebaseLine) {
+    detailLines.push(rebaseLine.trim());
+  }
+  const seen = new Set(detailLines);
+  for (const w of warningList) {
+    const trimmed = w.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      detailLines.push(trimmed);
+    }
+  }
+  if (isPushIncomplete && res.pushError) {
+    const errTrim = res.pushError.trim();
+    if (errTrim && !detailLines.some((l) => l.includes(errTrim))) {
+      detailLines.push(`推送详情：${errTrim}`);
+    }
+  }
+
+  const hasWarn = isPushIncomplete || warningList.length > 0;
+  const hasBlockingWarn = warningCodes.some((c) => PROMOTE_BLOCKING_WARNING_CODES.has(c));
+  const chipLabel = isPushUnknown
+    ? '已合并 · 推送待确认'
+    : isPushFailed
+      ? '已合并 · 待推送'
+      : hasWarn
+        ? '已合并（含提示）'
+        : '已合并';
+
+  return {
+    type: hasWarn ? 'warn' : 'ok',
+    text: detailLines.join('\n'),
+    chipLabel,
+    localMerged: localPresent,
+    sourceBranch: res.sourceBranch,
+    targetBranch: res.targetBranch,
+    targetSha: res.targetSha,
+    canPromoteFromBase:
+      !isPushIncomplete &&
+      !hasBlockingWarn &&
+      Boolean(ctx.requestBranchName && ctx.requestBaseBranch) &&
+      res.sourceBranch === ctx.requestBranchName &&
+      res.targetBranch === ctx.requestBaseBranch,
+  };
 }
 
 export interface MrResultState {

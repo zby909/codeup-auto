@@ -3,7 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PI_SESSIONS_DIR, RUN_ASSETS_DIR } from '../config.js';
-import { killChildProcessTree, resolveCliSpawnSpec, shouldHideChildWindow } from './detect.js';
+import {
+  killChildProcessTree,
+  removeFileWithRetry,
+  resolveCliSpawnSpec,
+  shouldHideChildWindow,
+} from './detect.js';
 import type { RunnerExecutionParams, RunningHandle } from './types.js';
 
 const PI_DEFAULT_TOOL_NAMES = ['read', 'bash', 'edit', 'write'] as const;
@@ -340,15 +345,8 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   // Write prompt to file so Windows shell never hits escaping or 8KB arg limits
   const promptFile = path.join(assetsDir, `pi-prompt-${params.turnIndex}.md`);
   fs.writeFileSync(promptFile, params.prompt, 'utf8');
-  let promptCleaned = false;
-  const cleanupPromptFile = () => {
-    if (promptCleaned) return;
-    try {
-      fs.rmSync(promptFile, { force: true });
-      promptCleaned = true;
-    } catch {
-      // keep promptCleaned=false so subsequent close/error hooks can retry deletion
-    }
+  const cleanupPromptFile = (scheduleRetries = true) => {
+    removeFileWithRetry(promptFile, { scheduleRetries });
   };
   const redact = params.redactText || ((s: string) => s);
 
@@ -646,7 +644,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
 
   const done = new Promise<{ exitCode: number; summary: string; error?: string }>((resolve) => {
     child.on('close', (code) => {
-      cleanupPromptFile();
+      cleanupPromptFile(true);
       if (buffer.trim()) safeHandleJsonLine(buffer);
       if (stderrBuf.trim()) flushStderrLines(true);
       const exitCode = code ?? 1;
@@ -664,7 +662,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
     });
 
     child.on('error', (err) => {
-      cleanupPromptFile();
+      cleanupPromptFile(true);
       resolve({ exitCode: 1, summary: lastSummary, error: err.message });
     });
   });
@@ -673,6 +671,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
     abort: () => {
       aborted = true;
       killChildProcessTree(child);
+      cleanupPromptFile(false);
     },
     done,
   };

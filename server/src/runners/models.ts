@@ -528,7 +528,9 @@ export async function getRunnerModelsCatalog(force = false): Promise<RunnerModel
   if (!force && cachedCatalog) {
     const hasEmptyInstalledAgy =
       cachedCatalog.data.models.agy.length === 0 && Boolean(findCliExecutableSync('agy'));
-    const ttl = hasEmptyInstalledAgy ? 10_000 : 5 * 60_000;
+    const hasEmptyInstalledPi =
+      cachedCatalog.data.models.pi.length === 0 && Boolean(findCliExecutableSync('pi'));
+    const ttl = hasEmptyInstalledAgy || hasEmptyInstalledPi ? 10_000 : 5 * 60_000;
     if (Date.now() - cachedCatalog.at < ttl) {
       return cachedCatalog.data;
     }

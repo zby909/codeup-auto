@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR, maskSecret, normalizePathForCompare, RUN_ASSETS_DIR } from '../config.js';
 import type { RunEventRecord, RunRecord, TestEnvProfileRecord } from '../db/index.js';
-import { parseLocalFileHref } from '../git/service.js';
+import { parseLocalFileHref } from '../git/local-files.js';
 
 export type TestBrowserMode = 'fresh_headed' | 'fresh_headless' | 'cdp_reuse';
 export type TestAuthType = 'none' | 'storage' | 'credentials';
@@ -91,7 +91,7 @@ const VALID_STORAGE_KINDS = new Set<TestStorageKind>(['localStorage', 'sessionSt
 const VALID_VERDICTS = new Set<TestVerdict>(['', 'pass', 'fail', 'blocked']);
 
 const SENSITIVE_QUERY_KEY_RE =
-  /^(?:access_?token|id_?token|refresh_?token|auth(?:orization)?|token|api_?key|secret|sig(?:nature)?|ticket|code|session(?:_?id)?|pwd|password)$/i;
+  /^(?:access_?token|private_?token|id_?token|refresh_?token|auth(?:orization)?|token|api_?key|api_?secret|client_?secret|secret|sig(?:nature)?|ticket|code|session(?:_?id)?|pwd|password)$/i;
 
 export function normalizeTestBrowserMode(raw: unknown): TestBrowserMode {
   const s = typeof raw === 'string' ? raw.trim() : '';

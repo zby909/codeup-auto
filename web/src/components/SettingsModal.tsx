@@ -1621,7 +1621,7 @@ export function SettingsModal({
 
                     <div className="md:col-span-7 space-y-1.5">
                       <div className="font-semibold text-[#111113]">
-                        2. 推荐权限（仅以下 2 项需「读写」，其余「只读」即可）
+                        2. 推荐最小权限（基础仅 2 项读写，测试 / 关联缺陷 / MR 按需加选）
                       </div>
                       <div className="space-y-1.5 text-[#3F3F46]">
                         <div className="flex items-start gap-2">
@@ -1630,7 +1630,7 @@ export function SettingsModal({
                           </span>
                           <span>
                             <strong>项目协作：</strong>
-                            <strong className="text-[#111113]">工作项</strong>（拉取详情与切换状态）、
+                            <strong className="text-[#111113]">工作项</strong>（拉取详情、切换状态与一键提缺陷）、
                             <strong className="text-[#111113]">工作项评论</strong>（读取与回写评论）
                           </span>
                         </div>
@@ -1639,15 +1639,17 @@ export function SettingsModal({
                             只读
                           </span>
                           <span>
-                            <strong>组织管理</strong>（组织/成员信息）+ <strong>项目协作</strong>（项目、迭代、工作项类型、工作流、附件、文件）
+                            <strong>组织管理</strong>（组织/用户成员信息）+ <strong>项目协作</strong>（项目、项目成员、迭代、工作项类型、工作流、附件、文件）
                           </span>
                         </div>
                         <div className="flex items-start gap-2">
                           <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] border border-[#E4E4E7] text-[#52525B] text-[10px] font-semibold shrink-0 mt-0.5">
-                            可选
+                            按需
                           </span>
                           <span>
-                            <strong>代码管理 → 合并请求（读写）</strong>：仅在工作台创建 MR 时需要；若只用本地 Commit / Push / 合并分支可不开通。
+                            <strong>测试管理（Testhub · 只读）</strong>：测试用例库/用例目录/测试用例（QA 用例实测必选）；
+                            <strong>项目协作 → 工作项相关项（读写）</strong>：提缺陷关联已有 Bug/需求必选；
+                            <strong>代码管理 → 合并请求（读写）</strong>：仅工作台建 MR 时需要。
                           </span>
                         </div>
                       </div>

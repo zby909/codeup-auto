@@ -540,14 +540,24 @@ export const DiffViewerSection = memo(function DiffViewerSection({
         {fileListContent}
       </div>
 
-      {/* Slide-over File List Overlay on narrow containers */}
-      {fileDrawerOpen && !fullscreen && (
+      {/* Slide-over File List Overlay on narrow containers (and < md in fullscreen) */}
+      {fileDrawerOpen && (
         <>
           <div
-            className="absolute inset-0 z-20 bg-black/20 @[920px]:hidden"
+            className={
+              fullscreen
+                ? 'absolute inset-0 z-20 bg-black/20 md:hidden'
+                : 'absolute inset-0 z-20 bg-black/20 @[920px]:hidden'
+            }
             onClick={() => setFileDrawerOpen(false)}
           />
-          <div className="absolute inset-y-0 left-0 z-30 w-[260px] max-w-[85%] border-r border-[var(--line)] bg-[var(--surface-nav)] shadow-xl flex flex-col min-h-0 @[920px]:hidden">
+          <div
+            className={
+              fullscreen
+                ? 'absolute inset-y-0 left-0 z-30 w-[260px] max-w-[85%] border-r border-[var(--line)] bg-[var(--surface-nav)] shadow-xl flex flex-col min-h-0 md:hidden'
+                : 'absolute inset-y-0 left-0 z-30 w-[260px] max-w-[85%] border-r border-[var(--line)] bg-[var(--surface-nav)] shadow-xl flex flex-col min-h-0 @[920px]:hidden'
+            }
+          >
             {fileListContent}
           </div>
         </>
@@ -558,8 +568,14 @@ export const DiffViewerSection = memo(function DiffViewerSection({
         {/* Crisp 34px Patch Toolbar */}
         <div className="h-[34px] px-3 border-b border-[var(--line)] bg-[var(--surface-nav)] flex items-center justify-between gap-2 shrink-0 text-[11px]">
           <div className="flex items-center gap-1.5 min-w-0 flex-1">
-            {!fullscreen && files.length > 0 && (
-              <div className="flex items-center gap-1.5 @[920px]:hidden min-w-0">
+            {files.length > 0 && (
+              <div
+                className={
+                  fullscreen
+                    ? 'flex items-center gap-1.5 md:hidden min-w-0'
+                    : 'flex items-center gap-1.5 @[920px]:hidden min-w-0'
+                }
+              >
                 <button
                   type="button"
                   onClick={() => setFileDrawerOpen((v) => !v)}

@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { RUN_ASSETS_DIR } from '../config.js';
+import { normalizePathForCompare, RUN_ASSETS_DIR } from '../config.js';
 import { getRepoById, getRunById, type RunRecord } from '../db/index.js';
-import type { RunningHandle } from './types.js';
+import type { RunAbortReason, RunningHandle } from './types.js';
 
 export const SCRATCH_REPO_ID = '__testcase_scratch__';
 
@@ -11,14 +11,54 @@ export interface WorkspaceWriteLockEntry {
   runId?: string;
 }
 
+export interface PendingRepoMergeEntry {
+  repoId: string;
+  physKey: string;
+  commonKey: string;
+}
+
+export interface RepoSharedMetaOpEntry {
+  label: string;
+  physKey: string;
+  commonKey: string;
+}
+
 export const activeHandles = new Map<string, RunningHandle>();
 export const pendingDirectRepos = new Map<string, string>();
 export const pendingRunStarts = new Set<string>();
 export const activeRepoMerges = new Set<string>();
+export const activeRepoCommonMerges = new Set<string>();
+export const pendingRepoMergeStarts = new Map<string, PendingRepoMergeEntry>();
+export const activeRepoSharedMetaOps = new Map<string, RepoSharedMetaOpEntry>();
 export const activeWorkspaceWriteLocks = new Map<string, WorkspaceWriteLockEntry>();
 export const runControlLocks = new Set<string>();
 export const steeringRuns = new Set<string>();
 export const steeredAbortHandles = new WeakSet<RunningHandle>();
+
+let serverShuttingDown = false;
+let pendingMergeSeq = 0;
+let sharedMetaOpSeq = 0;
+
+export function markServerShuttingDown(): void {
+  serverShuttingDown = true;
+}
+
+export function isServerShuttingDown(): boolean {
+  return serverShuttingDown;
+}
+
+export function acquirePendingRepoMerge(repoId: string, localPath: string): () => void {
+  const token = `pm-${++pendingMergeSeq}`;
+  const physKey = localPath ? normalizePhysicalRepoKey(localPath) : '';
+  const commonKey = localPath ? resolveGitCommonDirSync(localPath) : '';
+  pendingRepoMergeStarts.set(token, { repoId, physKey, commonKey });
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    pendingRepoMergeStarts.delete(token);
+  };
+}
 
 /**
  * Resolves a local path to its canonical physical Git repository / worktree root so
@@ -27,18 +67,11 @@ export const steeredAbortHandles = new WeakSet<RunningHandle>();
  */
 export function normalizePhysicalRepoKey(localPath: string): string {
   if (!localPath) return '';
-  let resolved = path.resolve(localPath);
-  const realpathFn = fs.realpathSync.native ?? fs.realpathSync;
-  try {
-    resolved = realpathFn(resolved);
-  } catch {
-    // keep logical resolved path if directory doesn't exist yet
-  }
-  const normRunAssets = path.resolve(RUN_ASSETS_DIR);
-  const resolvedCmp = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-  const assetsCmp = process.platform === 'win32' ? normRunAssets.toLowerCase() : normRunAssets;
+  let resolved = normalizePathForCompare(localPath);
+  const assetsCmp = normalizePathForCompare(RUN_ASSETS_DIR);
+  const relToAssets = path.relative(assetsCmp, resolved);
   const insideRunAssets =
-    resolvedCmp === assetsCmp || resolvedCmp.startsWith(`${assetsCmp}${path.sep}`);
+    relToAssets === '' || (!relToAssets.startsWith('..') && !path.isAbsolute(relToAssets));
   if (!insideRunAssets) {
     let cur = resolved;
     for (let i = 0; i < 64; i++) {
@@ -58,10 +91,48 @@ export function normalizePhysicalRepoKey(localPath: string): string {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+export function acquireRepoSharedMetaOp(localPath: string, label: string): () => void {
+  const token = `smo-${++sharedMetaOpSeq}`;
+  const physKey = localPath ? normalizePhysicalRepoKey(localPath) : '';
+  const commonKey = localPath ? resolveGitCommonDirSync(localPath) : '';
+  activeRepoSharedMetaOps.set(token, { label, physKey, commonKey });
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeRepoSharedMetaOps.delete(token);
+  };
+}
+
+export function getActiveRepoSharedMetaOpOwner(
+  localPath: string,
+  knownCommonDir?: string
+): string | null {
+  const physKey = localPath ? normalizePhysicalRepoKey(localPath) : '';
+  const commonKey = knownCommonDir || (localPath ? resolveGitCommonDirSync(localPath) : '');
+  for (const entry of activeRepoSharedMetaOps.values()) {
+    if (physKey && entry.physKey && entry.physKey === physKey) return entry.label;
+    if (commonKey && entry.commonKey && entry.commonKey === commonKey) return entry.label;
+  }
+  return null;
+}
+
+export function isRepoCommonMergeActive(localPath: string, knownCommonDir?: string): boolean {
+  const key = localPath ? normalizePhysicalRepoKey(localPath) : '';
+  const commonKey = knownCommonDir || (localPath ? resolveGitCommonDirSync(localPath) : '');
+  if (key && activeRepoMerges.has(key)) return true;
+  if (commonKey && activeRepoCommonMerges.has(commonKey)) return true;
+  for (const entry of pendingRepoMergeStarts.values()) {
+    if (key && entry.physKey && entry.physKey === key) return true;
+    if (commonKey && entry.commonKey && entry.commonKey === commonKey) return true;
+  }
+  return false;
+}
+
 export function isRepoMergeActive(localPath: string, excludeRunId?: string): boolean {
   const key = normalizePhysicalRepoKey(localPath);
   if (!key) return false;
-  if (activeRepoMerges.has(key)) return true;
+  if (isRepoCommonMergeActive(localPath)) return true;
   const entry = activeWorkspaceWriteLocks.get(key);
   if (!entry) return false;
   if (excludeRunId && entry.runId === excludeRunId) return false;
@@ -71,7 +142,7 @@ export function isRepoMergeActive(localPath: string, excludeRunId?: string): boo
 export function getWorkspaceWriteLockOwner(localPath: string, excludeRunId?: string): string | null {
   const key = normalizePhysicalRepoKey(localPath);
   if (!key) return null;
-  if (activeRepoMerges.has(key)) return '本地分支合并';
+  if (isRepoCommonMergeActive(localPath)) return '本地分支合并';
   const entry = activeWorkspaceWriteLocks.get(key);
   if (!entry) return null;
   if (excludeRunId && entry.runId === excludeRunId) return null;
@@ -128,11 +199,13 @@ export interface PendingRunGuard {
   handle: RunningHandle;
   signal: AbortSignal;
   isAborted: () => boolean;
+  getAbortReason: () => RunAbortReason | null;
   finish: (result?: { exitCode: number; summary: string; error?: string }) => void;
 }
 
 export function createPendingHandle(runId: string): PendingRunGuard {
   let aborted = false;
+  let abortReason: RunAbortReason | null = null;
   let settled = false;
   const controller = new AbortController();
   let resolveDone!: (r: { exitCode: number; summary: string; error?: string }) => void;
@@ -140,8 +213,13 @@ export function createPendingHandle(runId: string): PendingRunGuard {
     resolveDone = r;
   });
   const handle: RunningHandle = {
-    abort: () => {
+    abort: (reason: RunAbortReason = 'manual') => {
       aborted = true;
+      // Preserve the first explicit abort reason monotonically so steer timeouts / shutdowns
+      // can NEVER later be misclassified as a manual user cancellation.
+      if (abortReason === null) {
+        abortReason = reason;
+      }
       if (!controller.signal.aborted) {
         controller.abort();
       }
@@ -157,6 +235,7 @@ export function createPendingHandle(runId: string): PendingRunGuard {
     handle,
     signal: controller.signal,
     isAborted: () => aborted,
+    getAbortReason: () => abortReason,
     finish: (result) => {
       if (!settled) {
         settled = true;
@@ -173,13 +252,49 @@ export function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export function resolveGitCommonDirSync(localPath: string): string {
+  const root = normalizePhysicalRepoKey(localPath);
+  if (!root) return '';
+  try {
+    const dotGit = path.join(root, '.git');
+    const st = fs.statSync(dotGit);
+    if (st.isDirectory()) return normalizePathForCompare(dotGit);
+    if (st.isFile()) {
+      const line = fs.readFileSync(dotGit, 'utf8').trim();
+      const m = line.match(/^gitdir:\s*(.+)$/i);
+      if (!m || !m[1]) return '';
+      const gitDir = path.isAbsolute(m[1].trim())
+        ? m[1].trim()
+        : path.resolve(root, m[1].trim());
+      const commonFile = path.join(gitDir, 'commondir');
+      if (fs.existsSync(commonFile)) {
+        const rel = fs.readFileSync(commonFile, 'utf8').trim();
+        if (rel) {
+          return normalizePathForCompare(path.isAbsolute(rel) ? rel : path.resolve(gitDir, rel));
+        }
+      }
+      return normalizePathForCompare(gitDir);
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
 export function hasActiveRunForRepo(repoId: string): boolean {
   const repo = getRepoById(repoId);
   const physKey = repo?.local_path ? normalizePhysicalRepoKey(repo.local_path) : '';
+  const commonKey = repo?.local_path ? resolveGitCommonDirSync(repo.local_path) : '';
   if (pendingDirectRepos.has(repoId) || (physKey && pendingDirectRepos.has(physKey))) {
     return true;
   }
   if (physKey && activeRepoMerges.has(physKey)) return true;
+  if (commonKey && activeRepoCommonMerges.has(commonKey)) return true;
+  for (const entry of pendingRepoMergeStarts.values()) {
+    if (entry.repoId === repoId) return true;
+    if (physKey && entry.physKey && entry.physKey === physKey) return true;
+    if (commonKey && entry.commonKey && entry.commonKey === commonKey) return true;
+  }
   for (const activeId of activeHandles.keys()) {
     const r = getRunById(activeId);
     if (!r) continue;
@@ -251,6 +366,66 @@ export function hasActiveDirectRunOnRepo(
   return undefined;
 }
 
+export function hasActiveDirectRunInCommonRepo(
+  localPath: string,
+  knownCommonDir?: string,
+  excludeRunId?: string
+): RunRecord | undefined {
+  const directOnPath = hasActiveDirectRunOnPath(localPath, excludeRunId);
+  if (directOnPath) return directOnPath;
+  const commonKey = knownCommonDir || (localPath ? resolveGitCommonDirSync(localPath) : '');
+  if (!commonKey) return undefined;
+  for (const [k, serial] of pendingDirectRepos.entries()) {
+    const repo = getRepoById(k);
+    const candidatePath = repo?.local_path || k;
+    if (candidatePath && resolveGitCommonDirSync(candidatePath) === commonKey) {
+      return {
+        id: '__pending__',
+        repo_id: repo?.id || '',
+        workspace_mode: 'direct',
+        workitem_serial: serial,
+      } as RunRecord;
+    }
+  }
+  for (const activeId of activeHandles.keys()) {
+    if (excludeRunId && activeId === excludeRunId) continue;
+    const r = getRunById(activeId);
+    if (!r || r.workspace_mode !== 'direct') continue;
+    const runPath = r.worktree_path || getRepoById(r.repo_id)?.local_path || '';
+    if (runPath && resolveGitCommonDirSync(runPath) === commonKey) {
+      return r;
+    }
+  }
+  return undefined;
+}
+
+export function hasActiveRunOnPath(
+  localPath: string,
+  excludeRunId?: string
+): RunRecord | undefined {
+  const physKey = normalizePhysicalRepoKey(localPath);
+  if (!physKey) return undefined;
+  const pendingSerial = pendingDirectRepos.get(physKey);
+  if (pendingSerial) {
+    return {
+      id: '__pending__',
+      repo_id: '',
+      workspace_mode: 'direct',
+      workitem_serial: pendingSerial,
+    } as RunRecord;
+  }
+  for (const activeId of activeHandles.keys()) {
+    if (excludeRunId && activeId === excludeRunId) continue;
+    const r = getRunById(activeId);
+    if (!r) continue;
+    const runPath = r.worktree_path || (r.workspace_mode === 'direct' ? getRepoById(r.repo_id)?.local_path || '' : '');
+    if (runPath && normalizePhysicalRepoKey(runPath) === physKey) {
+      return r;
+    }
+  }
+  return undefined;
+}
+
 export function isRunActive(runId: string): boolean {
   return activeHandles.has(runId);
 }
@@ -266,5 +441,8 @@ export function getPendingRunStartCount(): number {
 export function getActiveWriteOperationCount(): number {
   const keys = new Set<string>(activeWorkspaceWriteLocks.keys());
   for (const k of activeRepoMerges) keys.add(k);
+  for (const entry of pendingRepoMergeStarts.values()) {
+    keys.add(entry.physKey || `repo:${entry.repoId}`);
+  }
   return keys.size;
 }

@@ -6,10 +6,10 @@
 
 # Codeup Auto
 
-### 本地自托管的多引擎 AI 研发闭环工作台
+### 本地自托管的多引擎 AI 研发 & QA 测试闭环工作台
 
-直连云效需求 / 缺陷单，统一调度本机 **`AGY` · `Codex` · `Claude Code` · `Pi`** 在隔离 Git Worktree 中完成  
-**方案规划 → 编码实现 → 双 AI 实时交叉审查 → 线性 Fast-Forward 交付与云效回写**
+直连云效需求 / 缺陷单与 **Testhub 测试用例库**，统一调度本机 **`AGY` · `Codex` · `Claude Code` · `Pi`** 在隔离 Git Worktree、非 Git 目录或独立测试沙盒中完成  
+**需求/用例分析 → 编码实现 / AI 实测 → 双 AI 实时交叉审查 → 无扰 Worktree 路由合并、一键提云效缺陷与回写**
 
 <p>
   <a href="https://github.com/zby909/codeup-auto/releases/latest">
@@ -61,8 +61,8 @@
       <sub>纯 <code>127.0.0.1</code> 运行，Token 与代码永不外传</sub>
     </td>
     <td align="center" width="25%">
-      <strong>68 项自动化单测</strong><br />
-      <sub>覆盖真实 Git Worktree、护栏、多引擎与队列</sub>
+      <strong>120+ 项自动化单测</strong><br />
+      <sub>覆盖真实 Git Worktree、合并护栏、安全代理与多引擎</sub>
     </td>
   </tr>
 </table>
@@ -80,15 +80,16 @@
 | **需求上下文** | 手动复制云效标题、评论、截图与原型文档；中途改需求 AI 不知道 | 直连云效多主体/迭代，自动代理图片、视频暂停截帧、清洗 HTML/MHTML，**中途改动自动增量 Diff 同步** |
 | **多任务并行** | 主目录频繁 `git stash` / 切分支；手工建 Worktree 易撞 Vite 依赖或钩子坑 | **一键隔离 Worktree**，自动识别 Vite / Monorepo 独立装依赖，交付清理后遇返工可**一键重建续聊** |
 | **质量把关** | 单模型易遗漏或过度防御；手动复制 Diff 去另一个模型 Review 再搬回修改 | **双 AI 实时交叉验证**（Reviewer ⇄ Coder 自动闭环至 `PASS`），中途随时人工插话裁决、断线续跑 |
-| **核验与交付** | 截图放临时目录打不开；手动排查 `main`/`release/*`、易出多余 `merge commit` | 回复内**本地截图直点灯箱预览**、代码链接直跳 VS Code；仓库级分支护栏 + **默认自动 Rebase → FF 合并** + 云效防重回写 |
+| **核验与交付** | 截图放临时目录打不开；主仓库一改代码就合不了 `develop`、易出多余 `merge commit` | 回复内**本地截图灯箱左右切换预览**、一键提云效缺陷（自动带图与关联 Bug）；**Worktree 路由无扰合并（不碰主仓库脏文件）** + 自动 Rebase → FF + 云效防重回写 |
+| **QA 自动化实测** | 测试手动翻用例、贴 Token 登录、逐条截图再整理缺陷单 | 原生集成 **Testhub 用例库** + **独立测试沙盒（免绑 Git 仓）** + 测试环境预设（Token/Cookie/CDP 复用与秒登）+ 自动识别实测结论与一键提 Bug |
 
 ---
 
 ## 产品实景预览
 
-### `01` 需求与补充 — 上下文中枢、可配置快捷指令与实时增量同步
+### `01` 任务简报 / 用例简报 — 上下文中枢、可配置快捷指令与实时增量同步
 
-> 直连云效多公司主体与迭代，聚合负责人、验证人与参与者；支持 `Ctrl+V` 贴图、视频暂停截帧、`.html / .mhtml / .md` 需求文档自动清洗，以及可自定义增删与排序的快捷指令一键注入。
+> 直连云效多公司主体、迭代与 **Testhub 测试用例库**，聚合负责人、验证人与参与者；支持 `Ctrl+V` 贴图、视频暂停截帧、`.html / .mhtml / .md` 需求文档自动清洗，以及可自定义增删排序、重复点击一键撤销的快捷指令。
 
 <p align="center">
   <img src="./docs/assets/preview-01-context.png" alt="01 需求与补充：任务筛选、可配置快捷指令与云效上下文" width="100%" />
@@ -102,9 +103,9 @@
   <img src="./docs/assets/preview-02-coding.png" alt="02 AI 规划与编码：本地截图预览链接、双 AI 互审 PASS 结论与悬浮追问框" width="100%" />
 </p>
 
-### `03` 审阅与交付 — Diff 验收、双 AI 闭环修复与线性 Git 交付
+### `03` 审阅交付 — Diff 验收、双 AI 闭环修复与无扰 Worktree 路由交付
 
-> 内置单文件语法高亮 Diff 与安全回滚、自定义校验命令一键验收；双 AI 互审支持自定义互审快捷指令（如「禁止过度防御」）与全量/未提交范围切换；交付区提供仓库级分支护栏、发布分支二次确认、自动 Rebase → Fast-Forward 合并与防重复云效回写。
+> 内置单文件语法高亮 Diff 与安全回滚；双 AI 互审支持自定义互审快捷指令（如「禁止过度防御」）与全量/未提交范围切换；交付区提供仓库级分支护栏、发布分支二次确认、**不依赖主仓库干净状态的 Worktree 路由合并（自动 Rebase → Fast-Forward）**与防重复云效回写。
 
 <p align="center">
   <img src="./docs/assets/preview-03-delivery.png" alt="03 审阅与交付：语法高亮 Diff、分支护栏与双 AI 实时交叉验证" width="100%" />
@@ -119,7 +120,7 @@
 </p>
 
 > [!TIP]
-> 以上 4 张预览图均截取自内置**离线演示模式**（真实 `v0.3.0` 界面、零真实业务数据），下载启动后不配任何 Token 即可直接体验全套界面与交互。
+> 以上 4 张预览图均截取自内置**离线演示模式**（零真实业务数据），下载启动后不配任何 Token 即可直接体验全套界面与交互；当前版本已进一步升级极简科技风 Titanium × Cobalt 主题、Testhub 测试工作台、一键提缺陷、Worktree 路由无扰合并与手机/FRP 响应式适配。
 
 ---
 
@@ -183,21 +184,21 @@ flowchart LR
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h3>🛡️ 仓库级分支护栏 & 线性交付</h3>
+      <h3>🛡️ 仓库级分支护栏 & Worktree 路由无扰合并</h3>
       <ul>
         <li>支持<strong>按仓库自定义分支护栏</strong>（默认锁死 <code>main / master / prod/*</code>，<code>release/*</code> 二次确认；支持通配符或填 <code>none</code> 单仓关闭）。</li>
-        <li>推送前自动线性 sync；Worktree 独占分支合并目标分支前<strong>默认无冲突自动 Rebase → Fast-Forward</strong>，保持零多余 <code>merge commit</code>。</li>
-        <li>兼容 linked worktree 下的 <code>commit-msg</code> 钩子问题，且永不跳过 <code>pre-commit</code> 质量校验。</li>
+        <li>本地合并自动路由到目标分支的干净 Worktree 或独立临时合并 Worktree 执行 <strong>Rebase → Fast-Forward</strong>，<strong>主仓库有未提交改动也不受干扰</strong>，全程零多余 <code>merge commit</code>。</li>
+        <li>兼容 linked worktree 下的 <code>commit-msg</code> 钩子问题，永不跳过 <code>pre-commit</code> 质量校验，并内置自动 rebase 树校验与异常提交隔离保护。</li>
       </ul>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>📋 云效全流程协同</h3>
+      <h3>📋 云效全流程协同 & QA 自动化实测</h3>
       <ul>
-        <li>支持多公司主体 Token 切换、环境变量 <code>YUNXIAO_TOKEN</code> 注入、按负责人/验证人/参与者检索与<strong>切回窗口自动静默刷新</strong>。</li>
-        <li>原单图片自动代理、视频附件<strong>暂停截帧</strong>一键喂给 AI，拖入 HTML/MHTML 原型或需求文档自动清洗表格。</li>
-        <li>独立 AI 生成 Commit 与云效评论草稿，内置<strong>防重复发表评论</strong>保护与一键状态流转。</li>
+        <li>支持多公司主体 Token 切换、环境变量 <code>YUNXIAO_TOKEN</code> 注入、<strong>Testhub 测试用例库只读集成</strong>、按负责人/验证人/参与者检索与切回窗口自动静默刷新。</li>
+        <li>内置<strong>测试环境预设</strong>（独立浏览器 / 复用 CDP 调试端口 / Token 秒登与过期提醒）、支持<strong>非 Git 目录与免绑仓库独立测试沙盒</strong>。</li>
+        <li>AI 实测截图支持<strong>灯箱左右切换预览</strong>，并可<strong>一键提云效缺陷（Bug）</strong>（自动带入报告、Markdown 分栏预览、截图内嵌、参与者多选与关联已有 Bug/需求）。</li>
       </ul>
     </td>
     <td width="50%" valign="top">
@@ -205,7 +206,7 @@ flowchart LR
       <ul>
         <li>GitHub Actions 自动产出 <strong>Windows / macOS (Apple Silicon & Intel) 免装 Node 便携包</strong>，解压双击即用。</li>
         <li>内置版本检测与<strong>一键在线更新并重启</strong>，自动拉取轻量预编译包原地更新，严格保留 <code>.data/</code>、<code>.local/</code> 与 <code>.runtime/</code>。</li>
-        <li>内置存储清理面板、Windows 孙进程防黑框闪窗、POSIX 进程组清理与 68 项自动化回归测试。</li>
+        <li>内置存储清理与合并临时工作区诊断面板、手机/FRP 响应式适配、Windows 孙进程防黑框闪窗与 120+ 项自动化回归测试。</li>
       </ul>
     </td>
   </tr>
@@ -253,7 +254,7 @@ pnpm start:open
 # 开发模式热更新（前端 http://127.0.0.1:5178 + 后端 http://127.0.0.1:4318）
 pnpm dev
 
-# 运行全量自动化回归测试（68 项，会先编译服务端）
+# 运行全量自动化回归测试（会先编译服务端）
 pnpm test
 ```
 
@@ -282,17 +283,19 @@ npm install -g @mariozechner/pi-coding-agent
 </details>
 
 <details>
-<summary><strong>点击展开：云效个人访问令牌最小权限清单（仅 2 项需读写，其余全只读）</strong></summary>
+<summary><strong>点击展开：云效个人访问令牌最小权限清单（基础 2 项读写，测试 / 关联缺陷 / MR 按需加选）</strong></summary>
 
 <br />
 
 | 权限分组 | 权限项 | 所需级别 | 用途说明 |
 | :--- | :--- | :--- | :--- |
-| **组织管理** | 组织 / 用户成员信息 | **只读** | 识别当前登录身份、组织 ID 与「与我相关」筛选 |
-| **项目协作** | **工作项** | **读写**（必需） | 拉取需求/缺陷列表与详情、直接切换云效任务状态 |
-| **项目协作** | **工作项评论** | **读写**（必需） | 读取评论上下文、在工作台发表/回写云效评论 |
-| **项目协作** | 项目、迭代、工作项类型、工作项工作流、工作项附件、工作项文件 | **只读**（必需） | 拉取项目/迭代、获取可流转状态、直读原单截图与附件 |
-| **代码管理（Codeup）** | 合并请求（MR） | **读写**（可选） | **仅**在工作台点击「创建 MR」时需要；只用本地 Commit / Push / 合并分支可不开通 |
+| **组织管理** | 组织 / 用户成员信息 | **只读（必需）** | 识别当前登录身份、自动获取组织 ID、「与我相关」筛选与成员列表回退 |
+| **项目协作** | **工作项** | **读写（必需）** | 拉取需求/缺陷列表与详情、切换云效任务状态、一键创建云效缺陷（Bug） |
+| **项目协作** | **工作项评论** | **读写（必需）** | 读取评论上下文、在工作台发表/回写云效评论 |
+| **项目协作** | 项目、项目成员、迭代、工作项类型、工作项工作流、工作项附件、工作项文件 | **只读（必需）** | 切换项目/迭代、拉取负责人/验证者/参与者列表、获取可流转状态、直读原单截图与附件 |
+| **项目协作** | 工作项相关项 | **读写（关联 Bug/需求必选）** | 仅在「提云效缺陷」时勾选关联已有 Bug / 需求 / 父项时需要 |
+| **测试管理（Testhub）** | 测试用例库、用例目录、测试用例 | **只读（测试人员必选）** | 仅使用「测试用例库」拉取目录树与测试步骤执行 AI 实测时需要（严格只读） |
+| **代码管理（Codeup）** | 合并请求（MR） | **读写（可选）** | **仅**在工作台点击「创建 MR」时需要；只用本地 Commit / Push / 合并分支可不开通 |
 
 </details>
 

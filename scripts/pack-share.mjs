@@ -61,7 +61,7 @@ function main() {
     console.log('[pack:share] 团队分享包已生成（已自动剔除 .data / .local / node_modules / 个人配置）：');
     console.log(`  文件路径 : ${zipPath}`);
     console.log(`  压缩大小 : ${sizeKb} KB（共 ${copiedCount} 个干净源码文件）`);
-    console.log('  隐私核验 : 通过（0 Token / 0 个人数据库 / 0 本地 Worktree）');
+    console.log('  隐私核验 : 通过（已完成路径白名单与敏感文本扫描）');
     console.log('');
     console.log('同事拿到压缩包后：解压 → Windows 双击「启动工作台.cmd」或 macOS 双击「start.command」即可自动安装并启动。');
   } finally {

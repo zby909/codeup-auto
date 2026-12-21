@@ -7,52 +7,242 @@ import {
   type RunRecord,
 } from '../db/index.js';
 
-const subscribers = new Map<string, Set<Response>>();
-const globalSubscribers = new Set<Response>();
+export const DEFAULT_MAX_SSE_QUEUE_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_MAX_SSE_STALL_MS = 15_000;
+
+interface QueuedSseFrame {
+  eventName: string;
+  data: string;
+  bytes: number;
+}
+
+export interface SseClientOptions {
+  maxQueueBytes?: number;
+  maxStallMs?: number;
+}
+
+interface SseClientEntry {
+  res: Response;
+  queue: QueuedSseFrame[];
+  queuedBytes: number;
+  draining: boolean;
+  stallTimer: NodeJS.Timeout | null;
+  closed: boolean;
+  maxQueueBytes: number;
+  maxStallMs: number;
+  cleanup: () => void;
+  send: (eventName: string, data: string, bytes: number) => void;
+}
+
+const subscribers = new Map<string, Set<SseClientEntry>>();
+const globalSubscribers = new Set<SseClientEntry>();
+
+function createSseClientEntry(
+  res: Response,
+  removeFromRegistry: (entry: SseClientEntry) => void,
+  opts?: SseClientOptions
+): SseClientEntry {
+  const maxQueueBytes = Math.max(4096, opts?.maxQueueBytes ?? DEFAULT_MAX_SSE_QUEUE_BYTES);
+  const maxStallMs = Math.max(50, opts?.maxStallMs ?? DEFAULT_MAX_SSE_STALL_MS);
+
+  const entry: SseClientEntry = {
+    res,
+    queue: [],
+    queuedBytes: 0,
+    draining: false,
+    stallTimer: null,
+    closed: false,
+    maxQueueBytes,
+    maxStallMs,
+    cleanup: () => {},
+    send: () => {},
+  };
+
+  const clearStallTimer = () => {
+    if (entry.stallTimer) {
+      clearTimeout(entry.stallTimer);
+      entry.stallTimer = null;
+    }
+  };
+
+  const evictSlowClient = () => {
+    if (entry.closed) return;
+    entry.cleanup();
+    try {
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    } catch {
+      // ignore end error on broken socket
+    }
+  };
+
+  const armStallTimer = () => {
+    clearStallTimer();
+    entry.stallTimer = setTimeout(() => {
+      evictSlowClient();
+    }, entry.maxStallMs);
+    entry.stallTimer.unref?.();
+  };
+
+  const flushQueue = () => {
+    if (entry.closed) return;
+    clearStallTimer();
+    while (entry.queue.length > 0) {
+      if (res.writableEnded || res.destroyed) {
+        entry.cleanup();
+        return;
+      }
+      const next = entry.queue.shift()!;
+      entry.queuedBytes = Math.max(0, entry.queuedBytes - next.bytes);
+      try {
+        const ok = res.write(next.data);
+        if (ok === false) {
+          entry.draining = true;
+          armStallTimer();
+          return;
+        }
+      } catch {
+        entry.cleanup();
+        return;
+      }
+    }
+    entry.draining = false;
+  };
+
+  const onDrain = () => {
+    flushQueue();
+  };
+  const onClose = () => {
+    entry.cleanup();
+  };
+  const onError = () => {
+    entry.cleanup();
+  };
+
+  entry.cleanup = () => {
+    if (entry.closed) return;
+    entry.closed = true;
+    clearStallTimer();
+    entry.queue.length = 0;
+    entry.queuedBytes = 0;
+    entry.draining = false;
+    res.off?.('drain', onDrain);
+    res.off?.('close', onClose);
+    res.off?.('error', onError);
+    removeFromRegistry(entry);
+  };
+
+  entry.send = (eventName: string, data: string, bytes: number) => {
+    if (entry.closed || res.writableEnded || res.destroyed) {
+      entry.cleanup();
+      return;
+    }
+
+    if (!entry.draining && entry.queue.length === 0) {
+      try {
+        const ok = res.write(data);
+        if (ok === false) {
+          entry.draining = true;
+          armStallTimer();
+        }
+      } catch {
+        entry.cleanup();
+      }
+      return;
+    }
+
+    // While draining, shed oldest non-authoritative stream_delta frames first if nearing buffer cap.
+    if (entry.queuedBytes + bytes > entry.maxQueueBytes) {
+      for (let i = 0; i < entry.queue.length && entry.queuedBytes + bytes > entry.maxQueueBytes; ) {
+        if (entry.queue[i].eventName === 'stream_delta') {
+          const dropped = entry.queue.splice(i, 1)[0];
+          entry.queuedBytes = Math.max(0, entry.queuedBytes - dropped.bytes);
+        } else {
+          i++;
+        }
+      }
+      // If the incoming frame itself is a stream_delta and queue is still full, drop it before evicting.
+      if (eventName === 'stream_delta' && entry.queuedBytes + bytes > entry.maxQueueBytes) {
+        return;
+      }
+      if (entry.queuedBytes + bytes > entry.maxQueueBytes) {
+        evictSlowClient();
+        return;
+      }
+    }
+
+    entry.queue.push({ eventName, data, bytes });
+    entry.queuedBytes += bytes;
+    if (!entry.stallTimer) {
+      armStallTimer();
+    }
+  };
+
+  res.on?.('drain', onDrain);
+  res.on?.('close', onClose);
+  res.on?.('error', onError);
+
+  return entry;
+}
 
 export function broadcastToRun(runId: string, eventName: string, payload: unknown): void {
   const data = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+  const bytes = Buffer.byteLength(data, 'utf8');
   const set = subscribers.get(runId);
   if (set) {
-    for (const res of set) {
-      try {
-        res.write(data);
-      } catch {
-        set.delete(res);
-      }
+    for (const entry of Array.from(set)) {
+      entry.send(eventName, data, bytes);
     }
     if (set.size === 0) {
       subscribers.delete(runId);
     }
   }
   if (eventName === 'run_status') {
-    for (const res of globalSubscribers) {
-      try {
-        res.write(data);
-      } catch {
-        globalSubscribers.delete(res);
-      }
+    for (const entry of Array.from(globalSubscribers)) {
+      entry.send(eventName, data, bytes);
     }
   }
 }
 
-export function subscribeRunStream(runId: string, res: Response): () => void {
+export function subscribeRunStream(
+  runId: string,
+  res: Response,
+  opts?: SseClientOptions
+): () => void {
   let set = subscribers.get(runId);
   if (!set) {
     set = new Set();
     subscribers.set(runId, set);
   }
-  set.add(res);
+  const entry = createSseClientEntry(
+    res,
+    (target) => {
+      const current = subscribers.get(runId);
+      current?.delete(target);
+      if (current && current.size === 0) {
+        subscribers.delete(runId);
+      }
+    },
+    opts
+  );
+  set.add(entry);
   return () => {
-    set?.delete(res);
-    if (set && set.size === 0) subscribers.delete(runId);
+    entry.cleanup();
   };
 }
 
-export function subscribeGlobalStream(res: Response): () => void {
-  globalSubscribers.add(res);
+export function subscribeGlobalStream(res: Response, opts?: SseClientOptions): () => void {
+  const entry = createSseClientEntry(
+    res,
+    (target) => {
+      globalSubscribers.delete(target);
+    },
+    opts
+  );
+  globalSubscribers.add(entry);
   return () => {
-    globalSubscribers.delete(res);
+    entry.cleanup();
   };
 }
 
@@ -75,6 +265,15 @@ export function recordAndEmit(
   return saved;
 }
 
+/**
+ * Strip internal repository fingerprint metadata (`repo_common_dir`) before exposing RunRecord
+ * over HTTP REST or SSE so legacy pre-upgrade rows containing raw remote URLs can never leak.
+ */
+export function sanitizeRunForClient(run: RunRecord): Omit<RunRecord, 'repo_common_dir'> {
+  const { repo_common_dir: _omit, ...safe } = run;
+  return safe;
+}
+
 export function updateAndBroadcastRun(
   runId: string,
   patch: Partial<RunRecord>,
@@ -82,7 +281,7 @@ export function updateAndBroadcastRun(
 ): RunRecord | undefined {
   const updated = updateRunRecord(runId, patch, opts);
   if (updated) {
-    broadcastToRun(runId, 'run_status', updated);
+    broadcastToRun(runId, 'run_status', sanitizeRunForClient(updated));
   }
   return updated;
 }

@@ -324,7 +324,104 @@ async function httpGetText(url: string, accept = 'application/vnd.github+json'):
   }
 }
 
-async function httpDownloadFile(url: string, destFile: string): Promise<void> {
+export const MAX_UPDATE_PACKAGE_BYTES = 512 * 1024 * 1024;
+
+export async function streamResponseToFileWithCap(
+  res: Response,
+  destFile: string,
+  opts?: { maxBytes?: number; expectedSizeBytes?: number }
+): Promise<number> {
+  const maxBytes = Math.max(1, opts?.maxBytes ?? MAX_UPDATE_PACKAGE_BYTES);
+  const expectedSizeBytes =
+    opts?.expectedSizeBytes && opts.expectedSizeBytes > 0 ? opts.expectedSizeBytes : 0;
+  if (expectedSizeBytes > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`更新包声明体积超过上限（${Math.round(maxBytes / 1024 / 1024)} MB），已拒绝下载`);
+  }
+  const declaredLen = Number(res.headers.get('content-length') || 0);
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`更新包体积超过上限（${Math.round(maxBytes / 1024 / 1024)} MB），已中止下载`);
+  }
+
+  let totalBytes = 0;
+  let fd: number | null = null;
+  let failed = false;
+  try {
+    fd = fs.openSync(destFile, 'w');
+    if (res.body) {
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            totalBytes += value.byteLength;
+            if (totalBytes > maxBytes) {
+              await reader.cancel().catch(() => {});
+              throw new Error(
+                `更新包下载体积超过上限（${Math.round(maxBytes / 1024 / 1024)} MB），已中止下载`
+              );
+            }
+            const chunkBuf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+            fs.writeSync(fd, chunkBuf);
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      const arr = await res.arrayBuffer();
+      if (arr.byteLength > maxBytes) {
+        throw new Error(
+          `更新包下载体积超过上限（${Math.round(maxBytes / 1024 / 1024)} MB），已中止下载`
+        );
+      }
+      totalBytes = arr.byteLength;
+      if (totalBytes > 0) {
+        fs.writeSync(fd, Buffer.from(arr));
+      }
+    }
+    if (totalBytes === 0) {
+      throw new Error('下载的更新包为空');
+    }
+    if (expectedSizeBytes > 0 && totalBytes !== expectedSizeBytes) {
+      throw new Error(
+        `下载的更新包大小与清单不一致（期望 ${expectedSizeBytes} B，实际 ${totalBytes} B）`
+      );
+    }
+    return totalBytes;
+  } catch (err) {
+    failed = true;
+    throw err;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    if (failed) {
+      try {
+        fs.rmSync(destFile, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+async function httpDownloadFile(
+  url: string,
+  destFile: string,
+  expectedSizeBytes?: number
+): Promise<void> {
+  if (expectedSizeBytes && expectedSizeBytes > MAX_UPDATE_PACKAGE_BYTES) {
+    throw new Error(
+      `更新包声明体积超过上限（${Math.round(MAX_UPDATE_PACKAGE_BYTES / 1024 / 1024)} MB），已拒绝下载`
+    );
+  }
   const curl = resolveCurlExe();
   try {
     await execFileAsync(
@@ -335,6 +432,8 @@ async function httpDownloadFile(url: string, destFile: string): Promise<void> {
         '15',
         '--max-time',
         '120',
+        '--max-filesize',
+        String(MAX_UPDATE_PACKAGE_BYTES),
         '-H',
         'User-Agent: codeup-auto-updater',
         '-o',
@@ -347,27 +446,52 @@ async function httpDownloadFile(url: string, destFile: string): Promise<void> {
         env: getProxyAwareEnv(),
       }
     );
-    if (!fs.existsSync(destFile) || fs.statSync(destFile).size === 0) {
+    if (!fs.existsSync(destFile)) {
       throw new Error('下载的更新包为空');
     }
+    const downloadedSize = fs.statSync(destFile).size;
+    if (downloadedSize === 0) {
+      fs.rmSync(destFile, { force: true });
+      throw new Error('下载的更新包为空');
+    }
+    if (downloadedSize > MAX_UPDATE_PACKAGE_BYTES) {
+      fs.rmSync(destFile, { force: true });
+      throw new Error(
+        `更新包下载体积超过上限（${Math.round(MAX_UPDATE_PACKAGE_BYTES / 1024 / 1024)} MB），已中止下载`
+      );
+    }
+    if (expectedSizeBytes && expectedSizeBytes > 0 && downloadedSize !== expectedSizeBytes) {
+      fs.rmSync(destFile, { force: true });
+      throw new Error(
+        `下载的更新包大小与清单不一致（期望 ${expectedSizeBytes} B，实际 ${downloadedSize} B）`
+      );
+    }
   } catch (curlErr) {
+    try {
+      fs.rmSync(destFile, { force: true });
+    } catch {
+      // ignore
+    }
     try {
       const res = await fetch(url, {
         headers: { 'User-Agent': 'codeup-auto-updater' },
         signal: AbortSignal.timeout(90_000),
       });
       if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
         throw new Error(`HTTP ${res.status} ${res.statusText}`);
       }
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length === 0) throw new Error('下载的更新包为空');
-      fs.writeFileSync(destFile, buf);
-    } catch {
-      const msg =
+      await streamResponseToFileWithCap(res, destFile, {
+        maxBytes: MAX_UPDATE_PACKAGE_BYTES,
+        expectedSizeBytes,
+      });
+    } catch (fallbackErr) {
+      const curlMsg =
         curlErr instanceof Error
           ? ((curlErr as { stderr?: string }).stderr || curlErr.message).trim()
           : String(curlErr);
-      throw new Error(`下载更新包失败：${msg}`);
+      const fallbackMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+      throw new Error(`下载更新包失败：${fallbackMsg || curlMsg}`);
     }
   }
 }
@@ -994,7 +1118,19 @@ function applyArchiveDirectory(extractedRoot: string, includeDist = false): void
 }
 
 function verifyZipSha256(zipFile: string, expectedSha256: string): void {
-  const actual = crypto.createHash('sha256').update(fs.readFileSync(zipFile)).digest('hex');
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(zipFile, 'r');
+  try {
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null);
+      if (bytesRead <= 0) break;
+      hash.update(chunk.subarray(0, bytesRead));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  const actual = hash.digest('hex');
   if (actual.toLowerCase() !== expectedSha256.toLowerCase()) {
     throw new Error(
       `预编译包 SHA-256 校验不通过（期望 ${expectedSha256.slice(0, 12)}…，实际 ${actual.slice(0, 12)}…），已中止覆盖。`
@@ -1049,7 +1185,11 @@ async function applyPrebuiltReleaseZip(
       'downloading',
       `正在下载 GitHub 预编译 Release 包（${check.latestCommitShort || check.latestVersion}${sizeLabel}）...`
     );
-    await httpDownloadFile(check.prebuiltUrl, zipFile);
+    await httpDownloadFile(
+      check.prebuiltUrl,
+      zipFile,
+      check.prebuiltSizeBytes > 0 ? check.prebuiltSizeBytes : undefined
+    );
     verifyZipSha256(zipFile, check.prebuiltSha256);
 
     setPhase(

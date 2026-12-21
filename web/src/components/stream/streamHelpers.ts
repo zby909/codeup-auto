@@ -6,6 +6,7 @@ import type {
   RunUsageTelemetry,
   UploadedImage,
 } from '../../types';
+import { parseJsonMeta } from '../../utils/format';
 import { getPermissionShortLabel } from '../PermissionSelect';
 
 export interface FollowupPayload {
@@ -46,12 +47,7 @@ export function parseUsage(raw?: string): RunUsageTelemetry {
 }
 
 export function parseMeta(raw?: string): Record<string, unknown> {
-  if (!raw) return {};
-  try {
-    return JSON.parse(raw) as Record<string, unknown>;
-  } catch {
-    return {};
-  }
+  return parseJsonMeta(raw);
 }
 
 export function permissionLabel(runner: RunnerType, p?: PermissionMode): string {

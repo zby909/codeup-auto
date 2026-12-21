@@ -60,7 +60,7 @@ interface TaskDetailPaneProps {
   narrowSummaryLabel?: string;
 }
 
-const DOC_ACCEPT = '.html,.htm,.mhtml,.mht,.md,.txt,.json,.yaml,.yml,.csv,.sql,.xml,.log';
+import { DOC_ACCEPT, formatBytes as formatBytesBase, readFileAsDataUrl } from '../utils/format';
 
 export const DEFAULT_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
   {
@@ -111,25 +111,13 @@ export const QA_WORKITEM_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
   },
 ];
 
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error(`读取文件失败: ${file.name}`));
-    reader.readAsDataURL(file);
-  });
-}
-
 function formatChars(n: number): string {
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k 字`;
   return `${n} 字`;
 }
 
 function formatBytes(bytes?: number): string {
-  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '';
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-  return `${bytes} B`;
+  return formatBytesBase(bytes, { emptyWhenZero: true, kbDecimals: 0, mbDecimals: 1 });
 }
 
 const VIDEO_EXTS = new Set(['mp4', 'm4v', 'webm', 'mov', 'ogv']);
@@ -735,7 +723,7 @@ const CommentsSection = memo(function CommentsSection({
                 </span>
               </div>
               <div className="text-xs text-[#3F3F46] leading-relaxed">
-                <MarkdownView content={c.content} />
+                <MarkdownView content={c.content} onPreviewImg={onPreviewImg} />
               </div>
               {c.images.length > 0 && (
                 <div className="flex flex-wrap gap-2 pt-1">

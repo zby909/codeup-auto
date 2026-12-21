@@ -33,6 +33,8 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from '../api';
+import { copyTextSafe } from '../utils/clipboard';
+import { readFileAsDataUrl } from '../utils/format';
 import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
 import {
   SCRATCH_REPO_ID,
@@ -422,12 +424,7 @@ const RunComposer = memo(function RunComposer({
     const added: UploadedImage[] = [];
     try {
       for (const file of acceptedFiles) {
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result || ''));
-          reader.onerror = () => reject(new Error('读取图片失败'));
-          reader.readAsDataURL(file);
-        });
+        const dataUrl = await readFileAsDataUrl(file);
         const res = await api.uploadImage(dataUrl, file.name);
         added.push(res.image);
       }
@@ -498,17 +495,23 @@ const RunComposer = memo(function RunComposer({
     setErr('');
     try {
       await onContinue(payload);
-      userTouchedConfigRef.current = false;
+      if (activeDraftRunIdRef.current === reqRunId) {
+        userTouchedConfigRef.current = false;
+      }
       if (!customMessage && (activeDraftRunIdRef.current !== reqRunId || draftVersionRef.current === sentVersion)) {
         clearComposerDraft(reqRunId);
       }
-      onAfterSend();
+      if (activeDraftRunIdRef.current === reqRunId) {
+        onAfterSend();
+      }
     } catch (e) {
       if (activeDraftRunIdRef.current === reqRunId) {
         setErr(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      setSending(null);
+      if (activeDraftRunIdRef.current === reqRunId) {
+        setSending(null);
+      }
     }
   };
 
@@ -534,7 +537,9 @@ const RunComposer = memo(function RunComposer({
         setErr(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      setSending(null);
+      if (activeDraftRunIdRef.current === reqRunId) {
+        setSending(null);
+      }
     }
   };
 
@@ -552,17 +557,23 @@ const RunComposer = memo(function RunComposer({
       } else {
         await onContinue(payload);
       }
-      userTouchedConfigRef.current = false;
+      if (activeDraftRunIdRef.current === reqRunId) {
+        userTouchedConfigRef.current = false;
+      }
       if (activeDraftRunIdRef.current !== reqRunId || draftVersionRef.current === sentVersion) {
         clearComposerDraft(reqRunId);
       }
-      onAfterSend();
+      if (activeDraftRunIdRef.current === reqRunId) {
+        onAfterSend();
+      }
     } catch (e) {
       if (activeDraftRunIdRef.current === reqRunId) {
         setErr(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      setSending(null);
+      if (activeDraftRunIdRef.current === reqRunId) {
+        setSending(null);
+      }
     }
   };
 
@@ -664,15 +675,20 @@ const RunComposer = memo(function RunComposer({
   };
 
   const handleDeleteQueuedItem = async (itemId: string) => {
-    if (!onRemoveQueued) return;
+    if (!onRemoveQueued || !run) return;
+    const reqRunId = run.id;
     setBusyQueueId(itemId);
     setErr('');
     try {
       await onRemoveQueued(itemId);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      if (activeDraftRunIdRef.current === reqRunId) {
+        setErr(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setBusyQueueId(null);
+      if (activeDraftRunIdRef.current === reqRunId) {
+        setBusyQueueId(null);
+      }
     }
   };
 
@@ -1205,7 +1221,7 @@ const RunComposer = memo(function RunComposer({
                 ? isRunning
                   ? '正在准备工作目录并启动 AI 会话，就绪后可随时输入追问或点击右下角「中止」...'
                   : run.status === 'failed' && !run.summary
-                    ? '该任务初始化失败（未生成工作目录），请返回「01 需求与补充」调整配置后重新启动'
+                    ? '该任务初始化失败（未生成工作目录），请返回「任务简报 / 用例简报」调整配置后重新启动'
                     : '该任务 Worktree 已清理或不存在，可点击上方「重建 Worktree 继续此会话」保留上下文继续，或右上角新建会话'
                 : isCrossReviewRunning
                   ? '双 AI 互审中：随时输入指导意见或人工裁决（Enter 下一棒注入继续互审 · Ctrl+Enter 打断当前棒并继续互审 · Shift+Enter 换行）...'
@@ -1233,7 +1249,7 @@ const RunComposer = memo(function RunComposer({
               />
               <button
                 type="button"
-                disabled={Boolean(sending) || uploadingImg || !run.worktree_path}
+                disabled={Boolean(sending) || uploadingImg || !run.worktree_path || worktreeExists === false}
                 onClick={() => fileInputRef.current?.click()}
                 className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] disabled:opacity-40 cursor-pointer shrink-0 transition"
                 title="上传或 Ctrl+V 粘贴截图"
@@ -2195,16 +2211,16 @@ export const RunStreamPane = memo(function RunStreamPane({
               <button
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard
-                    .writeText(run.worktree_path)
-                    .then(() => {
-                      setOpenToast(`已复制路径：${run.worktree_path}`);
+                  const targetPath = run.worktree_path;
+                  void copyTextSafe(targetPath).then((ok) => {
+                    if (ok) {
+                      setOpenToast(`已复制路径：${targetPath}`);
                       if (openToastTimerRef.current) clearTimeout(openToastTimerRef.current);
                       openToastTimerRef.current = setTimeout(() => setOpenToast(''), 2500);
-                    })
-                    .catch(() => {
+                    } else {
                       setOpenErr('浏览器剪贴板写入失败，请手动复制路径');
-                    });
+                    }
+                  });
                 }}
                 className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
                 title={`复制目录路径：${run.worktree_path}`}

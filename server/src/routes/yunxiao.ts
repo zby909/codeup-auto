@@ -19,6 +19,8 @@ import {
   upsertWorkitemPrefs,
 } from '../db/index.js';
 import { readEmbeddableRunScreenshots } from '../testing/service.js';
+import { validateOptionalCliArg } from '../runners/context-sync.js';
+import { sanitizeRunForClient } from '../runners/stream-hub.js';
 import { resolveSafeUploadPath } from './uploads.js';
 import {
   createYunxiaoBugWorkitem,
@@ -266,10 +268,12 @@ yunxiaoRouter.get('/workitems', async (req, res, next) => {
 
     const items = result.items.map((item) => {
       const p = prefsByWorkitem.get(item.id);
+      const latestRun = latestRunByWorkitem.get(item.id);
+      const latestTestRun = latestTestRunByWorkitem.get(item.id);
       return {
         ...item,
-        latestRun: latestRunByWorkitem.get(item.id) || null,
-        latestTestRun: latestTestRunByWorkitem.get(item.id) || null,
+        latestRun: latestRun ? sanitizeRunForClient(latestRun) : null,
+        latestTestRun: latestTestRun ? sanitizeRunForClient(latestTestRun) : null,
         cachedRepoId: p?.repo_id || '',
         hasCachedContext: Boolean(
           p &&
@@ -343,10 +347,12 @@ yunxiaoRouter.get('/testhub/repos/:repoId/testcases', async (req, res, next) => 
 
     const items = result.items.map((item) => {
       const p = prefsByWorkitem.get(item.workitemId);
+      const latestRun = latestRunByWorkitem.get(item.workitemId);
+      const latestTestRun = latestTestRunByWorkitem.get(item.workitemId);
       return {
         ...item,
-        latestRun: latestRunByWorkitem.get(item.workitemId) || null,
-        latestTestRun: latestTestRunByWorkitem.get(item.workitemId) || null,
+        latestRun: latestRun ? sanitizeRunForClient(latestRun) : null,
+        latestTestRun: latestTestRun ? sanitizeRunForClient(latestTestRun) : null,
         cachedRepoId: p?.repo_id || '',
         hasCachedContext: Boolean(
           p &&
@@ -377,7 +383,7 @@ yunxiaoRouter.get('/workitems/:workitemId', async (req, res, next) => {
           await getTestcaseDetail(tcRef.testRepoId, tcRef.testcaseId)
         )
       : await getWorkitemDetail(req.params.workitemId);
-    const runs = listRuns(req.params.workitemId);
+    const runs = listRuns(req.params.workitemId).map(sanitizeRunForClient);
     const rawPrefs = getWorkitemPrefs(req.params.workitemId);
     const prefs = rawPrefs
       ? {
@@ -421,6 +427,12 @@ yunxiaoRouter.put('/workitems/:workitemId/prefs', (req, res) => {
   }
   const body = (req.body || {}) as Record<string, unknown>;
   const patch: Record<string, string> = {};
+  const cliOptionLabels: Record<string, string> = {
+    model: '执行模型',
+    effort: '思考强度',
+    review_model: '审查模型',
+    review_effort: '审查思考强度',
+  };
   for (const k of [
     'repo_id',
     'base_branch',
@@ -437,7 +449,16 @@ yunxiaoRouter.put('/workitems/:workitemId/prefs', (req, res) => {
     'user_notes',
   ]) {
     if (typeof body[k] === 'string') {
-      patch[k] = body[k];
+      if (cliOptionLabels[k]) {
+        try {
+          patch[k] = validateOptionalCliArg(cliOptionLabels[k], body[k]) || '';
+        } catch (err) {
+          res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+          return;
+        }
+      } else {
+        patch[k] = body[k];
+      }
     }
   }
   if (body.workspace_mode === 'worktree' || body.workspace_mode === 'direct') {

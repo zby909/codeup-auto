@@ -14,11 +14,13 @@ const BASE_FILES = [
   'tsconfig.base.json',
   '.gitignore',
   '.gitattributes',
+  'LICENSE',
   'README.md',
   'docs/assets/hero-banner.jpg',
   'docs/assets/preview-01-context.png',
   'docs/assets/preview-02-coding.png',
   'docs/assets/preview-03-delivery.png',
+  'docs/assets/preview-04-settings-dark.png',
   'scripts/start.mjs',
   'server/package.json',
   'server/tsconfig.json',
@@ -113,13 +115,101 @@ export function stageProjectFiles(stageDir, { includeDist = false, launcher } = 
   return copiedCount;
 }
 
+const BINARY_EXTS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.ico',
+  '.bmp',
+  '.woff',
+  '.woff2',
+  '.ttf',
+  '.eot',
+  '.zip',
+  '.gz',
+  '.tgz',
+  '.exe',
+  '.dll',
+  '.node',
+  '.pdf',
+  '.mp4',
+  '.webm',
+]);
+
+const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'ascii');
+const MAX_SCAN_FILE_BYTES = 5 * 1024 * 1024;
+
+const PRIVATE_KEY_RE = new RegExp(
+  `${'-'.repeat(5)}BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY${'-'.repeat(5)}`
+);
+const GITHUB_TOKEN_RE = /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})\b/;
+const YUNXIAO_TOKEN_RE = /\bpt-[A-Za-z0-9_-]{24,}\b/g;
+const SYNTHETIC_TEST_TOKEN_RE = /^pt-(?:test|fake|mock|dummy|demo|example|sample)-/i;
+
+function scanFileForSensitiveContent(fullPath, relPath) {
+  let stat;
+  try {
+    stat = fs.lstatSync(fullPath);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile() || stat.size === 0) return null;
+
+  // Always check SQLite database header regardless of extension
+  let fd;
+  try {
+    fd = fs.openSync(fullPath, 'r');
+    const head = Buffer.allocUnsafe(Math.min(16, stat.size));
+    const readLen = fs.readSync(fd, head, 0, head.length, 0);
+    if (readLen === 16 && head.subarray(0, 16).equals(SQLITE_MAGIC)) {
+      return `${relPath} (SQLite 数据库文件)`;
+    }
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+
+  const ext = path.extname(relPath).toLowerCase();
+  if (BINARY_EXTS.has(ext) || stat.size > MAX_SCAN_FILE_BYTES) return null;
+
+  const text = fs.readFileSync(fullPath, 'utf8');
+  if (text.includes('\0')) return null;
+  if (PRIVATE_KEY_RE.test(text)) return `${relPath} (私钥片段)`;
+  if (GITHUB_TOKEN_RE.test(text)) return `${relPath} (GitHub Token)`;
+
+  const normRel = relPath.replace(/\\/g, '/');
+  const isTestFixture = normRel.startsWith('server/tests/');
+  YUNXIAO_TOKEN_RE.lastIndex = 0;
+  let match;
+  while ((match = YUNXIAO_TOKEN_RE.exec(text)) !== null) {
+    if (isTestFixture && SYNTHETIC_TEST_TOKEN_RE.test(match[0])) {
+      continue;
+    }
+    return `${relPath} (疑似云效个人 Token)`;
+  }
+  return null;
+}
+
+export function assertNoPrivateArtifacts(stageDir) {
+  const stagedFiles = listAllFiles(stageDir);
+  const leakedPaths = stagedFiles.filter((f) => FORBIDDEN_PATTERNS.some((re) => re.test(f)));
+  if (leakedPaths.length > 0) {
+    throw new Error(`隐私检查拦截：发现敏感路径 ${leakedPaths.join(', ')}`);
+  }
+  const leakedContents = [];
+  for (const rel of stagedFiles) {
+    const hit = scanFileForSensitiveContent(path.join(stageDir, rel), rel);
+    if (hit) leakedContents.push(hit);
+  }
+  if (leakedContents.length > 0) {
+    throw new Error(`隐私检查拦截：发现敏感内容 ${leakedContents.join(', ')}`);
+  }
+}
+
 export function zipProject(stageDir, zipPath) {
   // Security self-check before zipping
-  const stagedFiles = listAllFiles(stageDir);
-  const leaked = stagedFiles.filter((f) => FORBIDDEN_PATTERNS.some((re) => re.test(f)));
-  if (leaked.length > 0) {
-    throw new Error(`隐私检查拦截：发现敏感文件 ${leaked.join(', ')}`);
-  }
+  assertNoPrivateArtifacts(stageDir);
 
   if (process.platform === 'win32') {
     const psCmd = `Compress-Archive -Path '${stageDir.replace(/'/g, "''")}' -DestinationPath '${zipPath.replace(/'/g, "''")}' -Force`;

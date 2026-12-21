@@ -468,6 +468,35 @@ export interface StorageWorktreeItem {
   branchName?: string;
 }
 
+export interface MergeArtifactsManualReviewItem {
+  worktreePath: string;
+  targetBranch: string;
+  phase: string;
+  reason: string;
+  createdAt: number;
+}
+
+export interface MergeArtifactsQuarantineItem {
+  sourceBranch: string;
+  taintedSha: string;
+  origSha: string;
+  reason: string;
+  quarantinedAt: number;
+}
+
+export interface MergeArtifactsSummary {
+  mergeWorktreesBytes: number;
+  mergeWorktreesCount: number;
+  cleanableOrphanCount: number;
+  manualReviewItems: MergeArtifactsManualReviewItem[];
+  receiptCount: number;
+  receiptFileBytes: number;
+  quarantineItems: MergeArtifactsQuarantineItem[];
+  inMemoryQuarantinedCount: number;
+  writeFailedRepoCount: number;
+  warnings: string[];
+}
+
 export interface StorageOverview {
   dataDir: string;
   totalBytes: number;
@@ -478,6 +507,7 @@ export interface StorageOverview {
   piSessions: StorageCategoryStats;
   uploads: StorageCategoryStats;
   runAssets: StorageCategoryStats;
+  mergeArtifacts?: MergeArtifactsSummary;
   database: {
     bytes: number;
     dbBytes: number;
@@ -486,6 +516,19 @@ export interface StorageOverview {
     eventCount: number;
     queueCount: number;
   };
+}
+
+export interface CleanupMergeWorktreesResult {
+  removed: number;
+  remaining: number;
+  details: Array<{
+    worktreePath: string;
+    targetBranch: string;
+    phase: string;
+    status: 'removed' | 'remaining';
+    reason?: string;
+  }>;
+  overview: StorageOverview;
 }
 
 export interface RemoveStorageWorktreeResult {

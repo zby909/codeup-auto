@@ -18,6 +18,8 @@ import {
   X,
 } from 'lucide-react';
 
+import { copyTextSafe } from '../utils/clipboard';
+
 export type HelpGuideSection = 'quickstart' | 'yunxiao' | 'workflow' | 'cli' | 'faq';
 
 export const YUNXIAO_PAT_URL = 'https://account-devops.aliyun.com/settings/personalAccessToken';
@@ -104,12 +106,10 @@ function CopyableCommand({ label, cmd }: { label: string; cmd: string }) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(cmd);
+    const ok = await copyTextSafe(cmd);
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // ignore clipboard errors
     }
   };
 
@@ -493,18 +493,18 @@ export function HelpGuideModal({
                       <span className="font-mono text-[11px] px-2 py-0.5 rounded-full bg-[#EEF4FF] text-[#052563]">
                         01
                       </span>
-                      <span>需求与补充（最高优先级上下文）</span>
+                      <span>任务简报 / 用例简报（最高优先级上下文）</span>
                     </div>
                     <ul className="list-disc pl-5 space-y-1 text-[11.5px] text-[#52525B]">
                       <li>
                         在「人工补充要求」区写下约束、直接 <strong>Ctrl+V 粘贴截图</strong>，或拖入{' '}
-                        <code className="font-mono text-[#052563]">.html / .mhtml / .md</code> 需求/原型文档（兼容蓝湖、飞书、网页另存为，自动清洗提取文本）。
+                        <code className="font-mono text-[#052563]">.html / .mhtml / .md</code> 需求/原型文档（兼容蓝湖、飞书、网页另存为，自动清洗提取文本）；快捷指令支持再次点击一键撤销移除。
                       </li>
                       <li>
                         中途新增的补充要求会在下一次追问或双 AI 互审时自动增量同步给 AI，无需重开会话。
                       </li>
                       <li>
-                        顶部和左侧列表支持查看并搜索工作项的<strong>负责人、验证人（测试负责）与参与者</strong>。
+                        支持切换「研发工作项」与「测试用例库（Testhub）」双视图，搜索工作项的<strong>负责人、验证人（测试负责）与参与者</strong>。
                       </li>
                     </ul>
                   </div>
@@ -514,18 +514,18 @@ export function HelpGuideModal({
                       <span className="font-mono text-[11px] px-2 py-0.5 rounded-full bg-[#EEF4FF] text-[#052563]">
                         02
                       </span>
-                      <span>AI 规划与编码（不锁输入框 + 追问排队 / 插队）</span>
+                      <span>执行会话 / 测试会话（不锁输入框 + 排队插队 + 一键提缺陷）</span>
                     </div>
                     <ul className="list-disc pl-5 space-y-1 text-[11.5px] text-[#52525B]">
                       <li>
-                        复杂需求建议先点<strong>「只读出方案」</strong>（硬性禁写代码），确认方案无误再一键转入<strong>「开始编码」</strong>。
+                        复杂需求建议先点<strong>「只读出方案」</strong>（硬性禁写代码），确认方案无误再一键转入<strong>「开始编码」</strong>；测试会话支持自动识别实测结论并一键打开<strong>「提云效缺陷」</strong>弹窗（带入报告、Markdown 预览、实测截图内嵌与关联 Bug）。
                       </li>
                       <li>
                         AI 正在回答期间依然可以直接输入追问：按 <strong>Enter</strong> 加入排队（本轮结束自动顺延执行），按{' '}
                         <strong>Ctrl+Enter</strong> 立即打断当前输出并插队执行；排队项支持编辑、立即执行或删除。
                       </li>
                       <li>
-                        追问时可在输入框左下角随时切换其他 AI 引擎/模型，工作台会自动把前期上下文和代码改动交接给新引擎。
+                        追问时可在输入框左下角随时切换其他 AI 引擎/模型，工作台会自动把前期上下文和代码改动交接给新引擎；支持手机端通过 FRP 远程浏览与下发任务。
                       </li>
                     </ul>
                   </div>
@@ -535,17 +535,17 @@ export function HelpGuideModal({
                       <span className="font-mono text-[11px] px-2 py-0.5 rounded-full bg-[#EEF4FF] text-[#052563]">
                         03
                       </span>
-                      <span>审阅与交付（双 AI 互审 + 指定分支一键合并）</span>
+                      <span>审阅交付（双 AI 互审 + Worktree 路由无扰合并）</span>
                     </div>
                     <ul className="list-disc pl-5 space-y-1 text-[11.5px] text-[#52525B]">
                       <li>
-                        <strong>隔离 Worktree vs 主目录直连</strong>：默认基于基准分支在独立目录并行开发，不污染主仓库；若项目有大量本地忽略配置可切「主目录当前分支」。
+                        <strong>隔离 Worktree / 主目录直连 / 独立测试沙盒</strong>：研发任务默认隔离 Worktree 并行开发，不污染主仓库；非 Git 目录或测试人员可免绑仓库使用独立沙盒。
                       </li>
                       <li>
                         <strong>双 AI 实时交叉验证</strong>：指定另一款引擎作为 Reviewer，自动完成多轮「审查 → 修复 → 复核」，中断后支持一键断点续跑。
                       </li>
                       <li>
-                        <strong>独立 AI 文案与自由合并</strong>：Commit 信息与云效评论均支持独立 AI 一键生成；合并时可指定任意目标分支（如测试发版 Hook 分支或 <code className="font-mono text-[#052563]">develop</code>），AI 自主阶段始终禁止直改 <code className="font-mono text-[#052563]">main / master / prod/*</code>。
+                        <strong>独立 AI 文案与不碰主仓库的本地合并</strong>：Commit 与云效评论均支持独立 AI 一键生成；合并目标分支优先复用干净的已有 Worktree 或自动在独立临时合并 Worktree 内执行 Rebase → Fast-Forward，<strong>主仓库有未提交改动也能放心合并推送</strong>，且始终保护 <code className="font-mono text-[#052563]">main / master / prod/*</code>。
                       </li>
                     </ul>
                   </div>
@@ -625,7 +625,9 @@ export function HelpGuideModal({
                   </div>
                   <div className="divide-y divide-[#F1F5F9] bg-white text-[11.5px]">
                     {[
+                      { keys: 'Ctrl + K', desc: '聚焦左侧任务 / 测试用例搜索框' },
                       { keys: 'Ctrl + B', desc: '快速收起 / 展开左侧任务栏' },
+                      { keys: 'Alt + 1 / 2 / 3', desc: '在「任务简报」「执行会话」「审阅交付」间快速切换' },
                       { keys: 'Enter', desc: '发送追问；若 AI 正在回复中则自动「加入排队」' },
                       { keys: 'Ctrl + Enter', desc: 'AI 回复中「立即打断并插队执行」新追问' },
                       { keys: 'Shift + Enter', desc: '追问输入框内换行' },

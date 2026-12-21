@@ -87,6 +87,92 @@ export function applyRunUpdateToListItem<
   };
 }
 
+/**
+ * Evict a deleted run from a sidebar workitem/testcase card and recompute the best
+ * remaining `latestRun` and `latestTestRun` from the remaining runs list.
+ */
+export function evictDeletedRunFromListItem<
+  T extends { latestRun?: RunRecord | null; latestTestRun?: RunRecord | null }
+>(item: T, workitemId: string, deletedRunId: string, remainingRuns: RunRecord[]): T {
+  const hitLatest = item.latestRun?.id === deletedRunId;
+  const hitTest = item.latestTestRun?.id === deletedRunId;
+  if (!hitLatest && !hitTest) return item;
+
+  let nextLatest: RunRecord | null | undefined = item.latestRun;
+  let nextLatestTest: RunRecord | null | undefined = item.latestTestRun;
+
+  if (hitLatest) {
+    let best: RunRecord | null = null;
+    for (const r of remainingRuns) {
+      if (r.workitem_id !== workitemId || r.id === deletedRunId) continue;
+      if (!best || compareRunRecency(r, best) > 0) {
+        best = r;
+      }
+    }
+    nextLatest = best;
+  }
+
+  if (hitTest) {
+    let bestTest: RunRecord | null = null;
+    for (const r of remainingRuns) {
+      if (r.workitem_id !== workitemId || r.id === deletedRunId) continue;
+      if (!isEligibleLatestTestRun(r)) continue;
+      if (!bestTest || compareTestRunRecency(r, bestTest) > 0) {
+        bestTest = r;
+      }
+    }
+    nextLatestTest = bestTest;
+  }
+
+  return {
+    ...item,
+    latestRun: nextLatest,
+    latestTestRun: nextLatestTest,
+  };
+}
+
+/**
+ * Merge a background `listWorkitems()` refresh without resurrecting locally deleted runs
+ * or dropping newer SSE-observed `latestRun` / `latestTestRun` snapshots.
+ */
+export function mergeWorkitemRefreshItem<
+  T extends { latestRun?: RunRecord | null; latestTestRun?: RunRecord | null }
+>(fresh: T, old: T | undefined, recentlyDeletedRunIds?: Set<string>): T {
+  if (!old) return fresh;
+  let nextLatest = fresh.latestRun ?? null;
+  if (
+    old.latestRun &&
+    !recentlyDeletedRunIds?.has(old.latestRun.id) &&
+    fresh.latestRun &&
+    old.latestRun.updated_at > fresh.latestRun.updated_at
+  ) {
+    nextLatest = old.latestRun;
+  }
+  let nextLatestTest = fresh.latestTestRun ?? null;
+  if (
+    old.latestTestRun &&
+    !recentlyDeletedRunIds?.has(old.latestTestRun.id) &&
+    (!fresh.latestTestRun ||
+      (fresh.latestTestRun.id === old.latestTestRun.id &&
+        old.latestTestRun.updated_at > fresh.latestTestRun.updated_at) ||
+      compareTestRunRecency(old.latestTestRun, fresh.latestTestRun) > 0)
+  ) {
+    // Only carry over old.latestTestRun when server still has at least one run for this workitem
+    // (if server returned no runs at all, avoid resurrecting a deleted test run).
+    if (fresh.latestRun || fresh.latestTestRun) {
+      nextLatestTest = old.latestTestRun;
+    }
+  }
+  if (nextLatest === fresh.latestRun && nextLatestTest === fresh.latestTestRun) {
+    return fresh;
+  }
+  return {
+    ...fresh,
+    latestRun: nextLatest,
+    latestTestRun: nextLatestTest,
+  };
+}
+
 export function resolveRetestTestEnvChoice(params: {
   workitemPrefs?: WorkitemPrefs | null;
   sourceRun: Pick<RunRecord, 'test_env_id' | 'test_env_name'>;

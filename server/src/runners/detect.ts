@@ -229,6 +229,50 @@ export function killChildProcessTree(child: ChildProcess): void {
   }
 }
 
+const DEFAULT_UNLINK_RETRY_DELAYS_MS = [150, 500, 1500];
+
+/**
+ * Unlink a regular temporary file (e.g. `pi-prompt-*.md`, `codex-last-*.txt`) with explicit
+ * bounded async retries on transient Windows file locks (`EBUSY` / `EPERM` / `EACCES`).
+ * Note: Node's `fs.rmSync` ignores `maxRetries`/`retryDelay` for non-recursive file deletes.
+ */
+export function removeFileWithRetry(
+  filePath: string,
+  opts?: { scheduleRetries?: boolean; retryDelaysMs?: number[] }
+): boolean {
+  const tryUnlink = (): { done: boolean; retryable: boolean } => {
+    try {
+      fs.unlinkSync(filePath);
+      return { done: true, retryable: false };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') return { done: true, retryable: false };
+      const retryable = code === 'EBUSY' || code === 'EPERM' || code === 'EACCES';
+      return { done: false, retryable };
+    }
+  };
+
+  const first = tryUnlink();
+  if (first.done) return true;
+  if (!first.retryable || opts?.scheduleRetries === false) return false;
+
+  const delays = opts?.retryDelaysMs ?? DEFAULT_UNLINK_RETRY_DELAYS_MS;
+  let idx = 0;
+  const runNext = () => {
+    if (idx >= delays.length) return;
+    const delay = delays[idx++];
+    const timer = setTimeout(() => {
+      const res = tryUnlink();
+      if (!res.done && res.retryable) {
+        runNext();
+      }
+    }, delay);
+    timer.unref?.();
+  };
+  runNext();
+  return false;
+}
+
 export interface CliSpawnSpec {
   command: string;
   prefixArgs: string[];

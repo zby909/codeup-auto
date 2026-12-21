@@ -4,7 +4,6 @@
 
 @theme {
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  --font-serif: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
@@ -26,9 +25,7 @@
 
   /* Neutral Surfaces & Structural Hairlines */
   --canvas: #f4f5f7;
-  --surface-canvas: #f4f5f7;
   --surface-nav: #f7f8fa;
-  --surface-panel: #ffffff;
   --surface-editor: #ffffff;
   --surface-raised: #ffffff;
   --surface-subtle: #f0f1f4;
@@ -37,8 +34,6 @@
   --line: #e0e3e8;
   --line-subtle: #eceef2;
   --line-control: #7b818d;
-  --border-primary: #e0e3e8;
-  --border-subtle: #eceef2;
   --border-strong: #c9cdd5;
 
   /* Typography Ink */
@@ -120,9 +115,7 @@ html.dark {
 
   /* Pure Neutral Carbon Surfaces (zero green / navy tint) */
   --canvas: #0f1012;
-  --surface-canvas: #0f1012;
   --surface-nav: #15161a;
-  --surface-panel: #191a1e;
   --surface-editor: #191a1e;
   --surface-raised: #212329;
   --surface-subtle: #1e2025;
@@ -131,8 +124,6 @@ html.dark {
   --line: #303239;
   --line-subtle: #24262c;
   --line-control: #79818f;
-  --border-primary: #303239;
-  --border-subtle: #24262c;
   --border-strong: #434753;
 
   --ink-primary: #f2f3f5;
@@ -450,10 +441,6 @@ html.theme-switching * {
   animation: precisionRun 2.4s linear infinite;
 }
 
-.jdix-section-dot {
-  display: none;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .animate-panel-enter,
   .animate-msg-enter,
@@ -486,95 +473,6 @@ html.theme-switching * {
 }
 ::-webkit-scrollbar-thumb:hover {
   background: var(--scroll-thumb-hover);
-}
-
-/* ============================================================================
-   Yunxiao Rich HTML Prose
-   ============================================================================ */
-
-.yunxiao-html p {
-  margin-bottom: 0.7rem;
-  line-height: 1.72;
-  color: var(--ink-body);
-}
-.yunxiao-html ul {
-  padding-left: 1.35rem;
-  margin-bottom: 0.7rem;
-  list-style: disc;
-  color: var(--ink-body);
-}
-.yunxiao-html ol {
-  padding-left: 1.35rem;
-  margin-bottom: 0.7rem;
-  list-style: decimal;
-  color: var(--ink-body);
-}
-.yunxiao-html a {
-  color: var(--accent);
-  text-decoration: underline;
-  text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent);
-  text-underline-offset: 3px;
-}
-.yunxiao-html a:hover {
-  color: var(--accent-hover);
-  text-decoration-color: var(--accent-hover);
-}
-.yunxiao-html img {
-  cursor: zoom-in;
-  max-height: 380px;
-  object-fit: contain;
-  border-radius: 0.5rem;
-  border: 1px solid var(--line);
-  background: var(--surface-nav);
-  margin: 0.65rem 0;
-}
-.yunxiao-html table {
-  border-collapse: collapse;
-  width: 100%;
-  margin: 0.75rem 0;
-  font-size: 0.8125rem;
-}
-.yunxiao-html th,
-.yunxiao-html td {
-  border: 1px solid var(--line);
-  padding: 0.5rem 0.75rem;
-  text-align: left;
-  vertical-align: top;
-}
-.yunxiao-html th {
-  background: var(--surface-nav);
-  font-weight: 600;
-  color: var(--ink-primary);
-}
-
-html.dark .yunxiao-html,
-html.dark .yunxiao-html p,
-html.dark .yunxiao-html ul,
-html.dark .yunxiao-html ol,
-html.dark .yunxiao-html li {
-  color: var(--ink-body);
-}
-
-html.dark .yunxiao-html [style*="background"] {
-  background-color: transparent !important;
-}
-
-html.dark .yunxiao-html [style*="color: #000"],
-html.dark .yunxiao-html [style*="color: #1"],
-html.dark .yunxiao-html [style*="color: #2"],
-html.dark .yunxiao-html [style*="color: #3"],
-html.dark .yunxiao-html [style*="color: rgb(0, 0, 0)"],
-html.dark .yunxiao-html [style*="color: rgb(23"],
-html.dark .yunxiao-html [style*="color: rgb(38"],
-html.dark .yunxiao-html [style*="color: rgb(51"] {
-  color: var(--ink-body) !important;
-}
-
-html.dark .yunxiao-html pre,
-html.dark .yunxiao-html code {
-  background: var(--surface-subtle);
-  color: var(--ink-primary);
-  border-radius: 0.375rem;
 }
 
 /* ============================================================================

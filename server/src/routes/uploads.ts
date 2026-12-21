@@ -73,12 +73,12 @@ export function resolveAttachmentMeta(filename: string): {
   const clean = filename.trim();
   if (!SAFE_ATTACHMENT_RE.test(clean)) return null;
   const rawPath = path.join(UPLOADS_DIR, clean);
-  if (!fs.existsSync(rawPath) || !fs.statSync(rawPath).isFile()) return null;
+  if (!isManagedRegularUploadFile(rawPath)) return null;
 
   const metaPath = `${rawPath}.meta.json`;
   const extractedPath = `${rawPath}.extracted.md`;
   let originalName = clean;
-  if (fs.existsSync(metaPath)) {
+  if (isManagedRegularUploadFile(metaPath)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as { name?: string };
       if (parsed.name) originalName = parsed.name;
@@ -88,17 +88,35 @@ export function resolveAttachmentMeta(filename: string): {
   }
 
   let extractedText = '';
-  if (fs.existsSync(extractedPath)) {
+  let extractedExists = false;
+  try {
+    fs.lstatSync(extractedPath);
+    extractedExists = true;
+  } catch {
+    extractedExists = false;
+  }
+
+  if (extractedExists) {
+    if (!isManagedRegularUploadFile(extractedPath)) return null;
     extractedText = fs.readFileSync(extractedPath, 'utf8');
   } else {
     const extRes = extractAttachmentFile(rawPath, originalName);
     extractedText = extRes.extractedText;
-    fs.writeFileSync(extractedPath, extractedText, 'utf8');
+    try {
+      fs.writeFileSync(extractedPath, extractedText, { encoding: 'utf8', flag: 'wx' });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+        if (!isManagedRegularUploadFile(extractedPath)) return null;
+        extractedText = fs.readFileSync(extractedPath, 'utf8');
+      } else {
+        throw err;
+      }
+    }
   }
 
   return {
     rawPath,
-    extractedPath: fs.existsSync(extractedPath) ? extractedPath : null,
+    extractedPath: isManagedRegularUploadFile(extractedPath) ? extractedPath : null,
     originalName,
     extractedText,
   };

@@ -10,39 +10,58 @@ delete process.env.CODEUP_DATA_DIR;
 process.env.CODEUP_DB_PATH = path.join(testDataRoot, 'git-test.db');
 
 const {
+  DATA_DIR,
   DEFAULT_QUICK_PROMPT_PRESETS,
   DEFAULT_REVIEW_PROMPT_PRESETS,
   isHardProtectedBranch,
   isProtectedBranch,
   isReleaseBranch,
+  MERGE_WORKTREES_DIR,
+  normalizePathForCompare,
   parseQuickPromptPresets,
   sanitizeQuickPromptPresets,
   WORKTREES_DIR,
 } = await import('../dist/config.js');
 const {
   assertWorktreeBranchMatch,
+  cleanupOrphanMergeWorktrees,
   cleanupWorktree,
   commitAndPushWorktree,
   createTaskWorktree,
   detectWorktreeProjectDeps,
   findLinkedNodeModulesInWorktree,
+  getGitCommonDir,
   getGitHeadOid,
+  getSafeRepoIdentityHash,
   getWorktreeDiff,
   hasDirtyWorktree,
+  hasLocalIgnoredChanges,
+  inspectGitWorkspaceStatus,
   isGitAncestor,
   isLinkedWorktreeDir,
   isSafeBranchName,
   isValidConventionalCommitMessage,
   isWorktreeCommitEditMsgHookError,
   isolateWorktreeNodeModules,
+  listGitWorktrees,
   mergeBranchesLocal,
+  normalizeGitRemoteUrlForIdentity,
   parseLocalFileHref,
+  parseWorktreeListPorcelainZ,
   prepareDirectWorkspace,
+  redactSecretsInGitText,
   resolveAllowedRunLocalFile,
   resolveEffectiveWorktreeDepsMode,
   revertWorktreeFile,
   runGit,
 } = await import('../dist/git/service.js');
+const {
+  acquireWorkspaceWriteLock,
+  activeRepoCommonMerges,
+  activeRepoMerges,
+  activeWorkspaceWriteLocks,
+  pendingRepoMergeStarts,
+} = await import('../dist/runners/runtime-state.js');
 
 let tmpRepo = '';
 
@@ -1436,5 +1455,2071 @@ test('runGit enables core.longpaths=true on Windows so worktree remove cleans >2
     assert.equal(fs.existsSync(wt), false, 'worktree with >260-char nested files must be fully removed');
   } finally {
     fs.rmSync(toFsPath(base), { recursive: true, force: true });
+  }
+});
+
+function gitRaw(cwd, args) {
+  return execFileSync('git', args, {
+    cwd,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+function initOriginAndMain(prefix = 'codeup-merge-wt-') {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const bareOrigin = path.join(base, 'origin.git');
+  const mainRepo = path.join(base, 'main');
+  fs.mkdirSync(bareOrigin, { recursive: true });
+  fs.mkdirSync(mainRepo, { recursive: true });
+  git(bareOrigin, ['init', '--bare', '-b', 'develop']);
+  git(mainRepo, ['init', '-b', 'develop']);
+  git(mainRepo, ['config', 'user.name', 'Test Bot']);
+  git(mainRepo, ['config', 'user.email', 'test@example.com']);
+  git(mainRepo, ['config', 'core.autocrlf', 'false']);
+  git(mainRepo, ['remote', 'add', 'origin', bareOrigin]);
+  fs.writeFileSync(path.join(mainRepo, 'base.txt'), 'v1\n', 'utf8');
+  fs.writeFileSync(path.join(mainRepo, 'shared.txt'), 'line1\nline2\n', 'utf8');
+  git(mainRepo, ['add', '.']);
+  git(mainRepo, ['commit', '-m', 'chore: init develop']);
+  git(mainRepo, ['push', '-u', 'origin', 'develop']);
+  return { base, bareOrigin, mainRepo };
+}
+
+function makeRepoConfig(id, localPath) {
+  return {
+    id,
+    name: id,
+    local_path: localPath,
+    base_branch: 'develop',
+    branch_prefix: 'ai/',
+    check_command: '',
+    codeup_repo_id: '',
+    extra_rules: '',
+    worktree_deps_mode: 'none',
+    created_at: Date.now(),
+  };
+}
+
+function snapshotMergeWorktreeEntries() {
+  if (!fs.existsSync(MERGE_WORKTREES_DIR)) return [];
+  return fs.readdirSync(MERGE_WORKTREES_DIR).sort();
+}
+
+test('inspectGitWorkspaceStatus distinguishes error vs dirty, preserves XY/renames/spaces/Unicode, and truncates', async () => {
+  const missing = await inspectGitWorkspaceStatus(path.join(os.tmpdir(), 'definitely-missing-dir-99999'));
+  assert.equal(missing.state, 'error');
+
+  const nonGit = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-nongit-'));
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-status-repo-'));
+  try {
+    const ngRes = await inspectGitWorkspaceStatus(nonGit);
+    assert.equal(ngRes.state, 'error');
+
+    git(repo, ['init', '-b', 'main']);
+    git(repo, ['config', 'user.name', 'Test Bot']);
+    git(repo, ['config', 'user.email', 'test@example.com']);
+    git(repo, ['config', 'core.autocrlf', 'false']);
+    fs.writeFileSync(path.join(repo, 'old name.txt'), 'hello\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'tracked.txt'), 't1\n', 'utf8');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'init']);
+
+    const clean = await inspectGitWorkspaceStatus(repo, 10);
+    assert.equal(clean.state, 'clean');
+    assert.equal(clean.totalFiles, 0);
+
+    git(repo, ['mv', 'old name.txt', 'new 名字.txt']);
+    fs.writeFileSync(path.join(repo, 'tracked.txt'), 't2\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'untracked with space.txt'), 'u\n', 'utf8');
+    fs.writeFileSync(path.join(repo, '中文未跟踪.md'), 'cn\n', 'utf8');
+
+    const full = await inspectGitWorkspaceStatus(repo, 10);
+    assert.equal(full.state, 'dirty');
+    assert.equal(full.totalFiles, 4);
+    const byPath = new Map(full.files.map((f) => [f.path, f]));
+    assert.deepEqual(byPath.get('new 名字.txt'), {
+      status: 'R ',
+      path: 'new 名字.txt',
+      oldPath: 'old name.txt',
+    });
+    assert.equal(byPath.get('tracked.txt')?.status, ' M');
+    assert.equal(byPath.get('untracked with space.txt')?.status, '??');
+    assert.equal(byPath.get('中文未跟踪.md')?.status, '??');
+
+    const truncated = await inspectGitWorkspaceStatus(repo, 2);
+    assert.equal(truncated.state, 'dirty');
+    assert.equal(truncated.totalFiles, 4);
+    assert.equal(truncated.files.length, 2);
+  } finally {
+    fs.rmSync(nonGit, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('parseWorktreeListPorcelainZ parses main, linked, detached, locked, prunable, and spaces verbatim', () => {
+  const sample = [
+    'worktree D:/repo/main with space',
+    'HEAD 1111111111111111111111111111111111111111',
+    'branch refs/heads/develop',
+    '',
+    'worktree D:/repo/wt-detached',
+    'HEAD 2222222222222222222222222222222222222222',
+    'detached',
+    'locked reason with space',
+    '',
+    'worktree D:/repo/wt-gone',
+    'HEAD 3333333333333333333333333333333333333333',
+    'branch refs/heads/ai/gone',
+    'prunable gitdir file points to non-existent location',
+    '',
+  ].join('\0') + '\0';
+  const list = parseWorktreeListPorcelainZ(sample);
+  assert.equal(list.length, 3);
+  assert.equal(list[0].isMain, true);
+  assert.equal(list[0].path, 'D:/repo/main with space');
+  assert.equal(list[0].branchName, 'develop');
+  assert.equal(list[1].isMain, false);
+  assert.equal(list[1].detached, true);
+  assert.equal(list[1].locked, true);
+  assert.equal(list[1].lockReason, 'reason with space');
+  assert.equal(list[2].prunable, true);
+});
+
+test('mergeBranchesLocal merges via temporary-worktree when main repo is dirty on an unrelated branch (byte-identical preservation)', async () => {
+  const { base, bareOrigin, mainRepo } = initOriginAndMain();
+  let wtPath = '';
+  const beforeEntries = snapshotMergeWorktreeEntries();
+  try {
+    const wt = await createTaskWorktree(makeRepoConfig('repo-dirty-main', mainRepo), 'DM-1', 'run-dm-1');
+    wtPath = wt.worktreePath;
+    fs.writeFileSync(path.join(wtPath, 'feat.ts'), 'export const ok = 1;\n', 'utf8');
+    await commitAndPushWorktree(wtPath, wt.branchName, 'feat: isolated task commit', false);
+    const expectedSha = git(wtPath, ['rev-parse', 'HEAD']);
+
+    // Switch main repo to an unrelated branch with staged, unstaged, and untracked files (spaces + Unicode)
+    git(mainRepo, ['checkout', '-b', 'feat/other-wip']);
+    fs.writeFileSync(path.join(mainRepo, 'staged.txt'), 'staged content\n', 'utf8');
+    git(mainRepo, ['add', 'staged.txt']);
+    fs.writeFileSync(path.join(mainRepo, 'base.txt'), 'v1-dirty-wip\r\n', 'utf8');
+    const untrackedFile = path.join(mainRepo, '草稿 notes.txt');
+    fs.writeFileSync(untrackedFile, 'keep me intact\0bin', 'binary');
+
+    const headBefore = git(mainRepo, ['rev-parse', 'HEAD']);
+    const symBefore = git(mainRepo, ['symbolic-ref', 'HEAD']);
+    const diffBefore = gitRaw(mainRepo, ['diff', '--binary']);
+    const cachedBefore = gitRaw(mainRepo, ['diff', '--cached', '--binary']);
+    const statusBefore = gitRaw(mainRepo, ['status', '--porcelain=v1', '-z']);
+    const untrackedBefore = fs.readFileSync(untrackedFile);
+
+    const res = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+      sourceWorktreePath: wtPath,
+      expectedRunId: 'run-dm-1',
+    });
+
+    assert.equal(res.strategy, 'temporary-worktree');
+    assert.equal(res.localMerged, true);
+    assert.equal(res.pushed, true);
+    assert.equal(res.pushStatus, 'succeeded');
+    assert.equal(git(mainRepo, ['rev-parse', 'refs/heads/develop']), expectedSha);
+    assert.equal(git(bareOrigin, ['rev-parse', 'refs/heads/develop']), expectedSha);
+
+    // Main repo must remain 100% untouched byte-for-byte
+    assert.equal(git(mainRepo, ['rev-parse', 'HEAD']), headBefore);
+    assert.equal(git(mainRepo, ['symbolic-ref', 'HEAD']), symBefore);
+    assert.deepEqual(gitRaw(mainRepo, ['diff', '--binary']), diffBefore);
+    assert.deepEqual(gitRaw(mainRepo, ['diff', '--cached', '--binary']), cachedBefore);
+    assert.deepEqual(gitRaw(mainRepo, ['status', '--porcelain=v1', '-z']), statusBefore);
+    assert.deepEqual(fs.readFileSync(untrackedFile), untrackedBefore);
+
+    // Temporary merge worktree must be fully cleaned up
+    assert.deepEqual(snapshotMergeWorktreeEntries(), beforeEntries);
+  } finally {
+    if (wtPath) await cleanupWorktree(mainRepo, wtPath, undefined, false, { force: true }).catch(() => {});
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+test('mergeBranchesLocal merges via temporary-worktree when main repo is in detached HEAD', async () => {
+  const { base, mainRepo } = initOriginAndMain();
+  let wtPath = '';
+  try {
+    const wt = await createTaskWorktree(makeRepoConfig('repo-detached', mainRepo), 'DT-1', 'run-dt-1');
+    wtPath = wt.worktreePath;
+    fs.writeFileSync(path.join(wtPath, 'd.txt'), 'detached ok\n', 'utf8');
+    await commitAndPushWorktree(wtPath, wt.branchName, 'feat: detached test', false);
+    const featSha = git(wtPath, ['rev-parse', 'HEAD']);
+
+    const initSha = git(mainRepo, ['rev-parse', 'HEAD']);
+    git(mainRepo, ['checkout', '--detach', initSha]);
+
+    const res = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+      sourceWorktreePath: wtPath,
+    });
+    assert.equal(res.strategy, 'temporary-worktree');
+    assert.equal(git(mainRepo, ['rev-parse', 'HEAD']), initSha);
+    assert.throws(() => git(mainRepo, ['symbolic-ref', '-q', 'HEAD']), 'main repo must remain detached');
+    assert.equal(git(mainRepo, ['rev-parse', 'develop']), featSha);
+  } finally {
+    if (wtPath) await cleanupWorktree(mainRepo, wtPath, undefined, false, { force: true }).catch(() => {});
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+test('mergeBranchesLocal handles target held by dirty main repo, clean main repo, external worktree, and rebasing detached worktree', async () => {
+  const { base, bareOrigin, mainRepo } = initOriginAndMain();
+  const extWt = path.join(base, 'external-wt');
+  let wtPath = '';
+  try {
+    const wt = await createTaskWorktree(makeRepoConfig('repo-holders', mainRepo), 'HL-1', 'run-hl-1');
+    wtPath = wt.worktreePath;
+    fs.writeFileSync(path.join(wtPath, 'h1.txt'), 'one\n', 'utf8');
+    await commitAndPushWorktree(wtPath, wt.branchName, 'feat: h1', false);
+
+    // 1. Main repo holding dirty develop -> rejected with exact path, dirty file, and no-recommit hint
+    const dirtyName = 'uncommitted-local.txt';
+    fs.writeFileSync(path.join(mainRepo, dirtyName), 'wip\n', 'utf8');
+    const devBefore = git(mainRepo, ['rev-parse', 'develop']);
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wt.branchName,
+          targetBranch: 'develop',
+          pushTarget: true,
+          sourceWorktreePath: wtPath,
+        }),
+      (err) => {
+        assert.equal(err.status, 409);
+        assert.match(err.message, /uncommitted-local\.txt/);
+        assert.match(err.message, /无需重复 Commit/);
+        assert.ok(err.message.toLowerCase().includes(path.basename(mainRepo).toLowerCase()));
+        return true;
+      }
+    );
+    assert.equal(git(mainRepo, ['rev-parse', 'develop']), devBefore);
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), devBefore);
+
+    // 2. Clean main repo holding develop -> merges in place (existing-worktree)
+    fs.unlinkSync(path.join(mainRepo, dirtyName));
+    const inPlace = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+      sourceWorktreePath: wtPath,
+    });
+    assert.equal(inPlace.strategy, 'existing-worktree');
+    assert.equal(inPlace.pushed, true);
+    assert.equal(fs.readFileSync(path.join(mainRepo, 'h1.txt'), 'utf8'), 'one\n');
+    assert.equal(git(mainRepo, ['status', '--porcelain']), '');
+
+    // 3. External manually-created worktree holding develop (even clean) -> rejected
+    fs.writeFileSync(path.join(wtPath, 'h2.txt'), 'two\n', 'utf8');
+    await commitAndPushWorktree(wtPath, wt.branchName, 'feat: h2', false);
+    git(mainRepo, ['checkout', '-b', 'feat/temp-move']);
+    git(mainRepo, ['worktree', 'add', extWt, 'develop']);
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wt.branchName,
+          targetBranch: 'develop',
+          pushTarget: false,
+          sourceWorktreePath: wtPath,
+        }),
+      (err) => {
+        assert.equal(err.status, 409);
+        assert.match(err.message, /外部 Worktree/);
+        assert.ok(err.message.toLowerCase().includes('external-wt'));
+        return true;
+      }
+    );
+
+    // 4. Detached external worktree mid-rebase of develop -> rejected
+    git(extWt, ['checkout', '--detach']);
+    const extGitDir = git(extWt, ['rev-parse', '--git-dir']);
+    const rebaseMergeDir = path.join(extGitDir, 'rebase-merge');
+    fs.mkdirSync(rebaseMergeDir, { recursive: true });
+    fs.writeFileSync(path.join(rebaseMergeDir, 'head-name'), 'refs/heads/develop\n', 'utf8');
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wt.branchName,
+          targetBranch: 'develop',
+          pushTarget: false,
+          sourceWorktreePath: wtPath,
+        }),
+      /正在以下目录执行 rebase/
+    );
+    fs.rmSync(rebaseMergeDir, { recursive: true, force: true });
+  } finally {
+    if (fs.existsSync(extWt)) {
+      try { git(mainRepo, ['worktree', 'remove', '--force', extWt]); } catch {}
+    }
+    if (wtPath) await cleanupWorktree(mainRepo, wtPath, undefined, false, { force: true }).catch(() => {});
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+test('mergeBranchesLocal handles remote-only target, ahead local target (blocks push & receipt bypass), diverged, fetch failure, and missing remote branch', async () => {
+  const { base, bareOrigin, mainRepo } = initOriginAndMain();
+  const peerRepo = path.join(base, 'peer');
+  let wtPath = '';
+  try {
+    // 1. Remote-only target branch (release/remote-only)
+    git(base, ['clone', bareOrigin, peerRepo]);
+    git(peerRepo, ['config', 'user.name', 'Peer']);
+    git(peerRepo, ['config', 'user.email', 'peer@example.com']);
+    git(peerRepo, ['checkout', '-b', 'qa/remote-only', 'develop']);
+    git(peerRepo, ['push', '-u', 'origin', 'qa/remote-only']);
+
+    const wt = await createTaskWorktree(makeRepoConfig('repo-remote', mainRepo), 'RM-1', 'run-rm-1');
+    wtPath = wt.worktreePath;
+    fs.writeFileSync(path.join(wtPath, 'r1.txt'), 'remote only\n', 'utf8');
+    await commitAndPushWorktree(wtPath, wt.branchName, 'feat: r1', false);
+
+    const remoteOnlyRes = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt.branchName,
+      targetBranch: 'qa/remote-only',
+      pushTarget: true,
+      sourceWorktreePath: wtPath,
+    });
+    assert.equal(remoteOnlyRes.strategy, 'temporary-worktree');
+    assert.equal(remoteOnlyRes.pushed, true);
+    assert.equal(
+      git(bareOrigin, ['rev-parse', 'refs/heads/qa/remote-only']),
+      git(wtPath, ['rev-parse', 'HEAD'])
+    );
+
+    // 2. Local target exists, origin lacks target -> pushTarget: true rejected (no silent remote branch creation)
+    git(mainRepo, ['branch', 'local-only-target', 'develop']);
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wt.branchName,
+          targetBranch: 'local-only-target',
+          pushTarget: true,
+          sourceWorktreePath: wtPath,
+        }),
+      /远程 origin 不存在分支/
+    );
+    assert.throws(() => git(bareOrigin, ['rev-parse', '--verify', 'refs/heads/local-only-target']));
+
+    // 3. Local develop ahead of origin/develop with unrelated commit -> pushTarget: true rejected;
+    //    pushTarget: false succeeds with warning; subsequent pushTarget: true must NOT bypass via receipt!
+    const originDevBefore = git(bareOrigin, ['rev-parse', 'develop']);
+    fs.writeFileSync(path.join(mainRepo, 'local-unpushed.txt'), 'secret local\n', 'utf8');
+    git(mainRepo, ['add', 'local-unpushed.txt']);
+    git(mainRepo, ['commit', '-m', 'chore: unrelated local commit']);
+
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wt.branchName,
+          targetBranch: 'develop',
+          pushTarget: true,
+          sourceWorktreePath: wtPath,
+        }),
+      /领先 origin\/develop 共 1 个未推送提交/
+    );
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), originDevBefore);
+
+    const localMerge = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt.branchName,
+      targetBranch: 'develop',
+      pushTarget: false,
+      sourceWorktreePath: wtPath,
+      skipAutoRebase: true,
+    });
+    assert.equal(localMerge.localMerged, true);
+    assert.equal(localMerge.pushed, false);
+    assert.ok(localMerge.warnings?.some((w) => /领先 origin\/develop 共 1 个未推送提交/.test(w)));
+
+    // Retrying with pushTarget: true must still NOT smuggle the unrelated local commit!
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wt.branchName,
+          targetBranch: 'develop',
+          pushTarget: true,
+          sourceWorktreePath: wtPath,
+        }),
+      /没有任何新提交|0 commits ahead|领先/
+    );
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), originDevBefore);
+
+    // 4. Local develop diverged from origin/develop -> rejected
+    git(peerRepo, ['checkout', 'develop']);
+    fs.writeFileSync(path.join(peerRepo, 'peer-diverge.txt'), 'peer\n', 'utf8');
+    git(peerRepo, ['add', 'peer-diverge.txt']);
+    git(peerRepo, ['commit', '-m', 'feat: peer diverge']);
+    git(peerRepo, ['push', 'origin', 'develop']);
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wt.branchName,
+          targetBranch: 'develop',
+          pushTarget: false,
+        }),
+      /存在分叉/
+    );
+
+    // 5. Broken origin URL with pushTarget: true -> rejected before any local mutation
+    git(mainRepo, ['remote', 'set-url', 'origin', path.join(base, 'no-such-remote.git')]);
+    const localBeforeBroken = git(mainRepo, ['rev-parse', 'local-only-target']);
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wt.branchName,
+          targetBranch: 'local-only-target',
+          pushTarget: true,
+        }),
+      /拉取远程 origin\/local-only-target 失败/
+    );
+    assert.equal(git(mainRepo, ['rev-parse', 'local-only-target']), localBeforeBroken);
+  } finally {
+    if (wtPath) await cleanupWorktree(mainRepo, wtPath, undefined, false, { force: true }).catch(() => {});
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+test('mergeBranchesLocal returns partial success on push failure, preserves local commit, retries cleanly, and rejects non-FF retry / already-pushed source rebase', async () => {
+  const { base, bareOrigin, mainRepo } = initOriginAndMain();
+  const peerRepo = path.join(base, 'peer');
+  let wtPath = '';
+  let wt2Path = '';
+  try {
+    const hookPath = path.join(bareOrigin, 'hooks', 'pre-receive');
+    fs.writeFileSync(
+      hookPath,
+      '#!/bin/sh\nif [ -f "$GIT_DIR/block-nonff" ]; then echo "rejected (non-fast-forward)" >&2; exit 1; fi\nif [ -f "$GIT_DIR/block-push" ]; then echo "temporary hook failure" >&2; exit 1; fi\nexit 0\n',
+      'utf8'
+    );
+    try { fs.chmodSync(hookPath, 0o755); } catch {}
+
+    // Move main repo off develop so merge runs in temporary-worktree
+    git(mainRepo, ['checkout', '-b', 'feat/other']);
+
+    const wt = await createTaskWorktree(makeRepoConfig('repo-pushfail', mainRepo), 'PF-1', 'run-pf-1');
+    wtPath = wt.worktreePath;
+    fs.writeFileSync(path.join(wtPath, 'pf1.txt'), 'pf1\n', 'utf8');
+    await commitAndPushWorktree(wtPath, wt.branchName, 'feat: pf1', false);
+    const pf1Sha = git(wtPath, ['rev-parse', 'HEAD']);
+
+    // 1. Transient push failure -> partial success (localMerged: true, pushStatus: 'failed', retryablePush: true)
+    const blockFile = path.join(bareOrigin, 'block-push');
+    fs.writeFileSync(blockFile, '1', 'utf8');
+    const partial = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+      sourceWorktreePath: wtPath,
+    });
+    assert.equal(partial.strategy, 'temporary-worktree');
+    assert.equal(partial.localMerged, true);
+    assert.equal(partial.pushed, false);
+    assert.equal(partial.pushStatus, 'failed');
+    assert.equal(partial.retryablePush, true);
+    assert.ok(partial.pushError);
+    assert.equal(git(mainRepo, ['rev-parse', 'develop']), pf1Sha, 'local merge must NOT be reset on push failure');
+
+    // Remove block -> retry succeeds via push-only
+    fs.unlinkSync(blockFile);
+    const retryRes = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+      sourceWorktreePath: wtPath,
+    });
+    assert.equal(retryRes.strategy, 'push-only');
+    assert.equal(retryRes.pushed, true);
+    assert.equal(retryRes.localMerged, false);
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), pf1Sha);
+
+    // 2. Misleading hook text ("non-fast-forward") while remote did NOT move -> probe proves retryablePush is true!
+    fs.writeFileSync(path.join(wtPath, 'pf2.txt'), 'pf2\n', 'utf8');
+    await commitAndPushWorktree(wtPath, wt.branchName, 'feat: pf2', false);
+    const blockNonFf = path.join(bareOrigin, 'block-nonff');
+    fs.writeFileSync(blockNonFf, '1', 'utf8');
+    const misleadingHook = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+      sourceWorktreePath: wtPath,
+    });
+    assert.equal(misleadingHook.localMerged, true);
+    assert.equal(misleadingHook.pushStatus, 'failed');
+    assert.equal(misleadingHook.retryablePush, true, 'must probe remote instead of trusting hook text');
+
+    // Retrying while hook still blocks must return structured partial-success (NOT throw!)
+    const retryStillBlocked = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+      sourceWorktreePath: wtPath,
+    });
+    assert.equal(retryStillBlocked.strategy, 'push-only');
+    assert.equal(retryStillBlocked.localMerged, false);
+    assert.equal(retryStillBlocked.localResultPresent, true);
+    assert.equal(retryStillBlocked.pushStatus, 'failed');
+    assert.equal(retryStillBlocked.retryablePush, true);
+    fs.unlinkSync(blockNonFf);
+
+    // If remote already receives that commit, subsequent push-only retry reports alreadyDelivered without pushing again
+    git(mainRepo, ['push', 'origin', 'develop']);
+    const alreadyThere = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+      sourceWorktreePath: wtPath,
+    });
+    assert.equal(alreadyThere.strategy, 'push-only');
+    assert.equal(alreadyThere.pushed, true);
+    assert.equal(alreadyThere.localMerged, false);
+    assert.equal(alreadyThere.alreadyDelivered, true);
+    assert.equal(alreadyThere.pushPerformed, false);
+
+    // 3. Source branch already pushed to origin/<source> -> skips auto-rebase when develop diverges, does 3-way merge
+    const wt2 = await createTaskWorktree(makeRepoConfig('repo-pushfail', mainRepo), 'PF-2', 'run-pf-2');
+    wt2Path = wt2.worktreePath;
+    fs.writeFileSync(path.join(wt2Path, 'pushed-src.txt'), 'from src\n', 'utf8');
+    await commitAndPushWorktree(wt2Path, wt2.branchName, 'feat: pushed source', true);
+    const origSrcSha = git(wt2Path, ['rev-parse', 'HEAD']);
+
+    git(base, ['clone', bareOrigin, peerRepo]);
+    git(peerRepo, ['config', 'user.name', 'Peer']);
+    git(peerRepo, ['config', 'user.email', 'peer@example.com']);
+    git(peerRepo, ['checkout', 'develop']);
+    fs.writeFileSync(path.join(peerRepo, 'peer-other.txt'), 'from peer\n', 'utf8');
+    git(peerRepo, ['add', '.']);
+    git(peerRepo, ['commit', '-m', 'feat: peer advance']);
+    git(peerRepo, ['push', 'origin', 'develop']);
+
+    const threeWay = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt2.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+      sourceWorktreePath: wt2Path,
+      expectedRunId: 'run-pf-2',
+    });
+    assert.equal(threeWay.pushed, true);
+    assert.equal(git(wt2Path, ['rev-parse', 'HEAD']), origSrcSha, 'already-pushed source branch must NOT be rebased');
+    assert.equal(await isGitAncestor(mainRepo, origSrcSha, 'develop'), true);
+    const parents = git(mainRepo, ['rev-list', '--parents', '-n', '1', 'develop']).split(' ');
+    assert.equal(parents.length, 3, 'must create a 3-way merge commit when auto-rebase is skipped');
+  } finally {
+    if (wtPath) await cleanupWorktree(mainRepo, wtPath, undefined, false, { force: true }).catch(() => {});
+    if (wt2Path) await cleanupWorktree(mainRepo, wt2Path, undefined, false, { force: true }).catch(() => {});
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('mergeBranchesLocal validates source worktree, rolls back temp merge conflicts, guards concurrent common-dir merges, and cleans orphan merge worktrees safely', async () => {
+  const { base, mainRepo } = initOriginAndMain();
+  const siblingWt = path.join(base, 'sibling-wt');
+  const beforeEntries = snapshotMergeWorktreeEntries();
+  let wtPath = '';
+  try {
+    git(mainRepo, ['checkout', '-b', 'feat/other']);
+    const wt = await createTaskWorktree(makeRepoConfig('repo-guard', mainRepo), 'GD-1', 'run-gd-1');
+    wtPath = wt.worktreePath;
+
+    // 1. Dirty source worktree -> rejected
+    fs.writeFileSync(path.join(wtPath, 'shared.txt'), 'conflict-mine\nline2\n', 'utf8');
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wt.branchName,
+          targetBranch: 'develop',
+          pushTarget: false,
+          sourceWorktreePath: wtPath,
+        }),
+      /shared\.txt/
+    );
+    await commitAndPushWorktree(wtPath, wt.branchName, 'feat: conflict mine', false);
+
+    // 2. Wrong branch in source worktree -> rejected
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: 'feat/other',
+          targetBranch: 'develop',
+          pushTarget: false,
+          sourceWorktreePath: wtPath,
+        }),
+      /并非预期的源分支/
+    );
+
+    // 3. Temp merge worktree conflict -> rejected, temp dir cleanly removed, develop untouched
+    const conflictWt = path.join(base, 'advance-dev');
+    git(mainRepo, ['worktree', 'add', conflictWt, 'develop']);
+    fs.writeFileSync(path.join(conflictWt, 'shared.txt'), 'conflict-theirs\nline2\n', 'utf8');
+    git(conflictWt, ['add', 'shared.txt']);
+    git(conflictWt, ['commit', '-m', 'feat: conflict theirs']);
+    git(conflictWt, ['push', 'origin', 'develop']);
+    git(mainRepo, ['worktree', 'remove', conflictWt]);
+    const devBeforeConflict = git(mainRepo, ['rev-parse', 'develop']);
+
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wt.branchName,
+          targetBranch: 'develop',
+          pushTarget: false,
+          sourceWorktreePath: wtPath,
+          skipAutoRebase: true,
+        }),
+      /存在冲突/
+    );
+    assert.equal(git(mainRepo, ['rev-parse', 'develop']), devBeforeConflict);
+    assert.deepEqual(snapshotMergeWorktreeEntries(), beforeEntries);
+
+    // 4. Concurrent merge guard via shared git-common-dir on a sibling worktree
+    git(mainRepo, ['worktree', 'add', '-b', 'feat/sibling', siblingWt, 'develop']);
+    const commonDir = await getGitCommonDir(mainRepo);
+    activeRepoCommonMerges.add(commonDir);
+    try {
+      await assert.rejects(
+        () =>
+          mergeBranchesLocal({
+            repoLocalPath: siblingWt,
+            sourceBranch: wt.branchName,
+            targetBranch: 'develop',
+            pushTarget: false,
+          }),
+        (err) => {
+          assert.equal(err.status, 409);
+          assert.match(err.message, /正在执行另一项分支合并/);
+          return true;
+        }
+      );
+    } finally {
+      activeRepoCommonMerges.delete(commonDir);
+    }
+
+    // 5. cleanupOrphanMergeWorktrees cleans verified orphan & refuses wrong-token / non-linked dirs
+    fs.mkdirSync(MERGE_WORKTREES_DIR, { recursive: true });
+    const regFile = path.join(DATA_DIR, 'merge-worktrees-registry.json');
+    const orphanGood = path.join(MERGE_WORKTREES_DIR, 'm-deadbeef');
+    const orphanBadToken = path.join(MERGE_WORKTREES_DIR, 'm-bad00001');
+    const orphanPlainDir = path.join(MERGE_WORKTREES_DIR, 'm-plain001');
+    git(mainRepo, ['worktree', 'add', '-b', 'tmp/orphan-good', orphanGood, 'develop']);
+    git(mainRepo, ['worktree', 'add', '-b', 'tmp/orphan-bad', orphanBadToken, 'develop']);
+    fs.mkdirSync(orphanPlainDir, { recursive: true });
+    fs.writeFileSync(path.join(orphanPlainDir, 'keep.txt'), 'do not delete\n', 'utf8');
+
+    // Write owner token only to orphanGood (matching registry) and wrong token to orphanBadToken
+    const goodGitDir = git(orphanGood, ['rev-parse', '--git-dir']);
+    const badGitDir = git(orphanBadToken, ['rev-parse', '--git-dir']);
+    fs.writeFileSync(path.join(goodGitDir, 'codeup-auto-owner'), 'tok-good-123', 'utf8');
+    fs.writeFileSync(path.join(badGitDir, 'codeup-auto-owner'), 'tok-wrong-999', 'utf8');
+
+    const reg = fs.existsSync(regFile) ? JSON.parse(fs.readFileSync(regFile, 'utf8')) : {};
+    const norm = (p) => {
+      let resolved = path.resolve(p);
+      try { resolved = fs.realpathSync(resolved); } catch {}
+      return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    };
+    reg[norm(orphanGood)] = {
+      operationId: 'op-good',
+      repoLocalPath: mainRepo,
+      repoCommonDir: commonDir,
+      repoIdentity: commonDir,
+      worktreePath: orphanGood,
+      targetBranch: 'tmp/orphan-good',
+      ownerToken: 'tok-good-123',
+      createdAt: Date.now() - 60_000,
+    };
+    reg[norm(orphanBadToken)] = {
+      operationId: 'op-bad',
+      repoLocalPath: mainRepo,
+      repoCommonDir: commonDir,
+      repoIdentity: commonDir,
+      worktreePath: orphanBadToken,
+      targetBranch: 'tmp/orphan-bad',
+      ownerToken: 'tok-expected-123',
+      createdAt: Date.now() - 60_000,
+    };
+    reg[norm(orphanPlainDir)] = {
+      operationId: 'op-plain',
+      repoLocalPath: mainRepo,
+      repoCommonDir: commonDir,
+      repoIdentity: commonDir,
+      worktreePath: orphanPlainDir,
+      targetBranch: 'tmp/orphan-plain',
+      ownerToken: 'tok-plain',
+      createdAt: Date.now() - 60_000,
+    };
+    fs.writeFileSync(regFile, JSON.stringify(reg, null, 2), 'utf8');
+
+    const orphanRes = await cleanupOrphanMergeWorktrees();
+    assert.equal(orphanRes.removed, 1);
+    assert.equal(orphanRes.remaining, 2);
+    assert.equal(fs.existsSync(orphanGood), false, 'verified orphan must be removed');
+    assert.equal(fs.existsSync(orphanBadToken), true, 'wrong-token orphan must be preserved');
+    assert.equal(fs.existsSync(path.join(orphanPlainDir, 'keep.txt')), true, 'non-linked plain dir must be preserved');
+    // Verified orphan's branch must NOT be deleted!
+    assert.ok(git(mainRepo, ['rev-parse', '--verify', 'refs/heads/tmp/orphan-good']));
+
+    // Clean up our synthetic test fixtures
+    try { git(mainRepo, ['worktree', 'remove', '--force', orphanBadToken]); } catch {}
+    fs.rmSync(orphanPlainDir, { recursive: true, force: true });
+    fs.writeFileSync(regFile, '{}', 'utf8');
+  } finally {
+    if (fs.existsSync(siblingWt)) {
+      try { git(mainRepo, ['worktree', 'remove', '--force', siblingWt]); } catch {}
+    }
+    if (wtPath) await cleanupWorktree(mainRepo, wtPath, undefined, false, { force: true }).catch(() => {});
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+function writeGitHook(hooksDir, name, scriptBody) {
+  fs.mkdirSync(hooksDir, { recursive: true });
+  const hookPath = path.join(hooksDir, name);
+  fs.writeFileSync(hookPath, `#!/bin/sh\n${scriptBody}\n`, 'utf8');
+  try { fs.chmodSync(hookPath, 0o755); } catch {}
+  return hookPath;
+}
+
+const toPosix = (p) => p.replace(/\\/g, '/');
+
+test('P0-1: blocks auto push-retry after offline merge while ahead, legacy V1 receipt, or no-origin merge', async () => {
+  const { base, bareOrigin, mainRepo } = initOriginAndMain('codeup-p01-');
+  let wtPath = '';
+  try {
+    const originBefore = git(bareOrigin, ['rev-parse', 'develop']);
+    const wt = await createTaskWorktree(makeRepoConfig('repo-p01', mainRepo), 'P01-1', 'run-p01-1');
+    wtPath = wt.worktreePath;
+    fs.writeFileSync(path.join(wtPath, 's.txt'), 'task commit\n', 'utf8');
+    await commitAndPushWorktree(wtPath, wt.branchName, 'feat: task', false);
+
+    // Create unrelated unpushed commit C on local develop
+    fs.writeFileSync(path.join(mainRepo, 'local-c.txt'), 'unrelated local\n', 'utf8');
+    git(mainRepo, ['add', 'local-c.txt']);
+    git(mainRepo, ['commit', '-m', 'chore: local C']);
+
+    // Simulate network outage during pushTarget: false -> fetch fails, local merge succeeds with REMOTE_BASE_UNVERIFIED
+    git(mainRepo, ['remote', 'set-url', 'origin', path.join(base, 'offline-missing.git')]);
+    const offlineMerge = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt.branchName,
+      targetBranch: 'develop',
+      pushTarget: false,
+      sourceWorktreePath: wtPath,
+      skipAutoRebase: true,
+    });
+    assert.equal(offlineMerge.localMerged, true);
+    assert.equal(offlineMerge.pushed, false);
+    assert.ok(offlineMerge.warningCodes?.includes('REMOTE_BASE_UNVERIFIED'));
+
+    // Restore origin -> retry pushTarget: true MUST NOT push unrelated local commit C!
+    git(mainRepo, ['remote', 'set-url', 'origin', bareOrigin]);
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wt.branchName,
+          targetBranch: 'develop',
+          pushTarget: true,
+          sourceWorktreePath: wtPath,
+        }),
+      /没有任何新提交|0 commits ahead|禁止自动补推/
+    );
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), originBefore, 'offline merge must not leak local commit C');
+
+    // Legacy V1 receipt (missing version: 2 / remoteBeforeSha / eligibleForPushRetry) -> must NOT authorize push!
+    const receiptsFile = path.join(DATA_DIR, 'merge-receipts.json');
+    const commonDir = await getGitCommonDir(mainRepo);
+    const key = `${commonDir}|${wt.branchName}|develop`;
+    const cur = fs.existsSync(receiptsFile) ? JSON.parse(fs.readFileSync(receiptsFile, 'utf8')) : {};
+    cur[key] = {
+      sourceSha: git(wtPath, ['rev-parse', 'HEAD']),
+      targetHeadSha: git(mainRepo, ['rev-parse', 'develop']),
+      mergedAt: Date.now(),
+    };
+    fs.writeFileSync(receiptsFile, JSON.stringify(cur, null, 2), 'utf8');
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wt.branchName,
+          targetBranch: 'develop',
+          pushTarget: true,
+        }),
+      (err) => err.status === 409 && /旧版凭证|禁止自动补推/.test(err.message)
+    );
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), originBefore);
+    delete cur[key];
+    fs.writeFileSync(receiptsFile, JSON.stringify(cur, null, 2), 'utf8');
+
+    // No-origin merge, then add origin -> must NOT authorize push!
+    const noOriginRepo = path.join(base, 'no-origin');
+    const lateOrigin = path.join(base, 'late-origin.git');
+    fs.mkdirSync(noOriginRepo, { recursive: true });
+    fs.mkdirSync(lateOrigin, { recursive: true });
+    git(lateOrigin, ['init', '--bare', '-b', 'develop']);
+    git(noOriginRepo, ['init', '-b', 'develop']);
+    git(noOriginRepo, ['config', 'user.name', 'Bot']);
+    git(noOriginRepo, ['config', 'user.email', 'bot@example.com']);
+    fs.writeFileSync(path.join(noOriginRepo, 'a.txt'), 'a\n', 'utf8');
+    git(noOriginRepo, ['add', '.']);
+    git(noOriginRepo, ['commit', '-m', 'init']);
+    git(noOriginRepo, ['branch', 'ai/local-feat']);
+    git(noOriginRepo, ['checkout', 'ai/local-feat']);
+    fs.writeFileSync(path.join(noOriginRepo, 'b.txt'), 'b\n', 'utf8');
+    git(noOriginRepo, ['add', '.']);
+    git(noOriginRepo, ['commit', '-m', 'feat: b']);
+    git(noOriginRepo, ['checkout', 'develop']);
+    await mergeBranchesLocal({
+      repoLocalPath: noOriginRepo,
+      sourceBranch: 'ai/local-feat',
+      targetBranch: 'develop',
+      pushTarget: false,
+    });
+    git(noOriginRepo, ['remote', 'add', 'origin', lateOrigin]);
+    git(noOriginRepo, ['push', 'origin', 'HEAD~1:refs/heads/develop']);
+    const lateBefore = git(lateOrigin, ['rev-parse', 'develop']);
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: noOriginRepo,
+          sourceBranch: 'ai/local-feat',
+          targetBranch: 'develop',
+          pushTarget: true,
+        }),
+      /没有任何新提交|0 commits ahead|禁止自动补推/
+    );
+    assert.equal(git(lateOrigin, ['rev-parse', 'develop']), lateBefore);
+  } finally {
+    if (wtPath) await cleanupWorktree(mainRepo, wtPath, undefined, false, { force: true }).catch(() => {});
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('P0-2: catches concurrent target SHA change before merge and extra commit created by post-merge hook', async () => {
+  const { base, bareOrigin, mainRepo } = initOriginAndMain('codeup-p02-');
+  const hooksDir = path.join(base, 'hooks');
+  let wtPath = '';
+  try {
+    git(mainRepo, ['checkout', '-b', 'feat/unrelated']);
+    git(mainRepo, ['config', 'core.hooksPath', hooksDir]);
+
+    const wt = await createTaskWorktree(makeRepoConfig('repo-p02', mainRepo), 'P02-1', 'run-p02-1');
+    wtPath = wt.worktreePath;
+    fs.writeFileSync(path.join(wtPath, 's1.txt'), 's1\n', 'utf8');
+    await commitAndPushWorktree(wtPath, wt.branchName, 'feat: s1', false);
+
+    // 1. post-checkout hook sneaks an extra commit onto develop inside the freshly created temp merge worktree
+    const sneakFlag = path.join(base, 'sneak-checkout');
+    fs.writeFileSync(sneakFlag, '1', 'utf8');
+    writeGitHook(
+      hooksDir,
+      'post-checkout',
+      `if [ -f "${toPosix(sneakFlag)}" ] && [ "$(git symbolic-ref -q HEAD)" = "refs/heads/develop" ]; then
+        rm -f "${toPosix(sneakFlag)}"
+        echo "sneaky" > sneaky-pre.txt
+        git add sneaky-pre.txt
+        git commit -q -m "chore: sneaky pre-merge commit"
+      fi`
+    );
+    const originBefore = git(bareOrigin, ['rev-parse', 'develop']);
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wt.branchName,
+          targetBranch: 'develop',
+          pushTarget: true,
+          sourceWorktreePath: wtPath,
+        }),
+      (err) => err.status === 409 && /发生了外部变化/.test(err.message)
+    );
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), originBefore, 'sneaky pre-merge commit must NOT be pushed');
+
+    // Reset local develop back to origin
+    git(mainRepo, ['branch', '-f', 'develop', originBefore]);
+
+    // 2. post-merge hook adds an extra commit C after FF merge -> must be rejected and NOT pushed
+    const pmFlag = path.join(base, 'sneak-post-merge');
+    fs.writeFileSync(pmFlag, '1', 'utf8');
+    writeGitHook(
+      hooksDir,
+      'post-merge',
+      `if [ -f "${toPosix(pmFlag)}" ]; then
+        rm -f "${toPosix(pmFlag)}"
+        echo "extra" > extra-post.txt
+        git add extra-post.txt
+        git commit -q -m "chore: extra post-merge commit"
+      fi`
+    );
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wt.branchName,
+          targetBranch: 'develop',
+          pushTarget: true,
+          sourceWorktreePath: wtPath,
+        }),
+      (err) => err.status === 409 && /post-merge hook|额外提交/.test(err.message)
+    );
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), originBefore, 'extra post-merge commit must NOT be pushed');
+  } finally {
+    if (wtPath) await cleanupWorktree(mainRepo, wtPath, undefined, false, { force: true }).catch(() => {});
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('P0-3 & P0-5: blocks mismatched pushurl, never runs push-only in external worktree, preserves URL case, and redacts credentials', async () => {
+  // Case-sensitive path & credential stripping in normalizeGitRemoteUrlForIdentity + redactSecretsInGitText
+  const u1 = normalizeGitRemoteUrlForIdentity('HTTPS://alice:s3cr3tPass!@Example.COM/TeamA/Repo.git?token=xyz');
+  const u2 = normalizeGitRemoteUrlForIdentity('https://bob:otherPass@example.com/TeamA/Repo.git');
+  const u3 = normalizeGitRemoteUrlForIdentity('https://example.com/teama/repo.git');
+  assert.equal(u1, u2, 'credentials & host casing must normalize identically');
+  assert.notEqual(u1, u3, 'case-sensitive URL path must remain distinct');
+  assert.ok(!u1.includes('s3cr3tPass!') && !u1.includes('xyz'));
+  const redacted = redactSecretsInGitText(
+    'fatal: failed https://alice:s3cr3tPass!@example.com/r.git?private_token=tok123 Authorization: Bearer abcdef'
+  );
+  assert.ok(!redacted.includes('s3cr3tPass!') && !redacted.includes('tok123') && !redacted.includes('abcdef'));
+
+  const { base, bareOrigin, mainRepo } = initOriginAndMain('codeup-p03-');
+  const wrongOrigin = path.join(base, 'wrong.git');
+  const extWt = path.join(base, 'ext-push-check');
+  const hooksDir = path.join(base, 'hooks');
+  let wtPath = '';
+  try {
+    fs.mkdirSync(wrongOrigin, { recursive: true });
+    git(wrongOrigin, ['init', '--bare', '-b', 'develop']);
+    git(mainRepo, ['push', wrongOrigin, 'develop']);
+    const wrongBefore = git(wrongOrigin, ['rev-parse', 'develop']);
+
+    const wt = await createTaskWorktree(makeRepoConfig('repo-p03', mainRepo), 'P03-1', 'run-p03-1');
+    wtPath = wt.worktreePath;
+    fs.writeFileSync(path.join(wtPath, 'x.txt'), 'x\n', 'utf8');
+    await commitAndPushWorktree(wtPath, wt.branchName, 'feat: x', false);
+
+    // 1. Mismatched pushurl -> rejected 409, wrong remote untouched
+    git(mainRepo, ['remote', 'set-url', '--push', 'origin', wrongOrigin]);
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wt.branchName,
+          targetBranch: 'develop',
+          pushTarget: true,
+          sourceWorktreePath: wtPath,
+        }),
+      (err) => err.status === 409 && /fetch 地址与 push 地址不一致/.test(err.message)
+    );
+    assert.equal(git(wrongOrigin, ['rev-parse', 'develop']), wrongBefore);
+
+    // Restore matching pushurl; merge locally first to get a valid V2 receipt
+    git(mainRepo, ['config', '--unset-all', 'remote.origin.pushurl']);
+    const localV2Res = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt.branchName,
+      targetBranch: 'develop',
+      pushTarget: false,
+      sourceWorktreePath: wtPath,
+    });
+    assert.equal(localV2Res.localMerged, true);
+    const receiptsFile = path.join(DATA_DIR, 'merge-receipts.json');
+    const commonDirP03 = await getGitCommonDir(mainRepo);
+    const v2Key = `${commonDirP03}|${wt.branchName}|develop`;
+    assert.equal(fs.existsSync(receiptsFile), true, 'eligible local merge must persist merge-receipts.json');
+    const v2Raw = fs.readFileSync(receiptsFile, 'utf8');
+    assert.ok(!v2Raw.includes('"repoIdentity"'), 'must store repoIdentityHash, never raw repoIdentity');
+    const v2Map = JSON.parse(v2Raw);
+    assert.equal(v2Map[v2Key]?.version, 2);
+    assert.equal(v2Map[v2Key]?.eligibleForPushRetry, true);
+    assert.equal(v2Map[v2Key]?.hadPreexistingLocalAhead, false);
+    assert.ok(typeof v2Map[v2Key]?.repoIdentityHash === 'string' && v2Map[v2Key].repoIdentityHash.length > 0);
+
+    // 2. Check out develop in a CLEAN external worktree; verify push-only does NOT execute inside extWt
+    git(mainRepo, ['checkout', '-b', 'feat/other']);
+    git(mainRepo, ['worktree', 'add', extWt, 'develop']);
+    const pwdLog = path.join(base, 'pre-push-pwd.txt');
+    git(mainRepo, ['config', 'core.hooksPath', hooksDir]);
+    writeGitHook(hooksDir, 'pre-push', `(pwd -W 2>/dev/null || pwd) > "${toPosix(pwdLog)}"`);
+    const retryRes = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+    });
+    assert.equal(retryRes.strategy, 'push-only');
+    assert.equal(retryRes.pushed, true);
+    assert.equal(fs.existsSync(pwdLog), true, 'pre-push hook MUST have executed');
+    const recordedPwd = fs.readFileSync(pwdLog, 'utf8').trim().toLowerCase().replace(/\\/g, '/');
+    assert.ok(recordedPwd.length > 0, 'pre-push hook must record non-empty cwd');
+    assert.ok(!recordedPwd.includes('ext-push-check'), `push-only must NOT run in external worktree, ran in: ${recordedPwd}`);
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), git(wtPath, ['rev-parse', 'HEAD']));
+
+    // 3. P0-5: verify persisted merge-receipts.json never contains raw repoIdentity or credentials
+    const credRepo = path.join(base, 'cred-repo');
+    fs.mkdirSync(credRepo, { recursive: true });
+    git(credRepo, ['init', '-b', 'develop']);
+    git(credRepo, ['config', 'user.name', 'Bot']);
+    git(credRepo, ['config', 'user.email', 'bot@example.com']);
+    git(credRepo, ['remote', 'add', 'origin', 'https://alice:TopSecret999@127.0.0.1:1/org/repo.git']);
+    fs.writeFileSync(path.join(credRepo, 'a.txt'), 'a\n', 'utf8');
+    git(credRepo, ['add', '.']);
+    git(credRepo, ['commit', '-m', 'init']);
+    git(credRepo, ['checkout', '-b', 'ai/cred']);
+    fs.writeFileSync(path.join(credRepo, 'b.txt'), 'b\n', 'utf8');
+    git(credRepo, ['add', '.']);
+    git(credRepo, ['commit', '-m', 'feat: b']);
+    const regSnapshot = path.join(base, 'reg-snapshot.json');
+    const credHooks = path.join(base, 'cred-hooks');
+    const regFile = path.join(DATA_DIR, 'merge-worktrees-registry.json');
+    git(credRepo, ['config', 'core.hooksPath', credHooks]);
+    writeGitHook(credHooks, 'post-checkout', `cp "${toPosix(regFile)}" "${toPosix(regSnapshot)}" 2>/dev/null || true`);
+    const credRes = await mergeBranchesLocal({
+      repoLocalPath: credRepo,
+      sourceBranch: 'ai/cred',
+      targetBranch: 'develop',
+      pushTarget: false,
+    });
+    const combinedText = [credRes.output, ...(credRes.warnings || []), credRes.pushError || ''].join('\n');
+    assert.ok(!combinedText.includes('TopSecret999'), 'output/warnings must not leak remote password');
+    assert.equal(fs.existsSync(regSnapshot), true, 'post-checkout hook must have captured merge-worktrees-registry.json snapshot');
+    const snap = fs.readFileSync(regSnapshot, 'utf8');
+    assert.ok(!snap.includes('TopSecret999'), 'merge-worktrees-registry.json must not leak remote password');
+    assert.ok(!snap.includes('"repoIdentity"'), 'must store repoIdentityHash, never raw repoIdentity');
+    assert.ok(snap.includes('"repoIdentityHash"'), 'must persist repoIdentityHash');
+    const rRaw = fs.readFileSync(receiptsFile, 'utf8');
+    assert.ok(!rRaw.includes('TopSecret999'), 'merge-receipts.json must not leak remote password');
+    assert.ok(!rRaw.includes('"repoIdentity"'), 'must store repoIdentityHash, never raw repoIdentity');
+  } finally {
+    if (fs.existsSync(extWt)) {
+      try { git(mainRepo, ['worktree', 'remove', '--force', extWt]); } catch {}
+    }
+    if (wtPath) await cleanupWorktree(mainRepo, wtPath, undefined, false, { force: true }).catch(() => {});
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('P0-4, P1-1, P1-2, P1-9, P1-10: never aborts foreign merge, truthful rollback, live ls-remote rebase guard, real peer non-FF, and real concurrent common-dir lock', async () => {
+  const { base, bareOrigin, mainRepo } = initOriginAndMain('codeup-p1x-');
+  const peerRepo = path.join(base, 'peer');
+  const hooksDir = path.join(base, 'hooks');
+  const siblingWt = path.join(base, 'sibling');
+  let wtPath = '';
+  let wt2Path = '';
+  try {
+    git(base, ['clone', bareOrigin, peerRepo]);
+    git(peerRepo, ['config', 'user.name', 'Peer']);
+    git(peerRepo, ['config', 'user.email', 'peer@example.com']);
+    git(peerRepo, ['checkout', 'develop']);
+
+    // 1. P1-1: Source branch exists on origin (pushed via peer/direct), local refs/remotes/origin/<source> deleted -> MUST skip auto-rebase!
+    const wt = await createTaskWorktree(makeRepoConfig('repo-p1x', mainRepo), 'P1X-1', 'run-p1x-1');
+    wtPath = wt.worktreePath;
+    fs.writeFileSync(path.join(wtPath, 'f1.txt'), 'f1\n', 'utf8');
+    await commitAndPushWorktree(wtPath, wt.branchName, 'feat: f1', false);
+    const origSha = git(wtPath, ['rev-parse', 'HEAD']);
+    // Push source ref straight to bareOrigin without creating refs/remotes/origin/<source>
+    git(wtPath, ['push', bareOrigin, `${origSha}:refs/heads/${wt.branchName}`]);
+    assert.throws(() => git(mainRepo, ['rev-parse', '--verify', `refs/remotes/origin/${wt.branchName}`]));
+    // Advance develop on peer so merge diverges
+    fs.writeFileSync(path.join(peerRepo, 'peer1.txt'), 'p1\n', 'utf8');
+    git(peerRepo, ['add', 'peer1.txt']);
+    git(peerRepo, ['commit', '-m', 'feat: peer1']);
+    git(peerRepo, ['push', 'origin', 'develop']);
+    // Also set rebase.updateRefs=true & rebase.autoStash=true globally for repo to confirm they don't break anything
+    git(mainRepo, ['config', 'rebase.updateRefs', 'true']);
+    git(mainRepo, ['config', 'rebase.autoStash', 'true']);
+
+    const noRebaseRes = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+      sourceWorktreePath: wtPath,
+      expectedRunId: 'run-p1x-1',
+    });
+    assert.equal(noRebaseRes.pushed, true);
+    assert.equal(git(wtPath, ['rev-parse', 'HEAD']), origSha, 'must NOT rebase when live ls-remote finds source branch on origin');
+
+    // 2. P1-2: Local ignored file collision with newly tracked file in target -> skips auto-rebase & preserves ignored file
+    const wt2 = await createTaskWorktree(makeRepoConfig('repo-p1x', mainRepo), 'P1X-2', 'run-p1x-2');
+    wt2Path = wt2.worktreePath;
+    fs.writeFileSync(path.join(wt2Path, '.gitignore'), 'local-secret.env\n', 'utf8');
+    fs.writeFileSync(path.join(wt2Path, 'local-secret.env'), 'MY_KEY=keep\n', 'utf8');
+    fs.writeFileSync(path.join(wt2Path, 'f2.txt'), 'f2\n', 'utf8');
+    git(wt2Path, ['add', '.gitignore', 'f2.txt']);
+    git(wt2Path, ['commit', '-m', 'feat: f2 with gitignore']);
+    const wt2OrigSha = git(wt2Path, ['rev-parse', 'HEAD']);
+
+    git(peerRepo, ['pull', '--ff-only', 'origin', 'develop']);
+    fs.writeFileSync(path.join(peerRepo, 'local-secret.env'), 'FROM_TARGET=1\n', 'utf8');
+    git(peerRepo, ['add', '-f', 'local-secret.env']);
+    git(peerRepo, ['commit', '-m', 'chore: track local-secret.env']);
+    git(peerRepo, ['push', 'origin', 'develop']);
+
+    const ignRes = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt2.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+      sourceWorktreePath: wt2Path,
+      expectedRunId: 'run-p1x-2',
+    });
+    assert.equal(ignRes.pushed, true);
+    assert.equal(git(wt2Path, ['rev-parse', 'HEAD']), wt2OrigSha, 'must skip auto-rebase when ignored file exists/collides');
+    assert.equal(fs.readFileSync(path.join(wt2Path, 'local-secret.env'), 'utf8'), 'MY_KEY=keep\n');
+
+    // 3. P0-4 truthful rollback: merge rejected by --no-overwrite-ignore leaves NO MERGE_HEAD -> must NOT say "已自动回滚 merge --abort"!
+    fs.writeFileSync(path.join(mainRepo, 'other-ign.env'), 'keep-main-ign\n', 'utf8');
+    fs.writeFileSync(path.join(mainRepo, '.gitignore'), 'other-ign.env\n', 'utf8');
+    git(mainRepo, ['add', '.gitignore']);
+    git(mainRepo, ['commit', '-m', 'chore: ignore other-ign']);
+    git(mainRepo, ['push', 'origin', 'develop']);
+    git(wt2Path, ['checkout', '-b', 'ai/ign-collide', 'develop']);
+    fs.writeFileSync(path.join(wt2Path, 'other-ign.env'), 'tracked-version\n', 'utf8');
+    git(wt2Path, ['add', '-f', 'other-ign.env']);
+    git(wt2Path, ['commit', '-m', 'feat: track other-ign']);
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: 'ai/ign-collide',
+          targetBranch: 'develop',
+          pushTarget: false,
+        }),
+      (err) => {
+        assert.ok(!/已自动回滚 merge --abort/.test(err.message), `must not falsely claim abort: ${err.message}`);
+        assert.match(err.message, /未产生可检测的分支或工作区变更/);
+        return true;
+      }
+    );
+    assert.equal(fs.readFileSync(path.join(mainRepo, 'other-ign.env'), 'utf8'), 'keep-main-ign\n');
+
+    // 4. R13: Real peer advance right after merge (via post-merge hook) -> native non-FF rejection, retryablePush: false!
+    git(mainRepo, ['checkout', '-b', 'feat/move-off']);
+    git(mainRepo, ['config', 'core.hooksPath', hooksDir]);
+    git(peerRepo, ['pull', '--ff-only', 'origin', 'develop']);
+    const peerAdvanceFlag = path.join(base, 'peer-advance-flag');
+    fs.writeFileSync(peerAdvanceFlag, '1', 'utf8');
+    writeGitHook(
+      hooksDir,
+      'post-merge',
+      `if [ -f "${toPosix(peerAdvanceFlag)}" ]; then
+        rm -f "${toPosix(peerAdvanceFlag)}"
+        env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "${toPosix(peerRepo)}" checkout -q develop
+        echo "peer-race" > "${toPosix(peerRepo)}/peer-race.txt"
+        env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "${toPosix(peerRepo)}" add peer-race.txt
+        env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "${toPosix(peerRepo)}" commit -q -m "feat: peer race"
+        env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "${toPosix(peerRepo)}" push -q origin develop
+      fi`
+    );
+    git(wtPath, ['checkout', '-b', 'ai/race-push', 'develop']);
+    fs.writeFileSync(path.join(wtPath, 'mine-race.txt'), 'mine\n', 'utf8');
+    git(wtPath, ['add', 'mine-race.txt']);
+    git(wtPath, ['commit', '-m', 'feat: mine race']);
+    const realNonFf = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: 'ai/race-push',
+      targetBranch: 'develop',
+      pushTarget: true,
+    });
+    const peerHead = git(peerRepo, ['rev-parse', 'HEAD']);
+    assert.equal(realNonFf.localMerged, true);
+    assert.equal(realNonFf.pushed, false);
+    assert.equal(realNonFf.pushStatus, 'failed');
+    assert.equal(realNonFf.retryablePush, false, 'real remote divergence must disable retryablePush');
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), peerHead, 'remote must keep peer commit');
+    assert.equal(git(mainRepo, ['rev-parse', 'develop']), git(wtPath, ['rev-parse', 'HEAD']), 'local must keep merged commit');
+    // Subsequent retry must be rejected 409 because remote moved from remoteBeforeSha
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: 'ai/race-push',
+          targetBranch: 'develop',
+          pushTarget: true,
+        }),
+      (err) => err.status === 409 && /原基准|不一致|分叉/.test(err.message)
+    );
+
+    // 5. R19: Real concurrent merge from sibling worktree gated by post-checkout hook -> 2nd rejected 409 & all locks drained!
+    git(mainRepo, ['branch', '-f', 'develop', peerHead]);
+    git(mainRepo, ['worktree', 'add', '-b', 'feat/sib', siblingWt, 'develop']);
+    git(wtPath, ['checkout', '-b', 'ai/conc-1', 'develop']);
+    fs.writeFileSync(path.join(wtPath, 'c1.txt'), 'c1\n', 'utf8');
+    git(wtPath, ['add', 'c1.txt']);
+    git(wtPath, ['commit', '-m', 'feat: c1']);
+    const enteredFile = path.join(base, 'hook-entered');
+    const releaseFile = path.join(base, 'hook-release');
+    writeGitHook(
+      hooksDir,
+      'post-checkout',
+      `if [ "$(git symbolic-ref -q HEAD)" = "refs/heads/develop" ] && [ ! -f "${toPosix(enteredFile)}" ]; then
+        echo "1" > "${toPosix(enteredFile)}"
+        i=0
+        while [ ! -f "${toPosix(releaseFile)}" ] && [ $i -lt 100 ]; do
+          sleep 0.05
+          i=$((i+1))
+        done
+      fi`
+    );
+    const p1 = mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: 'ai/conc-1',
+      targetBranch: 'develop',
+      pushTarget: false,
+    });
+    const waitStart = Date.now();
+    while (!fs.existsSync(enteredFile) && Date.now() - waitStart < 10_000) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.equal(fs.existsSync(enteredFile), true, 'first merge must enter post-checkout hook');
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: siblingWt,
+          sourceBranch: 'ai/conc-1',
+          targetBranch: 'develop',
+          pushTarget: false,
+        }),
+      (err) => err.status === 409 && /正在执行另一项分支合并/.test(err.message)
+    );
+    fs.writeFileSync(releaseFile, '1', 'utf8');
+    const p1Res = await p1;
+    assert.equal(p1Res.localMerged, true);
+    assert.equal(activeRepoCommonMerges.size, 0);
+    assert.equal(activeRepoMerges.size, 0);
+    assert.equal(activeWorkspaceWriteLocks.size, 0);
+    assert.equal(pendingRepoMergeStarts.size, 0);
+
+    // 6. R12: Malformed parseWorktreeListPorcelainZ, bare repo, locked worktree, and prunable worktree
+    assert.throws(() => parseWorktreeListPorcelainZ('worktree /a\0HEAD 123', true), /NUL/);
+    assert.throws(() => parseWorktreeListPorcelainZ('HEAD 123\0worktree /a\0', true), /格式异常/);
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: bareOrigin,
+          sourceBranch: 'ai/conc-1',
+          targetBranch: 'develop',
+          pushTarget: false,
+        }),
+      (err) => err.status === 400 && /裸仓库/.test(err.message)
+    );
+
+    // Locked worktree holding develop -> 409
+    git(mainRepo, ['config', '--unset', 'core.hooksPath']);
+    git(wtPath, ['checkout', '-b', 'ai/lock-test', 'develop']);
+    fs.writeFileSync(path.join(wtPath, 'lt.txt'), 'lt\n', 'utf8');
+    git(wtPath, ['add', 'lt.txt']);
+    git(wtPath, ['commit', '-m', 'feat: lock test']);
+    const lockedWt = path.join(base, 'locked-wt');
+    git(mainRepo, ['worktree', 'add', '--lock', lockedWt, 'develop']);
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: 'ai/lock-test',
+          targetBranch: 'develop',
+          pushTarget: false,
+        }),
+      (err) => err.status === 409 && /锁定|locked/.test(err.message)
+    );
+    // Unlock & delete directory without pruning -> prunable -> 409
+    git(mainRepo, ['worktree', 'unlock', lockedWt]);
+    fs.rmSync(lockedWt, { recursive: true, force: true });
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: 'ai/lock-test',
+          targetBranch: 'develop',
+          pushTarget: false,
+        }),
+      (err) => err.status === 409 && /失效|不存在|prune/.test(err.message)
+    );
+    git(mainRepo, ['worktree', 'prune']);
+
+    // 7. R10: Idle clean managed task worktree holding develop -> merges in place (existing-worktree)
+    const managedTargetWt = await createTaskWorktree(makeRepoConfig('repo-p1x', mainRepo), 'MT-1', 'run-mt-1');
+    try {
+      git(managedTargetWt.worktreePath, ['checkout', 'develop']);
+      const mtRes = await mergeBranchesLocal({
+        repoLocalPath: mainRepo,
+        sourceBranch: 'ai/lock-test',
+        targetBranch: 'develop',
+        pushTarget: false,
+      });
+      assert.equal(mtRes.strategy, 'existing-worktree');
+      assert.equal(mtRes.localMerged, true);
+      assert.equal(fs.readFileSync(path.join(managedTargetWt.worktreePath, 'lt.txt'), 'utf8'), 'lt\n');
+    } finally {
+      await cleanupWorktree(mainRepo, managedTargetWt.worktreePath, undefined, false, { force: true }).catch(() => {});
+    }
+
+    // 8. R22: Push-only retry rejected when remote is rewound backwards or deleted
+    git(mainRepo, ['push', 'origin', 'develop']);
+    git(wtPath, ['checkout', '-b', 'ai/rewind-test', 'develop']);
+    fs.writeFileSync(path.join(wtPath, 'rw.txt'), 'rw\n', 'utf8');
+    git(wtPath, ['add', 'rw.txt']);
+    git(wtPath, ['commit', '-m', 'feat: rewind test']);
+    await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: 'ai/rewind-test',
+      targetBranch: 'develop',
+      pushTarget: false,
+    });
+    // Force-rewind bareOrigin develop back by 1 commit
+    const olderSha = git(bareOrigin, ['rev-parse', 'develop~1']);
+    git(bareOrigin, ['update-ref', 'refs/heads/develop', olderSha]);
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: 'ai/rewind-test',
+          targetBranch: 'develop',
+          pushTarget: true,
+        }),
+      (err) => err.status === 409 && /已回退/.test(err.message)
+    );
+    // Delete remote branch -> rejected 409
+    git(bareOrigin, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+    git(bareOrigin, ['update-ref', '-d', 'refs/heads/develop']);
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: 'ai/rewind-test',
+          targetBranch: 'develop',
+          pushTarget: true,
+        }),
+      (err) => err.status === 409 && /远程 origin 不存在分支/.test(err.message)
+    );
+
+    // 9. R08 & R17: foreign MERGE_HEAD during auto-rebase is NOT aborted; post-checkout failure cleans up partial worktree & keeps target branch
+    git(mainRepo, ['push', 'origin', 'develop']);
+    git(mainRepo, ['checkout', 'develop']);
+    git(mainRepo, ['branch', 'feat/foreign-conflict']);
+    git(mainRepo, ['checkout', 'feat/foreign-conflict']);
+    fs.writeFileSync(path.join(mainRepo, 'shared.txt'), 'foreign-val\nline2\n', 'utf8');
+    git(mainRepo, ['add', 'shared.txt']);
+    git(mainRepo, ['commit', '-m', 'feat: foreign']);
+    git(mainRepo, ['checkout', 'develop']);
+    fs.writeFileSync(path.join(mainRepo, 'shared.txt'), 'dev-val\nline2\n', 'utf8');
+    git(mainRepo, ['add', 'shared.txt']);
+    git(mainRepo, ['commit', '-m', 'feat: dev shared']);
+    git(mainRepo, ['push', 'origin', 'develop']);
+
+    const wt3 = await createTaskWorktree(makeRepoConfig('repo-p1x', mainRepo), 'R08-1', 'run-r08-1');
+    try {
+      fs.writeFileSync(path.join(wt3.worktreePath, 'r08.txt'), 'r08\n', 'utf8');
+      git(wt3.worktreePath, ['add', 'r08.txt']);
+      git(wt3.worktreePath, ['commit', '-m', 'feat: r08']);
+      // Advance origin/develop so auto-rebase triggers
+      git(peerRepo, ['fetch', 'origin', 'develop']);
+      git(peerRepo, ['checkout', '-B', 'develop', 'origin/develop']);
+      fs.writeFileSync(path.join(peerRepo, 'peer-r08.txt'), 'p\n', 'utf8');
+      git(peerRepo, ['add', 'peer-r08.txt']);
+      git(peerRepo, ['commit', '-m', 'feat: peer r08']);
+      git(peerRepo, ['push', 'origin', 'develop']);
+      // During pre-rebase on wt3, start a conflicting merge in mainRepo (user's own merge!)
+      const foreignFlag = path.join(base, 'foreign-flag');
+      fs.writeFileSync(foreignFlag, '1', 'utf8');
+      const r08Hooks = path.join(base, 'r08-hooks');
+      git(mainRepo, ['config', 'core.hooksPath', r08Hooks]);
+      writeGitHook(
+        r08Hooks,
+        'pre-rebase',
+        `if [ -f "${toPosix(foreignFlag)}" ]; then
+          rm -f "${toPosix(foreignFlag)}"
+          env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "${toPosix(mainRepo)}" merge --no-edit feat/foreign-conflict || true
+        fi
+        exit 0`
+      );
+      await assert.rejects(
+        () =>
+          mergeBranchesLocal({
+            repoLocalPath: mainRepo,
+            sourceBranch: wt3.branchName,
+            targetBranch: 'develop',
+            pushTarget: false,
+            sourceWorktreePath: wt3.worktreePath,
+            expectedRunId: 'run-r08-1',
+          }),
+        (err) => err.status === 409 && /未完成的 merge/.test(err.message)
+      );
+      // User's MERGE_HEAD in mainRepo MUST still be intact!
+      assert.equal(fs.existsSync(path.join(mainRepo, '.git', 'MERGE_HEAD')), true, 'foreign MERGE_HEAD must NOT be aborted');
+      git(mainRepo, ['merge', '--abort']);
+
+      // R17: post-checkout hook failing with exit 1 during temp worktree creation -> clean partial worktree removed, develop preserved
+      git(mainRepo, ['checkout', '-b', 'feat/off-dev-r17']);
+      const failPcFlag = path.join(base, 'fail-pc-flag');
+      fs.writeFileSync(failPcFlag, '1', 'utf8');
+      writeGitHook(
+        r08Hooks,
+        'post-checkout',
+        `if [ -f "${toPosix(failPcFlag)}" ] && [ "$(git symbolic-ref -q HEAD)" = "refs/heads/develop" ]; then
+          rm -f "${toPosix(failPcFlag)}"
+          echo "post-checkout boom" >&2
+          exit 1
+        fi`
+      );
+      const beforeR17Entries = snapshotMergeWorktreeEntries();
+      const devShaBeforeR17 = git(mainRepo, ['rev-parse', 'develop']);
+      await assert.rejects(
+        () =>
+          mergeBranchesLocal({
+            repoLocalPath: mainRepo,
+            sourceBranch: wt3.branchName,
+            targetBranch: 'develop',
+            pushTarget: false,
+          }),
+        /创建临时合并工作区（develop）失败/
+      );
+      assert.equal(git(mainRepo, ['rev-parse', 'develop']), devShaBeforeR17);
+      assert.deepEqual(snapshotMergeWorktreeEntries(), beforeR17Entries, 'clean partial temp worktree must be removed');
+    } finally {
+      try { git(mainRepo, ['config', '--unset', 'core.hooksPath']); } catch {}
+      await cleanupWorktree(mainRepo, wt3.worktreePath, undefined, false, { force: true }).catch(() => {});
+    }
+  } finally {
+    if (fs.existsSync(siblingWt)) {
+      try { git(mainRepo, ['worktree', 'remove', '--force', siblingWt]); } catch {}
+    }
+    if (wtPath) await cleanupWorktree(mainRepo, wtPath, undefined, false, { force: true }).catch(() => {});
+    if (wt2Path) await cleanupWorktree(mainRepo, wt2Path, undefined, false, { force: true }).catch(() => {});
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('Round 2 fixes: relative remote URL, SCP SSH, post-rewrite rebase guard, non-idempotent branch, ahead-no-rebase, R11/R15/R16/R21/R22, stale reg & manual-review', async () => {
+  // P0-2: SCP SSH leading slash & username distinction, plus relative path cwd sensitivity
+  assert.notEqual(
+    normalizeGitRemoteUrlForIdentity('git@host.com:team/repo.git'),
+    normalizeGitRemoteUrlForIdentity('git@host.com:/team/repo.git'),
+    'SCP relative vs absolute SSH path must not collide'
+  );
+  const sshAlice = normalizeGitRemoteUrlForIdentity('alice@host.com:team/repo.git');
+  const sshBob = normalizeGitRemoteUrlForIdentity('bob@host.com:team/repo.git');
+  assert.notEqual(sshAlice, sshBob, 'distinct SSH users must not collide');
+  assert.ok(!sshAlice.includes('alice'), 'SSH username must be hashed, never plaintext');
+  for (const proto of ['ssh', 'git+ssh', 'ssh+git']) {
+    const a = normalizeGitRemoteUrlForIdentity(`${proto}://alice@host.com/~/team/repo.git`);
+    const b = normalizeGitRemoteUrlForIdentity(`${proto}://bob@host.com/~/team/repo.git`);
+    assert.notEqual(a, b, `${proto}:// distinct SSH users must not collide`);
+    assert.ok(!a.includes('alice'), `${proto}:// username must be hashed`);
+  }
+  assert.notEqual(
+    normalizeGitRemoteUrlForIdentity('../origin.git', path.join(os.tmpdir(), 'dir-a', 'main')),
+    normalizeGitRemoteUrlForIdentity('../origin.git', path.join(os.tmpdir(), 'dir-b', 'main')),
+    'relative remote URL must resolve against actual Git cwd'
+  );
+
+  // P2-1: incomplete porcelain record without HEAD/bare/prunable throws
+  assert.throws(() => parseWorktreeListPorcelainZ('worktree /only-path\0\0', true), /不完整/);
+
+  const { base, bareOrigin, mainRepo } = initOriginAndMain('codeup-r2-');
+  const peerRepo = path.join(base, 'peer');
+  const cleanups = [];
+  try {
+    git(base, ['clone', bareOrigin, peerRepo]);
+    git(peerRepo, ['config', 'user.name', 'Peer']);
+    git(peerRepo, ['config', 'user.email', 'peer@example.com']);
+    git(peerRepo, ['checkout', 'develop']);
+
+    // P1-1: non-idempotent branch prefix rejected 400
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: 'origin/origin/ai/foo',
+          targetBranch: 'develop',
+          pushTarget: false,
+        }),
+      (err) => err.status === 400 && /重复|歧义前缀/.test(err.message)
+    );
+
+    // P0-2: relative remote URL '../origin.git' -> fails closed with pushStatus 'failed' when pushed from temp worktree
+    git(mainRepo, ['remote', 'set-url', 'origin', '../origin.git']);
+    git(mainRepo, ['checkout', '-b', 'feat/off-dev']);
+    const wtRel = await createTaskWorktree(makeRepoConfig('repo-r2', mainRepo), 'REL-1', 'run-rel-1');
+    cleanups.push(wtRel.worktreePath);
+    fs.writeFileSync(path.join(wtRel.worktreePath, 'rel.txt'), 'rel\n', 'utf8');
+    await commitAndPushWorktree(wtRel.worktreePath, wtRel.branchName, 'feat: rel', false);
+    const originBeforeRel = git(bareOrigin, ['rev-parse', 'develop']);
+    const relRes = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wtRel.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+      sourceWorktreePath: wtRel.worktreePath,
+      expectedRunId: 'run-rel-1',
+    });
+    assert.equal(relRes.pushed, false);
+    assert.equal(relRes.pushStatus, 'failed');
+    assert.equal(relRes.retryablePush, false);
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), originBeforeRel);
+    // Restore absolute origin & reset develop to origin
+    git(mainRepo, ['remote', 'set-url', 'origin', bareOrigin]);
+    git(mainRepo, ['branch', '-f', 'develop', originBeforeRel]);
+
+    // R15: Successful auto-rebase with rebase.updateRefs=true & autoStash=true leaves aux branch & stash intact
+    git(mainRepo, ['config', 'rebase.updateRefs', 'true']);
+    git(mainRepo, ['config', 'rebase.autoStash', 'true']);
+    const wt15 = await createTaskWorktree(makeRepoConfig('repo-r2', mainRepo), 'R15-1', 'run-r15-1');
+    cleanups.push(wt15.worktreePath);
+    fs.writeFileSync(path.join(wt15.worktreePath, 'r15a.txt'), 'a\n', 'utf8');
+    git(wt15.worktreePath, ['add', 'r15a.txt']);
+    git(wt15.worktreePath, ['commit', '-m', 'feat: r15a']);
+    const auxBefore = git(wt15.worktreePath, ['rev-parse', 'HEAD']);
+    git(wt15.worktreePath, ['branch', 'side/pin', auxBefore]);
+    fs.writeFileSync(path.join(wt15.worktreePath, 'r15b.txt'), 'b\n', 'utf8');
+    git(wt15.worktreePath, ['add', 'r15b.txt']);
+    git(wt15.worktreePath, ['commit', '-m', 'feat: r15b']);
+    fs.writeFileSync(path.join(wt15.worktreePath, 'stash-me.txt'), 'st\n', 'utf8');
+    git(wt15.worktreePath, ['stash', 'push', '-u', '-m', 'keep-stash']);
+    const stashBefore = git(wt15.worktreePath, ['stash', 'list']);
+    // Advance peer so auto-rebase actually executes
+    fs.writeFileSync(path.join(peerRepo, 'peer15.txt'), 'p15\n', 'utf8');
+    git(peerRepo, ['add', 'peer15.txt']);
+    git(peerRepo, ['commit', '-m', 'feat: peer15']);
+    git(peerRepo, ['push', 'origin', 'develop']);
+    const r15Res = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt15.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+      sourceWorktreePath: wt15.worktreePath,
+      expectedRunId: 'run-r15-1',
+    });
+    assert.equal(r15Res.pushed, true);
+    assert.match(r15Res.output, /已自动将隔离分支/);
+    assert.equal(git(mainRepo, ['rev-parse', 'side/pin']), auxBefore, 'rebase.updateRefs=false must keep aux branch intact');
+    assert.equal(git(wt15.worktreePath, ['stash', 'list']), stashBefore, 'stash list must remain unchanged');
+
+    // P0-1: post-rewrite hook sneaking an extra commit C after rebase -> rejected 409!
+    const wtP01 = await createTaskWorktree(makeRepoConfig('repo-r2', mainRepo), 'PRW-1', 'run-prw-1');
+    cleanups.push(wtP01.worktreePath);
+    fs.writeFileSync(path.join(wtP01.worktreePath, 'prw.txt'), 'prw\n', 'utf8');
+    git(wtP01.worktreePath, ['add', 'prw.txt']);
+    git(wtP01.worktreePath, ['commit', '-m', 'feat: prw']);
+    git(peerRepo, ['pull', '--ff-only', 'origin', 'develop']);
+    fs.writeFileSync(path.join(peerRepo, 'peer-prw.txt'), 'pp\n', 'utf8');
+    git(peerRepo, ['add', 'peer-prw.txt']);
+    git(peerRepo, ['commit', '-m', 'feat: peer prw']);
+    git(peerRepo, ['push', 'origin', 'develop']);
+    const hooksDir = path.join(base, 'r2-hooks');
+    const prwFlag = path.join(base, 'prw-flag');
+    fs.writeFileSync(prwFlag, '1', 'utf8');
+    git(mainRepo, ['config', 'core.hooksPath', hooksDir]);
+    writeGitHook(
+      hooksDir,
+      'post-rewrite',
+      `if [ -f "${toPosix(prwFlag)}" ]; then
+        rm -f "${toPosix(prwFlag)}"
+        echo "sneak" > sneak-prw.txt
+        git add sneak-prw.txt
+        git commit -q -m "chore: sneak after rebase"
+      fi`
+    );
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wtP01.branchName,
+          targetBranch: 'develop',
+          pushTarget: true,
+          sourceWorktreePath: wtP01.worktreePath,
+          expectedRunId: 'run-prw-1',
+        }),
+      (err) => err.status === 409 && /提交数量异常|提交内容\/数量校验失败/.test(err.message)
+    );
+    git(mainRepo, ['config', '--unset', 'core.hooksPath']);
+
+    // P0-1 equal-count substitution: S1 duplicates upstream T1, S2 is new; Git drops S1 & post-rewrite injects C (2 === 2) -> MUST reject 409!
+    git(mainRepo, ['checkout', 'develop']);
+    git(mainRepo, ['pull', '--ff-only', 'origin', 'develop']);
+    const wtSub = await createTaskWorktree(makeRepoConfig('repo-r2', mainRepo), 'SUB-1', 'run-sub-1');
+    cleanups.push(wtSub.worktreePath);
+    fs.writeFileSync(path.join(wtSub.worktreePath, 'dup-patch.txt'), 'same-content\n', 'utf8');
+    git(wtSub.worktreePath, ['add', 'dup-patch.txt']);
+    git(wtSub.worktreePath, ['commit', '-m', 'feat: S1 dup']);
+    fs.writeFileSync(path.join(wtSub.worktreePath, 'real-s2.txt'), 's2\n', 'utf8');
+    git(wtSub.worktreePath, ['add', 'real-s2.txt']);
+    git(wtSub.worktreePath, ['commit', '-m', 'feat: S2']);
+    git(peerRepo, ['pull', '--ff-only', 'origin', 'develop']);
+    fs.writeFileSync(path.join(peerRepo, 'dup-patch.txt'), 'same-content\n', 'utf8');
+    git(peerRepo, ['add', 'dup-patch.txt']);
+    git(peerRepo, ['commit', '-m', 'feat: T1 same patch']);
+    git(peerRepo, ['push', 'origin', 'develop']);
+    const originBeforeSub = git(bareOrigin, ['rev-parse', 'develop']);
+    const subFlag = path.join(base, 'sub-flag');
+    fs.writeFileSync(subFlag, '1', 'utf8');
+    git(mainRepo, ['config', 'core.hooksPath', hooksDir]);
+    writeGitHook(
+      hooksDir,
+      'post-rewrite',
+      `if [ -f "${toPosix(subFlag)}" ]; then
+        rm -f "${toPosix(subFlag)}"
+        echo "evil-c" > evil-c.txt
+        git add evil-c.txt
+        git commit -q -m "chore: injected C"
+      fi`
+    );
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wtSub.branchName,
+          targetBranch: 'develop',
+          pushTarget: true,
+          sourceWorktreePath: wtSub.worktreePath,
+          expectedRunId: 'run-sub-1',
+        }),
+      (err) => err.status === 409 && /提交内容\/数量校验失败/.test(err.message)
+    );
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), originBeforeSub, 'equal-count injected C must NOT be pushed');
+    // Immediate retry with identical params must ALSO be rejected 409 by quarantine (no bypass!)
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wtSub.branchName,
+          targetBranch: 'develop',
+          pushTarget: true,
+          sourceWorktreePath: wtSub.worktreePath,
+          expectedRunId: 'run-sub-1',
+        }),
+      (err) => err.status === 409 && /已被隔离|禁止|拒绝本次合并/.test(err.message)
+    );
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), originBeforeSub, 'retry after equal-count inject must NOT push');
+    git(mainRepo, ['config', '--unset', 'core.hooksPath']);
+
+    // P0-1 whitespace-only amend inside post-rewrite (same git patch-id, different tree OID!) -> MUST reject 409 & NO receipt!
+    const wtWs = await createTaskWorktree(makeRepoConfig('repo-r2', mainRepo), 'WS-1', 'run-ws-1');
+    cleanups.push(wtWs.worktreePath);
+    fs.writeFileSync(path.join(wtWs.worktreePath, 'ws.ts'), 'export const value = "a b";\n', 'utf8');
+    git(wtWs.worktreePath, ['add', 'ws.ts']);
+    git(wtWs.worktreePath, ['commit', '-m', 'feat: ws original']);
+    git(peerRepo, ['pull', '--ff-only', 'origin', 'develop']);
+    fs.writeFileSync(path.join(peerRepo, 'peer-ws.txt'), 'p\n', 'utf8');
+    git(peerRepo, ['add', 'peer-ws.txt']);
+    git(peerRepo, ['commit', '-m', 'feat: peer ws']);
+    git(peerRepo, ['push', 'origin', 'develop']);
+    const originBeforeWs = git(bareOrigin, ['rev-parse', 'develop']);
+    const wsFlag = path.join(base, 'ws-flag');
+    fs.writeFileSync(wsFlag, '1', 'utf8');
+    git(mainRepo, ['config', 'core.hooksPath', hooksDir]);
+    writeGitHook(
+      hooksDir,
+      'post-rewrite',
+      `if [ -f "${toPosix(wsFlag)}" ]; then
+        rm -f "${toPosix(wsFlag)}"
+        printf 'export const value = "ab";\\n' > ws.ts
+        git add ws.ts
+        git commit --amend --no-edit -q
+      fi`
+    );
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wtWs.branchName,
+          targetBranch: 'develop',
+          pushTarget: true,
+          sourceWorktreePath: wtWs.worktreePath,
+          expectedRunId: 'run-ws-1',
+        }),
+      (err) => err.status === 409 && /提交内容\/数量校验失败/.test(err.message)
+    );
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), originBeforeWs, 'whitespace-amended commit must NOT be pushed');
+    // Immediate retry after whitespace amend must ALSO be rejected 409 by quarantine!
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: wtWs.branchName,
+          targetBranch: 'develop',
+          pushTarget: true,
+          sourceWorktreePath: wtWs.worktreePath,
+          expectedRunId: 'run-ws-1',
+        }),
+      (err) => err.status === 409 && /已被隔离|拒绝本次合并/.test(err.message)
+    );
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), originBeforeWs, 'retry after whitespace amend must NOT push');
+    const r2ReceiptsPath = path.join(DATA_DIR, 'merge-receipts.json');
+    const r2Common = await getGitCommonDir(mainRepo);
+    const r2Receipts = fs.existsSync(r2ReceiptsPath) ? JSON.parse(fs.readFileSync(r2ReceiptsPath, 'utf8')) : {};
+    assert.equal(r2Receipts[`${r2Common}|${wtWs.branchName}|develop`], undefined, 'must NOT issue receipt after whitespace amend');
+    assert.equal(r2Receipts[`${r2Common}|${wtSub.branchName}|develop`], undefined, 'must NOT issue receipt after equal-count inject');
+    git(mainRepo, ['config', '--unset', 'core.hooksPath']);
+
+    // P1 empty-commit order fix: 3 non-empty commits (S1 dup of T1, S2, S3) cleanly rebased to 2 -> MUST succeed!
+    git(mainRepo, ['checkout', 'develop']);
+    git(mainRepo, ['pull', '--ff-only', 'origin', 'develop']);
+    const wt32 = await createTaskWorktree(makeRepoConfig('repo-r2', mainRepo), 'T32-1', 'run-t32-1');
+    cleanups.push(wt32.worktreePath);
+    fs.writeFileSync(path.join(wt32.worktreePath, 't32-dup.txt'), 'dup\n', 'utf8');
+    git(wt32.worktreePath, ['add', 't32-dup.txt']);
+    git(wt32.worktreePath, ['commit', '-m', 'feat: t32 s1 dup']);
+    fs.writeFileSync(path.join(wt32.worktreePath, 't32-s2.txt'), 's2\n', 'utf8');
+    git(wt32.worktreePath, ['add', 't32-s2.txt']);
+    git(wt32.worktreePath, ['commit', '-m', 'feat: t32 s2']);
+    fs.writeFileSync(path.join(wt32.worktreePath, 't32-s3.txt'), 's3\n', 'utf8');
+    git(wt32.worktreePath, ['add', 't32-s3.txt']);
+    git(wt32.worktreePath, ['commit', '-m', 'feat: t32 s3']);
+    fs.writeFileSync(path.join(peerRepo, 't32-dup.txt'), 'dup\n', 'utf8');
+    git(peerRepo, ['add', 't32-dup.txt']);
+    git(peerRepo, ['commit', '-m', 'feat: t32 upstream dup']);
+    git(peerRepo, ['push', 'origin', 'develop']);
+    const beforeT32Remote = git(bareOrigin, ['rev-parse', 'develop']);
+    const t32Res = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt32.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+      sourceWorktreePath: wt32.worktreePath,
+      expectedRunId: 'run-t32-1',
+    });
+    assert.equal(t32Res.pushed, true, '3-to-2 non-empty clean rebase must NOT be miscounted as empty commit');
+    assert.equal(
+      Number(git(bareOrigin, ['rev-list', '--count', `${beforeT32Remote}..develop`])),
+      2,
+      '3-to-2 clean rebase must replay exactly 2 non-empty commits onto develop'
+    );
+
+    // P1-2: local-only merge while local develop is ahead (default skipAutoRebase=false) must NOT rebase task branch!
+    git(mainRepo, ['checkout', 'develop']);
+    git(mainRepo, ['pull', '--ff-only', 'origin', 'develop']);
+    const wtAhead = await createTaskWorktree(makeRepoConfig('repo-r2', mainRepo), 'AH-1', 'run-ah-1');
+    cleanups.push(wtAhead.worktreePath);
+    fs.writeFileSync(path.join(wtAhead.worktreePath, 'ah.txt'), 'ah\n', 'utf8');
+    git(wtAhead.worktreePath, ['add', 'ah.txt']);
+    git(wtAhead.worktreePath, ['commit', '-m', 'feat: ah']);
+    const ahOrigSha = git(wtAhead.worktreePath, ['rev-parse', 'HEAD']);
+    // Local unpushed commit on develop
+    fs.writeFileSync(path.join(mainRepo, 'local-only-c.txt'), 'c\n', 'utf8');
+    git(mainRepo, ['add', 'local-only-c.txt']);
+    git(mainRepo, ['commit', '-m', 'chore: local C']);
+    const ahRes = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wtAhead.branchName,
+      targetBranch: 'develop',
+      pushTarget: false,
+      sourceWorktreePath: wtAhead.worktreePath,
+      expectedRunId: 'run-ah-1',
+    });
+    assert.equal(ahRes.localMerged, true);
+    assert.ok(ahRes.warningCodes?.includes('LOCAL_TARGET_AHEAD'));
+    assert.equal(git(wtAhead.worktreePath, ['rev-parse', 'HEAD']), ahOrigSha, 'must NOT copy unpushed local commit into task branch via rebase');
+    git(mainRepo, ['push', 'origin', 'develop']);
+
+    // P1-8: local-only merge when remote target branch is missing emits REMOTE_BASE_UNVERIFIED
+    git(mainRepo, ['branch', 'local-no-remote', 'develop']);
+    const wtNoRem = await createTaskWorktree(makeRepoConfig('repo-r2', mainRepo), 'NR-1', 'run-nr-1');
+    cleanups.push(wtNoRem.worktreePath);
+    fs.writeFileSync(path.join(wtNoRem.worktreePath, 'nr.txt'), 'nr\n', 'utf8');
+    git(wtNoRem.worktreePath, ['add', 'nr.txt']);
+    git(wtNoRem.worktreePath, ['commit', '-m', 'feat: nr']);
+    const nrRes = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wtNoRem.branchName,
+      targetBranch: 'local-no-remote',
+      pushTarget: false,
+    });
+    assert.ok(nrRes.warningCodes?.includes('REMOTE_BASE_UNVERIFIED'));
+
+    // R11: managed target worktree holding an active workspace write lock -> rejected 409
+    git(mainRepo, ['checkout', 'feat/off-dev']);
+    const wtBusyTarget = await createTaskWorktree(makeRepoConfig('repo-r2', mainRepo), 'BT-1', 'run-bt-1');
+    cleanups.push(wtBusyTarget.worktreePath);
+    git(wtBusyTarget.worktreePath, ['checkout', 'develop']);
+    const releaseBusy = acquireWorkspaceWriteLock(wtBusyTarget.worktreePath, '测试占用');
+    try {
+      await assert.rejects(
+        () =>
+          mergeBranchesLocal({
+            repoLocalPath: mainRepo,
+            sourceBranch: wtNoRem.branchName,
+            targetBranch: 'develop',
+            pushTarget: false,
+          }),
+        (err) => err.status === 409 && /测试占用/.test(err.message)
+      );
+    } finally {
+      releaseBusy();
+    }
+
+    // R22 (remote contains merged commit AND advanced ahead) + R21 (source SHA changed invalidates V2 receipt)
+    await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wtNoRem.branchName,
+      targetBranch: 'develop',
+      pushTarget: false,
+    });
+    // Push manually & have peer add 1 more commit ahead
+    git(mainRepo, ['push', 'origin', 'develop']);
+    git(peerRepo, ['pull', '--ff-only', 'origin', 'develop']);
+    fs.writeFileSync(path.join(peerRepo, 'ahead-after.txt'), 'aa\n', 'utf8');
+    git(peerRepo, ['add', 'ahead-after.txt']);
+    git(peerRepo, ['commit', '-m', 'feat: ahead after']);
+    git(peerRepo, ['push', 'origin', 'develop']);
+    const aheadAlready = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wtNoRem.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+    });
+    assert.equal(aheadAlready.strategy, 'push-only');
+    assert.equal(aheadAlready.alreadyDelivered, true);
+    assert.equal(aheadAlready.pushPerformed, false);
+
+    // P1-7 & R16: pre-copied UNCHANGED ignored file colliding with target newly tracked file (and ancestor/descendant local-dir/config.json vs local-dir)
+    git(wtBusyTarget.worktreePath, ['checkout', '--detach']);
+    git(mainRepo, ['checkout', 'develop']);
+    git(mainRepo, ['pull', '--ff-only', 'origin', 'develop']);
+    fs.writeFileSync(path.join(mainRepo, '.gitignore'), 'local-dir/\n', 'utf8');
+    fs.mkdirSync(path.join(mainRepo, 'local-dir'), { recursive: true });
+    fs.writeFileSync(path.join(mainRepo, 'local-dir', 'config.json'), '{"keep":true}\n', 'utf8');
+    git(mainRepo, ['add', '.gitignore']);
+    git(mainRepo, ['commit', '-m', 'chore: ignore local-dir']);
+    git(mainRepo, ['push', 'origin', 'develop']);
+    const wt16 = await createTaskWorktree(makeRepoConfig('repo-r2', mainRepo), 'R16-1', 'run-r16-1');
+    cleanups.push(wt16.worktreePath);
+    assert.equal(
+      fs.existsSync(path.join(wt16.worktreePath, 'local-dir', 'config.json')),
+      true,
+      'createTaskWorktree must have pre-copied local-dir/config.json'
+    );
+    assert.equal(await hasLocalIgnoredChanges(wt16.worktreePath), false, 'pre-copied ignored file must match baseline');
+    fs.writeFileSync(path.join(wt16.worktreePath, 'r16.txt'), 'r16\n', 'utf8');
+    git(wt16.worktreePath, ['add', 'r16.txt']);
+    git(wt16.worktreePath, ['commit', '-m', 'feat: r16']);
+    const wt16OrigSha = git(wt16.worktreePath, ['rev-parse', 'HEAD']);
+    // Peer adds a tracked file named `local-dir` (collides as ancestor of ignored `local-dir/config.json`!)
+    git(peerRepo, ['pull', '--ff-only', 'origin', 'develop']);
+    fs.writeFileSync(path.join(peerRepo, 'local-dir'), 'file-named-local-dir\n', 'utf8');
+    git(peerRepo, ['add', '-f', 'local-dir']);
+    git(peerRepo, ['commit', '-m', 'chore: add tracked file local-dir']);
+    git(peerRepo, ['push', 'origin', 'develop']);
+    git(mainRepo, ['checkout', 'feat/off-dev']);
+    const r16Res = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: wt16.branchName,
+      targetBranch: 'develop',
+      pushTarget: true,
+      sourceWorktreePath: wt16.worktreePath,
+      expectedRunId: 'run-r16-1',
+    });
+    assert.equal(r16Res.pushed, true);
+    assert.equal(git(wt16.worktreePath, ['rev-parse', 'HEAD']), wt16OrigSha, 'must skip auto-rebase on file/dir ignored collision');
+    assert.match(r16Res.output, /忽略文件可能与目标分支新增跟踪文件冲突/);
+    assert.equal(fs.readFileSync(path.join(wt16.worktreePath, 'local-dir', 'config.json'), 'utf8'), '{"keep":true}\n');
+
+    // P1-2 CAS push (--force-with-lease): remote deleted or rewound right between merge and push -> push rejected!
+    git(mainRepo, ['fetch', 'origin', 'develop']);
+    git(mainRepo, ['branch', '-f', 'develop', 'origin/develop']);
+    const casBaseSha = git(bareOrigin, ['rev-parse', 'develop']);
+    const casOlderSha = git(bareOrigin, ['rev-parse', 'develop~1']);
+    git(wt16.worktreePath, ['checkout', '-b', 'ai/cas-rewind', 'develop']);
+    fs.writeFileSync(path.join(wt16.worktreePath, 'cas1.txt'), 'cas1\n', 'utf8');
+    git(wt16.worktreePath, ['add', 'cas1.txt']);
+    git(wt16.worktreePath, ['commit', '-m', 'feat: cas1']);
+    const casRewindFlag = path.join(base, 'cas-rewind-flag');
+    fs.writeFileSync(casRewindFlag, '1', 'utf8');
+    git(mainRepo, ['config', 'core.hooksPath', hooksDir]);
+    writeGitHook(
+      hooksDir,
+      'post-merge',
+      `if [ -f "${toPosix(casRewindFlag)}" ]; then
+        rm -f "${toPosix(casRewindFlag)}"
+        env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "${toPosix(bareOrigin)}" update-ref refs/heads/develop ${casOlderSha}
+      fi`
+    );
+    const casRewindRes = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: 'ai/cas-rewind',
+      targetBranch: 'develop',
+      pushTarget: true,
+    });
+    assert.equal(casRewindRes.localMerged, true);
+    assert.equal(casRewindRes.pushed, false);
+    assert.equal(casRewindRes.pushStatus, 'failed');
+    assert.equal(casRewindRes.retryablePush, false);
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), casOlderSha, 'CAS push must NOT overwrite rewound remote branch');
+
+    // Remote deleted between merge and push -> push rejected, branch stays deleted!
+    git(bareOrigin, ['update-ref', 'refs/heads/develop', casBaseSha]);
+    git(mainRepo, ['branch', '-f', 'develop', casBaseSha]);
+    git(wt16.worktreePath, ['checkout', '-b', 'ai/cas-del', 'develop']);
+    fs.writeFileSync(path.join(wt16.worktreePath, 'cas2.txt'), 'cas2\n', 'utf8');
+    git(wt16.worktreePath, ['add', 'cas2.txt']);
+    git(wt16.worktreePath, ['commit', '-m', 'feat: cas2']);
+    const casDelFlag = path.join(base, 'cas-del-flag');
+    fs.writeFileSync(casDelFlag, '1', 'utf8');
+    writeGitHook(
+      hooksDir,
+      'post-merge',
+      `if [ -f "${toPosix(casDelFlag)}" ]; then
+        rm -f "${toPosix(casDelFlag)}"
+        env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "${toPosix(bareOrigin)}" symbolic-ref HEAD refs/heads/main
+        env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "${toPosix(bareOrigin)}" update-ref -d refs/heads/develop
+      fi`
+    );
+    const casDelRes = await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: 'ai/cas-del',
+      targetBranch: 'develop',
+      pushTarget: true,
+    });
+    assert.equal(casDelRes.localMerged, true);
+    assert.equal(casDelRes.pushed, false);
+    assert.equal(casDelRes.pushStatus, 'failed');
+    assert.equal(casDelRes.retryablePush, false);
+    assert.throws(() => git(bareOrigin, ['rev-parse', '--verify', 'refs/heads/develop']), 'CAS push must NOT recreate deleted remote branch');
+    git(mainRepo, ['config', '--unset', 'core.hooksPath']);
+    // Restore bareOrigin develop
+    git(bareOrigin, ['update-ref', 'refs/heads/develop', casBaseSha]);
+    git(mainRepo, ['branch', '-f', 'develop', casBaseSha]);
+
+    // R21: valid V2 receipt invalidated when source SHA or target SHA changes
+    git(wt16.worktreePath, ['checkout', '-b', 'ai/r21', 'develop']);
+    fs.writeFileSync(path.join(wt16.worktreePath, 'r21.txt'), 'r21\n', 'utf8');
+    git(wt16.worktreePath, ['add', 'r21.txt']);
+    git(wt16.worktreePath, ['commit', '-m', 'feat: r21']);
+    await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: 'ai/r21',
+      targetBranch: 'develop',
+      pushTarget: false,
+    });
+    // Mutate target SHA locally (add unrelated commit on develop) -> retry must NOT push-only!
+    const tmpDevWt = path.join(base, 'r21-dev-wt');
+    git(mainRepo, ['worktree', 'add', tmpDevWt, 'develop']);
+    fs.writeFileSync(path.join(tmpDevWt, 'r21-extra.txt'), 'x\n', 'utf8');
+    git(tmpDevWt, ['add', 'r21-extra.txt']);
+    git(tmpDevWt, ['commit', '-m', 'chore: extra on develop']);
+    git(mainRepo, ['worktree', 'remove', tmpDevWt]);
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: 'ai/r21',
+          targetBranch: 'develop',
+          pushTarget: true,
+        }),
+      /没有任何新提交|0 commits ahead|领先/
+    );
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), casBaseSha);
+
+    // R21 (source SHA changed): reset develop, issue fresh V2 receipt, then add new commit on source -> old receipt invalidated
+    git(mainRepo, ['branch', '-f', 'develop', casBaseSha]);
+    await mergeBranchesLocal({
+      repoLocalPath: mainRepo,
+      sourceBranch: 'ai/r21',
+      targetBranch: 'develop',
+      pushTarget: false,
+    });
+    fs.writeFileSync(path.join(wt16.worktreePath, 'r21-src-next.txt'), 'next\n', 'utf8');
+    git(wt16.worktreePath, ['add', 'r21-src-next.txt']);
+    git(wt16.worktreePath, ['commit', '-m', 'feat: r21 next']);
+    // Since receipt is invalidated AND local develop is ahead by 1 commit, pushTarget: true must reject (NOT push-only!)
+    await assert.rejects(
+      () =>
+        mergeBranchesLocal({
+          repoLocalPath: mainRepo,
+          sourceBranch: 'ai/r21',
+          targetBranch: 'develop',
+          pushTarget: true,
+        }),
+      (err) => err.status === 409 && /领先 origin\/develop/.test(err.message)
+    );
+    assert.equal(git(bareOrigin, ['rev-parse', 'develop']), casBaseSha);
+
+    // P0-3 & P1-6: cleanupOrphanMergeWorktrees refuses to abort when HEAD != expectedBaselineSha, skips manual-review,
+    // and retains stale_git_registration when directory vanished while Git still lists it!
+    fs.mkdirSync(MERGE_WORKTREES_DIR, { recursive: true });
+    const regFile = path.join(DATA_DIR, 'merge-worktrees-registry.json');
+    const commonDir = await getGitCommonDir(mainRepo);
+    const orphanMismatch = path.join(MERGE_WORKTREES_DIR, 'm-mis00001');
+    const orphanStale = path.join(MERGE_WORKTREES_DIR, 'm-stl00001');
+    git(mainRepo, ['worktree', 'add', '-b', 'tmp/mis-base', orphanMismatch, 'develop']);
+    git(mainRepo, ['worktree', 'add', '-b', 'tmp/stl-base', orphanStale, 'develop']);
+    const misGitDir = git(orphanMismatch, ['rev-parse', '--git-dir']);
+    fs.writeFileSync(path.join(misGitDir, 'codeup-auto-owner'), 'tok-mis-1', 'utf8');
+    const fakeMergeHead = git(mainRepo, ['rev-parse', 'HEAD']);
+    fs.writeFileSync(path.join(misGitDir, 'MERGE_HEAD'), `${fakeMergeHead}\n`, 'utf8');
+    // Delete orphanStale dir WITHOUT removing Git registration
+    fs.rmSync(orphanStale, { recursive: true, force: true });
+    const reg = fs.existsSync(regFile) ? JSON.parse(fs.readFileSync(regFile, 'utf8')) : {};
+    reg[normalizePathForCompare(orphanMismatch)] = {
+      operationId: 'op-mis',
+      repoLocalPath: mainRepo,
+      repoCommonDir: commonDir,
+      repoIdentityHash: commonDir,
+      worktreePath: orphanMismatch,
+      targetBranch: 'tmp/mis-base',
+      ownerToken: 'tok-mis-1',
+      phase: 'merging',
+      expectedBaselineSha: '0000000000000000000000000000000000000000', // does NOT match HEAD!
+      expectedMergeSourceSha: fakeMergeHead,
+      createdAt: Date.now(),
+    };
+    reg[normalizePathForCompare(orphanStale)] = {
+      operationId: 'op-stl',
+      repoLocalPath: mainRepo,
+      repoCommonDir: commonDir,
+      repoIdentityHash: commonDir,
+      worktreePath: orphanStale,
+      targetBranch: 'tmp/stl-base',
+      ownerToken: 'tok-stl-1',
+      phase: 'cleanup-pending',
+      createdAt: Date.now(),
+    };
+    fs.writeFileSync(regFile, JSON.stringify(reg, null, 2), 'utf8');
+    const sweep1 = await cleanupOrphanMergeWorktrees();
+    assert.equal(sweep1.removed, 0);
+    assert.equal(fs.existsSync(path.join(misGitDir, 'MERGE_HEAD')), true, 'must NOT abort merge when HEAD != expectedBaselineSha');
+    assert.ok(sweep1.details.some((d) => d.reason === 'in_progress_merge_unverified'));
+    assert.ok(sweep1.details.some((d) => d.reason === 'stale_git_registration'));
+    // Second sweep must skip manual-review entries directly
+    const sweep2 = await cleanupOrphanMergeWorktrees();
+    assert.ok(
+      sweep2.details.every((d) => String(d.reason || '').startsWith('manual_review_required')),
+      `expected all manual_review_required, got: ${JSON.stringify(sweep2.details)}`
+    );
+    // Clean up synthetic fixtures
+    fs.unlinkSync(path.join(misGitDir, 'MERGE_HEAD'));
+    git(mainRepo, ['worktree', 'remove', '--force', orphanMismatch]);
+    git(mainRepo, ['worktree', 'prune']);
+    fs.writeFileSync(regFile, '{}', 'utf8');
+  } finally {
+    for (const p of cleanups) {
+      await cleanupWorktree(mainRepo, p, undefined, false, { force: true }).catch(() => {});
+    }
+    fs.rmSync(base, { recursive: true, force: true });
   }
 });

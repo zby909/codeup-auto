@@ -698,7 +698,9 @@ export const TaskSidebar = memo(function TaskSidebar({
                     )}
                     {item.cachedRepoId && (
                       <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#52525B] text-[10px] font-mono truncate max-w-[128px]">
-                        {repos.find((r) => r.id === item.cachedRepoId)?.name || '已绑仓'}
+                        {item.cachedRepoId === SCRATCH_REPO_ID
+                          ? '独立沙盒'
+                          : repos.find((r) => r.id === item.cachedRepoId)?.name || '已绑仓'}
                       </span>
                     )}
                   </div>

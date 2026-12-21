@@ -1,4 +1,4 @@
-import { memo, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   Activity,
   ChevronDown,
@@ -50,6 +50,20 @@ export const ResourceSidebar = memo(function ResourceSidebar({
   children,
 }: ResourceSidebarProps) {
   const [miniOpen, setMiniOpen] = useState(true);
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(min-width: 768px)').matches
+      : true
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(min-width: 768px)');
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    setIsDesktop(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
   const liveRuns = useMemo(() => {
     const active = allRuns.filter(
@@ -80,13 +94,16 @@ export const ResourceSidebar = memo(function ResourceSidebar({
     backgroundColor: 'var(--surface-nav)',
   };
 
+  const isHiddenFromTree = isDesktop ? collapsed : !mobileVisible;
+
   return (
     <aside
       style={sidebarStyle}
       className={`relative shrink-0 h-full flex-col min-h-0 overflow-hidden w-full md:w-[var(--sidebar-w)] ${
         collapsed ? 'md:border-r-0 md:pointer-events-none' : 'md:border-r md:border-[var(--line)]'
       } ${mobileVisible ? 'flex' : 'hidden md:flex'}`}
-      aria-hidden={collapsed && !mobileVisible}
+      aria-hidden={isHiddenFromTree}
+      inert={isHiddenFromTree}
     >
       {/* Main Sidebar List Content (kept mounted even while collapsed to preserve local filter state) */}
       <div className="flex-1 flex flex-col min-h-0 overflow-hidden">{children}</div>

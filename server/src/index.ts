@@ -12,14 +12,21 @@ import {
   WEB_DIST_DIR,
 } from './config.js';
 import { didDbExistBeforeOpen, getDbPath, recoverStaleRunningRuns } from './db/index.js';
+import { cleanupOrphanMergeWorktrees } from './git/service.js';
 import { reposRouter } from './routes/repos.js';
 import { runsRouter } from './routes/runs.js';
 import { settingsRouter } from './routes/settings.js';
 import { updaterRouter } from './routes/updater.js';
 import { uploadsRouter } from './routes/uploads.js';
 import { yunxiaoRouter } from './routes/yunxiao.js';
+import { sweepStaleRunnerTempFiles } from './runners/context-sync.js';
 import { abortAllActiveRuns, getActiveRunIds } from './runners/manager.js';
-import { getActiveWriteOperationCount, getPendingRunStartCount } from './runners/runtime-state.js';
+import {
+  getActiveWriteOperationCount,
+  getPendingRunStartCount,
+  isServerShuttingDown,
+  markServerShuttingDown,
+} from './runners/runtime-state.js';
 import { isUpdateInProgress, RESTART_EXIT_CODE, setUpdaterRestartHandler } from './updater/service.js';
 
 ensureDataDirs();
@@ -53,6 +60,10 @@ app.use((req, res, next) => {
 
   const isMutating = !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
   if (isMutating) {
+    if (isServerShuttingDown()) {
+      res.status(503).json({ error: '服务正在关闭或重启，暂不接受新的写操作，请稍后重试' });
+      return;
+    }
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
     const fetchSite =
       typeof req.headers['sec-fetch-site'] === 'string'
@@ -378,6 +389,30 @@ const server = app.listen(PORT, '127.0.0.1', () => {
   if (recoveredCount > 0) {
     console.log(`[codeup-auto] Recovered ${recoveredCount} stale running task(s) from previous session.`);
   }
+  const sweptTemps = sweepStaleRunnerTempFiles();
+  if (sweptTemps.removed > 0) {
+    console.log(
+      `[codeup-auto] Swept ${sweptTemps.removed} stale runner temp file(s) from run-assets.`
+    );
+  }
+  void cleanupOrphanMergeWorktrees()
+    .then(({ removed, remaining, details }) => {
+      if (removed > 0 || remaining > 0) {
+        console.log(
+          `[codeup-auto] Temporary merge worktree sweep: removed=${removed}, remaining=${remaining}`
+        );
+      }
+      for (const item of details || []) {
+        if (item.status === 'remaining') {
+          console.warn(
+            `[codeup-auto] Retained temporary merge worktree: path=${item.worktreePath} branch=${item.targetBranch || '-'} phase=${item.phase || '-'} reason=${item.reason || 'unknown'}`
+          );
+        }
+      }
+    })
+    .catch((err) => {
+      console.warn('[codeup-auto] Temporary merge worktree sweep failed:', err);
+    });
   const url = `http://127.0.0.1:${PORT}`;
   console.log(`[codeup-auto] Server running at ${url}`);
   if (shouldOpenBrowser) {
@@ -399,24 +434,45 @@ server.on('error', (err: NodeJS.ErrnoException) => {
 server.requestTimeout = 0;
 server.headersTimeout = 65_000;
 
-let shuttingDown = false;
 function handleShutdown(signal: string, exitCode = 0): void {
-  if (shuttingDown) return;
-  shuttingDown = true;
+  if (isServerShuttingDown()) return;
+  markServerShuttingDown();
   console.log(`[codeup-auto] Received ${signal}, shutting down active runs...`);
   try {
-    abortAllActiveRuns();
+    abortAllActiveRuns('shutdown');
   } catch {
     // ignore
   }
-  releaseDbInstanceLock();
-  server.close(() => {
+  const finalizeExit = () => {
+    releaseDbInstanceLock();
     process.exit(exitCode);
+  };
+  let closed = false;
+  server.close(() => {
+    closed = true;
   });
-  // Drop open SSE keep-alive sockets immediately so restart never hits EADDRINUSE
-  server.closeAllConnections?.();
-  const forceExit = setTimeout(() => process.exit(exitCode), 2_000);
-  forceExit.unref();
+  // Drop idle/SSE keep-alive sockets so restart never hangs on EADDRINUSE
+  server.closeIdleConnections?.();
+  const maxWaitMs = 8_000;
+  const startedAt = Date.now();
+  const poll = setInterval(() => {
+    const remainingWrites = getActiveWriteOperationCount();
+    const elapsed = Date.now() - startedAt;
+    if (remainingWrites === 0 && (closed || elapsed >= 1_500)) {
+      clearInterval(poll);
+      server.closeAllConnections?.();
+      finalizeExit();
+      return;
+    }
+    if (elapsed >= maxWaitMs) {
+      clearInterval(poll);
+      console.warn(
+        `[codeup-auto] Shutdown wait timed out after ${maxWaitMs}ms with ${remainingWrites} active write operation(s); exiting.`
+      );
+      server.closeAllConnections?.();
+      finalizeExit();
+    }
+  }, 150);
 }
 
 process.on('exit', releaseDbInstanceLock);

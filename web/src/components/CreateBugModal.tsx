@@ -46,7 +46,7 @@ import {
   MAX_BUG_TOTAL_EMBED_BYTES,
   pickInitialBugScreenshots,
 } from '../utils/runListSync';
-export { matchPriorityOptionRegex };
+import { formatBytes } from '../utils/format';
 import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
 import { MarkdownView } from './MarkdownView';
 
@@ -107,8 +107,7 @@ const BUILTIN_HANDLED_FIELD_IDS = new Set([
 const SUPPORTED_CUSTOM_FORMATS = new Set(['string', 'int', 'float', 'date', 'list', 'input']);
 
 function formatFileSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return formatBytes(bytes, { kbDecimals: 0, mbDecimals: 2 });
 }
 
 function isSupportedCustomField(f: YunxiaoWorkitemField): boolean {
@@ -211,6 +210,16 @@ export function CreateBugModal({
   const relationSeqRef = useRef(0);
   const participantBoxRef = useRef<HTMLDivElement | null>(null);
   const relationBoxRef = useRef<HTMLDivElement | null>(null);
+  const workitemDefaultsRef = useRef({
+    isTestcase: Boolean(workitem?.isTestcase),
+    assignedToId: workitem?.assignedToId || '',
+    priority: workitem?.priority || '',
+  });
+  workitemDefaultsRef.current = {
+    isTestcase: Boolean(workitem?.isTestcase),
+    assignedToId: workitem?.assignedToId || '',
+    priority: workitem?.priority || '',
+  };
 
   const isScratchRun = run?.repo_id === SCRATCH_REPO_ID;
 
@@ -298,6 +307,12 @@ export function CreateBugModal({
       modalSessionRef.current += 1;
       contextSeqRef.current += 1;
       shotsSeqRef.current += 1;
+      relationSeqRef.current += 1;
+      setSubmitting(false);
+      setLoadingMeta(false);
+      setLoadingFields(false);
+      setLoadingShots(false);
+      setLoadingRelations(false);
       return;
     }
     modalSessionRef.current += 1;
@@ -401,6 +416,8 @@ export function CreateBugModal({
       setFields([]);
       setCustomValues({});
       setFieldsErr('');
+      setLoadingMeta(false);
+      setLoadingFields(false);
       return;
     }
     const ctxSeq = ++contextSeqRef.current;
@@ -433,8 +450,8 @@ export function CreateBugModal({
           setCustomValues(
             resolveInitialCustomValues(
               res.fields || [],
-              workitem?.priority,
-              Boolean(workitem?.isTestcase)
+              workitemDefaultsRef.current.priority,
+              workitemDefaultsRef.current.isTestcase
             )
           );
         }
@@ -467,8 +484,10 @@ export function CreateBugModal({
         }
         const resolvedAssignee =
           (savedAssignee && memberIds.has(savedAssignee) ? savedAssignee : '') ||
-          (!workitem?.isTestcase && workitem?.assignedToId && memberIds.has(workitem.assignedToId)
-            ? workitem.assignedToId
+          (!workitemDefaultsRef.current.isTestcase &&
+          workitemDefaultsRef.current.assignedToId &&
+          memberIds.has(workitemDefaultsRef.current.assignedToId)
+            ? workitemDefaultsRef.current.assignedToId
             : '');
         setAssignedTo(resolvedAssignee);
       })
@@ -495,9 +514,6 @@ export function CreateBugModal({
     metaReloadTick,
     defaultSprintId,
     currentUserId,
-    workitem?.isTestcase,
-    workitem?.assignedToId,
-    workitem?.priority,
   ]);
 
   // Debounced search for related workitems/bugs when dropdown is open or query/category changes

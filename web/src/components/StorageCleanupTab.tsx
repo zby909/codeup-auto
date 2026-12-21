@@ -15,6 +15,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api } from '../api';
+import { formatBytes } from '../utils/format';
 import { confirmDialog } from './ConfirmDialogHost';
 import type { StorageCleanupResult, StorageOverview, StorageWorktreeItem } from '../types';
 
@@ -35,14 +36,6 @@ function formatRunStatusLabel(status?: string): string {
   }
 }
 
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
 interface StorageCleanupTabProps {
   onCleaned?: () => Promise<void>;
 }
@@ -51,10 +44,12 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
   const [overview, setOverview] = useState<StorageOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [cleaning, setCleaning] = useState(false);
+  const [cleaningMergeOrphans, setCleaningMergeOrphans] = useState(false);
   const [deletingName, setDeletingName] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [lastResult, setLastResult] = useState<StorageCleanupResult | null>(null);
   const [manualResult, setManualResult] = useState<{ name: string; freedBytes: number } | null>(null);
+  const [mergeSweepMsg, setMergeSweepMsg] = useState('');
 
   const [optWorktrees, setOptWorktrees] = useState(true);
   const [optPiSessions, setOptPiSessions] = useState(true);
@@ -202,6 +197,24 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setDeletingName(null);
+    }
+  };
+
+  const handleSweepOrphanMergeWorktrees = async () => {
+    if (cleaning || cleaningMergeOrphans || deletingName !== null) return;
+    setCleaningMergeOrphans(true);
+    setError('');
+    setMergeSweepMsg('');
+    try {
+      const res = await api.cleanupMergeWorktrees();
+      setOverview(res.overview);
+      setMergeSweepMsg(
+        `已完成安全巡检：清理 ${res.removed} 个孤儿临时合并目录，保留 ${res.remaining} 个（待人工核对与隔离记录均不会被删除）。`
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCleaningMergeOrphans(false);
     }
   };
 
@@ -579,6 +592,115 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
           </label>
         </div>
       )}
+
+      {overview?.mergeArtifacts &&
+        (overview.mergeArtifacts.mergeWorktreesCount > 0 ||
+          overview.mergeArtifacts.manualReviewItems.length > 0 ||
+          overview.mergeArtifacts.quarantineItems.length > 0 ||
+          overview.mergeArtifacts.receiptCount > 0 ||
+          overview.mergeArtifacts.warnings.length > 0) && (() => {
+          const ma = overview.mergeArtifacts;
+          return (
+          <div className="rounded-xl border border-[#E5E7EB] bg-[#FAFAFA] px-3.5 py-3 space-y-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-[#171717]">
+                <FolderGit2 className="w-3.5 h-3.5 text-[#52525B]" />
+                <span>合并临时工作区与保护记录诊断（只读安全视图）</span>
+              </div>
+              <button
+                type="button"
+                disabled={cleaning || cleaningMergeOrphans || deletingName !== null}
+                onClick={() => void handleSweepOrphanMergeWorktrees()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11px] font-medium text-[#171717] cursor-pointer transition disabled:opacity-45"
+                title="仅安全清理已无活动合并任务的孤儿临时目录；自动跳过所有待人工核对（manual-review）与隔离记录"
+              >
+                {cleaningMergeOrphans ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3 h-3" />
+                )}
+                <span>清理孤儿合并目录</span>
+              </button>
+            </div>
+            <div className="text-[11px] text-[#52525B] flex items-center gap-3 flex-wrap">
+              <span>
+                临时合并目录：
+                <strong className="font-mono text-[#171717]">
+                  {ma.mergeWorktreesCount}
+                </strong>{' '}
+                个（{formatBytes(ma.mergeWorktreesBytes)}）
+              </span>
+              <span>
+                合并凭据：
+                <strong className="font-mono text-[#171717]">
+                  {ma.receiptCount}
+                </strong>{' '}
+                条
+              </span>
+              <span>
+                待人工核对：
+                <strong className="font-mono text-[#171717]">
+                  {ma.manualReviewItems.length}
+                </strong>{' '}
+                项
+              </span>
+              <span>
+                Rebase 隔离记录：
+                <strong className="font-mono text-[#171717]">
+                  {ma.quarantineItems.length}
+                </strong>{' '}
+                项
+              </span>
+            </div>
+            {mergeSweepMsg && (
+              <div className="text-[11px] text-emerald-700 font-medium">{mergeSweepMsg}</div>
+            )}
+            {ma.warnings.length > 0 && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800 space-y-0.5">
+                {ma.warnings.map((w, idx) => (
+                  <div key={idx}>• {w}</div>
+                ))}
+              </div>
+            )}
+            {ma.manualReviewItems.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[11px] font-medium text-amber-800">
+                  待人工核对的临时合并工作区（自动清理已保护保留）：
+                </div>
+                {ma.manualReviewItems.map((item) => (
+                  <div
+                    key={item.worktreePath}
+                    className="rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 text-[11px] space-y-0.5"
+                  >
+                    <div className="font-mono text-[#171717] break-all">
+                      {item.worktreePath} ({item.targetBranch})
+                    </div>
+                    <div className="text-[#52525B]">{item.reason}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {ma.quarantineItems.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[11px] font-medium text-rose-700">
+                  已隔离的异常 Rebase 提交（重试合并会自动拦截，核对/回滚源分支后自动解除）：
+                </div>
+                {ma.quarantineItems.map((q) => (
+                  <div
+                    key={`${q.sourceBranch}-${q.taintedSha}`}
+                    className="rounded-lg border border-rose-200 bg-white px-2.5 py-1.5 text-[11px] space-y-0.5"
+                  >
+                    <div className="font-mono text-[#171717]">
+                      {q.sourceBranch} · {q.taintedSha.slice(0, 7)}（原提交 {q.origSha.slice(0, 7)}）
+                    </div>
+                    <div className="text-[#52525B]">{q.reason}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+          );
+        })()}
 
       {/* Action Footer */}
       <div className="flex items-center justify-between gap-3 pt-1">

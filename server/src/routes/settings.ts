@@ -37,6 +37,7 @@ import { detectAvailableClis } from '../runners/detect.js';
 import { validateOptionalCliArg } from '../runners/context-sync.js';
 import { getRunnerModelsCatalog } from '../runners/models.js';
 import {
+  cleanupOrphanMergeWorktreesForStorage,
   cleanupStorage,
   getStorageOverview,
   removeStorageWorktree,
@@ -578,6 +579,20 @@ settingsRouter.post('/storage/cleanup', async (req, res, next) => {
   }
 });
 
+settingsRouter.post('/storage/cleanup-merge-worktrees', async (_req, res, next) => {
+  try {
+    assertUpdateIdle();
+    const result = await cleanupOrphanMergeWorktreesForStorage();
+    res.json(result);
+  } catch (err) {
+    if (err instanceof StorageActionError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    next(err);
+  }
+});
+
 settingsRouter.post('/storage/worktree/remove', async (req, res, next) => {
   try {
     assertUpdateIdle();
@@ -597,15 +612,6 @@ settingsRouter.post('/storage/worktree/remove', async (req, res, next) => {
     next(err);
   }
 });
-
-function safeUrlOrigin(raw: string): string {
-  if (!raw || !raw.trim()) return '';
-  try {
-    return new URL(raw.trim()).origin.toLowerCase();
-  } catch {
-    return '';
-  }
-}
 
 function saveTestEnvFromBody(
   body: Record<string, unknown>,
@@ -644,10 +650,10 @@ function saveTestEnvFromBody(
   }
 
   // Guard against silently carrying over old credentials when the site origin (or effective login target origin) changes
-  const oldBaseOrigin = existing ? safeUrlOrigin(existing.base_url) : '';
-  const newBaseOrigin = safeUrlOrigin(baseUrl);
-  const oldLoginOrigin = existing ? safeUrlOrigin(existing.login_url) : '';
-  const newLoginOrigin = safeUrlOrigin(loginUrl);
+  const oldBaseOrigin = existing ? getOriginSafe(existing.base_url) : '';
+  const newBaseOrigin = getOriginSafe(baseUrl);
+  const oldLoginOrigin = existing ? getOriginSafe(existing.login_url) : '';
+  const newLoginOrigin = getOriginSafe(loginUrl);
   const oldEffectiveLoginOrigin = oldLoginOrigin || oldBaseOrigin;
   const newEffectiveLoginOrigin = newLoginOrigin || newBaseOrigin;
   // Compare site base origin and effective login target origin (so adding a same-origin login_url
@@ -793,6 +799,13 @@ settingsRouter.patch('/test-envs/:id/token', (req, res) => {
   const existing = getTestEnvProfileById(req.params.id);
   if (!existing) {
     res.status(404).json({ error: '未找到对应的测试环境预设' });
+    return;
+  }
+  if (existing.auth_type === 'credentials') {
+    res.status(400).json({
+      error:
+        '当前测试环境使用「账号密码」认证，不支持快捷更新 Token；如需改用 Token / Cookie 注入，请前往测试环境设置修改认证方式',
+    });
     return;
   }
   const body = (req.body || {}) as Record<string, unknown>;

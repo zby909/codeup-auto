@@ -190,6 +190,159 @@ test('delivery state store preserves in-flight commit/merge status and completed
   assert.equal(getRunDeliveryState(runA).mergeResult, null);
 });
 
+test('buildMergeResultState accurately maps warn/unknown/push-only/alreadyDelivered and canPromoteFromBase eligibility', async () => {
+  const {
+    buildMergeResultState,
+    clearRunDeliveryDraft,
+    getRunDeliveryState,
+    patchRunDeliveryState,
+  } = await tsImport('../../web/src/components/diff/deliveryHelpers.ts', import.meta.url);
+
+  const ctx = { requestBranchName: 'ai/feat-1', requestBaseBranch: 'develop' };
+
+  // 1. Push failed after local merge -> warn, chip "已合并 · 待推送", promote blocked, deduplicates pushError
+  const pushFailed = buildMergeResultState(
+    {
+      sourceBranch: 'ai/feat-1',
+      targetBranch: 'develop',
+      pushed: false,
+      strategy: 'temporary-worktree',
+      localMerged: true,
+      pushStatus: 'failed',
+      retryablePush: true,
+      targetSha: 'abcdef1234567890',
+      pushError: 'hook declined',
+      warnings: ['远程未变化，可重试'],
+      output: '已自动将隔离分支 ai/feat-1 rebase 到最新 develop（1111111 → abcdef1，线性 Fast-Forward）',
+    },
+    ctx
+  );
+  assert.equal(pushFailed.type, 'warn');
+  assert.equal(pushFailed.chipLabel, '已合并 · 待推送');
+  assert.equal(pushFailed.localMerged, true);
+  assert.equal(pushFailed.canPromoteFromBase, false);
+  assert.match(pushFailed.text, /abcdef1/);
+  assert.match(pushFailed.text, /rebase 到最新 develop/);
+  assert.match(pushFailed.text, /推送详情：hook declined/);
+
+  // 2. Push unknown -> warn, chip "已合并 · 推送待确认", promote blocked
+  const pushUnknown = buildMergeResultState(
+    {
+      sourceBranch: 'ai/feat-1',
+      targetBranch: 'develop',
+      pushed: false,
+      strategy: 'temporary-worktree',
+      localMerged: true,
+      pushStatus: 'unknown',
+      targetSha: 'abcdef1234567890',
+      output: '',
+    },
+    ctx
+  );
+  assert.equal(pushUnknown.type, 'warn');
+  assert.equal(pushUnknown.chipLabel, '已合并 · 推送待确认');
+  assert.equal(pushUnknown.canPromoteFromBase, false);
+
+  // 3. Push-only retry failed again -> preserves localMerged & warn state
+  const retryFailed = buildMergeResultState(
+    {
+      sourceBranch: 'ai/feat-1',
+      targetBranch: 'develop',
+      pushed: false,
+      strategy: 'push-only',
+      localMerged: false,
+      localResultPresent: true,
+      pushStatus: 'failed',
+      retryablePush: true,
+      output: '',
+    },
+    ctx
+  );
+  assert.equal(retryFailed.type, 'warn');
+  assert.equal(retryFailed.localMerged, true);
+  assert.equal(retryFailed.chipLabel, '已合并 · 待推送');
+
+  // 4. Push-only alreadyDelivered -> says 无需重复推送, NOT 已补推
+  const already = buildMergeResultState(
+    {
+      sourceBranch: 'ai/feat-1',
+      targetBranch: 'develop',
+      pushed: true,
+      strategy: 'push-only',
+      localMerged: false,
+      localResultPresent: true,
+      pushPerformed: false,
+      alreadyDelivered: true,
+      pushStatus: 'succeeded',
+      output: '',
+    },
+    ctx
+  );
+  assert.equal(already.type, 'ok');
+  assert.match(already.text, /无需重复推送/);
+  assert.ok(!/已补推/.test(already.text));
+
+  // 5. Blocking warning codes disable promote; TEMP_CLEANUP_PENDING alone keeps promote enabled
+  const localAhead = buildMergeResultState(
+    {
+      sourceBranch: 'ai/feat-1',
+      targetBranch: 'develop',
+      pushed: false,
+      strategy: 'existing-worktree',
+      targetWorktreePath: 'D:/repo/main',
+      localMerged: true,
+      pushStatus: 'not-requested',
+      warnings: ['本地领先'],
+      warningCodes: ['LOCAL_TARGET_AHEAD'],
+      output: '',
+    },
+    ctx
+  );
+  assert.equal(localAhead.type, 'warn');
+  assert.equal(localAhead.canPromoteFromBase, false);
+  assert.match(localAhead.text, /D:\/repo\/main/);
+
+  const unverified = buildMergeResultState(
+    {
+      sourceBranch: 'ai/feat-1',
+      targetBranch: 'develop',
+      pushed: false,
+      localMerged: true,
+      pushStatus: 'not-requested',
+      warnings: ['fetch failed'],
+      warningCodes: ['REMOTE_BASE_UNVERIFIED'],
+      output: '',
+    },
+    ctx
+  );
+  assert.equal(unverified.canPromoteFromBase, false);
+
+  const cleanupOnly = buildMergeResultState(
+    {
+      sourceBranch: 'ai/feat-1',
+      targetBranch: 'develop',
+      pushed: true,
+      localMerged: true,
+      pushStatus: 'succeeded',
+      warnings: ['临时目录清理失败'],
+      warningCodes: ['TEMP_CLEANUP_PENDING'],
+      output: '',
+    },
+    ctx
+  );
+  assert.equal(cleanupOnly.type, 'warn');
+  assert.equal(cleanupOnly.canPromoteFromBase, true);
+
+  // 6. Cross-task switch preserves warn state on runA without polluting runB
+  clearRunDeliveryDraft('run-m-a');
+  clearRunDeliveryDraft('run-m-b');
+  patchRunDeliveryState('run-m-a', { submitting: null, mergeResult: pushFailed });
+  assert.equal(getRunDeliveryState('run-m-a').mergeResult?.chipLabel, '已合并 · 待推送');
+  assert.equal(getRunDeliveryState('run-m-b').mergeResult, null);
+  clearRunDeliveryDraft('run-m-a');
+  clearRunDeliveryDraft('run-m-b');
+});
+
 test('togglePresetInText safely appends and removes only standalone lines/blocks without corrupting prose or code fences', async () => {
   const { hasPresetInText, togglePresetInText } = await tsImport(
     '../../web/src/utils/quickPrompts.ts',
@@ -499,4 +652,77 @@ test('pickInitialBugScreenshots restricts specific-report sandbox picks strictly
     pickInitialBugScreenshots(shots, { isScratchRun: false, hasReportEventSeq: false }),
     ['/ws/r1.png']
   );
+});
+
+test('evictDeletedRunFromListItem and mergeWorkitemRefreshItem prevent phantom deleted runs on sidebar', async () => {
+  const { evictDeletedRunFromListItem, mergeWorkitemRefreshItem } = await tsImport(
+    '../../web/src/utils/runListSync.ts',
+    import.meta.url
+  );
+  const oldRun = {
+    id: 'run-old',
+    workitem_id: 'wi-1',
+    status: 'completed',
+    updated_at: 100,
+    created_at: 90,
+    test_executed_at: 95,
+    test_verdict: 'pass',
+  };
+  const deletedRun = {
+    id: 'run-del',
+    workitem_id: 'wi-1',
+    status: 'failed',
+    updated_at: 200,
+    created_at: 190,
+    test_executed_at: 195,
+    test_verdict: 'fail',
+  };
+  const card = { id: 'wi-1', latestRun: deletedRun, latestTestRun: deletedRun };
+  const evicted = evictDeletedRunFromListItem(card, 'wi-1', 'run-del', [oldRun]);
+  assert.equal(evicted.latestRun?.id, 'run-old');
+  assert.equal(evicted.latestTestRun?.id, 'run-old');
+
+  const evictedEmpty = evictDeletedRunFromListItem(card, 'wi-1', 'run-del', []);
+  assert.equal(evictedEmpty.latestRun, null);
+  assert.equal(evictedEmpty.latestTestRun, null);
+
+  // Background refresh returning no runs MUST NOT resurrect a deleted run
+  const refreshedNoRuns = mergeWorkitemRefreshItem(
+    { id: 'wi-1', latestRun: null, latestTestRun: null },
+    card,
+    new Set(['run-del'])
+  );
+  assert.equal(refreshedNoRuns.latestRun, null);
+  assert.equal(refreshedNoRuns.latestTestRun, null);
+
+  // Background refresh with stale older snapshot preserves newer SSE latestRun & latestTestRun
+  const freshStale = {
+    id: 'wi-1',
+    latestRun: oldRun,
+    latestTestRun: oldRun,
+  };
+  const newerSse = {
+    id: 'wi-1',
+    latestRun: { ...deletedRun, id: 'run-new' },
+    latestTestRun: { ...deletedRun, id: 'run-new' },
+  };
+  const merged = mergeWorkitemRefreshItem(freshStale, newerSse, new Set());
+  assert.equal(merged.latestRun?.id, 'run-new');
+  assert.equal(merged.latestTestRun?.id, 'run-new');
+});
+
+test('shared formatBytes and parseJsonMeta handle edge inputs safely', async () => {
+  const { formatBytes, parseJsonMeta } = await tsImport(
+    '../../web/src/utils/format.ts',
+    import.meta.url
+  );
+  assert.equal(formatBytes(0), '0 B');
+  assert.equal(formatBytes(0, { emptyWhenZero: true }), '');
+  assert.equal(formatBytes(512), '512 B');
+  assert.equal(formatBytes(2048, { kbDecimals: 0 }), '2 KB');
+  assert.equal(formatBytes(1536), '1.5 KB');
+  assert.equal(formatBytes(2 * 1024 * 1024, { mbDecimals: 2 }), '2.00 MB');
+  assert.deepEqual(parseJsonMeta('{"a":1}'), { a: 1 });
+  assert.deepEqual(parseJsonMeta('[1,2]'), {});
+  assert.deepEqual(parseJsonMeta('{bad'), {});
 });

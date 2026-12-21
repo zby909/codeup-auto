@@ -30,6 +30,7 @@ import {
   DEFAULT_QUICK_PROMPT_PRESETS,
   DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS,
 } from './TaskDetailPane';
+import { DOC_ACCEPT, readFileAsDataUrl } from '../utils/format';
 import { hasPresetInText, togglePresetInText } from '../utils/quickPrompts';
 import {
   SCRATCH_REPO_ID,
@@ -375,8 +376,8 @@ function TestEnvInlineStatusCard({
         </div>
       )}
 
-      {/* JWT Expiry Status */}
-      {liveJwtSummary.status !== 'none' && (
+      {/* JWT Expiry Status & Token Update Feedback */}
+      {liveJwtSummary.status !== 'none' ? (
         <div
           className={`flex items-center gap-1 text-[10.5px] font-medium ${
             liveJwtSummary.status === 'expired'
@@ -398,7 +399,12 @@ function TestEnvInlineStatusCard({
           <span>{liveJwtSummary.label}</span>
           {tokenMsg && <span className="text-emerald-700 ml-1">· {tokenMsg}</span>}
         </div>
-      )}
+      ) : tokenMsg ? (
+        <div className="flex items-center gap-1 text-[10.5px] font-medium text-emerald-700">
+          <CheckCircle2 className="w-3 h-3 shrink-0" />
+          <span>{tokenMsg}</span>
+        </div>
+      ) : null}
 
       {/* CDP Probe & 1-Click Launch */}
       {env.browser_mode === 'cdp_reuse' && (
@@ -1052,17 +1058,9 @@ const SHORT_RUNNER_LABEL: Record<RunnerType, string> = {
 const MODAL_FIELD_CLS =
   'w-full bg-white border border-[#E4E4E7] rounded-md px-2.5 py-1.5 text-xs text-[#111113] focus:outline-none focus:border-[#18181B] transition';
 
-const MODAL_DOC_ACCEPT =
-  '.html,.htm,.mhtml,.mht,.md,.txt,.json,.yaml,.yml,.csv,.sql,.xml,.log';
+const MODAL_DOC_ACCEPT = DOC_ACCEPT;
 
-function readModalFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error(`读取文件失败: ${file.name}`));
-    reader.readAsDataURL(file);
-  });
-}
+const readModalFileAsDataUrl = readFileAsDataUrl;
 
 interface NewRunModalProps extends LaunchConfigProps {
   open: boolean;

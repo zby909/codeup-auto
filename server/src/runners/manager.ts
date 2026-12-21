@@ -108,11 +108,18 @@ import {
 import {
   broadcastToRun,
   recordAndEmit,
+  sanitizeRunForClient,
   subscribeGlobalStream,
   subscribeRunStream,
   updateAndBroadcastRun,
 } from './stream-hub.js';
-import type { PermissionMode, RunMode, RunnerType, WorkspaceMode } from './types.js';
+import type {
+  PermissionMode,
+  RunAbortReason,
+  RunMode,
+  RunnerType,
+  WorkspaceMode,
+} from './types.js';
 
 export type { QueuedFollowupItem };
 export {
@@ -150,6 +157,89 @@ export interface ContinueTaskInput {
 }
 
 const drainingQueueRuns = new Set<string>();
+
+/**
+ * Unified pre-spawn abort finalizer for `PendingRunGuard`.
+ * Separates queue retention semantics (handled by monotonic `abortReason` in `continueTaskRun`)
+ * from DB status finalization:
+ * - `shutdown`: server startup recovery owns interrupted runs, do not write `aborted`.
+ * - `steer` while `steeredAbortHandles.has(handle)`: active steer handoff will start replacement turn
+ *   (and `steerTaskRun` timeout/failure paths call `recoverAbortedRunStateIfIdle` if handoff fails).
+ * - `steer` after wait timeout (`steeredAbortHandles` marker cleared): transition DB to `aborted`.
+ * - `delete`: transition DB to `aborted` if the record still exists, so a 409 delete failure
+ *   (e.g. WORKTREE_DIRTY or merge active) or wait timeout never leaves a surviving row stuck in `running`.
+ * - `manual`: transition DB to `aborted`.
+ */
+function finalizePendingAbort(
+  runId: string,
+  pending: PendingRunGuard,
+  manualContent = '用户中止'
+): void {
+  const abortReason = pending.getAbortReason();
+  const steerHandoverActive = steeredAbortHandles.has(pending.handle);
+  pending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
+  if (abortReason === 'shutdown') {
+    return;
+  }
+  if (abortReason === 'steer' && steerHandoverActive) {
+    return;
+  }
+  if (activeHandles.has(runId)) {
+    return;
+  }
+  const curr = getRunById(runId);
+  if (!curr || curr.status !== 'running') {
+    return;
+  }
+  const isSteerTimeout = abortReason === 'steer';
+  const isDeleteAbort = abortReason === 'delete';
+  const errMsg = isSteerTimeout
+    ? '插队切换等待超时，上一轮已中止'
+    : isDeleteAbort
+      ? '删除操作已中止当前轮执行'
+      : '已手动中止执行';
+  recordAndEmit(runId, {
+    kind: 'done',
+    title: '已中止',
+    content: isSteerTimeout || isDeleteAbort ? errMsg : manualContent,
+  });
+  updateAndBroadcastRun(runId, {
+    status: 'aborted',
+    error_message: errMsg,
+  });
+}
+
+function recoverAbortedRunStateIfIdle(runId: string, errMsg: string): void {
+  if (activeHandles.has(runId)) return;
+  const curr = getRunById(runId);
+  if (!curr || curr.status !== 'running') return;
+  recordAndEmit(runId, { kind: 'done', title: '已中止', content: errMsg });
+  updateAndBroadcastRun(runId, { status: 'aborted', error_message: errMsg });
+}
+
+async function raceWithAbortSignal(promise: Promise<unknown>, signal?: AbortSignal): Promise<void> {
+  // Always attach rejection handler upfront so even an already-aborted signal cannot trigger unhandledRejection
+  const safePromise = promise.catch(() => {});
+  if (!signal) {
+    await safePromise;
+    return;
+  }
+  if (signal.aborted) return;
+  let onAbort: (() => void) | null = null;
+  try {
+    await Promise.race([
+      safePromise,
+      new Promise<void>((resolve) => {
+        onAbort = () => resolve();
+        signal.addEventListener('abort', onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+}
 
 async function startQueuedFollowup(
   runId: string,
@@ -458,7 +548,7 @@ export async function startNewTaskRun(input: {
     });
 
     pending = createPendingHandle(runId);
-    broadcastToRun(runId, 'run_status', initialRun);
+    broadcastToRun(runId, 'run_status', sanitizeRunForClient(initialRun));
   } finally {
     pendingRunStarts.delete(startToken);
     if (acquiredDirectLock && repo) {
@@ -516,11 +606,7 @@ export async function startNewTaskRun(input: {
           );
         }
         if (pending.isAborted()) {
-          pending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
-          if (!steeredAbortHandles.has(pending.handle)) {
-            recordAndEmit(runId, { kind: 'done', title: '已中止', content: '任务初始化期间已中止' });
-            updateAndBroadcastRun(runId, { status: 'aborted', error_message: '已手动中止执行' });
-          }
+          finalizePendingAbort(runId, pending, '任务初始化期间已中止');
           return;
         }
         targetDir = direct.worktreePath;
@@ -568,11 +654,7 @@ export async function startNewTaskRun(input: {
         });
 
         if (pending.isAborted()) {
-          pending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
-          if (!steeredAbortHandles.has(pending.handle)) {
-            recordAndEmit(runId, { kind: 'done', title: '已中止', content: '任务初始化期间已中止' });
-            updateAndBroadcastRun(runId, { status: 'aborted', error_message: '已手动中止执行' });
-          }
+          finalizePendingAbort(runId, pending, '任务初始化期间已中止');
           return;
         }
 
@@ -586,11 +668,7 @@ export async function startNewTaskRun(input: {
       const yunxiaoImgRes = await saveWorkitemImagesWithTracking(workitem, runId);
       const yunxiaoImagePaths = yunxiaoImgRes.paths;
       if (pending.isAborted()) {
-        pending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
-        if (!steeredAbortHandles.has(pending.handle)) {
-          recordAndEmit(runId, { kind: 'done', title: '已中止', content: '任务初始化期间已中止' });
-          updateAndBroadcastRun(runId, { status: 'aborted', error_message: '已手动中止执行' });
-        }
+        finalizePendingAbort(runId, pending, '任务初始化期间已中止');
         return;
       }
       const validUserImageFiles = resolveValidUploadImageFilenames(input.userImageFiles);
@@ -755,12 +833,12 @@ export async function startNewTaskRun(input: {
         },
       });
     } catch (err: unknown) {
-      pending.finish({
-        exitCode: 1,
-        summary: '',
-        error: err instanceof Error ? err.message : String(err),
-      });
+      if (pending.isAborted()) {
+        finalizePendingAbort(runId, pending, '用户中止');
+        return;
+      }
       const message = err instanceof Error ? err.message : String(err);
+      pending.finish({ exitCode: 1, summary: '', error: message });
       recordAndEmit(runId, { kind: 'error', title: '任务初始化失败', content: message });
       updateAndBroadcastRun(runId, { status: 'failed', error_message: message });
     }
@@ -1044,21 +1122,33 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
     if (composerImagePaths.length > 0) badges.push(`附带 ${composerImagePaths.length} 张截图`);
     if (composerAttachments.length > 0) badges.push(`附带 ${composerAttachments.length} 份文档`);
 
-    recordAndEmit(existing.id, {
-      kind: 'user',
-      title: input.steeredFromAbort
-        ? '立即插队追问（已中止上一轮）'
-        : input.fromQueue
-          ? '排队追问（自动出队执行）'
-          : nextMode === 'execute' && existing.mode === 'plan'
-            ? '确认方案 → 开始编码执行'
-            : '人工追问 / 补充指令',
-      content:
-        badges.length > 0
-          ? `${input.message.trim()}\n\n[${badges.join(' · ')}]`
-          : input.message.trim(),
-      meta: validComposerImages.length > 0 ? { userImageFiles: validComposerImages } : undefined,
-    });
+    const bubbleRunId = existing.id;
+    const bubblePrevMode = existing.mode;
+    let userBubbleEmitted = false;
+    const emitUserBubbleOnce = () => {
+      if (userBubbleEmitted) return;
+      userBubbleEmitted = true;
+      recordAndEmit(bubbleRunId, {
+        kind: 'user',
+        title: input.steeredFromAbort
+          ? '立即插队追问（已中止上一轮）'
+          : input.fromQueue
+            ? '排队追问（自动出队执行）'
+            : nextMode === 'execute' && bubblePrevMode === 'plan'
+              ? '确认方案 → 开始编码执行'
+              : '人工追问 / 补充指令',
+        content:
+          badges.length > 0
+            ? `${input.message.trim()}\n\n[${badges.join(' · ')}]`
+            : input.message.trim(),
+        meta: validComposerImages.length > 0 ? { userImageFiles: validComposerImages } : undefined,
+      });
+    };
+    // Direct (non-queued) followups show the user bubble immediately; queued dispatches
+    // defer it until spawn confirmation (or manual abort) so pre-spawn retries never duplicate bubbles.
+    if (!input.finishQueueDispatch) {
+      emitUserBubbleOnce();
+    }
 
     let turn: Promise<void>;
     const existingRepoForContinue =
@@ -1084,11 +1174,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
                 ),
           ]);
           if (capturedPending.isAborted()) {
-            capturedPending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
-            if (!steeredAbortHandles.has(capturedPending.handle)) {
-              recordAndEmit(capturedExisting.id, { kind: 'done', title: '已中止', content: '跨引擎交接期间已中止' });
-              updateAndBroadcastRun(capturedExisting.id, { status: 'aborted', error_message: '已手动中止执行' });
-            }
+            finalizePendingAbort(capturedExisting.id, capturedPending, '跨引擎交接期间已中止');
             return;
           }
           const repo = getRepoById(capturedExisting.repo_id) || null;
@@ -1102,11 +1188,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
               })
             : { paths: [], downloadedFileIds: [], skippedOverflowIds: [] };
           if (capturedPending.isAborted()) {
-            capturedPending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
-            if (!steeredAbortHandles.has(capturedPending.handle)) {
-              recordAndEmit(capturedExisting.id, { kind: 'done', title: '已中止', content: '跨引擎交接期间已中止' });
-              updateAndBroadcastRun(capturedExisting.id, { status: 'aborted', error_message: '已手动中止执行' });
-            }
+            finalizePendingAbort(capturedExisting.id, capturedPending, '跨引擎交接期间已中止');
             return;
           }
           const ctxImgCopy = copyUserImagesWithTracking(
@@ -1233,6 +1315,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             resumeSessionId: undefined,
             expectedPending: capturedPending,
             onLaunched: () => {
+              emitUserBubbleOnce();
               input.finishQueueDispatch?.('delivered');
               const yunxiaoPatch: Partial<RunRecord> = {};
               if (workitem && !workitem.isLocal && !workitem.id.startsWith('mock-')) {
@@ -1262,10 +1345,11 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             },
           });
         } catch (err: unknown) {
-          capturedPending.finish({ exitCode: 1, summary: '' });
-          if (capturedPending.isAborted() && steeredAbortHandles.has(capturedPending.handle)) {
+          if (capturedPending.isAborted()) {
+            finalizePendingAbort(capturedExisting.id, capturedPending, '用户中止');
             return;
           }
+          capturedPending.finish({ exitCode: 1, summary: '' });
           const msg = err instanceof Error ? err.message : String(err);
           recordAndEmit(capturedExisting.id, { kind: 'error', title: '跨引擎交接启动失败', content: msg });
           updateAndBroadcastRun(capturedExisting.id, { status: 'failed', error_message: msg });
@@ -1278,11 +1362,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
         try {
           const latestWorkitem = await fetchLatestYunxiaoWorkitemQuiet(capturedExisting.workitem_id);
           if (capturedPending.isAborted()) {
-            capturedPending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
-            if (!steeredAbortHandles.has(capturedPending.handle)) {
-              recordAndEmit(capturedExisting.id, { kind: 'done', title: '已中止', content: '用户中止' });
-              updateAndBroadcastRun(capturedExisting.id, { status: 'aborted', error_message: '已手动中止执行' });
-            }
+            finalizePendingAbort(capturedExisting.id, capturedPending, '用户中止');
             return;
           }
 
@@ -1301,11 +1381,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             yxDownloadedImgPaths = dlRes.paths;
             yxHandledFileIds = [...dlRes.downloadedFileIds, ...dlRes.skippedOverflowIds];
             if (capturedPending.isAborted()) {
-              capturedPending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
-              if (!steeredAbortHandles.has(capturedPending.handle)) {
-                recordAndEmit(capturedExisting.id, { kind: 'done', title: '已中止', content: '用户中止' });
-                updateAndBroadcastRun(capturedExisting.id, { status: 'aborted', error_message: '已手动中止执行' });
-              }
+              finalizePendingAbort(capturedExisting.id, capturedPending, '用户中止');
               return;
             }
           }
@@ -1443,6 +1519,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             resumeSessionId: capturedExisting.session_id || undefined,
             expectedPending: capturedPending,
             onLaunched: () => {
+              emitUserBubbleOnce();
               input.finishQueueDispatch?.('delivered');
               const yunxiaoPatch: Partial<RunRecord> = {};
               if (latestWorkitem && yxDelta && !latestWorkitem.isLocal && !latestWorkitem.id.startsWith('mock-')) {
@@ -1472,10 +1549,11 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             },
           });
         } catch (err: unknown) {
-          capturedPending.finish({ exitCode: 1, summary: '' });
-          if (capturedPending.isAborted() && steeredAbortHandles.has(capturedPending.handle)) {
+          if (capturedPending.isAborted()) {
+            finalizePendingAbort(capturedExisting.id, capturedPending, '用户中止');
             return;
           }
+          capturedPending.finish({ exitCode: 1, summary: '' });
           const msg = err instanceof Error ? err.message : String(err);
           recordAndEmit(capturedExisting.id, { kind: 'error', title: '续跑启动失败', content: msg });
           updateAndBroadcastRun(capturedExisting.id, { status: 'failed', error_message: msg });
@@ -1484,13 +1562,17 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
     }
 
     // A turn can abort or fail asynchronously before its launch callback runs.
-    // Manual aborts discard the item (the user bubble & abort event are already recorded);
-    // genuine launch failures or steering preemptions restore it to the queue for retry.
+    // ONLY an explicit manual cancellation (`abortReason === 'manual'`) discards the queued item
+    // (emitting its user bubble once). Steer preemptions (including wait timeouts), graceful
+    // shutdowns, and pre-spawn launch failures MUST return `'retry'` so queued work is never lost.
     if (input.finishQueueDispatch) {
       const capturedPending = pending;
       void turn.finally(() => {
         const manuallyAborted =
-          capturedPending.isAborted() && !steeredAbortHandles.has(capturedPending.handle);
+          capturedPending.isAborted() && capturedPending.getAbortReason() === 'manual';
+        if (manuallyAborted) {
+          emitUserBubbleOnce();
+        }
         input.finishQueueDispatch?.(manuallyAborted ? 'delivered' : 'retry');
       });
     }
@@ -1528,26 +1610,34 @@ async function executeTurn(opts: {
   expectedPending?: PendingRunGuard;
   onLaunched?: () => void;
 }): Promise<void> {
-  await getRunnerModelsCatalog().catch(() => {});
   if (opts.expectedPending?.isAborted()) {
-    const wasSteered = steeredAbortHandles.has(opts.expectedPending.handle);
-    opts.expectedPending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
-    if (!wasSteered) {
-      recordAndEmit(opts.runId, { kind: 'done', title: '已中止', content: '用户中止' });
-      updateAndBroadcastRun(opts.runId, { status: 'aborted', error_message: '已手动中止执行' });
-    }
+    finalizePendingAbort(opts.runId, opts.expectedPending, '用户中止');
+    return;
+  }
+  await raceWithAbortSignal(getRunnerModelsCatalog(), opts.expectedPending?.signal);
+  if (opts.expectedPending?.isAborted()) {
+    finalizePendingAbort(opts.runId, opts.expectedPending, '用户中止');
     return;
   }
   const requireWritable = opts.mode === 'execute' && opts.permissionMode !== 'readonly';
   let releaseWriteLock: (() => void) | null = null;
+  const finishEarlyFailure = (err: unknown, errorTitle: string) => {
+    releaseWriteLock?.();
+    releaseWriteLock = null;
+    if (opts.expectedPending?.isAborted()) {
+      finalizePendingAbort(opts.runId, opts.expectedPending, '用户中止');
+      return;
+    }
+    opts.expectedPending?.finish({ exitCode: 1, summary: '' });
+    const msg = err instanceof Error ? err.message : String(err);
+    recordAndEmit(opts.runId, { kind: 'error', title: errorTitle, content: msg });
+    updateAndBroadcastRun(opts.runId, { status: 'failed', error_message: msg });
+  };
   if (requireWritable) {
     try {
       releaseWriteLock = acquireWorkspaceWriteLock(opts.worktreePath, 'AI 编码执行', opts.runId);
     } catch (err: unknown) {
-      opts.expectedPending?.finish({ exitCode: 1, summary: '' });
-      const msg = err instanceof Error ? err.message : String(err);
-      recordAndEmit(opts.runId, { kind: 'error', title: '工作区写锁冲突', content: msg });
-      updateAndBroadcastRun(opts.runId, { status: 'failed', error_message: msg });
+      finishEarlyFailure(err, '工作区写锁冲突');
       return;
     }
   }
@@ -1561,11 +1651,7 @@ async function executeTurn(opts: {
         expectedRepoIdentity: runRecForGuard?.repo_common_dir || undefined,
       });
     } catch (err: unknown) {
-      releaseWriteLock?.();
-      opts.expectedPending?.finish({ exitCode: 1, summary: '' });
-      const msg = err instanceof Error ? err.message : String(err);
-      recordAndEmit(opts.runId, { kind: 'error', title: '分支一致性校验未通过', content: msg });
-      updateAndBroadcastRun(opts.runId, { status: 'failed', error_message: msg });
+      finishEarlyFailure(err, '分支一致性校验未通过');
       return;
     }
   } else if (requireWritable) {
@@ -1583,23 +1669,14 @@ async function executeTurn(opts: {
         }
       }
     } catch (err: unknown) {
-      releaseWriteLock?.();
-      opts.expectedPending?.finish({ exitCode: 1, summary: '' });
-      const msg = err instanceof Error ? err.message : String(err);
-      recordAndEmit(opts.runId, { kind: 'error', title: '目录安全校验未通过', content: msg });
-      updateAndBroadcastRun(opts.runId, { status: 'failed', error_message: msg });
+      finishEarlyFailure(err, '目录安全校验未通过');
       return;
     }
   }
   // Re-check abort flag right AFTER final async precheck so mid-check abort never spawns CLI
   if (opts.expectedPending?.isAborted()) {
     releaseWriteLock?.();
-    const wasSteered = steeredAbortHandles.has(opts.expectedPending.handle);
-    opts.expectedPending.finish({ exitCode: 130, summary: '', error: '已手动中止执行' });
-    if (!wasSteered) {
-      recordAndEmit(opts.runId, { kind: 'done', title: '已中止', content: '用户中止' });
-      updateAndBroadcastRun(opts.runId, { status: 'aborted', error_message: '已手动中止执行' });
-    }
+    finalizePendingAbort(opts.runId, opts.expectedPending, '用户中止');
     return;
   }
   const effectiveTurnModel =
@@ -1669,11 +1746,7 @@ async function executeTurn(opts: {
       },
     });
   } catch (err: unknown) {
-    releaseWriteLock?.();
-    opts.expectedPending?.finish({ exitCode: 1, summary: '' });
-    const msg = err instanceof Error ? err.message : String(err);
-    recordAndEmit(opts.runId, { kind: 'error', title: '启动 CLI 失败', content: msg });
-    updateAndBroadcastRun(opts.runId, { status: 'failed', error_message: msg });
+    finishEarlyFailure(err, '启动 CLI 失败');
     return;
   }
 
@@ -1854,7 +1927,7 @@ export async function steerTaskRun(input: ContinueTaskInput): Promise<{
       });
       if (handle) {
         steeredAbortHandles.add(handle);
-        handle.abort();
+        handle.abort('steer');
         await waitForExit(handle.done, 8_000);
         for (
           let i = 0;
@@ -1868,6 +1941,10 @@ export async function steerTaskRun(input: ContinueTaskInput): Promise<{
         // NEVER forcibly drop a still-running CLI handle or launch a second writer into the same worktree
         if (activeHandles.has(input.runId) || Boolean(getWorkspaceWriteLockOwner(existing.worktree_path))) {
           steeredAbortHandles.delete(handle);
+          // Reverse-race closure: if the old handle already exited while `steeredAbortHandles`
+          // suppressed its terminal DB update (e.g. a concurrent common-repo merge held the workspace
+          // lock until timeout), transition DB out of `running` now.
+          recoverAbortedRunStateIfIdle(input.runId, '插队切换等待超时，上一轮已中止');
           throw Object.assign(
             new Error('上一轮 CLI 进程仍在退出中，为避免并发修改同一工作区，请稍候几秒后重试'),
             { status: 409 }
@@ -1912,21 +1989,22 @@ export async function runQueuedFollowupNow(
   return { run, queue: getRunQueue(runId) };
 }
 
-export function abortTaskRun(runId: string): boolean {
+export function abortTaskRun(runId: string, reason: RunAbortReason = 'manual'): boolean {
   const handle = activeHandles.get(runId);
   if (!handle) return false;
-  handle.abort();
+  handle.abort(reason);
   return true;
 }
 
 export async function abortAndWaitRun(
   runId: string,
-  timeoutMs = 6_000
+  timeoutMs = 6_000,
+  reason: RunAbortReason = 'manual'
 ): Promise<{ aborted: boolean; exited: boolean }> {
   const handle = activeHandles.get(runId);
   if (!handle) return { aborted: false, exited: !activeHandles.has(runId) };
   const deadline = Date.now() + Math.max(0, timeoutMs);
-  handle.abort();
+  handle.abort(reason);
   await waitForExit(handle.done, timeoutMs);
   while (activeHandles.has(runId) && Date.now() < deadline) {
     await sleepMs(50);
@@ -1936,10 +2014,10 @@ export async function abortAndWaitRun(
   return { aborted: true, exited };
 }
 
-export function abortAllActiveRuns(): void {
+export function abortAllActiveRuns(reason: RunAbortReason = 'shutdown'): void {
   for (const handle of activeHandles.values()) {
     try {
-      handle.abort();
+      handle.abort(reason);
     } catch {
       // ignore
     }

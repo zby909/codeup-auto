@@ -32,6 +32,8 @@ import { WorkspaceHeader } from './components/WorkspaceHeader';
 import { contiguousWindowEnd, mergeEventsBySeq } from './utils/runEvents';
 import {
   applyRunUpdateToListItem,
+  evictDeletedRunFromListItem,
+  mergeWorkitemRefreshItem,
   pickNextLatestRun,
   pickNextLatestTestRun,
   resolveRetestTestEnvChoice,
@@ -542,6 +544,9 @@ export default function App() {
   const retestReqSeqRef = useRef(0);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [taskRuns, setTaskRuns] = useState<RunRecord[]>([]);
+  const taskRunsRef = useRef<RunRecord[]>([]);
+  taskRunsRef.current = taskRuns;
+  const recentlyDeletedRunIdsRef = useRef<Set<string>>(new Set());
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeRun, setActiveRun] = useState<RunRecord | null>(null);
   const [activeRunBugs, setActiveRunBugs] = useState<RunBugRecord[]>([]);
@@ -1541,8 +1546,13 @@ export default function App() {
     }
   }, []);
 
+  type ResyncActiveRunOpts = {
+    seenSeqs?: Set<number>;
+    drainPending?: () => RunEventRecord[];
+    onSnapshot?: (run: RunRecord) => void;
+  };
   const resyncInFlightRef = useRef<Set<string>>(new Set());
-  const resyncPendingRef = useRef<Set<string>>(new Set());
+  const resyncPendingRef = useRef<Map<string, ResyncActiveRunOpts | undefined>>(new Map());
   const prevStreamingRunIdRef = useRef<string | null>(null);
 
   const syncRunSnapshotToLists = useCallback(
@@ -1579,18 +1589,26 @@ export default function App() {
   );
 
   const resyncActiveRun = useCallback(
-    async (
-      reqRunId: string,
-      opts?: {
-        seenSeqs?: Set<number>;
-        drainPending?: () => RunEventRecord[];
-        onSnapshot?: (run: RunRecord) => void;
-      }
-    ) => {
+    async (reqRunId: string, opts?: ResyncActiveRunOpts) => {
       if (!reqRunId) return;
       if (resyncInFlightRef.current.has(reqRunId)) {
-        // Coalesce trailing resync so completion/onopen snapshots are never dropped while an earlier fetch is in-flight
-        resyncPendingRef.current.add(reqRunId);
+        // Coalesce trailing resync and merge callbacks so SSE seenSeqs / drainPending / onSnapshot are never dropped.
+        const prev = resyncPendingRef.current.get(reqRunId);
+        const merged: ResyncActiveRunOpts | undefined =
+          prev || opts
+            ? {
+                seenSeqs: opts?.seenSeqs ?? prev?.seenSeqs,
+                drainPending: opts?.drainPending ?? prev?.drainPending,
+                onSnapshot:
+                  prev?.onSnapshot && opts?.onSnapshot && prev.onSnapshot !== opts.onSnapshot
+                    ? (r) => {
+                        prev.onSnapshot?.(r);
+                        opts.onSnapshot?.(r);
+                      }
+                    : opts?.onSnapshot ?? prev?.onSnapshot,
+              }
+            : undefined;
+        resyncPendingRef.current.set(reqRunId, merged);
         return;
       }
       resyncInFlightRef.current.add(reqRunId);
@@ -1726,9 +1744,10 @@ export default function App() {
       } finally {
         resyncInFlightRef.current.delete(reqRunId);
         if (resyncPendingRef.current.has(reqRunId)) {
+          const nextOpts = resyncPendingRef.current.get(reqRunId);
           resyncPendingRef.current.delete(reqRunId);
           if (activeRunIdRef.current === reqRunId) {
-            void resyncActiveRun(reqRunId);
+            void resyncActiveRun(reqRunId, nextOpts);
           }
         }
       }
@@ -2235,16 +2254,9 @@ export default function App() {
           lastWorkitemsSyncAtRef.current = Date.now();
           setWorkitems((prev) => {
             const prevById = new Map(prev.map((item) => [item.id, item]));
-            return wiRes.items.map((fresh) => {
-              const old = prevById.get(fresh.id);
-              if (
-                old?.latestRun &&
-                (!fresh.latestRun || old.latestRun.updated_at > fresh.latestRun.updated_at)
-              ) {
-                return { ...fresh, latestRun: old.latestRun };
-              }
-              return fresh;
-            });
+            return wiRes.items.map((fresh) =>
+              mergeWorkitemRefreshItem(fresh, prevById.get(fresh.id), recentlyDeletedRunIdsRef.current)
+            );
           });
           const curDetail = detailRef.current;
           if (curDetail && !curDetail.isLocal) {
@@ -2381,16 +2393,9 @@ export default function App() {
         userImageFiles: (userImagesMapRef.current[launchWid] || []).map((i) => i.filename),
         userAttachmentFiles: (userAttachmentsMapRef.current[launchWid] || []).map((a) => a.filename),
       });
-      setAllRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
-      observeRunStatus(run);
-      setGlobalRunningIds((prev) => (prev.includes(run.id) ? prev : [...prev, run.id]));
-      setTestcases((prev) =>
-        prev.map((item) =>
-          item.workitemId === launchWid ? { ...item, latestRun: run } : item
-        )
-      );
+      syncRunSnapshotToLists(run);
       if (selectedWorkitemIdRef.current === launchWid) {
-        setTaskRuns((prev) => [run, ...prev]);
+        setTaskRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
         setActiveRunId(run.id);
         setActiveRun(run);
         setServerCrossCheckpoint(null);
@@ -3029,10 +3034,24 @@ export default function App() {
     const afterDeleted = async (worktreeWarning?: string) => {
       clearRunComposerDraft(runId);
       clearRunDeliveryDraft(runId);
+      recentlyDeletedRunIdsRef.current.add(runId);
+      if (recentlyDeletedRunIdsRef.current.size > 100) {
+        const oldest = recentlyDeletedRunIdsRef.current.values().next().value;
+        if (oldest) recentlyDeletedRunIdsRef.current.delete(oldest);
+      }
       // Immediately evict deleted run from local React state so UI stays accurate even if remote Yunxiao refresh fails
-      const remainingTaskRuns = taskRuns.filter((r) => r.id !== runId);
-      setAllRuns((prev) => prev.filter((r) => r.id !== runId));
-      setTaskRuns((prev) => prev.filter((r) => r.id !== runId));
+      const remainingTaskRuns = taskRunsRef.current.filter((r) => r.id !== runId);
+      const remainingAllRuns = allRunsRef.current.filter((r) => r.id !== runId);
+      setAllRuns(remainingAllRuns);
+      setTaskRuns(remainingTaskRuns);
+      setWorkitems((prev) =>
+        prev.map((item) => evictDeletedRunFromListItem(item, item.id, runId, remainingAllRuns))
+      );
+      setTestcases((prev) =>
+        prev.map((item) =>
+          evictDeletedRunFromListItem(item, item.workitemId, runId, remainingAllRuns)
+        )
+      );
       if (activeRunIdRef.current === runId) {
         const fallbackRun = remainingTaskRuns[0] || null;
         setActiveRunId(fallbackRun ? fallbackRun.id : null);
@@ -3565,7 +3584,7 @@ export default function App() {
       )}
 
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* 48px Obsidian-Pine Functional Activity Rail (Desktop >= md) */}
+        {/* 48px Titanium × Cobalt Functional Activity Rail (Desktop >= md) */}
         <ActivityRail
           sidebarMode={sidebarMode}
           sidebarCollapsed={sidebarCollapsed}

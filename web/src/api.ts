@@ -124,8 +124,6 @@ export const api = {
       `/api/settings/yunxiao-profiles/${encodeURIComponent(id)}`,
       { method: 'DELETE' }
     ),
-  listTestEnvProfiles: () =>
-    request<{ testEnvProfiles: SafeTestEnvProfile[] }>('/api/settings/test-envs'),
   saveTestEnvProfile: (payload: {
     id?: string;
     name: string;
@@ -540,11 +538,6 @@ export const api = {
       `/api/runs/${encodeURIComponent(runId)}/isolate-deps`,
       { method: 'POST' }
     ),
-  runCheck: (runId: string, command?: string) =>
-    request<{ exitCode: number; output: string; durationMs: number }>(
-      `/api/runs/${encodeURIComponent(runId)}/check`,
-      { method: 'POST', body: JSON.stringify({ command }) }
-    ),
   draftDelivery: (runId: string, target: 'commit' | 'comment' | 'all' = 'all') =>
     request<{ draft: DeliveryDraft }>(
       `/api/runs/${encodeURIComponent(runId)}/draft-delivery`,
@@ -568,6 +561,19 @@ export const api = {
       sourceBranch: string;
       targetBranch: string;
       pushed: boolean;
+      strategy?: 'existing-worktree' | 'temporary-worktree' | 'push-only';
+      localMerged?: boolean;
+      localResultPresent?: boolean;
+      pushPerformed?: boolean;
+      alreadyDelivered?: boolean;
+      pushStatus?: 'not-requested' | 'succeeded' | 'failed' | 'unknown';
+      targetWorktreePath?: string;
+      sourceSha?: string;
+      targetSha?: string;
+      retryablePush?: boolean;
+      pushError?: string;
+      warnings?: string[];
+      warningCodes?: string[];
       restoredBranch?: string;
       output: string;
     }>(`/api/runs/${encodeURIComponent(runId)}/merge-local`, {
@@ -700,6 +706,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ name }),
     }),
+  cleanupMergeWorktrees: () =>
+    request<import('./types').CleanupMergeWorktreesResult>(
+      '/api/settings/storage/cleanup-merge-worktrees',
+      { method: 'POST' }
+    ),
 
   // Self-updater (GitHub public repo / git pull dual-mode)
   checkUpdates: (force = false) =>

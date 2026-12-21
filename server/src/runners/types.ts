@@ -2,6 +2,22 @@ export type RunnerType = 'agy' | 'codex' | 'claude' | 'pi';
 export type RunMode = 'plan' | 'execute';
 export type PermissionMode = 'workspace' | 'full' | 'readonly';
 export type WorkspaceMode = 'worktree' | 'direct';
+export type RunAbortReason = 'manual' | 'steer' | 'shutdown' | 'delete';
+
+export const SAFE_CLI_OPTION_RE = /^[a-zA-Z0-9@][a-zA-Z0-9._/:@+-]{0,119}$/;
+
+export function validateOptionalCliArg(label: string, raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new Error(`${label} 参数类型无效，必须为字符串`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!SAFE_CLI_OPTION_RE.test(trimmed)) {
+    throw new Error(`${label} 包含非法字符或不能以 - 开头：${trimmed.slice(0, 40)}`);
+  }
+  return trimmed;
+}
 
 export type NormalizedEventKind =
   | 'system'
@@ -69,7 +85,7 @@ export interface RunnerExecutionParams {
 }
 
 export interface RunningHandle {
-  abort: () => void;
+  abort: (reason?: RunAbortReason) => void;
   done: Promise<{ exitCode: number; summary: string; error?: string }>;
   failedBeforeSpawn?: boolean;
 }

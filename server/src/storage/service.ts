@@ -25,17 +25,22 @@ import {
   type RunRecord,
 } from '../db/index.js';
 import {
+  cleanupOrphanMergeWorktrees,
   cleanupWorktree,
   deleteWorktreeRegistryEntry,
+  getMergeArtifactsSummary,
   getWorktreeRegistryEntry,
   hasDirtyWorktree,
   hasLocalIgnoredChanges,
   inspectWorktreeDotGit,
   isLinkedWorktreeDir,
   isManagedWorktreePath,
+  isWorktreesRootSafeDirectory,
   isRegisteredWorktreeOfRepo,
   runGit,
   unlinkRecordedWorktreeNodeModules,
+  type MergeArtifactsSummary,
+  type OrphanMergeCleanupResult,
 } from '../git/service.js';
 import {
   getActiveRunIds,
@@ -44,8 +49,10 @@ import {
   updateAndBroadcastRun,
 } from '../runners/manager.js';
 import {
+  acquireRepoSharedMetaOp,
   acquireWorkspaceWriteLock,
   getPendingRunStartCount,
+  isRepoCommonMergeActive,
   SCRATCH_REPO_ID,
 } from '../runners/runtime-state.js';
 import { extractPiSessionRunId } from '../runners/context-sync.js';
@@ -96,6 +103,7 @@ export interface StorageOverview {
   piSessions: StorageCategoryStats;
   uploads: StorageCategoryStats;
   runAssets: StorageCategoryStats;
+  mergeArtifacts: MergeArtifactsSummary;
   database: {
     bytes: number;
     dbBytes: number;
@@ -531,6 +539,12 @@ export async function tryBatchCleanupWorktree(opts: {
     if (!isManagedWorktreePath(worktreePath, ownerRepoPath || undefined)) {
       return { removed: false, reason: 'protected_path' };
     }
+    if (
+      isRepoCommonMergeActive(worktreePath) ||
+      (ownerRepoPath && isRepoCommonMergeActive(ownerRepoPath))
+    ) {
+      return { removed: false, reason: 'active' };
+    }
 
     const res = await cleanupWorktree(ownerRepoPath, worktreePath, freshRun?.branch_name, false, {
       force: false,
@@ -540,15 +554,17 @@ export async function tryBatchCleanupWorktree(opts: {
     });
     if (!res.removed) {
       const mappedReason: BatchCleanupWorktreeReason =
-        res.reason === 'dirty'
-          ? 'dirty'
-          : res.reason === 'registered_repo_protected' ||
-              res.reason === 'not_linked_worktree' ||
-              res.reason === 'not_managed_path'
-            ? 'protected_path'
-            : res.reason === 'unverified_ownership' || res.reason === 'repo_missing'
-              ? 'unverified_ownership'
-              : 'git_error';
+        res.reason === 'repo_merge_active'
+          ? 'active'
+          : res.reason === 'dirty'
+            ? 'dirty'
+            : res.reason === 'registered_repo_protected' ||
+                res.reason === 'not_linked_worktree' ||
+                res.reason === 'not_managed_path'
+              ? 'protected_path'
+              : res.reason === 'unverified_ownership' || res.reason === 'repo_missing'
+                ? 'unverified_ownership'
+                : 'git_error';
       return { removed: false, reason: mappedReason, detail: res.reason };
     }
 
@@ -600,10 +616,11 @@ async function scanStorageInternals() {
     }
   }
 
-  // 1. Worktrees
+  // 1. Worktrees (never scan/delete through a symlinked or junctioned WORKTREES_DIR root)
   const registeredRepoPaths = collectRegisteredRepoPaths();
   const worktrees: ScannedWorktree[] = [];
-  if (fs.existsSync(WORKTREES_DIR)) {
+  const wtRootCheck = isWorktreesRootSafeDirectory();
+  if (wtRootCheck.ok) {
     let entries: fs.Dirent[] = [];
     try {
       entries = await fs.promises.readdir(WORKTREES_DIR, { withFileTypes: true });
@@ -906,12 +923,14 @@ function buildOverviewFromScanned(
   const piSessions = summarizeCategory(scanned.piSessions);
   const uploads = summarizeCategory(scanned.uploads);
   const runAssets = summarizeCategory(scanned.runAssets);
+  const mergeArtifacts = getMergeArtifactsSummary();
 
   const totalBytes =
     worktrees.bytes +
     piSessions.bytes +
     uploads.bytes +
     runAssets.bytes +
+    mergeArtifacts.mergeWorktreesBytes +
     scanned.database.bytes;
   const cleanableBytes =
     worktrees.cleanableBytes +
@@ -949,8 +968,23 @@ function buildOverviewFromScanned(
     piSessions,
     uploads,
     runAssets,
+    mergeArtifacts,
     database: scanned.database,
   };
+}
+
+export async function cleanupOrphanMergeWorktreesForStorage(): Promise<
+  OrphanMergeCleanupResult & { overview: StorageOverview }
+> {
+  if (!isDataDirOwnedByDb(getDbPath())) {
+    throw new StorageActionError(
+      403,
+      `当前数据目录（${DATA_DIR}）的归属与数据库（${getDbPath()}）不一致，已拒绝清理临时合并工作区`
+    );
+  }
+  const result = await cleanupOrphanMergeWorktrees();
+  const overview = await getStorageOverview();
+  return { ...result, overview };
 }
 
 export async function getStorageOverview(): Promise<StorageOverview> {
@@ -1113,7 +1147,21 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
     throw new StorageActionError(400, 'Worktree 目录名称无效');
   }
 
+  const wtRootSafe = isWorktreesRootSafeDirectory();
+  if (!wtRootSafe.ok) {
+    throw new StorageActionError(
+      403,
+      `安全护栏拦截：受管 Worktree 根目录不可用或为符号链接/联接点（${wtRootSafe.reason}），已拒绝删除操作`
+    );
+  }
   const fullPath = path.join(WORKTREES_DIR, dirName);
+  try {
+    if (fs.lstatSync(fullPath).isSymbolicLink()) {
+      throw new StorageActionError(403, '安全护栏拦截：顶层符号链接禁止删除');
+    }
+  } catch (err) {
+    if (err instanceof StorageActionError) throw err;
+  }
   if (
     !isManagedWorktreePath(fullPath) ||
     normPath(path.dirname(path.resolve(fullPath))) !== normPath(WORKTREES_DIR)
@@ -1269,36 +1317,53 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
       }
 
       if (ownerRepoPath) {
-        const rmRes = await runGit(ownerRepoPath, ['worktree', 'remove', '--force', fullPath], 60_000);
-        await runGit(ownerRepoPath, ['worktree', 'prune'], 15_000);
-        if (rmRes.exitCode !== 0 && fs.existsSync(fullPath)) {
-          // Only unlink explicitly workbench-recorded node_modules junctions (NEVER arbitrary user/tracked symlinks) and retry once
-          if (regEntry && regEntry.linkedNodeModules.length > 0) {
-            await unlinkRecordedWorktreeNodeModules(
-              fullPath,
-              regEntry.linkedNodeModules,
-              ownerRepoPath
+        if (isRepoCommonMergeActive(ownerRepoPath) || isRepoCommonMergeActive(fullPath)) {
+          throw new StorageActionError(
+            409,
+            `所属仓库当前正在执行本地分支合并，请等待合并完成后再清理 Worktree 目录 ${dirName}`
+          );
+        }
+        const releaseMetaOp = acquireRepoSharedMetaOp(ownerRepoPath, '手动清理 Worktree');
+        try {
+          if (isRepoCommonMergeActive(ownerRepoPath) || isRepoCommonMergeActive(fullPath)) {
+            throw new StorageActionError(
+              409,
+              `所属仓库当前正在执行本地分支合并，请等待合并完成后再清理 Worktree 目录 ${dirName}`
             );
-            const retryRes = await runGit(
-              ownerRepoPath,
-              ['worktree', 'remove', '--force', fullPath],
-              60_000
-            );
-            await runGit(ownerRepoPath, ['worktree', 'prune'], 15_000);
-            if (retryRes.exitCode === 0 && !fs.existsSync(fullPath)) {
-              // successfully removed on retry
+          }
+          const rmRes = await runGit(ownerRepoPath, ['worktree', 'remove', '--force', fullPath], 60_000);
+          await runGit(ownerRepoPath, ['worktree', 'prune'], 15_000);
+          if (rmRes.exitCode !== 0 && fs.existsSync(fullPath)) {
+            // Only unlink explicitly workbench-recorded node_modules junctions (NEVER arbitrary user/tracked symlinks) and retry once
+            if (regEntry && regEntry.linkedNodeModules.length > 0) {
+              await unlinkRecordedWorktreeNodeModules(
+                fullPath,
+                regEntry.linkedNodeModules,
+                ownerRepoPath
+              );
+              const retryRes = await runGit(
+                ownerRepoPath,
+                ['worktree', 'remove', '--force', fullPath],
+                60_000
+              );
+              await runGit(ownerRepoPath, ['worktree', 'prune'], 15_000);
+              if (retryRes.exitCode === 0 && !fs.existsSync(fullPath)) {
+                // successfully removed on retry
+              } else {
+                throw new StorageActionError(
+                  409,
+                  `Git 拒绝移除 Worktree 目录 ${dirName}（可能已锁定或正被 VS Code/终端占用）：${retryRes.stderr.trim() || retryRes.stdout.trim() || `退出码 ${retryRes.exitCode}`}`
+                );
+              }
             } else {
               throw new StorageActionError(
                 409,
-                `Git 拒绝移除 Worktree 目录 ${dirName}（可能已锁定或正被 VS Code/终端占用）：${retryRes.stderr.trim() || retryRes.stdout.trim() || `退出码 ${retryRes.exitCode}`}`
+                `Git 拒绝移除 Worktree 目录 ${dirName}（可能已锁定或正被 VS Code/终端占用）：${rmRes.stderr.trim() || rmRes.stdout.trim() || `退出码 ${rmRes.exitCode}`}`
               );
             }
-          } else {
-            throw new StorageActionError(
-              409,
-              `Git 拒绝移除 Worktree 目录 ${dirName}（可能已锁定或正被 VS Code/终端占用）：${rmRes.stderr.trim() || rmRes.stdout.trim() || `退出码 ${rmRes.exitCode}`}`
-            );
           }
+        } finally {
+          releaseMetaOp();
         }
       } else if (fs.existsSync(fullPath)) {
         // Only allow orphan recursive cleanup when `.git` gitdir target is EXPLICITLY confirmed ENOENT.
@@ -1327,8 +1392,14 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
             `安全护栏拦截：无法确认目录 ${dirName} 的 .git 指向已失效（可能归属仓库暂时不可访问或未注册），已拒绝递归删除`
           );
         }
-        // Confirmed orphaned linked worktree: safely unlink nested junctions then remove
+        // Confirmed orphaned linked worktree: re-verify root safety, unlink nested junctions, then remove
+        if (!isWorktreesRootSafeDirectory().ok) {
+          throw new StorageActionError(403, '安全护栏拦截：Worktree 根目录已变为符号链接或不可用，已中止删除');
+        }
         await unlinkNestedSymlinksSafe(fullPath);
+        if (!isWorktreesRootSafeDirectory().ok || fs.lstatSync(fullPath).isSymbolicLink()) {
+          throw new StorageActionError(403, '安全护栏拦截：Worktree 根目录或目标已变为符号链接，已中止删除');
+        }
         if (inspectWorktreeDotGit(fullPath) === 'standalone_dir') {
           throw new StorageActionError(403, '安全护栏拦截：检测到独立 Git 仓库，已中止删除');
         }
@@ -1348,7 +1419,13 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
       }
     } else {
       // dotGitKind === 'missing' (broken / half-cleaned orphan directory)
+      if (!isWorktreesRootSafeDirectory().ok) {
+        throw new StorageActionError(403, '安全护栏拦截：Worktree 根目录已变为符号链接或不可用，已中止删除');
+      }
       await unlinkNestedSymlinksSafe(fullPath);
+      if (!isWorktreesRootSafeDirectory().ok || fs.lstatSync(fullPath).isSymbolicLink()) {
+        throw new StorageActionError(403, '安全护栏拦截：Worktree 根目录或目标已变为符号链接，已中止删除');
+      }
       try {
         await fs.promises.rm(toWinExtendedPath(fullPath), {
           recursive: true,
@@ -1363,8 +1440,15 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
         );
       }
       for (const repo of registeredRepos) {
-        if (repo.local_path && fs.existsSync(repo.local_path)) {
-          await runGit(repo.local_path, ['worktree', 'prune'], 10_000);
+        if (!repo.local_path || !fs.existsSync(repo.local_path)) continue;
+        if (isRepoCommonMergeActive(repo.local_path)) continue;
+        const releasePruneOp = acquireRepoSharedMetaOp(repo.local_path, '修剪残留 Worktree 元数据');
+        try {
+          if (!isRepoCommonMergeActive(repo.local_path)) {
+            await runGit(repo.local_path, ['worktree', 'prune'], 10_000);
+          }
+        } finally {
+          releasePruneOp();
         }
       }
     }

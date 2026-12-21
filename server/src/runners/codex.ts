@@ -2,9 +2,18 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { RUN_ASSETS_DIR } from '../config.js';
-import { killChildProcessTree, resolveCliSpawnSpec, shouldHideChildWindow } from './detect.js';
+import {
+  killChildProcessTree,
+  removeFileWithRetry,
+  resolveCliSpawnSpec,
+  shouldHideChildWindow,
+} from './detect.js';
 import { readCodexConfigDefaults } from './models.js';
-import type { RunnerExecutionParams, RunningHandle } from './types.js';
+import {
+  validateOptionalCliArg,
+  type RunnerExecutionParams,
+  type RunningHandle,
+} from './types.js';
 
 export function buildCodexExecArgs(opts: {
   mode: RunnerExecutionParams['mode'];
@@ -17,6 +26,8 @@ export function buildCodexExecArgs(opts: {
   effort?: string;
   imagePaths?: string[];
 }): string[] {
+  const safeModel = validateOptionalCliArg('Codex 模型', opts.model);
+  const safeEffort = validateOptionalCliArg('Codex 思考强度', opts.effort);
   const args: string[] = ['exec'];
   const isReadOnly = opts.mode !== 'execute' || opts.permissionMode === 'readonly';
   const isFullBypass = !isReadOnly && opts.permissionMode === 'full';
@@ -34,8 +45,8 @@ export function buildCodexExecArgs(opts: {
         args.push('-c', 'approval_policy="never"');
       }
     }
-    if (opts.model) args.push('-m', opts.model);
-    if (opts.effort) args.push('-c', `model_reasoning_effort="${opts.effort}"`);
+    if (safeModel) args.push('-m', safeModel);
+    if (safeEffort) args.push('-c', `model_reasoning_effort="${safeEffort}"`);
     for (const img of opts.imagePaths || []) {
       args.push('-i', img);
     }
@@ -62,8 +73,8 @@ export function buildCodexExecArgs(opts: {
   if (opts.assetsDir && fs.existsSync(opts.assetsDir)) {
     args.push('--add-dir', opts.assetsDir);
   }
-  if (opts.model) args.push('-m', opts.model);
-  if (opts.effort) args.push('-c', `model_reasoning_effort="${opts.effort}"`);
+  if (safeModel) args.push('-m', safeModel);
+  if (safeEffort) args.push('-c', `model_reasoning_effort="${safeEffort}"`);
   for (const img of opts.imagePaths || []) {
     args.push('-i', img);
   }
@@ -366,6 +377,9 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
           // ignore
         }
       }
+      // Always unlink unconditionally AFTER child exits (even if abort() already tried earlier
+      // before Codex flushed its final output file during shutdown).
+      removeFileWithRetry(lastMsgFile, { scheduleRetries: true });
       if (aborted) {
         resolve({ exitCode: 130, summary: lastSummary, error: '已手动中止执行' });
       } else if (stdinErrored) {
@@ -394,6 +408,7 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
     });
 
     child.on('error', (err) => {
+      removeFileWithRetry(lastMsgFile, { scheduleRetries: true });
       resolve({ exitCode: 1, summary: lastSummary, error: err.message });
     });
   });
@@ -402,6 +417,8 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
     abort: () => {
       aborted = true;
       killChildProcessTree(child);
+      // Best-effort early cleanup without suppressing final cleanup in `close`.
+      removeFileWithRetry(lastMsgFile, { scheduleRetries: false });
     },
     done,
   };
