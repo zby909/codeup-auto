@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { RUN_ASSETS_DIR } from '../config.js';
+import { normalizePathForCompare, RUN_ASSETS_DIR } from '../config.js';
 import {
   killChildProcessTree,
   removeFileWithRetry,
@@ -10,15 +10,33 @@ import {
 } from './detect.js';
 import { readCodexConfigDefaults } from './models.js';
 import {
+  serializeTomlStringArray,
   validateOptionalCliArg,
   type RunnerExecutionParams,
   type RunningHandle,
 } from './types.js';
 
+function collectExternalWritableRoots(worktreePath: string, writableRoots?: string[]): string[] {
+  if (!Array.isArray(writableRoots) || writableRoots.length === 0) return [];
+  const cwdNorm = worktreePath ? normalizePathForCompare(worktreePath) : '';
+  const seen = new Set<string>(cwdNorm ? [cwdNorm] : []);
+  const out: string[] = [];
+  for (const raw of writableRoots) {
+    const dir = (raw || '').trim();
+    if (!dir || !fs.existsSync(dir)) continue;
+    const norm = normalizePathForCompare(dir);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(dir);
+  }
+  return out;
+}
+
 export function buildCodexExecArgs(opts: {
   mode: RunnerExecutionParams['mode'];
   permissionMode: RunnerExecutionParams['permissionMode'];
   worktreePath: string;
+  writableRoots?: string[];
   lastMsgFile: string;
   assetsDir?: string;
   resumeSessionId?: string;
@@ -32,6 +50,9 @@ export function buildCodexExecArgs(opts: {
   const isReadOnly = opts.mode !== 'execute' || opts.permissionMode === 'readonly';
   const isFullBypass = !isReadOnly && opts.permissionMode === 'full';
   const sandboxMode = isReadOnly ? 'read-only' : 'workspace-write';
+  const externalWritableRoots = isReadOnly
+    ? []
+    : collectExternalWritableRoots(opts.worktreePath, opts.writableRoots);
 
   if (opts.resumeSessionId) {
     args.push('resume', '--json', '--skip-git-repo-check', '-o', opts.lastMsgFile);
@@ -43,6 +64,17 @@ export function buildCodexExecArgs(opts: {
         args.push('-c', 'sandbox_permissions=["disk-full-read-access"]', '-c', 'mcp_servers={}');
       } else {
         args.push('-c', 'approval_policy="never"');
+        if (externalWritableRoots.length > 0) {
+          const allWritable = [
+            opts.worktreePath,
+            ...externalWritableRoots,
+            ...(opts.assetsDir && fs.existsSync(opts.assetsDir) ? [opts.assetsDir] : []),
+          ].filter(Boolean);
+          args.push(
+            '-c',
+            `sandbox_workspace_write.writable_roots=${serializeTomlStringArray(allWritable)}`
+          );
+        }
       }
     }
     if (safeModel) args.push('-m', safeModel);
@@ -72,6 +104,9 @@ export function buildCodexExecArgs(opts: {
   }
   if (opts.assetsDir && fs.existsSync(opts.assetsDir)) {
     args.push('--add-dir', opts.assetsDir);
+  }
+  for (const extraDir of externalWritableRoots) {
+    args.push('--add-dir', extraDir);
   }
   if (safeModel) args.push('-m', safeModel);
   if (safeEffort) args.push('-c', `model_reasoning_effort="${safeEffort}"`);
@@ -103,6 +138,7 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
     mode: params.mode,
     permissionMode: params.permissionMode,
     worktreePath: params.worktreePath,
+    writableRoots: params.writableRoots,
     lastMsgFile,
     assetsDir,
     resumeSessionId: params.resumeSessionId,

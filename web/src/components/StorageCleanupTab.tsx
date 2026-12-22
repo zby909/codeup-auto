@@ -449,6 +449,11 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
                             >
                               {badgeText}
                             </span>
+                            {item.repoName && (
+                              <span className="px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-[10px] font-medium text-sky-700 leading-none">
+                                {item.repoName}
+                              </span>
+                            )}
                             {item.workitemSerial && (
                               <span className="px-1.5 py-0.5 rounded bg-[#F4F4F5] border border-[#E4E4E7] text-[10px] font-mono text-[#52525B] leading-none">
                                 {item.workitemSerial}

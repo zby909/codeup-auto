@@ -8,6 +8,7 @@ import {
   Bot,
   Bug,
   CheckCircle2,
+  ChevronDown,
   ChevronsDownUp,
   ChevronsUpDown,
   Clock,
@@ -76,6 +77,7 @@ export { clearRunComposerDraft };
 interface RunStreamPaneProps {
   run: RunRecord | null;
   worktreeExists?: boolean;
+  missingWorkspaceIds?: string[];
   loadingRun?: boolean;
   runLoadError?: string;
   onRetryLoadRun?: () => void;
@@ -128,6 +130,7 @@ const MAX_FOLLOWUP_IMAGES = 8;
 const RunComposer = memo(function RunComposer({
   run,
   worktreeExists = true,
+  missingWorkspaceIds = [],
   clis,
   modelsCatalog,
   wasCrossInterrupted,
@@ -152,6 +155,7 @@ const RunComposer = memo(function RunComposer({
 }: {
   run: RunRecord;
   worktreeExists?: boolean;
+  missingWorkspaceIds?: string[];
   clis: CliInfo[];
   modelsCatalog: RunnerModelsCatalog | null;
   wasCrossInterrupted: boolean;
@@ -193,7 +197,14 @@ const RunComposer = memo(function RunComposer({
   const [nextRunner, setNextRunner] = useState<RunnerType>(run.runner || 'agy');
   const [nextModel, setNextModel] = useState<string>(run.model || '');
   const [nextEffort, setNextEffort] = useState<string>(run.effort || '');
-  const [nextPerm, setNextPerm] = useState<PermissionMode>(run.permission_mode || 'workspace');
+  const hasReadonlyWorkspace = (run.workspaces || []).some((w) => w.access === 'readonly');
+  const normalizeComposerPerm = (p?: PermissionMode): PermissionMode => {
+    const base = p || 'workspace';
+    return base === 'full' && hasReadonlyWorkspace ? 'workspace' : base;
+  };
+  const [nextPerm, setNextPerm] = useState<PermissionMode>(() =>
+    normalizeComposerPerm(run.permission_mode)
+  );
   const [sending, setSending] = useState<
     'send' | 'queue' | 'steer' | 'interject' | 'interject_interrupt' | null
   >(null);
@@ -252,7 +263,7 @@ const RunComposer = memo(function RunComposer({
     setNextRunner(run.runner);
     setNextModel(run.model || '');
     setNextEffort(run.effort || '');
-    setNextPerm(run.permission_mode || 'workspace');
+    setNextPerm(normalizeComposerPerm(run.permission_mode));
   }, [run.id]);
 
   useEffect(() => {
@@ -261,8 +272,8 @@ const RunComposer = memo(function RunComposer({
     setNextRunner(run.runner);
     setNextModel(run.model || '');
     setNextEffort(run.effort || '');
-    setNextPerm(run.permission_mode || 'workspace');
-  }, [run.mode, run.runner, run.model, run.effort, run.permission_mode]);
+    setNextPerm(normalizeComposerPerm(run.permission_mode));
+  }, [run.mode, run.runner, run.model, run.effort, run.permission_mode, hasReadonlyWorkspace]);
 
   useEffect(() => {
     try {
@@ -471,7 +482,7 @@ const RunComposer = memo(function RunComposer({
       runner: nextRunner,
       model: nextModel,
       effort: nextEffort,
-      permissionMode: nextPerm,
+      permissionMode: normalizeComposerPerm(nextPerm),
       userImageFiles: imgFiles,
     };
   };
@@ -696,13 +707,49 @@ const RunComposer = memo(function RunComposer({
     selectedNextModelOption?.defaultEffort ||
     (runnerEfforts.length > 0 ? runnerEfforts[runnerEfforts.length - 1] : '');
 
+  const boundWsForRecovery = run.workspaces || [];
+  const missingIdSetForRecovery = new Set(missingWorkspaceIds);
+  const writableWorktreeWsForRecovery = boundWsForRecovery.filter(
+    (w) => w.access === 'write' && w.is_git && w.workspace_mode === 'worktree'
+  );
+  const writableDirectWsForRecovery = boundWsForRecovery.filter(
+    (w) => w.access === 'write' && w.workspace_mode === 'direct'
+  );
+  const missingWorktreeWs = writableWorktreeWsForRecovery.filter(
+    (w) => !w.worktree_path || missingIdSetForRecovery.has(w.id)
+  );
+  const missingDirectWs = writableDirectWsForRecovery.filter(
+    (w) => !w.worktree_path || missingIdSetForRecovery.has(w.id)
+  );
+  const missingLegacyWorktree =
+    boundWsForRecovery.length === 0 &&
+    run.workspace_mode !== 'direct' &&
+    (!run.worktree_path || worktreeExists === false);
+  const missingLegacyDirect =
+    boundWsForRecovery.length === 0 &&
+    run.workspace_mode === 'direct' &&
+    (!run.worktree_path || worktreeExists === false);
+  const neverInitializedFailed =
+    run.status === 'failed' &&
+    !run.summary &&
+    !run.session_id &&
+    !run.branch_name &&
+    boundWsForRecovery.every((w) => !w.branch_name);
+  const canShowRecreate =
+    !isRunning &&
+    Boolean(onRecreateWorktree) &&
+    !neverInitializedFailed &&
+    (missingWorktreeWs.length > 0 || missingLegacyWorktree);
+  const showMissingDirectNotice =
+    !isRunning && (missingDirectWs.length > 0 || missingLegacyDirect);
+
   return (
     <div
       className="px-2.5 md:px-6 pt-2 pb-[max(0.625rem,env(safe-area-inset-bottom))] md:pb-3.5 shrink-0"
       style={{ backgroundColor: 'var(--surface-editor)' }}
     >
       <div className="max-w-[960px] mx-auto w-full space-y-2">
-        {!isRunning && run.mode === 'plan' && run.status === 'waiting_review' && run.worktree_path && (() => {
+        {!isRunning && run.mode === 'plan' && run.status === 'waiting_review' && run.worktree_path && worktreeExists !== false && (() => {
           const isTestcaseRun = run.workitem_id.startsWith('tc:');
           const isScratchSandboxRun = run.repo_id === SCRATCH_REPO_ID;
           const isTestExecRun = isTestcaseRun || isScratchSandboxRun;
@@ -748,50 +795,79 @@ const RunComposer = memo(function RunComposer({
           );
         })()}
 
-        {!isRunning &&
-          (!run.worktree_path || worktreeExists === false) &&
-          run.workspace_mode !== 'direct' &&
-          onRecreateWorktree &&
-          (run.status !== 'failed' || Boolean(run.summary)) && (
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-2.5 flex-wrap">
-              <div className="text-xs text-[#111113] min-w-0">
-                {run.worktree_path && worktreeExists === false
-                  ? '检测到该会话的隔离 Worktree 目录已从磁盘移除，当前完整历史对话上下文仍保留；可基于最新 '
-                  : '隔离 Worktree 已清理，当前完整历史对话上下文仍保留；可基于最新 '}
-                <span className="font-mono font-medium">{run.base_branch || 'develop'}</span>{' '}
-                一键重建 Worktree 继续追问或返工。
-              </div>
-              <button
-                type="button"
-                disabled={recreatingWorktree || Boolean(sending)}
-                onClick={async () => {
-                  const reqRunId = run.id;
-                  setRecreatingWorktree(true);
-                  setErr('');
-                  try {
-                    await onRecreateWorktree();
-                    if (activeDraftRunIdRef.current === reqRunId) {
-                      onAfterSend();
-                    }
-                  } catch (e) {
-                    if (activeDraftRunIdRef.current === reqRunId) {
-                      setErr(e instanceof Error ? e.message : String(e));
-                    }
-                  } finally {
-                    setRecreatingWorktree(false);
-                  }
-                }}
-                className="btn-primary px-3.5 py-1.5 text-xs shrink-0"
-              >
-                {recreatingWorktree ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <GitBranch className="w-3.5 h-3.5" />
-                )}
-                <span>{recreatingWorktree ? '正在重建 Worktree...' : '重建 Worktree 继续此会话'}</span>
-              </button>
+        {(() => {
+          if (!canShowRecreate && !showMissingDirectNotice) {
+            return null;
+          }
+          const missingWorktreeNames = missingWorktreeWs
+            .map((w) => w.repo_name)
+            .filter(Boolean);
+          const missingDirectNames = missingDirectWs
+            .map((w) => w.repo_name || w.source_path)
+            .filter(Boolean);
+          return (
+            <div className="space-y-2">
+              {showMissingDirectNotice && (
+                <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                  <span>
+                    {missingDirectNames.length > 0
+                      ? `直连/普通工作目录「${missingDirectNames.join('、')}」当前在磁盘上不存在或已被移动，请恢复原路径或在「设置 → 本地项目」核对后再继续。`
+                      : '当前直连工作目录在磁盘上不存在或已被移动，请检查本地项目路径后重试。'}
+                  </span>
+                </div>
+              )}
+              {canShowRecreate && (
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-2.5 flex-wrap">
+                  <div className="text-xs text-[#111113] min-w-0">
+                    {missingWorktreeNames.length > 0 ? (
+                      <>
+                        工作区「{missingWorktreeNames.join('、')}」的隔离 Worktree 已清理或移除，当前完整历史对话上下文仍保留；可一键重建 Worktree 继续追问或返工。
+                      </>
+                    ) : (
+                      <>
+                        {worktreeExists === false
+                          ? '检测到该会话有隔离 Worktree 目录已从磁盘移除，当前完整历史对话上下文仍保留；可基于最新 '
+                          : '隔离 Worktree 已清理，当前完整历史对话上下文仍保留；可基于最新 '}
+                        <span className="font-mono font-medium">{run.base_branch || 'develop'}</span>{' '}
+                        一键重建 Worktree 继续追问或返工。
+                      </>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={recreatingWorktree || Boolean(sending)}
+                    onClick={async () => {
+                      const reqRunId = run.id;
+                      setRecreatingWorktree(true);
+                      setErr('');
+                      try {
+                        await onRecreateWorktree!();
+                        if (activeDraftRunIdRef.current === reqRunId) {
+                          onAfterSend();
+                        }
+                      } catch (e) {
+                        if (activeDraftRunIdRef.current === reqRunId) {
+                          setErr(e instanceof Error ? e.message : String(e));
+                        }
+                      } finally {
+                        setRecreatingWorktree(false);
+                      }
+                    }}
+                    className="btn-primary px-3.5 py-1.5 text-xs shrink-0"
+                  >
+                    {recreatingWorktree ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <GitBranch className="w-3.5 h-3.5" />
+                    )}
+                    <span>{recreatingWorktree ? '正在重建 Worktree...' : '重建 Worktree 继续此会话'}</span>
+                  </button>
+                </div>
+              )}
             </div>
-          )}
+          );
+        })()}
 
         {!isRunning && run.status === 'failed' && run.error_message && (
           <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">
@@ -803,7 +879,7 @@ const RunComposer = memo(function RunComposer({
           </div>
         )}
 
-        {!isRunning && (run.status === 'failed' || run.status === 'aborted') && run.worktree_path && (
+        {!isRunning && (run.status === 'failed' || run.status === 'aborted') && run.worktree_path && worktreeExists !== false && (
           <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 flex-wrap">
             {crossCheckpoint && onResumeCrossReview ? (
               <>
@@ -1220,9 +1296,13 @@ const RunComposer = memo(function RunComposer({
               !run.worktree_path || worktreeExists === false
                 ? isRunning
                   ? '正在准备工作目录并启动 AI 会话，就绪后可随时输入追问或点击右下角「中止」...'
-                  : run.status === 'failed' && !run.summary
+                  : neverInitializedFailed
                     ? '该任务初始化失败（未生成工作目录），请返回「任务简报 / 用例简报」调整配置后重新启动'
-                    : '该任务 Worktree 已清理或不存在，可点击上方「重建 Worktree 继续此会话」保留上下文继续，或右上角新建会话'
+                    : canShowRecreate
+                      ? '该任务 Worktree 已清理或不存在，可点击上方「重建 Worktree 继续此会话」保留上下文继续，或右上角新建会话'
+                      : showMissingDirectNotice
+                        ? '直连/普通工作目录在磁盘上不存在或已被移动，请恢复本地路径或在「设置 → 本地项目」核对后再继续'
+                        : '该任务工作目录已清理或不存在，请点击右上角新建会话'
                 : isCrossReviewRunning
                   ? '双 AI 互审中：随时输入指导意见或人工裁决（Enter 下一棒注入继续互审 · Ctrl+Enter 打断当前棒并继续互审 · Shift+Enter 换行）...'
                   : isRunning
@@ -1352,6 +1432,7 @@ const RunComposer = memo(function RunComposer({
                     }}
                     disabled={Boolean(sending)}
                     forcedReadonly={nextMode === 'plan'}
+                    disableFull={(run.workspaces || []).some((w) => w.access === 'readonly')}
                     size="xs"
                     popoverDirection="up"
                     variant="ghost"
@@ -1528,6 +1609,7 @@ const RunComposer = memo(function RunComposer({
 export const RunStreamPane = memo(function RunStreamPane({
   run,
   worktreeExists = true,
+  missingWorkspaceIds = [],
   loadingRun = false,
   runLoadError = '',
   onRetryLoadRun,
@@ -1575,6 +1657,8 @@ export const RunStreamPane = memo(function RunStreamPane({
   const [expandAllProcess, setExpandAllProcess] = useState(false);
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
   const [previewImg, setPreviewImg] = useState<string | null>(null);
+  const [wsPopoverOpen, setWsPopoverOpen] = useState(false);
+  const wsPopoverRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const autoScrollRef = useRef(true);
   const savedScrollTopRef = useRef(0);
@@ -1649,6 +1733,7 @@ export const RunStreamPane = memo(function RunStreamPane({
     setOpenToast('');
     setExpandAllProcess(false);
     setPreviewImg(null);
+    setWsPopoverOpen(false);
     requestAnimationFrame(() => {
       const el = scrollContainerRef.current;
       if (el && el.scrollHeight > 0) {
@@ -1690,6 +1775,24 @@ export const RunStreamPane = memo(function RunStreamPane({
       }
     });
   }, [visible]);
+
+  useEffect(() => {
+    if (!wsPopoverOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (wsPopoverRef.current && !wsPopoverRef.current.contains(e.target as Node)) {
+        setWsPopoverOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setWsPopoverOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [wsPopoverOpen]);
 
   const usage = useMemo(() => parseUsage(run?.last_usage), [run?.last_usage]);
 
@@ -1857,10 +1960,31 @@ export const RunStreamPane = memo(function RunStreamPane({
 
   const isRunning = run.status === 'running';
   const isScratchRun = run.repo_id === SCRATCH_REPO_ID;
-  const isNonGitRun =
+  const boundWorkspaces = run.workspaces || [];
+  const isMultiWorkspace = boundWorkspaces.length > 1;
+  const openableWorkspaces = boundWorkspaces.filter((w) =>
+    w.workspace_mode === 'worktree' ? Boolean(w.worktree_path) : Boolean(w.worktree_path || w.source_path)
+  );
+  const hasAnyOpenablePath =
+    boundWorkspaces.length > 0 ? openableWorkspaces.length > 0 : Boolean(run.worktree_path);
+  const copyTargetPath =
+    (run.workspace_root_path && hasAnyOpenablePath ? run.workspace_root_path : '') ||
+    run.worktree_path ||
+    openableWorkspaces[0]?.worktree_path ||
+    openableWorkspaces[0]?.source_path ||
+    '';
+  const hasAnyWritableGitWorkspace = isMultiWorkspace
+    ? boundWorkspaces.some((w) => w.access === 'write' && w.is_git)
+    : !isScratchRun &&
+      repo?.is_git !== false &&
+      !(run.workspace_mode === 'direct' && !run.branch_name);
+  const primaryWs = boundWorkspaces.find((w) => w.role === 'primary') || boundWorkspaces[0];
+  const primaryIsNonGit =
     isScratchRun ||
-    Boolean(repo && repo.is_git === false) ||
-    (run.workspace_mode === 'direct' && !run.branch_name);
+    (primaryWs
+      ? !primaryWs.is_git
+      : Boolean(repo && repo.is_git === false) ||
+        (run.workspace_mode === 'direct' && !run.branch_name));
   const displayedModel =
     run.actual_model ||
     run.model ||
@@ -1872,16 +1996,18 @@ export const RunStreamPane = memo(function RunStreamPane({
     typeof usage.output_tokens === 'number' ||
     typeof usage.thinking_tokens === 'number';
 
-  const handleOpenExternal = async (target: OpenWorktreeTarget) => {
-    if (!run.worktree_path) return;
+  const handleOpenExternal = async (target: OpenWorktreeTarget, workspaceId?: string) => {
+    if (!hasAnyOpenablePath) return;
     setOpeningTarget(target);
     setOpenErr('');
     setOpenToast('');
     try {
-      await api.openRunWorktree(run.id, target);
+      const res = await api.openRunWorktree(run.id, target, workspaceId);
       const label =
         target === 'vscode'
-          ? '已调用 VS Code 打开工作目录'
+          ? res.multiRoot
+            ? `已用 VS Code 打开多根工作区（${boundWorkspaces.length} 个目录）`
+            : '已调用 VS Code 打开工作目录'
           : target === 'explorer'
             ? '已在资源管理器中打开目录'
             : '已在终端中打开当前目录';
@@ -1908,7 +2034,7 @@ export const RunStreamPane = memo(function RunStreamPane({
           borderBottom: '1px solid var(--line)',
         }}
       >
-        <div className="flex items-center gap-1.5 text-[#71717A] min-w-0 overflow-hidden">
+        <div className="flex items-center gap-1.5 text-[#71717A] min-w-0 flex-wrap overflow-visible">
           {/* Active Local Repository / Sandbox & Branch */}
           {isScratchRun ? (
             <span
@@ -1923,10 +2049,156 @@ export const RunStreamPane = memo(function RunStreamPane({
               {(() => {
                 const repoDisplayName =
                   repo?.name ||
+                  boundWorkspaces[0]?.repo_name ||
                   (run.workspace_mode === 'direct' && run.worktree_path
                     ? run.worktree_path.split(/[\\/]/).filter(Boolean).pop() || ''
                     : '');
                 if (!repoDisplayName) return null;
+                if (isMultiWorkspace) {
+                  return (
+                    <>
+                      <div ref={wsPopoverRef} className="relative shrink-0">
+                        <button
+                          type="button"
+                          data-testid="stream-multi-workspace-pill"
+                          onClick={() => setWsPopoverOpen((v) => !v)}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[#1D4ED8] font-medium hover:bg-[#E1ECFF] transition cursor-pointer max-w-[200px]"
+                          title="点击查看并快速打开所有联动工作区目录"
+                        >
+                          <FolderGit2 className="w-3 h-3 shrink-0" />
+                          <span className="truncate">{repoDisplayName}</span>
+                          <span className="font-mono text-[10.5px] font-semibold shrink-0">
+                            +{boundWorkspaces.length - 1}
+                          </span>
+                          <ChevronDown className="w-3 h-3 shrink-0 opacity-75" />
+                        </button>
+                        {wsPopoverOpen && (
+                          <div
+                            data-testid="stream-multi-workspace-popover"
+                            className="absolute left-0 top-full mt-1.5 w-[340px] max-w-[calc(100vw-24px)] rounded-xl border border-[#E4E4E7] bg-white shadow-xl z-40 p-2 space-y-1.5 text-left"
+                          >
+                            <div className="px-2 py-1 flex items-center justify-between gap-2 border-b border-[#F4F4F5]">
+                              <span className="text-[11px] font-semibold text-[#111113]">
+                                本会话绑定目录（{boundWorkspaces.length}）
+                              </span>
+                              {hasAnyOpenablePath && (
+                                <button
+                                  type="button"
+                                  disabled={openingTarget !== null}
+                                  onClick={() => {
+                                    setWsPopoverOpen(false);
+                                    void handleOpenExternal('vscode');
+                                  }}
+                                  className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[#2563EB] hover:underline cursor-pointer"
+                                >
+                                  <Code2 className="w-3 h-3" />
+                                  <span>VS Code 一起打开</span>
+                                </button>
+                              )}
+                            </div>
+                            <div className="space-y-1 max-h-[260px] overflow-y-auto">
+                              {boundWorkspaces.map((ws) => {
+                                // P0-02: Never fall back to source_path when a worktree-mode workspace has been cleaned
+                                const wsPath =
+                                  ws.workspace_mode === 'worktree'
+                                    ? ws.worktree_path
+                                    : ws.worktree_path || ws.source_path;
+                                const isCleanedWorktree = ws.workspace_mode === 'worktree' && !ws.worktree_path;
+                                const statusLabel =
+                                  ws.delivery_status === 'pushed'
+                                    ? '已推送'
+                                    : ws.delivery_status === 'merged'
+                                      ? '已合并'
+                                      : ws.delivery_status === 'mr_created'
+                                        ? '已建MR'
+                                        : ws.delivery_status === 'local_committed'
+                                          ? '已提交'
+                                          : '';
+                                return (
+                                  <div
+                                    key={ws.id}
+                                    className="rounded-lg border border-[#F4F4F5] bg-[#FAFAFA] px-2.5 py-1.5 space-y-1"
+                                  >
+                                    <div className="flex items-center justify-between gap-1.5">
+                                      <div className="flex items-center gap-1 min-w-0">
+                                        <span className="text-[11.5px] font-semibold text-[#111113] truncate">
+                                          {ws.repo_name || ws.repo_id}
+                                        </span>
+                                        <span className="px-1 py-0.25 rounded text-[9.5px] font-medium bg-white border border-[#E4E4E7] text-[#52525B] shrink-0">
+                                          {ws.role === 'primary' ? '主' : '联动'}
+                                        </span>
+                                        {ws.access === 'readonly' && (
+                                          <span className="px-1 py-0.25 rounded text-[9.5px] font-medium bg-[#F4F4F5] text-[#52525B] shrink-0">
+                                            只读参考
+                                          </span>
+                                        )}
+                                        {isCleanedWorktree && (
+                                          <span className="px-1 py-0.25 rounded text-[9.5px] font-medium bg-amber-50 text-amber-700 shrink-0">
+                                            已清理
+                                          </span>
+                                        )}
+                                        {statusLabel && (
+                                          <span className="px-1 py-0.25 rounded text-[9.5px] font-medium bg-emerald-50 text-emerald-700 shrink-0">
+                                            {statusLabel}
+                                          </span>
+                                        )}
+                                      </div>
+                                      {wsPath && (
+                                        <div className="flex items-center gap-0.5 shrink-0">
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setWsPopoverOpen(false);
+                                              void handleOpenExternal('vscode', ws.id);
+                                            }}
+                                            className="p-1 rounded hover:bg-[#EAECEF] text-[#52525B] cursor-pointer"
+                                            title={`在 VS Code 中打开 ${ws.repo_name}`}
+                                          >
+                                            <Code2 className="w-3 h-3" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setWsPopoverOpen(false);
+                                              void handleOpenExternal('explorer', ws.id);
+                                            }}
+                                            className="p-1 rounded hover:bg-[#EAECEF] text-[#52525B] cursor-pointer"
+                                            title={`在资源管理器中打开 ${ws.repo_name}`}
+                                          >
+                                            <FolderOpen className="w-3 h-3" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setWsPopoverOpen(false);
+                                              void handleOpenExternal('terminal', ws.id);
+                                            }}
+                                            className="p-1 rounded hover:bg-[#EAECEF] text-[#52525B] cursor-pointer"
+                                            title={`在终端中打开 ${ws.repo_name}`}
+                                          >
+                                            <TerminalSquare className="w-3 h-3" />
+                                          </button>
+                                        </div>
+                                      )}
+                                    </div>
+                                    <div className="text-[10px] font-mono text-[#71717A] truncate" title={wsPath}>
+                                      {ws.is_git
+                                        ? ws.workspace_mode === 'direct'
+                                          ? `直连 · ${ws.branch_name || '当前分支'}`
+                                          : `${ws.branch_name || '-'} → ${ws.base_branch}`
+                                        : '非 Git 目录'}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                      <span className="text-[#D4D4D8] shrink-0">·</span>
+                    </>
+                  );
+                }
                 return (
                   <>
                     <span
@@ -1941,7 +2213,7 @@ export const RunStreamPane = memo(function RunStreamPane({
                 );
               })()}
 
-              {isNonGitRun ? (
+              {primaryIsNonGit ? (
                 <span
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 font-medium shrink-0"
                   title={run.worktree_path || ''}
@@ -2175,7 +2447,7 @@ export const RunStreamPane = memo(function RunStreamPane({
             </button>
           )}
 
-          {run.worktree_path && (
+          {hasAnyOpenablePath && (
             <>
               {events.length > 0 && <span className="hidden md:inline-block h-3.5 w-px bg-[#E4E4E7] mx-1" />}
               <button
@@ -2183,7 +2455,11 @@ export const RunStreamPane = memo(function RunStreamPane({
                 disabled={openingTarget !== null}
                 onClick={() => void handleOpenExternal('vscode')}
                 className="hidden md:inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer disabled:opacity-45"
-                title={`在 VS Code 中打开 ${run.worktree_path}`}
+                title={
+                  isMultiWorkspace
+                    ? `在 VS Code 中以多根工作区一起打开全部 ${openableWorkspaces.length} 个可用目录`
+                    : `在 VS Code 中打开 ${copyTargetPath}`
+                }
               >
                 <Code2 className="w-3 h-3 text-[#71717A]" />
                 <span>VS Code</span>
@@ -2193,7 +2469,7 @@ export const RunStreamPane = memo(function RunStreamPane({
                 disabled={openingTarget !== null}
                 onClick={() => void handleOpenExternal('explorer')}
                 className="hidden md:inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer disabled:opacity-45"
-                title={`在资源管理器中打开 ${run.worktree_path}`}
+                title={`在资源管理器中打开 ${copyTargetPath}`}
               >
                 <FolderOpen className="w-3 h-3 text-[#71717A]" />
                 <span>目录</span>
@@ -2203,38 +2479,37 @@ export const RunStreamPane = memo(function RunStreamPane({
                 disabled={openingTarget !== null}
                 onClick={() => void handleOpenExternal('terminal')}
                 className="hidden md:inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-[#52525B] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer disabled:opacity-45"
-                title={`在终端中打开 ${run.worktree_path}`}
+                title={`在终端中打开 ${copyTargetPath}`}
               >
                 <TerminalSquare className="w-3 h-3 text-[#71717A]" />
                 <span>终端</span>
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const targetPath = run.worktree_path;
-                  void copyTextSafe(targetPath).then((ok) => {
-                    if (ok) {
-                      setOpenToast(`已复制路径：${targetPath}`);
-                      if (openToastTimerRef.current) clearTimeout(openToastTimerRef.current);
-                      openToastTimerRef.current = setTimeout(() => setOpenToast(''), 2500);
-                    } else {
-                      setOpenErr('浏览器剪贴板写入失败，请手动复制路径');
-                    }
-                  });
-                }}
-                className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
-                title={`复制目录路径：${run.worktree_path}`}
-              >
-                <Copy className="w-3 h-3" />
-              </button>
+              {copyTargetPath && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void copyTextSafe(copyTargetPath).then((ok) => {
+                      if (ok) {
+                        setOpenToast(`已复制路径：${copyTargetPath}`);
+                        if (openToastTimerRef.current) clearTimeout(openToastTimerRef.current);
+                        openToastTimerRef.current = setTimeout(() => setOpenToast(''), 2500);
+                      } else {
+                        setOpenErr('浏览器剪贴板写入失败，请手动复制路径');
+                      }
+                    });
+                  }}
+                  className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
+                  title={`复制目录路径：${copyTargetPath}`}
+                >
+                  <Copy className="w-3 h-3" />
+                </button>
+              )}
             </>
           )}
 
           {!isRunning &&
             run.mode === 'execute' &&
-            run.repo_id !== SCRATCH_REPO_ID &&
-            repo?.is_git !== false &&
-            !(run.workspace_mode === 'direct' && !run.branch_name) && (
+            hasAnyWritableGitWorkspace && (
               <button
                 type="button"
                 onClick={onGoToDiff}
@@ -2439,11 +2714,13 @@ export const RunStreamPane = memo(function RunStreamPane({
                     : `${run.runner.toUpperCase()} (${displayedModel} · 思考 ${displayedEffort}) 正在${
                         isScratchRun
                           ? '独立测试沙盒'
-                          : isNonGitRun
-                            ? '普通本地目录'
-                            : run.workspace_mode === 'direct'
-                              ? '主目录当前分支'
-                              : '隔离 Worktree '
+                          : isMultiWorkspace
+                            ? '多工作区目录'
+                            : primaryIsNonGit
+                              ? '普通本地目录'
+                              : run.workspace_mode === 'direct'
+                                ? '主目录当前分支'
+                                : '隔离 Worktree '
                       }中分析与处理...`}
                 </span>
               </div>
@@ -2468,6 +2745,7 @@ export const RunStreamPane = memo(function RunStreamPane({
       <RunComposer
         run={run}
         worktreeExists={worktreeExists}
+        missingWorkspaceIds={missingWorkspaceIds}
         clis={clis}
         modelsCatalog={modelsCatalog}
         wasCrossInterrupted={wasCrossInterrupted}

@@ -3,7 +3,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR, maskSecret, normalizePathForCompare, RUN_ASSETS_DIR } from '../config.js';
-import type { RunEventRecord, RunRecord, TestEnvProfileRecord } from '../db/index.js';
+import {
+  listRunWorkspaces,
+  type RunEventRecord,
+  type RunRecord,
+  type TestEnvProfileRecord,
+} from '../db/index.js';
 import { parseLocalFileHref } from '../git/local-files.js';
 
 export type TestBrowserMode = 'fresh_headed' | 'fresh_headless' | 'cdp_reuse';
@@ -1123,10 +1128,13 @@ function isNonSymlinkDirectory(dirPath: string): boolean {
  */
 function resolveStrictRunScreenshotRoots(run: RunRecord): {
   worktreeRoot: string | null;
+  workspaceRoots: string[];
   screenshotsRoot: string | null;
   allRoots: string[];
 } {
   let worktreeRoot: string | null = null;
+  const workspaceRoots: string[] = [];
+  const seenWorkspaceNorms = new Set<string>();
   let screenshotsRoot: string | null = null;
   let realRunAssetsRoot: string | null = null;
   if (fs.existsSync(RUN_ASSETS_DIR)) {
@@ -1139,13 +1147,14 @@ function resolveStrictRunScreenshotRoots(run: RunRecord): {
 
   const runAssetsRunDir = path.join(RUN_ASSETS_DIR, run.id);
   const runScreenshotsDir = path.join(runAssetsRunDir, 'screenshots');
+  const isScratch = run.repo_id === '__testcase_scratch__';
 
-  if (run.worktree_path && isNonSymlinkDirectory(run.worktree_path)) {
+  const tryAcceptWorkspaceDir = (candidateDir: string): string | null => {
+    if (!candidateDir || !isNonSymlinkDirectory(candidateDir)) return null;
     try {
-      const resolvedWt = path.resolve(run.worktree_path);
+      const resolvedWt = path.resolve(candidateDir);
       const wtParent = path.dirname(resolvedWt);
       const isUnderRunAssets = isPathInsideRoot(resolvedWt, path.resolve(RUN_ASSETS_DIR));
-      const isScratch = run.repo_id === '__testcase_scratch__';
       // For scratch sandboxes (which ALWAYS live under RUN_ASSETS_DIR/<runId>) and any path under
       // RUN_ASSETS_DIR, strictly verify both parent & workspace are real non-symlink directories
       // contained inside THIS run's managed asset directory (no external bypass).
@@ -1156,18 +1165,41 @@ function resolveStrictRunScreenshotRoots(run: RunRecord): {
             Boolean(realRunAssetsRoot) &&
             isPathInsideRoot(fs.realpathSync(wtParent), path.join(realRunAssetsRoot!, run.id)) &&
             isPathInsideRoot(fs.realpathSync(resolvedWt), path.join(realRunAssetsRoot!, run.id));
-      if (parentSafe) {
-        const realWt = fs.realpathSync(resolvedWt);
-        if (
-          (!isScratch && !isUnderRunAssets) ||
-          normalizePathForCompare(path.dirname(realWt)) ===
-            normalizePathForCompare(fs.realpathSync(wtParent))
-        ) {
-          worktreeRoot = realWt;
+      if (!parentSafe) return null;
+      const realWt = fs.realpathSync(resolvedWt);
+      if (
+        (!isScratch && !isUnderRunAssets) ||
+        normalizePathForCompare(path.dirname(realWt)) ===
+          normalizePathForCompare(fs.realpathSync(wtParent))
+      ) {
+        const norm = normalizePathForCompare(realWt);
+        if (!seenWorkspaceNorms.has(norm)) {
+          seenWorkspaceNorms.add(norm);
+          workspaceRoots.push(realWt);
         }
+        return realWt;
       }
     } catch {
-      worktreeRoot = null;
+      return null;
+    }
+    return null;
+  };
+
+  worktreeRoot = tryAcceptWorkspaceDir(run.worktree_path);
+  if (run.workspace_root_path) {
+    tryAcceptWorkspaceDir(run.workspace_root_path);
+  }
+  for (const ws of listRunWorkspaces(run.id)) {
+    // P0-02: worktree-mode workspaces MUST NOT fall back to source_path after cleanup
+    const dir =
+      ws.workspace_mode === 'worktree'
+        ? (ws.worktree_path || '').trim()
+        : (ws.worktree_path || ws.source_path || '').trim();
+    if (dir) {
+      const accepted = tryAcceptWorkspaceDir(dir);
+      if (!worktreeRoot && accepted) {
+        worktreeRoot = accepted;
+      }
     }
   }
 
@@ -1186,8 +1218,11 @@ function resolveStrictRunScreenshotRoots(run: RunRecord): {
     }
   }
 
-  const allRoots = [worktreeRoot, screenshotsRoot].filter((p): p is string => Boolean(p));
-  return { worktreeRoot, screenshotsRoot, allRoots };
+  const allRoots = [
+    ...workspaceRoots,
+    ...(screenshotsRoot ? [screenshotsRoot] : []),
+  ];
+  return { worktreeRoot, workspaceRoots, screenshotsRoot, allRoots };
 }
 
 /**
@@ -1204,7 +1239,7 @@ function resolveStrictRunScreenshotPath(
     return { ok: false, error: '无效的本地截图路径' };
   }
   const cleanRaw = parsed.filePath;
-  const { worktreeRoot, screenshotsRoot, allRoots: allowedRoots } = resolveStrictRunScreenshotRoots(run);
+  const { allRoots: allowedRoots } = resolveStrictRunScreenshotRoots(run);
   if (allowedRoots.length === 0) {
     return { ok: false, error: '当前运行工作目录不存在或已被清理' };
   }
@@ -1213,8 +1248,9 @@ function resolveStrictRunScreenshotPath(
   if (path.isAbsolute(cleanRaw)) {
     candidatePaths.push(cleanRaw);
   } else {
-    if (worktreeRoot) candidatePaths.push(path.resolve(worktreeRoot, cleanRaw));
-    if (screenshotsRoot) candidatePaths.push(path.resolve(screenshotsRoot, cleanRaw));
+    for (const root of allowedRoots) {
+      candidatePaths.push(path.resolve(root, cleanRaw));
+    }
   }
 
   // Excluded subdirectories inside run-assets/<runId> (original inputs / private auth)
@@ -1368,20 +1404,20 @@ export function listRunScreenshots(
     }
   }
 
-  // 2. Files inside verified non-symlink screenshots dir + run workspace directory (deduped before cap)
+  // 2. Files inside verified non-symlink screenshots dir + all bound run workspace directories (deduped before cap)
   const scanSeen = new Set<string>();
-  const { worktreeRoot, screenshotsRoot } = resolveStrictRunScreenshotRoots(run);
+  const { workspaceRoots, screenshotsRoot } = resolveStrictRunScreenshotRoots(run);
   if (screenshotsRoot) {
     scanDirForImages(screenshotsRoot, 2, secondaryCandidates, scanSeen, 40);
   }
-  if (worktreeRoot) {
-    const isScratch = run.repo_id === '__testcase_scratch__';
-    // Scan dedicated screenshot subdirectories first (only if real non-symlink dirs inside worktreeRoot)
+  const isScratch = run.repo_id === '__testcase_scratch__';
+  for (const wsRoot of workspaceRoots) {
+    // Scan dedicated screenshot subdirectories first (only if real non-symlink dirs inside wsRoot)
     for (const sub of ['screenshots', 'test-results', 'playwright-report', 'tmp']) {
-      const subDir = path.join(worktreeRoot, sub);
+      const subDir = path.join(wsRoot, sub);
       if (isNonSymlinkDirectory(subDir)) {
         try {
-          if (isPathInsideRoot(fs.realpathSync(subDir), worktreeRoot)) {
+          if (isPathInsideRoot(fs.realpathSync(subDir), wsRoot)) {
             scanDirForImages(subDir, 2, secondaryCandidates, scanSeen, 40);
           }
         } catch {
@@ -1389,7 +1425,7 @@ export function listRunScreenshots(
         }
       }
     }
-    scanDirForImages(worktreeRoot, isScratch ? 2 : 1, secondaryCandidates, scanSeen, 40);
+    scanDirForImages(wsRoot, isScratch ? 2 : 1, secondaryCandidates, scanSeen, 40);
   }
 
   const seen = new Set<string>();

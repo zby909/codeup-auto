@@ -2,6 +2,63 @@ export type RunnerType = 'agy' | 'codex' | 'claude' | 'pi';
 export type RunMode = 'plan' | 'execute';
 export type PermissionMode = 'workspace' | 'full' | 'readonly';
 export type WorkspaceMode = 'worktree' | 'direct';
+export type WorkspaceAccess = 'write' | 'readonly';
+export type WorkspaceRole = 'primary' | 'linked';
+export type WorkspaceDeliveryStatus =
+  | 'pending'
+  | 'local_committed'
+  | 'pushed'
+  | 'merged'
+  | 'mr_created'
+  | 'skipped';
+
+export interface LinkedWorkspaceDraft {
+  repoId: string;
+  access: WorkspaceAccess;
+  workspaceMode: WorkspaceMode;
+  baseBranch?: string;
+}
+
+export interface RunWorkspaceRecord {
+  id: string;
+  run_id: string;
+  repo_id: string;
+  repo_name: string;
+  source_path: string;
+  is_git: boolean;
+  role: WorkspaceRole;
+  access: WorkspaceAccess;
+  workspace_mode: WorkspaceMode;
+  worktree_path: string;
+  branch_name: string;
+  base_branch: string;
+  mr_url: string;
+  delivery_status: WorkspaceDeliveryStatus;
+  sort_order: number;
+  created_at: number;
+}
+
+export interface RunWorkspaceDiffSummary {
+  workspaceId: string;
+  repoId: string;
+  repoName: string;
+  role: WorkspaceRole;
+  access: WorkspaceAccess;
+  workspaceMode: WorkspaceMode;
+  isGit: boolean;
+  branchName: string;
+  baseBranch: string;
+  exists: boolean;
+  hasUncommitted: boolean;
+  commitCountAhead: number;
+  fileCount: number;
+  uncommittedFileCount?: number;
+  additions: number;
+  deletions: number;
+  deliveryStatus: WorkspaceDeliveryStatus;
+  mrUrl: string;
+  fingerprint?: string;
+}
 export type ThemeMode = 'light' | 'dark' | 'system';
 export type RunStatus =
   | 'queued'
@@ -168,9 +225,12 @@ export interface CdpStatusResult {
   error?: string;
 }
 
+export type QuickPromptSource = 'system' | 'custom';
+
 export interface QuickPromptPreset {
   label: string;
   text: string;
+  source?: QuickPromptSource;
 }
 
 export interface SafeSettings {
@@ -294,6 +354,19 @@ export interface YunxiaoComment {
   images: YunxiaoImageRef[];
 }
 
+export interface YunxiaoActivity {
+  id: string;
+  actionType: string;
+  eventType: string;
+  eventTime: number;
+  operatorName: string;
+  operatorId?: string;
+  propertyName?: string;
+  oldValue?: string;
+  newValue?: string;
+  summary: string;
+}
+
 export interface YunxiaoWorkflowStatus {
   id: string;
   name: string;
@@ -368,6 +441,8 @@ export interface RunRecord {
   branch_name: string;
   base_branch: string;
   worktree_path: string;
+  workspace_root_path?: string;
+  workspaces?: RunWorkspaceRecord[];
   session_id: string;
   user_notes: string;
   synced_user_notes?: string | null;
@@ -463,6 +538,9 @@ export interface StorageWorktreeItem {
   protectionReason: string;
   canManualForceDelete: boolean;
   runId?: string;
+  workspaceId?: string;
+  repoName?: string;
+  containerName?: string;
   workitemSerial?: string;
   runStatus?: string;
   branchName?: string;
@@ -594,6 +672,7 @@ export interface WorkitemPrefs {
   repo_id: string;
   base_branch: string;
   workspace_mode?: WorkspaceMode;
+  linked_workspaces?: LinkedWorkspaceDraft[];
   test_env_id?: string;
   runner: string;
   model: string;
@@ -759,6 +838,7 @@ export interface WorkitemDetail extends WorkitemSummary {
   descriptionHtml?: string;
   images: YunxiaoImageRef[];
   comments: YunxiaoComment[];
+  activities?: YunxiaoActivity[];
   attachments: YunxiaoAttachmentItem[];
   workflowStatuses: YunxiaoWorkflowStatus[];
   isTestcase?: boolean;

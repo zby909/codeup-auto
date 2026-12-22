@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { DB_PATH, ensureDataDirOwner, ensureDataDirs } from '../config.js';
+import { DB_PATH, ensureDataDirOwner, ensureDataDirs, normalizePathForCompare } from '../config.js';
 
 ensureDataDirs();
 
@@ -172,6 +172,33 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_run_bugs_workitem_id
     ON run_bugs (workitem_id, created_at DESC);
 
+  CREATE TABLE IF NOT EXISTS run_workspaces (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    repo_id TEXT NOT NULL DEFAULT '',
+    repo_name TEXT NOT NULL DEFAULT '',
+    source_path TEXT NOT NULL DEFAULT '',
+    is_git INTEGER NOT NULL DEFAULT 1,
+    role TEXT NOT NULL DEFAULT 'primary',
+    access TEXT NOT NULL DEFAULT 'write',
+    workspace_mode TEXT NOT NULL DEFAULT 'worktree',
+    worktree_path TEXT NOT NULL DEFAULT '',
+    branch_name TEXT NOT NULL DEFAULT '',
+    base_branch TEXT NOT NULL DEFAULT '',
+    repo_common_dir TEXT NOT NULL DEFAULT '',
+    mr_url TEXT NOT NULL DEFAULT '',
+    delivery_status TEXT NOT NULL DEFAULT 'pending',
+    delivered_head_oid TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_run_workspaces_run_id
+    ON run_workspaces (run_id, sort_order ASC, created_at ASC);
+
+  CREATE INDEX IF NOT EXISTS idx_run_workspaces_wt_path
+    ON run_workspaces (worktree_path);
+
   -- Keep the durable row in place until the CLI accepts it. Restarting the
   -- server releases unconfirmed dispatches automatically with this connection.
   CREATE TEMP TABLE dispatching_followups (id TEXT PRIMARY KEY);
@@ -219,6 +246,7 @@ for (const [col, def] of [
   ['test_env_snapshot', "TEXT NOT NULL DEFAULT ''"],
   ['test_env_updated_at', 'INTEGER NOT NULL DEFAULT 0'],
   ['retest_of_run_id', "TEXT NOT NULL DEFAULT ''"],
+  ['workspace_root_path', "TEXT NOT NULL DEFAULT ''"],
 ] as const) {
   if (!runCols.has(col)) {
     db.exec(`ALTER TABLE runs ADD COLUMN ${col} ${def};`);
@@ -259,9 +287,89 @@ for (const col of [
   'review_dialogue_mode',
   'review_custom_prompt',
   'test_env_id',
+  'linked_workspaces_json',
 ] as const) {
   if (!prefCols.has(col)) {
-    db.exec(`ALTER TABLE workitem_prefs ADD COLUMN ${col} TEXT NOT NULL DEFAULT '';`);
+    const defVal = col === 'linked_workspaces_json' ? "'[]'" : "''";
+    db.exec(`ALTER TABLE workitem_prefs ADD COLUMN ${col} TEXT NOT NULL DEFAULT ${defVal};`);
+  }
+}
+
+// Ensure `run_workspaces` has `delivered_head_oid` on existing DBs (P1-07)
+const runWsCols = new Set(
+  (db.prepare('PRAGMA table_info(run_workspaces)').all() as Array<{ name: string }>).map((c) => c.name)
+);
+if (!runWsCols.has('delivered_head_oid')) {
+  db.exec(`ALTER TABLE run_workspaces ADD COLUMN delivered_head_oid TEXT NOT NULL DEFAULT '';`);
+}
+
+// Re-entrant backfill: ensure historical non-scratch runs have a primary row in `run_workspaces`
+{
+  const missingPrimaryRuns = db
+    .prepare(
+      `SELECT r.id, r.repo_id, r.workspace_mode, r.worktree_path, r.branch_name, r.base_branch,
+              r.repo_common_dir, r.mr_url, r.status, r.created_at,
+              rp.name AS repo_name, rp.local_path AS repo_local_path, rp.is_git AS repo_is_git
+       FROM runs r
+       LEFT JOIN repos rp ON rp.id = r.repo_id
+       WHERE r.repo_id != ''
+         AND r.repo_id != '__testcase_scratch__'
+         AND NOT EXISTS (SELECT 1 FROM run_workspaces rw WHERE rw.run_id = r.id)`
+    )
+    .all() as Array<{
+      id: string;
+      repo_id: string;
+      workspace_mode: string;
+      worktree_path: string;
+      branch_name: string;
+      base_branch: string;
+      repo_common_dir: string;
+      mr_url: string;
+      status: string;
+      created_at: number;
+      repo_name: string | null;
+      repo_local_path: string | null;
+      repo_is_git: number | null;
+    }>;
+
+  if (missingPrimaryRuns.length > 0) {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      const insertStmt = db.prepare(`
+        INSERT OR IGNORE INTO run_workspaces (
+          id, run_id, repo_id, repo_name, source_path, is_git, role, access,
+          workspace_mode, worktree_path, branch_name, base_branch, repo_common_dir,
+          mr_url, delivery_status, sort_order, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'primary', 'write', ?, ?, ?, ?, ?, ?, ?, 0, ?)
+      `);
+      for (const r of missingPrimaryRuns) {
+        const isGit =
+          r.repo_is_git !== null && r.repo_is_git !== undefined
+            ? r.repo_is_git !== 0
+            : Boolean(r.branch_name || r.base_branch);
+        const deliveryStatus = r.mr_url ? 'mr_created' : 'pending';
+        insertStmt.run(
+          `${r.id}:primary`,
+          r.id,
+          r.repo_id,
+          r.repo_name || '',
+          r.repo_local_path || r.worktree_path || '',
+          isGit ? 1 : 0,
+          r.workspace_mode === 'direct' ? 'direct' : 'worktree',
+          r.worktree_path || '',
+          r.branch_name || '',
+          r.base_branch || '',
+          r.repo_common_dir || '',
+          r.mr_url || '',
+          deliveryStatus,
+          r.created_at || Date.now()
+        );
+      }
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    }
   }
 }
 if (!prefCols.has('test_env_id_set')) {
@@ -672,6 +780,7 @@ export interface CrossReviewCheckpoint {
   customPrompt: string;
   reviewScope?: CrossReviewScope;
   baseHeadOid?: string;
+  baseHeadOids?: Record<string, string>;
   coderBrief?: string;
   incrementalContext?: CrossReviewIncrementalContext;
   userInterjections?: CrossUserInterjection[];
@@ -679,6 +788,7 @@ export interface CrossReviewCheckpoint {
   pass: number;
   stage: 'brief' | 'reviewer' | 'coder';
   lastDiffHash?: string;
+  lastDiffHashes?: Record<string, string>;
   lastReviewSummary: string;
   lastReviewerActualModel: string;
   lastCoderReply: string;
@@ -686,6 +796,39 @@ export interface CrossReviewCheckpoint {
   interruptedReason?: string;
   updatedAt: number;
 }
+
+export type RunWorkspaceAccess = 'write' | 'readonly';
+export type RunWorkspaceRole = 'primary' | 'linked';
+export type RunWorkspaceDeliveryStatus =
+  | 'pending'
+  | 'local_committed'
+  | 'pushed'
+  | 'merged'
+  | 'mr_created'
+  | 'skipped';
+
+export interface RunWorkspaceRecord {
+  id: string;
+  run_id: string;
+  repo_id: string;
+  repo_name: string;
+  source_path: string;
+  is_git: boolean;
+  role: RunWorkspaceRole;
+  access: RunWorkspaceAccess;
+  workspace_mode: 'worktree' | 'direct';
+  worktree_path: string;
+  branch_name: string;
+  base_branch: string;
+  repo_common_dir: string;
+  mr_url: string;
+  delivery_status: RunWorkspaceDeliveryStatus;
+  delivered_head_oid?: string;
+  sort_order: number;
+  created_at: number;
+}
+
+export type ClientRunWorkspace = Omit<RunWorkspaceRecord, 'repo_common_dir'>;
 
 export interface RunRecord {
   id: string;
@@ -702,6 +845,7 @@ export interface RunRecord {
   last_usage: string;
   permission_mode: 'workspace' | 'full' | 'readonly';
   workspace_mode: 'worktree' | 'direct';
+  workspace_root_path?: string;
   mode: 'plan' | 'execute';
   status: RunStatus;
   branch_name: string;
@@ -744,17 +888,17 @@ export interface RunBugRecord {
   created_at: number;
 }
 
-export function createRunRecord(run: RunRecord): RunRecord {
+function insertRunRecordStatement(run: RunRecord): RunRecord {
   db.prepare(`
     INSERT INTO runs (
       id, workitem_id, workitem_serial, workitem_subject, workitem_type,
       repo_id, runner, model, effort, actual_model, actual_effort, last_usage, permission_mode,
-      workspace_mode, mode, status, branch_name, base_branch, worktree_path, session_id,
+      workspace_mode, workspace_root_path, mode, status, branch_name, base_branch, worktree_path, session_id,
       user_notes, synced_user_notes, synced_user_images, synced_user_attachments, synced_yunxiao_state, cross_state,
       repo_common_dir, test_env_id, test_env_name, test_verdict, test_verdict_source,
       test_executed_at, test_env_snapshot, test_env_updated_at, retest_of_run_id,
       summary, error_message, mr_url, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     run.id,
     run.workitem_id,
@@ -770,6 +914,7 @@ export function createRunRecord(run: RunRecord): RunRecord {
     run.last_usage,
     run.permission_mode,
     run.workspace_mode || 'worktree',
+    run.workspace_root_path ?? '',
     run.mode,
     run.status,
     run.branch_name,
@@ -800,21 +945,343 @@ export function createRunRecord(run: RunRecord): RunRecord {
   return run;
 }
 
-export function updateRunRecord(
-  id: string,
-  patch: Partial<RunRecord>,
-  opts?: { preserveUpdatedAt?: boolean }
-): RunRecord | undefined {
-  const existing = getRunById(id);
+export function createRunRecord(run: RunRecord): RunRecord {
+  return insertRunRecordStatement(run);
+}
+
+/**
+ * Atomically inserts a `runs` row together with its `run_workspaces` rows in a single SQLite transaction.
+ */
+export function createRunWithWorkspaces(
+  run: RunRecord,
+  workspaces: RunWorkspaceRecord[]
+): RunRecord {
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    insertRunRecordStatement(run);
+    db.prepare('DELETE FROM run_workspaces WHERE run_id = ?').run(run.id);
+    for (const ws of workspaces) {
+      upsertRunWorkspace(ws);
+    }
+    db.exec('COMMIT;');
+    return run;
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+}
+
+function hydrateRunWorkspaceRow(row: Record<string, unknown>): RunWorkspaceRecord {
+  const role = row.role === 'linked' ? 'linked' : 'primary';
+  const access = row.access === 'readonly' ? 'readonly' : 'write';
+  const workspace_mode = row.workspace_mode === 'direct' ? 'direct' : 'worktree';
+  const rawStatus = String(row.delivery_status || 'pending');
+  const delivery_status: RunWorkspaceDeliveryStatus = (
+    ['pending', 'local_committed', 'pushed', 'merged', 'mr_created', 'skipped'].includes(rawStatus)
+      ? rawStatus
+      : 'pending'
+  ) as RunWorkspaceDeliveryStatus;
+  return {
+    id: String(row.id || ''),
+    run_id: String(row.run_id || ''),
+    repo_id: String(row.repo_id || ''),
+    repo_name: String(row.repo_name || ''),
+    source_path: String(row.source_path || ''),
+    is_git: Number(row.is_git) !== 0,
+    role,
+    access,
+    workspace_mode,
+    worktree_path: String(row.worktree_path || ''),
+    branch_name: String(row.branch_name || ''),
+    base_branch: String(row.base_branch || ''),
+    repo_common_dir: String(row.repo_common_dir || ''),
+    mr_url: String(row.mr_url || ''),
+    delivery_status,
+    delivered_head_oid: String(row.delivered_head_oid || ''),
+    sort_order: Number(row.sort_order) || 0,
+    created_at: Number(row.created_at) || 0,
+  };
+}
+
+export function listRunWorkspaces(runId: string): RunWorkspaceRecord[] {
+  if (!runId) return [];
+  const rows = db
+    .prepare(
+      'SELECT * FROM run_workspaces WHERE run_id = ? ORDER BY sort_order ASC, created_at ASC, id ASC'
+    )
+    .all(runId) as Array<Record<string, unknown>>;
+  return rows.map(hydrateRunWorkspaceRow);
+}
+
+export function listAllRunWorkspaces(): RunWorkspaceRecord[] {
+  const rows = db
+    .prepare('SELECT * FROM run_workspaces ORDER BY created_at DESC, sort_order ASC')
+    .all() as Array<Record<string, unknown>>;
+  return rows.map(hydrateRunWorkspaceRow);
+}
+
+export function getRunWorkspaceById(
+  runId: string,
+  workspaceId: string
+): RunWorkspaceRecord | undefined {
+  if (!runId || !workspaceId) return undefined;
+  const row = db
+    .prepare('SELECT * FROM run_workspaces WHERE run_id = ? AND id = ?')
+    .get(runId, workspaceId) as Record<string, unknown> | undefined;
+  return row ? hydrateRunWorkspaceRow(row) : undefined;
+}
+
+export function upsertRunWorkspace(ws: RunWorkspaceRecord): RunWorkspaceRecord {
+  db.prepare(`
+    INSERT INTO run_workspaces (
+      id, run_id, repo_id, repo_name, source_path, is_git, role, access,
+      workspace_mode, worktree_path, branch_name, base_branch, repo_common_dir,
+      mr_url, delivery_status, delivered_head_oid, sort_order, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      repo_id = excluded.repo_id,
+      repo_name = excluded.repo_name,
+      source_path = excluded.source_path,
+      is_git = excluded.is_git,
+      role = excluded.role,
+      access = excluded.access,
+      workspace_mode = excluded.workspace_mode,
+      worktree_path = excluded.worktree_path,
+      branch_name = excluded.branch_name,
+      base_branch = excluded.base_branch,
+      repo_common_dir = excluded.repo_common_dir,
+      mr_url = excluded.mr_url,
+      delivery_status = excluded.delivery_status,
+      delivered_head_oid = excluded.delivered_head_oid,
+      sort_order = excluded.sort_order
+  `).run(
+    ws.id,
+    ws.run_id,
+    ws.repo_id,
+    ws.repo_name,
+    ws.source_path,
+    ws.is_git ? 1 : 0,
+    ws.role,
+    ws.access,
+    ws.workspace_mode,
+    ws.worktree_path,
+    ws.branch_name,
+    ws.base_branch,
+    ws.repo_common_dir,
+    ws.mr_url,
+    ws.delivery_status,
+    ws.delivered_head_oid ?? '',
+    ws.sort_order,
+    ws.created_at
+  );
+  return ws;
+}
+
+export function replaceRunWorkspaces(runId: string, workspaces: RunWorkspaceRecord[]): void {
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    db.prepare('DELETE FROM run_workspaces WHERE run_id = ?').run(runId);
+    for (const ws of workspaces) {
+      upsertRunWorkspace(ws);
+    }
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+}
+
+export function updateRunWorkspace(
+  runId: string,
+  workspaceId: string,
+  patch: Partial<Omit<RunWorkspaceRecord, 'id' | 'run_id'>>
+): RunWorkspaceRecord | undefined {
+  const existing = getRunWorkspaceById(runId, workspaceId);
   if (!existing) return undefined;
-  const next: RunRecord = {
+  const next: RunWorkspaceRecord = {
     ...existing,
     ...patch,
-    updated_at: opts?.preserveUpdatedAt ? existing.updated_at : Date.now(),
   };
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    upsertRunWorkspace(next);
+    // Keep legacy `runs` primary mirror columns synchronized whenever primary workspace mutates
+    if (next.role === 'primary') {
+      const mirrorFields: string[] = [];
+      const mirrorVals: Array<string | number> = [];
+      if (patch.worktree_path !== undefined) {
+        mirrorFields.push('worktree_path = ?');
+        mirrorVals.push(next.worktree_path);
+      }
+      if (patch.branch_name !== undefined) {
+        mirrorFields.push('branch_name = ?');
+        mirrorVals.push(next.branch_name);
+      }
+      if (patch.base_branch !== undefined) {
+        mirrorFields.push('base_branch = ?');
+        mirrorVals.push(next.base_branch);
+      }
+      if (patch.repo_common_dir !== undefined) {
+        mirrorFields.push('repo_common_dir = ?');
+        mirrorVals.push(next.repo_common_dir);
+      }
+      if (patch.mr_url !== undefined) {
+        mirrorFields.push('mr_url = ?');
+        mirrorVals.push(next.mr_url);
+      }
+      if (mirrorFields.length > 0) {
+        mirrorFields.push('updated_at = ?');
+        mirrorVals.push(Date.now(), runId);
+        db.prepare(`UPDATE runs SET ${mirrorFields.join(', ')} WHERE id = ?`).run(...mirrorVals);
+      }
+    }
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+  return next;
+}
+
+/**
+ * Atomically commits recreated worktree bindings across `run_workspaces` and `runs` (resetting session/cross state).
+ */
+export function commitRecreatedWorkspaces(
+  runId: string,
+  workspacePatches: Array<{
+    id: string;
+    worktree_path: string;
+    branch_name: string;
+    base_branch: string;
+    repo_common_dir: string;
+    mr_url?: string;
+    delivery_status?: RunWorkspaceDeliveryStatus;
+  }>,
+  runPatch: Partial<RunRecord>
+): RunRecord | undefined {
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const existing = getRunById(runId);
+    if (!existing) {
+      db.exec('ROLLBACK;');
+      return undefined;
+    }
+    let primaryMirror: Partial<RunRecord> = {};
+    for (const item of workspacePatches) {
+      const ws = getRunWorkspaceById(runId, item.id);
+      // P1-06: Strict transactional completeness — fail and rollback if ANY target workspace row is missing!
+      if (!ws) {
+        throw Object.assign(
+          new Error(`提交工作区绑定失败：找不到会话 ${runId} 下的工作区 ${item.id}`),
+          { status: 404 }
+        );
+      }
+      const nextWs: RunWorkspaceRecord = {
+        ...ws,
+        worktree_path: item.worktree_path,
+        branch_name: item.branch_name,
+        base_branch: item.base_branch,
+        repo_common_dir: item.repo_common_dir,
+        mr_url: item.mr_url ?? '',
+        delivery_status: item.delivery_status ?? 'pending',
+        delivered_head_oid: '',
+      };
+      upsertRunWorkspace(nextWs);
+      if (nextWs.role === 'primary') {
+        primaryMirror = {
+          worktree_path: nextWs.worktree_path,
+          branch_name: nextWs.branch_name,
+          base_branch: nextWs.base_branch,
+          repo_common_dir: nextWs.repo_common_dir,
+          mr_url: nextWs.mr_url,
+        };
+      }
+    }
+    // P1-01: When only linked workspaces were recreated (e.g. after a primary-direct + linked-worktree init failure),
+    // sync the persisted primary workspace row back onto `runs` so legacy mirror columns stay consistent.
+    if (Object.keys(primaryMirror).length === 0) {
+      const currentPrimary = listRunWorkspaces(runId).find((w) => w.role === 'primary');
+      if (currentPrimary) {
+        primaryMirror = {
+          worktree_path: currentPrimary.worktree_path,
+          branch_name: currentPrimary.branch_name,
+          base_branch: currentPrimary.base_branch,
+          repo_common_dir: currentPrimary.repo_common_dir,
+          mr_url: currentPrimary.mr_url,
+        };
+      }
+    }
+    const nextRun: RunRecord = {
+      ...existing,
+      ...primaryMirror,
+      ...runPatch,
+      updated_at: Date.now(),
+    };
+    writeRunUpdateStatement(runId, nextRun);
+    db.exec('COMMIT;');
+    return nextRun;
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+}
+
+/**
+ * Conditionally clears `worktree_path` on a workspace row (and mirrored primary `runs` column)
+ * ONLY when the currently stored `worktree_path` matches `expectedPath`. Prevents stale cleanup
+ * tasks from wiping a freshly recreated worktree binding.
+ */
+export function clearRunWorkspaceWorktreePathIfMatches(
+  runId: string,
+  workspaceId: string,
+  expectedPath: string,
+  opts?: { clearContainerPath?: string }
+): boolean {
+  const expectedNorm = normalizePathForCompare(expectedPath);
+  if (!expectedNorm) return false;
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const ws = getRunWorkspaceById(runId, workspaceId);
+    if (!ws || !ws.worktree_path || normalizePathForCompare(ws.worktree_path) !== expectedNorm) {
+      db.exec('ROLLBACK;');
+      return false;
+    }
+    db.prepare("UPDATE run_workspaces SET worktree_path = '' WHERE run_id = ? AND id = ?").run(
+      runId,
+      workspaceId
+    );
+    const run = getRunById(runId);
+    if (run) {
+      const updates: string[] = [];
+      const vals: Array<string | number> = [];
+      if (ws.role === 'primary' && run.worktree_path && normalizePathForCompare(run.worktree_path) === expectedNorm) {
+        updates.push("worktree_path = ''");
+      }
+      if (
+        opts?.clearContainerPath &&
+        run.workspace_root_path &&
+        normalizePathForCompare(run.workspace_root_path) === normalizePathForCompare(opts.clearContainerPath)
+      ) {
+        updates.push("workspace_root_path = ''");
+      }
+      if (updates.length > 0) {
+        vals.push(runId);
+        db.prepare(`UPDATE runs SET ${updates.join(', ')} WHERE id = ?`).run(...vals);
+      }
+    }
+    db.exec('COMMIT;');
+    return true;
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+}
+
+function writeRunUpdateStatement(id: string, next: RunRecord): void {
   db.prepare(`
     UPDATE runs SET
       workitem_subject = ?, mode = ?, status = ?, branch_name = ?, base_branch = ?, worktree_path = ?,
+      workspace_root_path = ?,
       session_id = ?, user_notes = ?, synced_user_notes = ?, synced_user_images = ?, synced_user_attachments = ?,
       synced_yunxiao_state = ?, cross_state = ?, repo_common_dir = ?, test_env_id = ?, test_env_name = ?,
       test_verdict = ?, test_verdict_source = ?, test_executed_at = ?, test_env_snapshot = ?,
@@ -830,6 +1297,7 @@ export function updateRunRecord(
     next.branch_name,
     next.base_branch,
     next.worktree_path,
+    next.workspace_root_path ?? '',
     next.session_id,
     next.user_notes,
     next.synced_user_notes ?? null,
@@ -859,7 +1327,58 @@ export function updateRunRecord(
     next.updated_at,
     id
   );
-  return next;
+}
+
+export function updateRunRecord(
+  id: string,
+  patch: Partial<RunRecord>,
+  opts?: { preserveUpdatedAt?: boolean }
+): RunRecord | undefined {
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const existing = getRunById(id);
+    if (!existing) {
+      db.exec('ROLLBACK;');
+      return undefined;
+    }
+    const next: RunRecord = {
+      ...existing,
+      ...patch,
+      updated_at: opts?.preserveUpdatedAt ? existing.updated_at : Date.now(),
+    };
+    writeRunUpdateStatement(id, next);
+    // Keep primary workspace row aligned atomically if caller updated mirror columns directly on `runs`
+    const hasMirrorChange =
+      patch.worktree_path !== undefined ||
+      patch.branch_name !== undefined ||
+      patch.base_branch !== undefined ||
+      patch.repo_common_dir !== undefined ||
+      patch.mr_url !== undefined;
+    if (hasMirrorChange) {
+      const primary = db
+        .prepare("SELECT id FROM run_workspaces WHERE run_id = ? AND role = 'primary' LIMIT 1")
+        .get(id) as { id: string } | undefined;
+      if (primary?.id) {
+        db.prepare(`
+          UPDATE run_workspaces
+          SET worktree_path = ?, branch_name = ?, base_branch = ?, repo_common_dir = ?, mr_url = ?
+          WHERE id = ?
+        `).run(
+          next.worktree_path,
+          next.branch_name,
+          next.base_branch,
+          next.repo_common_dir ?? '',
+          next.mr_url,
+          primary.id
+        );
+      }
+    }
+    db.exec('COMMIT;');
+    return next;
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
 }
 
 export function getRunById(id: string): RunRecord | undefined {
@@ -893,7 +1412,17 @@ export function listAllRuns(): RunRecord[] {
 
 export function listRunsWithWorktree(): RunRecord[] {
   return db
-    .prepare("SELECT * FROM runs WHERE worktree_path != '' ORDER BY updated_at DESC")
+    .prepare(
+      `SELECT * FROM runs
+       WHERE worktree_path != ''
+          OR EXISTS (
+            SELECT 1 FROM run_workspaces rw
+            WHERE rw.run_id = runs.id
+              AND rw.workspace_mode != 'direct'
+              AND rw.worktree_path != ''
+          )
+       ORDER BY updated_at DESC`
+    )
     .all() as unknown as RunRecord[];
 }
 
@@ -984,6 +1513,7 @@ export function deleteRunRecord(id: string): void {
     db.prepare('DELETE FROM run_followup_queue WHERE run_id = ?').run(id);
     db.prepare('DELETE FROM run_bugs WHERE run_id = ?').run(id);
     db.prepare('DELETE FROM run_events WHERE run_id = ?').run(id);
+    db.prepare('DELETE FROM run_workspaces WHERE run_id = ?').run(id);
     db.prepare('DELETE FROM runs WHERE id = ?').run(id);
     db.exec('COMMIT');
   } catch (err) {
@@ -1452,8 +1982,14 @@ export function getLocalTaskById(id: string): LocalTaskRecord | undefined {
 
 export function countRunsByRepoId(repoId: string): number {
   const row = db
-    .prepare('SELECT COUNT(*) AS cnt FROM runs WHERE repo_id = ?')
-    .get(repoId) as { cnt: number } | undefined;
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM (
+         SELECT id AS run_id FROM runs WHERE repo_id = ?
+         UNION
+         SELECT run_id FROM run_workspaces WHERE repo_id = ?
+       )`
+    )
+    .get(repoId, repoId) as { cnt: number } | undefined;
   return Number(row?.cnt || 0);
 }
 
@@ -1586,6 +2122,7 @@ export interface WorkitemPrefsRecord {
   repo_id: string;
   base_branch: string;
   workspace_mode: string;
+  linked_workspaces_json?: string;
   test_env_id: string;
   test_env_id_set?: number;
   runner: string;
@@ -1623,6 +2160,8 @@ export function upsertWorkitemPrefs(
     repo_id: patch.repo_id ?? existing?.repo_id ?? '',
     base_branch: patch.base_branch ?? existing?.base_branch ?? '',
     workspace_mode: patch.workspace_mode ?? existing?.workspace_mode ?? 'worktree',
+    linked_workspaces_json:
+      patch.linked_workspaces_json ?? existing?.linked_workspaces_json ?? '[]',
     test_env_id: patch.test_env_id ?? existing?.test_env_id ?? '',
     test_env_id_set:
       patch.test_env_id !== undefined
@@ -1645,14 +2184,15 @@ export function upsertWorkitemPrefs(
 
   db.prepare(`
     INSERT INTO workitem_prefs (
-      workitem_id, repo_id, base_branch, workspace_mode, test_env_id, test_env_id_set, runner, model, effort, permission_mode,
+      workitem_id, repo_id, base_branch, workspace_mode, linked_workspaces_json, test_env_id, test_env_id_set, runner, model, effort, permission_mode,
       review_runner, review_model, review_effort, review_dialogue_mode, review_custom_prompt,
       user_notes, user_images, user_attachments, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(workitem_id) DO UPDATE SET
       repo_id = excluded.repo_id,
       base_branch = excluded.base_branch,
       workspace_mode = excluded.workspace_mode,
+      linked_workspaces_json = excluded.linked_workspaces_json,
       test_env_id = excluded.test_env_id,
       test_env_id_set = excluded.test_env_id_set,
       runner = excluded.runner,
@@ -1673,6 +2213,7 @@ export function upsertWorkitemPrefs(
     next.repo_id,
     next.base_branch,
     next.workspace_mode,
+    next.linked_workspaces_json ?? '[]',
     next.test_env_id,
     next.test_env_id_set ?? 0,
     next.runner,

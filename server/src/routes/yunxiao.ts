@@ -21,6 +21,10 @@ import {
 import { readEmbeddableRunScreenshots } from '../testing/service.js';
 import { validateOptionalCliArg } from '../runners/context-sync.js';
 import { sanitizeRunForClient } from '../runners/stream-hub.js';
+import {
+  parseStrictLinkedWorkspacesInput,
+  sanitizeLinkedWorkspacePrefs,
+} from '../runners/workspaces.js';
 import { resolveSafeUploadPath } from './uploads.js';
 import {
   createYunxiaoBugWorkitem,
@@ -390,6 +394,13 @@ yunxiaoRouter.get('/workitems/:workitemId', async (req, res, next) => {
           repo_id: rawPrefs.repo_id,
           base_branch: rawPrefs.base_branch,
           workspace_mode: rawPrefs.workspace_mode === 'direct' ? 'direct' : 'worktree',
+          linked_workspaces: (() => {
+            try {
+              return sanitizeLinkedWorkspacePrefs(JSON.parse(rawPrefs.linked_workspaces_json || '[]'));
+            } catch {
+              return [];
+            }
+          })(),
           ...(rawPrefs.test_env_id_set || rawPrefs.test_env_id
             ? { test_env_id: rawPrefs.test_env_id || '' }
             : {}),
@@ -463,6 +474,28 @@ yunxiaoRouter.put('/workitems/:workitemId/prefs', (req, res) => {
   }
   if (body.workspace_mode === 'worktree' || body.workspace_mode === 'direct') {
     patch.workspace_mode = body.workspace_mode;
+  }
+  if (body.linked_workspaces !== undefined) {
+    try {
+      const validatedLinked = parseStrictLinkedWorkspacesInput(body.linked_workspaces);
+      patch.linked_workspaces_json = JSON.stringify(
+        sanitizeLinkedWorkspacePrefs(validatedLinked)
+      );
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+  } else if (typeof body.linked_workspaces_json === 'string') {
+    try {
+      const parsedLinked = JSON.parse(body.linked_workspaces_json || '[]');
+      const validatedLinked = parseStrictLinkedWorkspacesInput(parsedLinked);
+      patch.linked_workspaces_json = JSON.stringify(
+        sanitizeLinkedWorkspacePrefs(validatedLinked)
+      );
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'linked_workspaces_json 格式无效' });
+      return;
+    }
   }
   if (Array.isArray(body.user_images)) {
     patch.user_images = JSON.stringify(body.user_images);

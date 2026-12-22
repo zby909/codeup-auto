@@ -94,7 +94,10 @@ function formatPatchForPrompt(diff: WorktreeDiffResult, maxChars = 45_000): stri
   const shown = diff.patch.slice(0, maxChars);
   const omittedFiles = diff.files
     .map((f) => f.path)
-    .filter((p) => !shown.includes(`b/${p}`) && !shown.includes(`a/${p}`));
+    .filter((p) => {
+      const bare = p.replace(/^\[[^\]]+\]\s+/, '');
+      return !shown.includes(`b/${bare}`) && !shown.includes(`a/${bare}`);
+    });
   const omittedHint =
     omittedFiles.length > 0
       ? `\n未在上方截断补丁中完整展示的文件（给出 PASS 前请按需只读查看源码核实）：${omittedFiles.slice(0, 20).map((p) => `\`${p}\``).join('、')}${omittedFiles.length > 20 ? ` 等共 ${omittedFiles.length} 个` : ''}`
@@ -196,6 +199,7 @@ export function buildCrossReviewPrompt(input: {
   workitemComments?: Array<{ authorName: string; createdAt?: number; content: string }>;
   workitemNonImageAttachments?: Array<{ name: string; size?: number }>;
   repoExtraRules?: string;
+  workspacesBlock?: string;
   userNotes?: string;
   attachments?: PromptAttachment[];
   imageCount?: number;
@@ -266,7 +270,12 @@ export function buildCrossReviewPrompt(input: {
       : '';
   const rulesText = (input.repoExtraRules || '').trim();
   const rulesSection = rulesText
-    ? `\n## 仓库特定规范与约束\n${rulesText}\n`
+    ? rulesText.startsWith('## ')
+      ? `\n${rulesText}\n`
+      : `\n## 仓库特定规范与约束\n${rulesText}\n`
+    : '';
+  const workspacesSection = (input.workspacesBlock || '').trim()
+    ? `\n${(input.workspacesBlock || '').trim()}\n`
     : '';
   const attSection = isUncommittedScope
     ? ''
@@ -290,7 +299,12 @@ export function buildCrossReviewPrompt(input: {
   const effectiveSubject = (input.workitemSubject || run.workitem_subject || '').trim();
   const scopeMetaLine = isUncommittedScope
     ? `- **审查范围**：仅当前未提交改动（基线 \`${diff.baseHeadOid ? diff.baseHeadOid.slice(0, 8) : 'HEAD'}\`）`
-    : `- **审查范围**：全量需求审查（分支 \`${run.branch_name}\` 相对 \`${run.base_branch}\`）`;
+    : workspacesSection
+      ? `- **审查范围**：全量需求审查（多仓库聚合 Diff）`
+      : `- **审查范围**：全量需求审查（分支 \`${run.branch_name}\` 相对 \`${run.base_branch}\`）`;
+  const branchMetaLine = workspacesSection
+    ? ''
+    : `- **开发分支**：\`${run.branch_name}\` → \`${run.base_branch}\`\n`;
   const loopNote = untilPass
     ? '本轮已开启「直至可提交」互审循环：请区分真正影响正确性/回归的阻塞问题与纯风格偏好，确认无阻塞问题后直接给 PASS。'
     : autoFix
@@ -302,10 +316,9 @@ export function buildCrossReviewPrompt(input: {
 请你作为资深研发 Reviewer，以**严格只读模式**审阅以下任务的代码改动（**严禁修改任何文件**）：
 
 - **关联任务**：[${run.workitem_serial}] (${run.workitem_type}) ${effectiveSubject}
-- **开发分支**：\`${run.branch_name}\` → \`${run.base_branch}\`
-${scopeMetaLine}
+${branchMetaLine}${scopeMetaLine}
 - **编码引擎 (Coder)**：${run.runner.toUpperCase()} (${run.actual_model || run.model || '默认'})
-${interjectionSection}${focusSection}${scopeSection}${coderContextSection}${userNotesSection}${descSection}${commentsSection}${yunxiaoAttSection}${rulesSection}${attSection}${imageSection}
+${workspacesSection}${interjectionSection}${focusSection}${scopeSection}${coderContextSection}${userNotesSection}${descSection}${commentsSection}${yunxiaoAttSection}${rulesSection}${attSection}${imageSection}
 ## 变更文件清单（共 ${diff.files.length} 个）
 ${formatFilesSummary(diff)}
 
@@ -327,6 +340,8 @@ export function buildCoderFixFromReviewPrompt(input: {
   round: number;
   customPrompt?: string;
   reviewScope?: ReviewScope;
+  workspacesBlock?: string;
+  repoExtraRules?: string;
   updatedUserNotes?: string | null;
   newAttachments?: PromptAttachment[];
   newImagesCount?: number;
@@ -339,6 +354,14 @@ export function buildCoderFixFromReviewPrompt(input: {
   const userFocus = (input.customPrompt || '').trim();
   const focusNote = userFocus
     ? `\n## 本次互审的用户补充要求（最高优先级）\n${userFocus}\n`
+    : '';
+  const workspacesSection = input.workspacesBlock?.trim()
+    ? `\n${input.workspacesBlock.trim()}\n`
+    : '';
+  const repoRulesSection = input.repoExtraRules?.trim()
+    ? input.repoExtraRules.trim().startsWith('## ')
+      ? `\n${input.repoExtraRules.trim()}\n`
+      : `\n## 仓库开发规范\n${input.repoExtraRules.trim()}\n`
     : '';
   const interjectionSection = buildUserInterjectionsSection({
     all: input.userInterjections,
@@ -367,7 +390,7 @@ export function buildCoderFixFromReviewPrompt(input: {
     return `# 交叉验证人工插话处理（第 ${input.round} 轮）
 
 **${input.reviewerLabel}** 刚给出了 \`PASS\` 结论，但开发者在审查期间发送了新的实时插话 / 补充要求，请你优先按开发者指示核实并处理：
-${interjectionSection}${focusNote}${scopeGuardNote}${updatedNotesSection}${attSection}${imgNote}
+${workspacesSection}${repoRulesSection}${interjectionSection}${focusNote}${scopeGuardNote}${updatedNotesSection}${attSection}${imgNote}
 ---
 ### Reviewer 本轮结论参考
 ${input.reviewMarkdown}
@@ -381,7 +404,7 @@ ${input.reviewMarkdown}
   return `# 交叉验证协作修复（第 ${input.round} 轮）
 
 另一款引擎 **${input.reviewerLabel}** 刚完成了只读 Code Review，意见如下：
-${interjectionSection}${focusNote}${scopeGuardNote}${updatedNotesSection}${attSection}${imgNote}
+${workspacesSection}${repoRulesSection}${interjectionSection}${focusNote}${scopeGuardNote}${updatedNotesSection}${attSection}${imgNote}
 ---
 ${input.reviewMarkdown}
 ---
@@ -400,6 +423,8 @@ export function buildCoderResumeFixPrompt(input: {
   hasExistingSession: boolean;
   customPrompt?: string;
   reviewScope?: ReviewScope;
+  workspacesBlock?: string;
+  repoExtraRules?: string;
   updatedUserNotes?: string | null;
   newAttachments?: PromptAttachment[];
   newImagesCount?: number;
@@ -413,6 +438,14 @@ export function buildCoderResumeFixPrompt(input: {
   const userFocus = (input.customPrompt || '').trim();
   const focusNote = userFocus
     ? `\n## 本次互审的用户补充要求（最高优先级）\n${userFocus}\n`
+    : '';
+  const workspacesSection = input.workspacesBlock?.trim()
+    ? `\n${input.workspacesBlock.trim()}\n`
+    : '';
+  const repoRulesSection = input.repoExtraRules?.trim()
+    ? input.repoExtraRules.trim().startsWith('## ')
+      ? `\n${input.repoExtraRules.trim()}\n`
+      : `\n## 仓库开发规范\n${input.repoExtraRules.trim()}\n`
     : '';
   const interjectionSection = buildUserInterjectionsSection({
     all: input.userInterjections,
@@ -458,7 +491,7 @@ export function buildCoderResumeFixPrompt(input: {
   return `# ${input.interruptedByUser ? '实时插话调整' : '断点续跑'}：交叉验证协作修复（第 ${input.round} 轮）
 
 ${leadLine}
-${interjectionSection}${focusNote}${scopeGuardNote}${updatedNotesSection}${attSection}${imgNote}${reviewExcerpt}
+${workspacesSection}${repoRulesSection}${interjectionSection}${focusNote}${scopeGuardNote}${updatedNotesSection}${attSection}${imgNote}${reviewExcerpt}
 请核对剩余待处理项并完成收尾与必要验证（如有误判项直接给出依据说明），完成后用中文简明回复，接下来将交回 Reviewer 复核。
 `;
 }

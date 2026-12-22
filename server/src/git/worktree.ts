@@ -26,6 +26,7 @@ import {
 } from './repo.js';
 import {
   hasDirtyWorktree,
+  inspectWorktreeDotGit,
   isLinkedWorktreeDir,
   isRegisteredWorktreeOfRepo,
   readWorktreeOwnerToken,
@@ -35,12 +36,16 @@ import {
   deleteWorktreeRegistryEntry,
   getWorktreeRegistryEntry,
   hasLocalIgnoredChanges,
+  isManagedContainerPath,
   isManagedWorktreePath,
   isSkippedIgnoredFile,
   isWorktreesRootSafeDirectory,
+  readManagedContainerMarker,
   recordWorktreeRegistryEntry,
+  removeEmptyManagedContainerDir,
   SKIP_IGNORED_DIR_NAMES,
   unlinkRecordedWorktreeNodeModules,
+  writeManagedContainerMarker,
 } from './worktree-registry.js';
 
 function slugifyBranchPart(input: string): string {
@@ -382,7 +387,13 @@ export async function createTaskWorktree(
   workitemSerial: string,
   runId: string,
   customBaseBranch?: string,
-  options?: { onStatus?: (msg: string) => void; signal?: AbortSignal }
+  options?: {
+    onStatus?: (msg: string) => void;
+    signal?: AbortSignal;
+    parentContainerDir?: string;
+    childDirName?: string;
+    workspaceId?: string;
+  }
 ): Promise<{ worktreePath: string; branchName: string; baseBranch: string; baseRef: string; fetchNote: string }> {
   const baseBranch = normalizeBranchName(customBaseBranch || repo.base_branch || 'develop') || 'develop';
   if (!isSafeBranchName(baseBranch)) {
@@ -410,6 +421,23 @@ export async function createTaskWorktree(
       { status: 403 }
     );
   }
+  if (options?.parentContainerDir) {
+    if (!isManagedContainerPath(options.parentContainerDir)) {
+      throw Object.assign(
+        new Error(`非法的多工作区容器路径：${options.parentContainerDir}`),
+        { status: 403 }
+      );
+    }
+    if (fs.existsSync(options.parentContainerDir)) {
+      const containerSt = fs.lstatSync(options.parentContainerDir);
+      if (containerSt.isSymbolicLink() || !containerSt.isDirectory()) {
+        throw Object.assign(
+          new Error(`多工作区容器路径不可用（不能是符号链接）：${options.parentContainerDir}`),
+          { status: 403 }
+        );
+      }
+    }
+  }
 
   // Register shared Git metadata op across fetch + prune + worktree add so concurrent merges cannot interleave
   const releaseSharedMeta = acquireRepoSharedMetaOp(repo.local_path, '创建隔离 Worktree');
@@ -417,6 +445,7 @@ export async function createTaskWorktree(
   let baseRef = baseBranch;
   let branchName = '';
   let worktreePath = '';
+  let worktreeAdded = false;
   try {
     // Try fetching latest baseBranch from origin (non-fatal if offline or local-only repo)
     const fetchRes = await runGit(repo.local_path, ['fetch', 'origin', baseBranch], 20_000);
@@ -425,113 +454,323 @@ export async function createTaskWorktree(
     } else {
       fetchNote = `未拉取远程（使用本地分支）：${redactSecretsInGitText(fetchRes.stderr.trim()).slice(0, 120)}`;
     }
-  const hasOriginBase = await runGit(repo.local_path, ['rev-parse', '--verify', `refs/remotes/origin/${baseBranch}`]);
-  const hasLocalBase = await runGit(repo.local_path, ['rev-parse', '--verify', `refs/heads/${baseBranch}`]);
-  if (hasOriginBase.exitCode === 0) {
-    baseRef = `origin/${baseBranch}`;
-  } else if (hasLocalBase.exitCode === 0) {
-    baseRef = baseBranch;
-  } else {
-    const curHead = normalizeBranchName(inspection.currentBranch || '');
-    if (curHead && isProtectedBranch(curHead, repo)) {
-      throw new Error(
-        `未找到基准分支 "${baseBranch}"（本地与 origin 均不存在），且当前主仓库位于受保护分支 "${curHead}"，已拦截回退至 HEAD。请先在仓库中检出或指定有效的开发基准分支。`
+    const hasOriginBase = await runGit(repo.local_path, ['rev-parse', '--verify', `refs/remotes/origin/${baseBranch}`]);
+    const hasLocalBase = await runGit(repo.local_path, ['rev-parse', '--verify', `refs/heads/${baseBranch}`]);
+    if (hasOriginBase.exitCode === 0) {
+      baseRef = `origin/${baseBranch}`;
+    } else if (hasLocalBase.exitCode === 0) {
+      baseRef = baseBranch;
+    } else {
+      const curHead = normalizeBranchName(inspection.currentBranch || '');
+      if (curHead && isProtectedBranch(curHead, repo)) {
+        throw new Error(
+          `未找到基准分支 "${baseBranch}"（本地与 origin 均不存在），且当前主仓库位于受保护分支 "${curHead}"，已拦截回退至 HEAD。请先在仓库中检出或指定有效的开发基准分支。`
+        );
+      }
+      baseRef = 'HEAD';
+      fetchNote += `（未找到 ${baseBranch}，已回退到当前 HEAD）`;
+    }
+
+    const rawPrefix = (repo.branch_prefix || 'ai/').trim();
+    const cleanPrefixBase = rawPrefix.replace(/\/+$/, '');
+    const prefix =
+      cleanPrefixBase && isSafeBranchName(cleanPrefixBase)
+        ? rawPrefix.endsWith('/')
+          ? `${cleanPrefixBase}/`
+          : cleanPrefixBase
+        : 'ai/';
+    const safeSerial = slugifyBranchPart(workitemSerial);
+    const safeFullId = slugifyBranchPart(runId) || crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+    const shortId = safeFullId.slice(0, 6);
+    branchName = `${prefix}${safeSerial}-${shortId}`;
+    const branchExists = await runGit(repo.local_path, ['rev-parse', '--verify', `refs/heads/${branchName}`]);
+    if (branchExists.exitCode === 0) {
+      branchName = `${prefix}${safeSerial}-${safeFullId}`;
+      const fullExists = await runGit(repo.local_path, ['rev-parse', '--verify', `refs/heads/${branchName}`]);
+      if (fullExists.exitCode === 0) {
+        branchName = `${prefix}${safeSerial}-${safeFullId}-${crypto.randomBytes(3).toString('hex')}`;
+      }
+    }
+    if (!isSafeBranchName(branchName) || isProtectedBranch(branchName, repo)) {
+      throw new Error(`生成的目标分支 "${branchName}" 无效或命中保护规则`);
+    }
+
+    fs.mkdirSync(WORKTREES_DIR, { recursive: true });
+    const targetParent = options?.parentContainerDir || WORKTREES_DIR;
+    if (options?.parentContainerDir) {
+      fs.mkdirSync(options.parentContainerDir, { recursive: true });
+    }
+    // Reserve `ws-*` namespace strictly for multi-workspace container directories (P0-03):
+    // check FINAL folder name so even `safeSerial === 'ws'` (`ws-<runId>`) NEVER collides!
+    let baseFolderName = options?.parentContainerDir
+      ? slugifyBranchPart(options.childDirName || repo.name || 'repo').slice(0, 24) || 'repo'
+      : `${safeSerial}-${safeFullId}`;
+    if (!options?.parentContainerDir && baseFolderName.toLowerCase().startsWith('ws-')) {
+      baseFolderName = `t-${baseFolderName}`;
+    }
+    // NEVER destructively pre-delete an existing worktree directory
+    worktreePath = path.join(targetParent, baseFolderName);
+    let collisionAttempt = 0;
+    while (fs.existsSync(worktreePath)) {
+      collisionAttempt++;
+      if (collisionAttempt > 8) {
+        throw new Error(`创建隔离 Worktree 目录失败：目录 ${worktreePath} 持续冲突`);
+      }
+      worktreePath = path.join(
+        targetParent,
+        `${baseFolderName}-${crypto.randomBytes(3).toString('hex')}`
       );
     }
-    baseRef = 'HEAD';
-    fetchNote += `（未找到 ${baseBranch}，已回退到当前 HEAD）`;
-  }
 
-  const rawPrefix = (repo.branch_prefix || 'ai/').trim();
-  const cleanPrefixBase = rawPrefix.replace(/\/+$/, '');
-  const prefix =
-    cleanPrefixBase && isSafeBranchName(cleanPrefixBase)
-      ? rawPrefix.endsWith('/')
-        ? `${cleanPrefixBase}/`
-        : cleanPrefixBase
-      : 'ai/';
-  const safeSerial = slugifyBranchPart(workitemSerial);
-  const safeFullId = slugifyBranchPart(runId) || crypto.randomUUID().replace(/-/g, '').slice(0, 12);
-  const shortId = safeFullId.slice(0, 6);
-  branchName = `${prefix}${safeSerial}-${shortId}`;
-  const branchExists = await runGit(repo.local_path, ['rev-parse', '--verify', `refs/heads/${branchName}`]);
-  if (branchExists.exitCode === 0) {
-    branchName = `${prefix}${safeSerial}-${safeFullId}`;
-    const fullExists = await runGit(repo.local_path, ['rev-parse', '--verify', `refs/heads/${branchName}`]);
-    if (fullExists.exitCode === 0) {
-      branchName = `${prefix}${safeSerial}-${safeFullId}-${crypto.randomBytes(3).toString('hex')}`;
-    }
-  }
-  if (!isSafeBranchName(branchName) || isProtectedBranch(branchName, repo)) {
-    throw new Error(`生成的目标分支 "${branchName}" 无效或命中保护规则`);
-  }
+    // Prune any stale missing worktree entries (e.g. if user deleted folder manually) before adding
+    await runGit(repo.local_path, ['worktree', 'prune'], 10_000).catch(() => {});
 
-  fs.mkdirSync(WORKTREES_DIR, { recursive: true });
-  // Use full runId and NEVER destructively pre-delete an existing worktree directory
-  worktreePath = path.join(WORKTREES_DIR, `${safeSerial}-${safeFullId}`);
-  let collisionAttempt = 0;
-  while (fs.existsSync(worktreePath)) {
-    collisionAttempt++;
-    if (collisionAttempt > 8) {
-      throw new Error(`创建隔离 Worktree 目录失败：目录 ${worktreePath} 持续冲突`);
-    }
-    worktreePath = path.join(
-      WORKTREES_DIR,
-      `${safeSerial}-${safeFullId}-${crypto.randomBytes(3).toString('hex')}`
+    const addRes = await runGit(
+      repo.local_path,
+      ['worktree', 'add', '-b', branchName, worktreePath, baseRef],
+      30_000
     );
-  }
-
-  // Prune any stale missing worktree entries (e.g. if user deleted folder manually) before adding
-  await runGit(repo.local_path, ['worktree', 'prune'], 10_000).catch(() => {});
-
-  const addRes = await runGit(
-    repo.local_path,
-    ['worktree', 'add', '-b', branchName, worktreePath, baseRef],
-    30_000
-  );
-  if (addRes.exitCode !== 0) {
-    throw new Error(`创建 git worktree 失败：${redactSecretsInGitText(addRes.stderr || addRes.stdout)}`);
-  }
+    if (addRes.exitCode !== 0) {
+      throw new Error(`创建 git worktree 失败：${redactSecretsInGitText(addRes.stderr || addRes.stdout)}`);
+    }
+    worktreeAdded = true;
   } finally {
     releaseSharedMeta();
   }
 
-  const depsPlan = resolveEffectiveWorktreeDepsMode(repo.worktree_deps_mode, worktreePath);
-  const syncRes = await syncGitIgnoredToWorktree(repo.local_path, worktreePath, {
-    linkNodeModules: depsPlan.effectiveMode === 'link',
-  });
-  if (syncRes.note) {
-    fetchNote += ` · ${syncRes.note}`;
-  }
-  const repoFingerprint = await getRepoIdentityFingerprint(repo.local_path);
-  const worktreeToken = crypto.randomUUID();
-  writeWorktreeOwnerToken(worktreePath, worktreeToken);
-  recordWorktreeRegistryEntry(worktreePath, {
-    runId,
-    repoCommonDir: repoFingerprint,
-    branchName,
-    worktreeToken,
-    linkedNodeModules: syncRes.linkedNodeModules,
-    copiedIgnoredBaseline: syncRes.copiedIgnoredBaseline,
-    createdAt: Date.now(),
-  });
-
-  if (depsPlan.effectiveMode === 'install') {
-    const pmLabel = depsPlan.detection.packageManager || 'pnpm';
-    options?.onStatus?.(
-      `${depsPlan.autoReason || '正在独立安装隔离依赖'}，正在 Worktree 中执行 ${pmLabel} 依赖安装（离线缓存优先）...`
-    );
-    const installRes = await installWorktreeDependencies(worktreePath, { signal: options?.signal });
-    if (installRes.ok && installRes.note) {
-      fetchNote += ` · ${installRes.note}`;
-    } else if (installRes.warning) {
-      fetchNote += ` · ⚠️ ${installRes.warning}`;
+  try {
+    if (options?.signal?.aborted) {
+      throw new Error('Worktree 初始化期间已中止');
     }
-  } else if (depsPlan.effectiveMode === 'none' && depsPlan.autoReason) {
-    fetchNote += ` · ${depsPlan.autoReason}`;
-  }
+    const depsPlan = resolveEffectiveWorktreeDepsMode(repo.worktree_deps_mode, worktreePath);
+    const syncRes = await syncGitIgnoredToWorktree(repo.local_path, worktreePath, {
+      linkNodeModules: depsPlan.effectiveMode === 'link',
+    });
+    if (syncRes.note) {
+      fetchNote += ` · ${syncRes.note}`;
+    }
+    const repoFingerprint = await getRepoIdentityFingerprint(repo.local_path);
+    const worktreeToken = crypto.randomUUID();
+    writeWorktreeOwnerToken(worktreePath, worktreeToken);
+    recordWorktreeRegistryEntry(worktreePath, {
+      runId,
+      repoCommonDir: repoFingerprint,
+      branchName,
+      worktreeToken,
+      ...(options?.workspaceId ? { workspaceId: options.workspaceId } : {}),
+      ...(options?.parentContainerDir ? { containerPath: options.parentContainerDir } : {}),
+      linkedNodeModules: syncRes.linkedNodeModules,
+      copiedIgnoredBaseline: syncRes.copiedIgnoredBaseline,
+      createdAt: Date.now(),
+    });
 
-  return { worktreePath, branchName, baseBranch, baseRef, fetchNote };
+    if (depsPlan.effectiveMode === 'install') {
+      const pmLabel = depsPlan.detection.packageManager || 'pnpm';
+      options?.onStatus?.(
+        `${depsPlan.autoReason || '正在独立安装隔离依赖'}，正在 Worktree 中执行 ${pmLabel} 依赖安装（离线缓存优先）...`
+      );
+      const installRes = await installWorktreeDependencies(worktreePath, { signal: options?.signal });
+      if (installRes.ok && installRes.note) {
+        fetchNote += ` · ${installRes.note}`;
+      } else if (installRes.warning) {
+        fetchNote += ` · ⚠️ ${installRes.warning}`;
+      }
+    } else if (depsPlan.effectiveMode === 'none' && depsPlan.autoReason) {
+      fetchNote += ` · ${depsPlan.autoReason}`;
+    }
+
+    return { worktreePath, branchName, baseBranch, baseRef, fetchNote };
+  } catch (postAddErr) {
+    // Roll back the newly added worktree & branch if ignored sync / token / registry / abort failed.
+    // P1-06: Preserve registry & surface warning if rollback cleanup fails so residual dir never loses managed ownership!
+    let rollbackWarning = '';
+    if (worktreeAdded && worktreePath) {
+      try {
+        const cleanRes = await cleanupWorktree(repo.local_path, worktreePath, branchName, true, {
+          force: true,
+          requireRegistry: false,
+          branchRules: repo,
+        });
+        if (cleanRes.removed) {
+          deleteWorktreeRegistryEntry(worktreePath);
+        } else {
+          rollbackWarning = `回滚未完全清理 Worktree (${worktreePath}): ${cleanRes.reason || '目录仍存在'}`;
+          console.warn(`[codeup-auto] ${rollbackWarning}`);
+        }
+      } catch (cleanErr) {
+        rollbackWarning = `回滚清理 Worktree (${worktreePath}) 异常: ${
+          cleanErr instanceof Error ? cleanErr.message : String(cleanErr)
+        }`;
+        console.warn(`[codeup-auto] ${rollbackWarning}`);
+      }
+    }
+    if (rollbackWarning) {
+      const baseMsg = postAddErr instanceof Error ? postAddErr.message : String(postAddErr);
+      const enriched = new Error(`${baseMsg}（${rollbackWarning}）`);
+      if (postAddErr && typeof (postAddErr as { status?: unknown }).status === 'number') {
+        (enriched as { status?: number }).status = (postAddErr as { status: number }).status;
+      }
+      throw enriched;
+    }
+    throw postAddErr;
+  }
+}
+
+export interface MultiWorktreeCreateTarget {
+  workspaceId: string;
+  repo: RepoRecord;
+  baseBranch?: string;
+}
+
+export interface CreatedMultiWorktreeItem {
+  workspaceId: string;
+  repo: RepoRecord;
+  worktreePath: string;
+  branchName: string;
+  baseBranch: string;
+  baseRef: string;
+  fetchNote: string;
+}
+
+/**
+ * Transactional multi-worktree coordinator: creates a unified managed container directory
+ * `.data/worktrees/ws-<serial>-<runId>/` and mounts each Git worktree as a sibling child directory.
+ * If ANY worktree creation fails or is aborted, rolls back all already-created child worktrees in
+ * reverse order via `cleanupWorktree` and removes the empty container directory.
+ */
+export async function createMultiTaskWorktrees(
+  targets: MultiWorktreeCreateTarget[],
+  workitemSerial: string,
+  runId: string,
+  options?: {
+    onStatus?: (msg: string) => void;
+    signal?: AbortSignal;
+    existingContainerDir?: string;
+  }
+): Promise<{
+  containerDir: string;
+  items: CreatedMultiWorktreeItem[];
+}> {
+  if (targets.length === 0) {
+    return { containerDir: '', items: [] };
+  }
+  const existingWtRoot = isWorktreesRootSafeDirectory();
+  if (!existingWtRoot.ok && existingWtRoot.reason !== 'worktrees_root_missing') {
+    throw Object.assign(
+      new Error(`受管 Worktree 根目录不可用（不能是符号链接）：${WORKTREES_DIR}（${existingWtRoot.reason}）`),
+      { status: 403 }
+    );
+  }
+  fs.mkdirSync(WORKTREES_DIR, { recursive: true });
+  const safeSerial = slugifyBranchPart(workitemSerial).slice(0, 18) || 'task';
+  const safeFullId = slugifyBranchPart(runId) || crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+
+  let containerDir = '';
+  let createdFreshContainer = false;
+  const reusedRaw = (options?.existingContainerDir || '').trim();
+  if (reusedRaw && isManagedContainerPath(reusedRaw) && fs.existsSync(reusedRaw)) {
+    const st = fs.lstatSync(reusedRaw);
+    // P1-06: Only reuse an existing container if it is a non-symlink directory with NO `.git`,
+    // and any existing marker strictly belongs to THIS `runId`!
+    if (
+      !st.isSymbolicLink() &&
+      st.isDirectory() &&
+      inspectWorktreeDotGit(reusedRaw) === 'missing'
+    ) {
+      const existingMarker = readManagedContainerMarker(reusedRaw);
+      if (existingMarker && existingMarker.runId !== runId) {
+        throw Object.assign(
+          new Error(`多工作区容器归属冲突：目录 ${path.basename(reusedRaw)} 属于另一会话`),
+          { status: 409 }
+        );
+      }
+      containerDir = reusedRaw;
+    }
+  }
+  if (!containerDir) {
+    containerDir = path.join(WORKTREES_DIR, `ws-${safeSerial}-${safeFullId}`);
+    let attempt = 0;
+    while (fs.existsSync(containerDir)) {
+      attempt++;
+      if (attempt > 8) {
+        throw new Error(`创建多工作区容器目录失败：目录 ${containerDir} 持续冲突`);
+      }
+      containerDir = path.join(
+        WORKTREES_DIR,
+        `ws-${safeSerial}-${safeFullId}-${crypto.randomBytes(2).toString('hex')}`
+      );
+    }
+    fs.mkdirSync(containerDir, { recursive: true });
+    createdFreshContainer = true;
+  }
+  const created: CreatedMultiWorktreeItem[] = [];
+  const usedChildSlugs = new Set<string>();
+  try {
+    writeManagedContainerMarker(containerDir, { runId, workitemSerial });
+    for (const target of targets) {
+      if (options?.signal?.aborted) {
+        throw new Error('任务初始化期间已中止');
+      }
+      const rawSlug =
+        slugifyBranchPart(target.repo.name || path.basename(target.repo.local_path) || 'repo').slice(
+          0,
+          20
+        ) || 'repo';
+      let childDirName = rawSlug;
+      let suffix = 2;
+      while (usedChildSlugs.has(childDirName) || fs.existsSync(path.join(containerDir, childDirName))) {
+        childDirName = `${rawSlug.slice(0, 17)}-${suffix++}`;
+      }
+      usedChildSlugs.add(childDirName);
+
+      const wt = await createTaskWorktree(
+        target.repo,
+        workitemSerial,
+        runId,
+        target.baseBranch,
+        {
+          signal: options?.signal,
+          onStatus: (msg) => options?.onStatus?.(`[${target.repo.name}] ${msg}`),
+          parentContainerDir: containerDir,
+          childDirName,
+          workspaceId: target.workspaceId,
+        }
+      );
+      created.push({
+        workspaceId: target.workspaceId,
+        repo: target.repo,
+        ...wt,
+      });
+    }
+    return { containerDir, items: created };
+  } catch (err) {
+    const rollbackFailures: string[] = [];
+    for (let i = created.length - 1; i >= 0; i--) {
+      const item = created[i];
+      try {
+        const res = await cleanupWorktree(item.repo.local_path, item.worktreePath, item.branchName, true, {
+          force: true,
+          requireRegistry: false,
+          branchRules: item.repo,
+        });
+        if (!res.removed) {
+          rollbackFailures.push(`${item.repo.name} (${item.worktreePath}): ${res.reason || '未移除'}`);
+        }
+      } catch (rbErr) {
+        rollbackFailures.push(
+          `${item.repo.name} (${item.worktreePath}): ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`
+        );
+      }
+    }
+    if (createdFreshContainer) {
+      removeEmptyManagedContainerDir(containerDir);
+    }
+    if (rollbackFailures.length > 0 && err instanceof Error) {
+      console.warn('[codeup-auto] Multi-worktree rollback partial failure:', rollbackFailures.join('; '));
+      err.message = `${err.message}（回滚残留目录需人工或存储清理处理：${rollbackFailures.join('；')}）`;
+    }
+    throw err;
+  }
 }
 
 export async function prepareDirectWorkspace(

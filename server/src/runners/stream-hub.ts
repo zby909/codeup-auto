@@ -2,9 +2,12 @@ import type { Response } from 'express';
 import {
   appendRunEvent,
   getRunById,
+  listRunWorkspaces,
   updateRunRecord,
+  type ClientRunWorkspace,
   type RunEventRecord,
   type RunRecord,
+  type RunWorkspaceRecord,
 } from '../db/index.js';
 
 export const DEFAULT_MAX_SSE_QUEUE_BYTES = 2 * 1024 * 1024;
@@ -265,12 +268,29 @@ export function recordAndEmit(
   return saved;
 }
 
+export function sanitizeRunWorkspaceForClient(ws: RunWorkspaceRecord): ClientRunWorkspace {
+  const { repo_common_dir: _omit, ...safe } = ws;
+  return safe;
+}
+
+export type ClientRunRecord = Omit<RunRecord, 'repo_common_dir'> & {
+  workspaces?: ClientRunWorkspace[];
+};
+
 /**
  * Strip internal repository fingerprint metadata (`repo_common_dir`) before exposing RunRecord
  * over HTTP REST or SSE so legacy pre-upgrade rows containing raw remote URLs can never leak.
+ * Hydrates sanitized `workspaces` when `run_workspaces` rows exist for this run.
  */
-export function sanitizeRunForClient(run: RunRecord): Omit<RunRecord, 'repo_common_dir'> {
+export function sanitizeRunForClient(run: RunRecord): ClientRunRecord {
   const { repo_common_dir: _omit, ...safe } = run;
+  const rows = listRunWorkspaces(run.id);
+  if (rows.length > 0) {
+    return {
+      ...safe,
+      workspaces: rows.map(sanitizeRunWorkspaceForClient),
+    };
+  }
   return safe;
 }
 

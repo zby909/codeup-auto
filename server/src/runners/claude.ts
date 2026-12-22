@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { RUN_ASSETS_DIR } from '../config.js';
+import { normalizePathForCompare, RUN_ASSETS_DIR } from '../config.js';
 import { killChildProcessTree, resolveCliSpawnSpec, shouldHideChildWindow } from './detect.js';
 import { readClaudeConfigDefaults } from './models.js';
 import type { RunnerExecutionParams, RunningHandle } from './types.js';
@@ -40,6 +40,8 @@ function summarizeClaudeToolInput(
 export function buildClaudeExecArgs(opts: {
   mode: RunnerExecutionParams['mode'];
   permissionMode?: RunnerExecutionParams['permissionMode'];
+  worktreePath?: string;
+  writableRoots?: string[];
   assetsDir?: string;
   resumeSessionId?: string;
   model?: string;
@@ -82,8 +84,23 @@ export function buildClaudeExecArgs(opts: {
     args.push('--effort', opts.effort);
   }
 
+  const seenDirs = new Set<string>(
+    opts.worktreePath ? [normalizePathForCompare(opts.worktreePath)] : []
+  );
   if (opts.assetsDir && fs.existsSync(opts.assetsDir)) {
     args.push('--add-dir', opts.assetsDir);
+    seenDirs.add(normalizePathForCompare(opts.assetsDir));
+  }
+  // Only grant `--add-dir` to external writable roots when NOT in readonly/plan mode
+  if (!isReadOnly && Array.isArray(opts.writableRoots)) {
+    for (const rawDir of opts.writableRoots) {
+      const dir = (rawDir || '').trim();
+      if (!dir || !fs.existsSync(dir)) continue;
+      const norm = normalizePathForCompare(dir);
+      if (!norm || seenDirs.has(norm)) continue;
+      seenDirs.add(norm);
+      args.push('--add-dir', dir);
+    }
   }
 
   return args;
@@ -130,6 +147,8 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
   const args = buildClaudeExecArgs({
     mode: params.mode,
     permissionMode: params.permissionMode,
+    worktreePath: params.worktreePath,
+    writableRoots: params.writableRoots,
     assetsDir,
     resumeSessionId: params.resumeSessionId,
     model: params.model,

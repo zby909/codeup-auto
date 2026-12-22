@@ -1,7 +1,59 @@
 import type { RepoRecord, TestEnvProfileRecord } from '../db/index.js';
 import { parseStorageEntries, sanitizeUrlForDisplay } from '../testing/service.js';
 import type { YunxiaoWorkitemDetail } from '../yunxiao/types.js';
-import type { RunMode, WorkspaceMode } from './types.js';
+import type { RunMode, WorkspaceAccess, WorkspaceMode, WorkspaceRole } from './types.js';
+
+export interface PromptWorkspaceInfo {
+  role: WorkspaceRole;
+  repoName: string;
+  path: string;
+  isGit: boolean;
+  access: WorkspaceAccess;
+  workspaceMode: WorkspaceMode;
+  branchName?: string;
+  baseBranch?: string;
+  extraRules?: string;
+  checkCommand?: string;
+}
+
+/**
+ * Concise, purely factual workspace manifest for multi-workspace runs (minimal built-in prompt interference).
+ */
+export function buildWorkspacesFactBlock(workspaces?: PromptWorkspaceInfo[]): string {
+  if (!workspaces || workspaces.length <= 1) return '';
+  const lines: string[] = [];
+  for (const ws of workspaces) {
+    const kindLabel = !ws.isGit
+      ? 'non-git'
+      : ws.workspaceMode === 'direct'
+        ? 'git direct'
+        : 'git worktree';
+    lines.push(`- ${ws.role} | ${ws.repoName} | ${ws.access} | ${kindLabel}`);
+    if (ws.path) lines.push(`  path: ${ws.path}`);
+    if (ws.isGit && (ws.branchName || ws.baseBranch)) {
+      const branchParts: string[] = [];
+      if (ws.branchName) branchParts.push(`branch: ${ws.branchName}`);
+      if (ws.baseBranch && ws.access === 'write') branchParts.push(`base: ${ws.baseBranch}`);
+      lines.push(`  ${branchParts.join(' | ')}`);
+    }
+    if (ws.checkCommand?.trim() && ws.access === 'write') {
+      lines.push(`  check: \`${ws.checkCommand.trim()}\``);
+    }
+  }
+  return `\n## 工作区\n${lines.join('\n')}\n`;
+}
+
+export function buildMultiRepoRulesBlock(workspaces?: PromptWorkspaceInfo[]): string {
+  if (!workspaces || workspaces.length <= 1) return '';
+  const parts: string[] = [];
+  for (const ws of workspaces) {
+    const rules = (ws.extraRules || '').trim();
+    if (!rules) continue;
+    parts.push(`### [${ws.repoName}]\n${rules}`);
+  }
+  if (parts.length === 0) return '';
+  return `\n## 仓库规范\n${parts.join('\n\n')}\n`;
+}
 
 export function buildTestEnvBlock(
   env: TestEnvProfileRecord | null | undefined,
@@ -119,6 +171,7 @@ export function buildAttachmentsBlock(
 export function buildInitialPrompt(params: {
   workitem: YunxiaoWorkitemDetail;
   repo: RepoRecord | null;
+  workspaces?: PromptWorkspaceInfo[];
   testEnv?: TestEnvProfileRecord | null;
   mode: RunMode;
   workspaceMode?: WorkspaceMode;
@@ -132,6 +185,7 @@ export function buildInitialPrompt(params: {
   const {
     workitem,
     repo,
+    workspaces = [],
     testEnv = null,
     mode,
     workspaceMode = 'worktree',
@@ -143,7 +197,19 @@ export function buildInitialPrompt(params: {
     attachments = [],
   } = params;
 
-  const isScratchSandbox = !repo;
+  const isMultiWs = workspaces.length > 1;
+  const hasAnyDirectWritable = isMultiWs
+    ? workspaces.some((w) => w.access === 'write' && w.isGit && w.workspaceMode === 'direct')
+    : !isNonGit && workspaceMode === 'direct';
+  const hasAnyNonGitWritable = isMultiWs
+    ? workspaces.some((w) => w.access === 'write' && !w.isGit)
+    : isNonGit;
+  const hasAnyGitWritable = isMultiWs
+    ? workspaces.some((w) => w.access === 'write' && w.isGit)
+    : !isNonGit;
+  const hasAnyReadonlyLinked = isMultiWs && workspaces.some((w) => w.access === 'readonly');
+
+  const isScratchSandbox = !repo && !isMultiWs;
   const testEnvBlock = buildTestEnvBlock(testEnv, { includeSecrets: mode !== 'plan' });
 
   const yunxiaoImageCount = Math.max(0, imagePaths.length - userImageCount);
@@ -151,17 +217,20 @@ export function buildInitialPrompt(params: {
     imagePaths.length > 0
       ? `\n## 附带截图（共 ${imagePaths.length} 张${
           userImageCount > 0
-            ? `，其中 ${yunxiaoImageCount} 张来自云效，${userImageCount} 张由人工额外补充`
+            ? `，其中 ${yunxiaoImageCount} 张来自云效，${userImageCount} 张由人工补充`
             : ''
-        }）\n已随本次请求附带截图，请结合图片中的界面、报错或标注信息进行分析（人工补充的截图优先级最高）。\n`
+        }）\n已随本次请求附带截图，请结合图片信息进行分析。\n`
       : '';
 
-  const repoRulesBlock = repo?.extra_rules.trim()
-    ? `\n## 项目 / 目录专属规范与约束\n${repo.extra_rules.trim()}\n`
-    : '';
+  const workspacesFactBlock = buildWorkspacesFactBlock(workspaces);
+  const repoRulesBlock = isMultiWs
+    ? buildMultiRepoRulesBlock(workspaces)
+    : repo?.extra_rules.trim()
+      ? `\n## 仓库规范\n${repo.extra_rules.trim()}\n`
+      : '';
 
   const userNotesBlock = userNotes.trim()
-    ? `\n## 人工补充说明（最高优先级）\n${userNotes.trim()}\n`
+    ? `\n## 人工补充说明\n${userNotes.trim()}\n`
     : '';
 
   const attachmentsBlock = buildAttachmentsBlock(
@@ -182,11 +251,13 @@ export function buildInitialPrompt(params: {
 - 完成后用中文输出清晰结论（**通过 / 失败 / 阻塞**）、逐步核对结果与截图证据；若失败，附简明复现路径与实际现象。
 - 回复最后一行请单独输出标准结论标记之一（便于工作台自动标注通过/失败状态）：\`[VERDICT: PASS]\`、\`[VERDICT: FAIL]\` 或 \`[VERDICT: BLOCKED]\`。`;
 
-    const workspaceLine = repo
-      ? isNonGit
-        ? `${repo.name}（普通本地目录，非 Git 仓库）`
-        : `${repo.name}（代码仓库${baseBranch || repo.base_branch ? `，基于分支 \`${baseBranch || repo.base_branch}\`` : ''}）`
-      : '独立测试工作区（未绑定代码仓库，可直接存放测试截图与日志）';
+    const workspaceLine = isMultiWs
+      ? `共 ${workspaces.length} 个目录（详见下方「工作区」）`
+      : repo
+        ? isNonGit
+          ? `${repo.name}（普通本地目录，非 Git 仓库）`
+          : `${repo.name}（代码仓库${baseBranch || repo.base_branch ? `，基于分支 \`${baseBranch || repo.base_branch}\`` : ''}）`
+        : '独立测试工作区（未绑定代码仓库，可直接存放测试截图与日志）';
 
     return `# 云效测试用例 [${workitem.serialNumber}]
 
@@ -194,7 +265,7 @@ export function buildInitialPrompt(params: {
 - **用例类型**：${workitem.testcaseType || workitem.workitemTypeName} | **优先级**：${workitem.priority}${labelsText ? ` | **标签**：${labelsText}` : ''}
 - **所属目录**：${workitem.testRepoName ? `${workitem.testRepoName} / ` : ''}${workitem.directoryName || '全部用例'} | **负责人**：${workitem.assignedToName}
 - **执行工作区**：${workspaceLine}
-
+${workspacesFactBlock}
 ## 用例内容
 ${workitem.descriptionMarkdown || '（用例正文为空，请重点结合标题与人工补充说明执行验证）'}
 ${imageNote}${testEnvBlock}${repoRulesBlock}${userNotesBlock}${attachmentsBlock}
@@ -225,20 +296,22 @@ ${tcModeInstructions}
 - 请结合上方需求/缺陷与测试环境配置，执行浏览器实测验收、缺陷复现、接口校验或生成测试文档/用例产物。
 - 关键验证截图与导出文件请保存在当前工作目录中，并在回复中给出路径以便直接点击预览。
 - 完成后用中文输出清晰结论与核对证据；若为实测验收任务，回复最后一行请单独输出标准结论标记之一：\`[VERDICT: PASS]\`、\`[VERDICT: FAIL]\` 或 \`[VERDICT: BLOCKED]\`。`
-        : isNonGit
+        : !hasAnyGitWritable
           ? `## 当前执行模式：目录执行（EXECUTE）
-- 当前工作目录为普通本地目录（非 Git 仓库），可直接读取、分析或处理目录内文件，无需执行任何 Git 分支/提交操作。
-${repo?.check_command ? `- 完成后可运行校验命令确认：\`${repo.check_command}\`` : ''}
-- 完成后用中文简明总结你的处理与验证情况。`
+- 当前工作目录为普通本地目录（非 Git 仓库），可直接读写目录内文件，无需执行 Git 分支/提交操作。${hasAnyReadonlyLinked ? '\n- 标注为 `readonly` 的参考目录请保持只读，不要修改。' : ''}
+${!isMultiWs && repo?.check_command ? `- 完成后可运行校验命令：\`${repo.check_command}\`` : ''}
+- 完成后用中文简明总结改动与验证情况。`
           : `## 当前执行模式：编码执行（EXECUTE）
 ${
-  workspaceMode === 'direct'
-    ? '- 当前直接运行在本地主代码目录及当前分支上，请勿执行 `git reset --hard`、`git clean -fd` 或删除未入 Git 的 `.env` 等本地文件。'
-    : '- 当前运行在隔离的 Git Worktree 分支上，可直接修改代码并运行验证。'
-}
-- 请勿执行 \`git push\` 或切换/合并主分支（交付动作由人工审阅后触发）。
-${repo?.check_command ? `- 修改完成后可运行校验命令确认：\`${repo.check_command}\`` : '- 修改完成后请按需通过项目 lint / typecheck / build / test 验证改动。'}
-- 完成后用中文简明总结你的改动与验证情况。`;
+  hasAnyDirectWritable
+    ? '- 包含本地主目录直连工作区，请勿执行 `git reset --hard`、`git clean -fd` 或删除未入 Git 的 `.env` 等本地文件。'
+    : hasAnyNonGitWritable
+      ? '- 包含混合工作区（详见上方「工作区」清单），请按各目录类型直接修改对应文件并验证。'
+      : '- 运行在隔离的 Git Worktree 分支上，可直接修改代码并运行验证。'
+}${hasAnyReadonlyLinked ? '\n- 标注为 `readonly` 的参考目录仅作只读参考，请勿修改。' : ''}
+- 请勿执行 \`git push\` 或切换/合并主分支（交付由人工审阅后触发）。
+${!isMultiWs && repo?.check_command ? `- 完成后可运行校验命令：\`${repo.check_command}\`` : ''}
+- 完成后用中文简明总结改动与验证情况。`;
 
   const nonImageYunxiaoAttachments = (workitem.attachments || []).filter((att) => {
     const ext = (att.suffix || att.name.split('.').pop() || '').replace(/^\./, '').toLowerCase();
@@ -257,11 +330,13 @@ ${repo?.check_command ? `- 修改完成后可运行校验命令确认：\`${repo
           .join('\n')}\n`
       : '';
 
-  const targetRepoText = repo
-    ? isNonGit
-      ? `${repo.name}（普通本地目录，非 Git 仓库）`
-      : `${repo.name}（基于分支 \`${baseBranch || repo.base_branch}\`）`
-    : '独立测试沙盒（免绑代码仓库，可直接存放截图与测试产物）';
+  const targetRepoText = isMultiWs
+    ? `共 ${workspaces.length} 个目录（详见下方「工作区」）`
+    : repo
+      ? isNonGit
+        ? `${repo.name}（普通本地目录，非 Git 仓库）`
+        : `${repo.name}（基于分支 \`${baseBranch || repo.base_branch}\`）`
+      : '独立测试沙盒（免绑代码仓库，可直接存放截图与测试产物）';
 
   return `# 云效研发任务 [${workitem.serialNumber}]
 
@@ -271,7 +346,7 @@ ${repo?.check_command ? `- 修改完成后可运行校验命令确认：\`${repo
 - **优先级**：${workitem.priority}${workitem.seriousLevel ? ` | **严重程度**：${workitem.seriousLevel}` : ''}
 - **创建人**：${workitem.creatorName} | **负责人**：${workitem.assignedToName}
 - **目标项目**：${targetRepoText}
-
+${workspacesFactBlock}
 ## 需求 / 缺陷描述
 ${workitem.descriptionMarkdown || '（正文为空，请重点关注标题、评论、需求附件与附带截图）'}
 
@@ -310,6 +385,7 @@ export interface FollowupContextExtras {
     workitemDescription?: string;
     workitemComments?: Array<{ authorName: string; createdAt?: number; content: string }>;
     workitemNonImageAttachments?: Array<{ name: string; size?: number }>;
+    workspaces?: PromptWorkspaceInfo[];
     repoExtraRules?: string;
     testEnv?: TestEnvProfileRecord | null;
     latestUserNotes?: string;
@@ -386,8 +462,13 @@ export function buildFollowupPrompt(
       const envBlock = buildTestEnvBlock(handoff.testEnv, { includeSecrets: mode !== 'plan' }).trim();
       if (envBlock) handoffLines.push(`\n${envBlock}`);
     }
-    if (handoff.repoExtraRules?.trim()) {
-      handoffLines.push(`\n## 仓库特定规范与约束\n${handoff.repoExtraRules.trim()}`);
+    if (handoff.workspaces && handoff.workspaces.length > 1) {
+      const wsFact = buildWorkspacesFactBlock(handoff.workspaces).trim();
+      if (wsFact) handoffLines.push(`\n${wsFact}`);
+      const multiRules = buildMultiRepoRulesBlock(handoff.workspaces).trim();
+      if (multiRules) handoffLines.push(`\n${multiRules}`);
+    } else if (handoff.repoExtraRules?.trim()) {
+      handoffLines.push(`\n## 仓库规范\n${handoff.repoExtraRules.trim()}`);
     }
     if (handoff.latestUserNotes?.trim()) {
       handoffLines.push(

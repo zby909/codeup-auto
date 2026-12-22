@@ -2,7 +2,37 @@ export type RunnerType = 'agy' | 'codex' | 'claude' | 'pi';
 export type RunMode = 'plan' | 'execute';
 export type PermissionMode = 'workspace' | 'full' | 'readonly';
 export type WorkspaceMode = 'worktree' | 'direct';
+export type WorkspaceAccess = 'write' | 'readonly';
+export type WorkspaceRole = 'primary' | 'linked';
+export type WorkspaceDeliveryStatus =
+  | 'pending'
+  | 'local_committed'
+  | 'pushed'
+  | 'merged'
+  | 'mr_created'
+  | 'skipped';
 export type RunAbortReason = 'manual' | 'steer' | 'shutdown' | 'delete';
+
+export interface LinkedWorkspaceInput {
+  repoId: string;
+  access?: WorkspaceAccess;
+  workspaceMode?: WorkspaceMode;
+  baseBranch?: string;
+}
+
+/**
+ * Safely serialize string arrays as valid TOML basic-string arrays (e.g. for Codex `-c`).
+ * Rejects NUL bytes so CLI / TOML parsing can never be truncated or injected.
+ */
+export function serializeTomlStringArray(items: string[]): string {
+  const escaped = items.map((item) => {
+    if (typeof item !== 'string' || item.includes('\0') || /[\r\n]/.test(item)) {
+      throw new Error(`TOML 路径数组包含非法控制字符：${String(item).slice(0, 40)}`);
+    }
+    return JSON.stringify(item);
+  });
+  return `[${escaped.join(',')}]`;
+}
 
 export const SAFE_CLI_OPTION_RE = /^[a-zA-Z0-9@][a-zA-Z0-9._/:@+-]{0,119}$/;
 
@@ -57,6 +87,10 @@ export interface RunnerExecutionParams {
   runId: string;
   turnIndex: number;
   worktreePath: string;
+  /** Additional external writable directories outside `worktreePath` (NEVER includes readonly reference dirs). */
+  writableRoots?: string[];
+  /** Read-only reference directories (diagnostics only; NEVER passed to CLI writable flags). */
+  referenceRoots?: string[];
   mode: RunMode;
   prompt: string;
   imagePaths: string[];

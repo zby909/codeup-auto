@@ -32,7 +32,7 @@ import type {
   YunxiaoAttachmentItem,
 } from '../types';
 import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
-import { MarkdownView } from './MarkdownView';
+import { MarkdownView, extractPreviewImagesFromMarkdown } from './MarkdownView';
 import {
   formatDateTime,
   formatItemTimestampsTooltip,
@@ -66,14 +66,17 @@ export const DEFAULT_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
   {
     label: '仅前端（接口先 Mock）',
     text: '仅负责前端实现；若后端接口尚未就绪，请先按需求定义清晰 TypeScript 类型与 Mock 占位，并在方案中列出接口契约。',
+    source: 'system',
   },
   {
     label: '最小范围修改',
     text: '请严格控制修改范围，不做无关文件格式化或重构，保持项目既有代码风格与公共组件复用。',
+    source: 'system',
   },
   {
     label: '浏览器测试复用调试端口',
     text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
+    source: 'system',
   },
 ];
 
@@ -81,22 +84,27 @@ export const DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
   {
     label: '按步骤实测并留关键截图',
     text: '严格按用例的前置条件、操作步骤与预期结果逐条实测，关键页面状态和失败现场必须截图保存到当前工作目录，并在结果表格中逐条附截图链接。',
+    source: 'system',
   },
   {
     label: '新开独立浏览器并行验证',
     text: '请新开独立空白浏览器（非无头可见窗口）执行本用例，不要复用本机共享调试端口，避免与其他并行测试窗口冲突。',
+    source: 'system',
   },
   {
     label: '浏览器测试复用调试端口',
     text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
+    source: 'system',
   },
   {
     label: '重点校验接口参数与返回码',
     text: '实测过程中同步观察 Network 请求或通过 Apifox CLI 核对接口请求参数、HTTP 状态码与响应体，若接口数据异常请记录具体 URL、Payload 与返回内容。',
+    source: 'system',
   },
   {
     label: '输出结构化缺陷复现说明',
     text: '若本条用例实测失败，请额外输出一段可直接提缺陷单的结构化复现说明（含测试环境、前置条件、复现步骤、预期结果、实际结果与关键截图路径）。',
+    source: 'system',
   },
 ];
 
@@ -104,12 +112,55 @@ export const QA_WORKITEM_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
   {
     label: '按需求生成测试用例',
     text: '请基于当前需求正文、评论与附件，输出结构化测试用例清单（覆盖正向主流程、反向异常、边界值、权限与空态），包含：用例编号、标题、优先级、前置条件、操作步骤、预期结果。',
+    source: 'system',
   },
   {
     label: '按 Bug 步骤实测验收',
     text: '请严格按该缺陷单的描述与最新评论，在测试环境中实际复现并验证是否已修复；附上关键截图与接口现象，并明确给出「验证通过 / 验证不通过（需打回）」结论。',
+    source: 'system',
   },
 ];
+
+function isImageAlreadyInMarkdown(
+  markdown: string | undefined,
+  img: { fileId: string; proxyUrl: string }
+): boolean {
+  if (!markdown) return false;
+  // Reuse MarkdownView's fenced/inline-code-aware parser so code examples and unrendered raw HTML
+  // never falsely suppress real extraImages thumbnails.
+  const embeddedUrls = extractPreviewImagesFromMarkdown(markdown).map((it) => it.src);
+  if (embeddedUrls.length === 0) return false;
+  const targetProxy = (img.proxyUrl || '').trim();
+  const targetId = (img.fileId || '').trim();
+  const encodedId = targetId ? encodeURIComponent(targetId) : '';
+  for (const rawUrl of embeddedUrls) {
+    if (targetProxy && rawUrl === targetProxy) return true;
+    if (!targetId) continue;
+    // Only treat local `/api/yunxiao/.../files/<id>` proxy URLs as equivalent to `img.proxyUrl`
+    // so an unproxied/expired external URL can never hide the working proxy thumbnail.
+    try {
+      const parsed = new URL(rawUrl, 'http://local.invalid');
+      if (parsed.origin !== 'http://local.invalid') continue;
+      if (!parsed.pathname.startsWith('/api/yunxiao/')) continue;
+      const segs = parsed.pathname.split('/').filter(Boolean);
+      const filesIdx = segs.lastIndexOf('files');
+      if (filesIdx >= 0 && filesIdx + 1 < segs.length) {
+        const segId = segs[filesIdx + 1];
+        if (segId === targetId || segId === encodedId) {
+          return true;
+        }
+        try {
+          if (decodeURIComponent(segId) === targetId) return true;
+        } catch {
+          // ignore malformed encoding
+        }
+      }
+    } catch {
+      // ignore malformed URL
+    }
+  }
+  return false;
+}
 
 function formatChars(n: number): string {
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k 字`;
@@ -643,7 +694,7 @@ const DescriptionSection = memo(function DescriptionSection({
 
       {(() => {
         const extraImages = detail.images.filter(
-          (img) => !detail.descriptionMarkdown || !detail.descriptionMarkdown.includes(img.proxyUrl)
+          (img) => !isImageAlreadyInMarkdown(detail.descriptionMarkdown, img)
         );
         if (extraImages.length === 0) return null;
         return (
@@ -664,19 +715,31 @@ const DescriptionSection = memo(function DescriptionSection({
   );
 });
 
+type CommentActivityTab = 'all' | 'comments' | 'activities';
+
+function formatActivityTime(ms: number): string {
+  if (!ms || !Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 const CommentsSection = memo(function CommentsSection({
   workitemId,
   comments,
+  activities = [],
   isLocal,
   onPreviewImg,
   onPostComment,
 }: {
   workitemId: string;
   comments: WorkitemDetail['comments'];
+  activities?: WorkitemDetail['activities'];
   isLocal?: boolean;
   onPreviewImg: (url: string) => void;
   onPostComment: (workitemId: string, content: string) => Promise<void>;
 }) {
+  const [activeTab, setActiveTab] = useState<CommentActivityTab>('all');
   const [commentInput, setCommentInput] = useState('');
   const [posting, setPosting] = useState(false);
   const [commentErr, setCommentErr] = useState('');
@@ -696,50 +759,197 @@ const CommentsSection = memo(function CommentsSection({
     }
   };
 
+  const sortedComments = useMemo(
+    () => [...comments].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)),
+    [comments]
+  );
+
+  const mergedTimeline = useMemo(() => {
+    type TimelineItem =
+      | { kind: 'comment'; time: number; key: string; comment: WorkitemDetail['comments'][number] }
+      | { kind: 'activity'; time: number; key: string; activity: NonNullable<WorkitemDetail['activities']>[number] };
+    const items: TimelineItem[] = [];
+    for (const c of sortedComments) {
+      items.push({ kind: 'comment', time: c.createdAt || 0, key: `c-${c.id}`, comment: c });
+    }
+    for (const a of activities) {
+      items.push({ kind: 'activity', time: a.eventTime || 0, key: `a-${a.id}`, activity: a });
+    }
+    items.sort((x, y) => y.time - x.time);
+    return items;
+  }, [sortedComments, activities]);
+
+  const isLocalActivityOnly = Boolean(isLocal && comments.length === 0);
+  const showTabs = !isLocalActivityOnly && (!isLocal || activities.length > 0);
+  const effectiveTab: CommentActivityTab = isLocalActivityOnly
+    ? 'activities'
+    : showTabs
+      ? activeTab
+      : 'comments';
+  const totalCount = comments.length + activities.length;
+
+  const renderCommentCard = (c: WorkitemDetail['comments'][number], reactKey?: string) => {
+    const extraImages = c.images.filter((img) => !isImageAlreadyInMarkdown(c.content, img));
+    return (
+      <div
+        key={reactKey || c.id}
+        data-testid={`workitem-comment-${c.id}`}
+        className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-3.5 space-y-1.5"
+      >
+        <div className="flex items-center justify-between gap-2 text-[11px] text-[#71717A]">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-[#EFF6FF] border border-[#BFDBFE] text-[10px] font-semibold text-[#2563EB] shrink-0">
+              {(c.authorName || '?').slice(-2)}
+            </span>
+            <span className="font-semibold text-[#111113] truncate">{c.authorName}</span>
+            <span className="px-1.5 py-0.25 rounded bg-white border border-[#E4E4E7] text-[10px] text-[#71717A] shrink-0">
+              评论
+            </span>
+          </div>
+          <span className="font-mono tabular-nums shrink-0">
+            {c.createdAt ? formatActivityTime(c.createdAt) : ''}
+          </span>
+        </div>
+        <div className="text-xs text-[#3F3F46] leading-relaxed">
+          <MarkdownView content={c.content} onPreviewImg={onPreviewImg} />
+        </div>
+        {extraImages.length > 0 && (
+          <div className="flex flex-wrap gap-2 pt-1">
+            {extraImages.map((img) => (
+              <img
+                key={img.fileId}
+                src={img.proxyUrl}
+                alt={img.name}
+                onClick={() => onPreviewImg(img.proxyUrl)}
+                className="rounded-md border border-[#E4E4E7] max-h-32 cursor-zoom-in bg-white"
+              />
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderActivityRow = (
+    act: NonNullable<WorkitemDetail['activities']>[number],
+    showConnector: boolean,
+    reactKey?: string
+  ) => (
+    <div
+      key={reactKey || act.id}
+      data-testid={`workitem-activity-${act.id}`}
+      className="relative flex items-start gap-2.5 pl-1 py-1.5"
+    >
+      {showConnector && (
+        <span
+          aria-hidden="true"
+          className="absolute left-[13px] top-7 bottom-0 w-px bg-[#E4E4E7]"
+        />
+      )}
+      <span className="relative z-10 inline-flex items-center justify-center w-6 h-6 rounded-full bg-[#F4F4F5] border border-[#E4E4E7] text-[10px] font-medium text-[#52525B] shrink-0 mt-0.5">
+        {(act.operatorName || '系').slice(-2)}
+      </span>
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <div className="flex items-center gap-2 flex-wrap text-[11.5px]">
+          <span className="font-medium text-[#111113]">{act.operatorName || '系统'}</span>
+          <span className="font-mono text-[11px] text-[#71717A] tabular-nums">
+            {formatActivityTime(act.eventTime)}
+          </span>
+        </div>
+        <div className="text-xs text-[#52525B] leading-relaxed break-words">
+          {act.summary}
+        </div>
+      </div>
+    </div>
+  );
+
   return (
-    <section className="rounded-xl border border-[#E4E4E7] bg-white p-3.5 md:p-5 space-y-3.5">
-      <div className="flex items-center justify-between border-b border-[#F0F0F2] pb-2.5">
-        <h3 className="text-[13.5px] font-semibold text-[#111113] tracking-[-0.01em]">
-          云效评论
-        </h3>
+    <section
+      data-testid="workitem-comments-activities-section"
+      className="rounded-xl border border-[#E4E4E7] bg-white p-3.5 md:p-5 space-y-3.5"
+    >
+      <div className="flex items-center justify-between gap-2 flex-wrap border-b border-[#F0F0F2] pb-2.5">
+        <div className="flex items-center gap-3 flex-wrap">
+          <h3 className="text-[13.5px] font-semibold text-[#111113] tracking-[-0.01em]">
+            {isLocalActivityOnly ? '任务动态' : showTabs ? '动态与评论' : '云效评论'}
+          </h3>
+          {showTabs && (
+            <div className="inline-flex items-center rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-0.5 text-[11px]">
+              <button
+                type="button"
+                data-testid="activity-tab-all"
+                onClick={() => setActiveTab('all')}
+                className={`px-2 py-0.5 rounded-md font-medium transition cursor-pointer ${
+                  effectiveTab === 'all'
+                    ? 'bg-white text-[#111113] shadow-xs'
+                    : 'text-[#71717A] hover:text-[#111113]'
+                }`}
+              >
+                全部{totalCount > 0 ? ` · ${totalCount}` : ''}
+              </button>
+              <button
+                type="button"
+                data-testid="activity-tab-comments"
+                onClick={() => setActiveTab('comments')}
+                className={`px-2 py-0.5 rounded-md font-medium transition cursor-pointer ${
+                  effectiveTab === 'comments'
+                    ? 'bg-white text-[#111113] shadow-xs'
+                    : 'text-[#71717A] hover:text-[#111113]'
+                }`}
+              >
+                评论{comments.length > 0 ? ` · ${comments.length}` : ''}
+              </button>
+              <button
+                type="button"
+                data-testid="activity-tab-activities"
+                onClick={() => setActiveTab('activities')}
+                className={`px-2 py-0.5 rounded-md font-medium transition cursor-pointer ${
+                  effectiveTab === 'activities'
+                    ? 'bg-white text-[#111113] shadow-xs'
+                    : 'text-[#71717A] hover:text-[#111113]'
+                }`}
+              >
+                动态{activities.length > 0 ? ` · ${activities.length}` : ''}
+              </button>
+            </div>
+          )}
+        </div>
         <span className="px-2 py-0.5 rounded bg-[#F4F4F5] text-[11px] font-mono text-[#71717A] tabular-nums">
-          {comments.length} 条
+          {effectiveTab === 'activities'
+            ? `${activities.length} 条动态`
+            : effectiveTab === 'comments'
+              ? `${comments.length} 条评论`
+              : `${totalCount} 条`}
         </span>
       </div>
 
-      {comments.length === 0 ? (
-        <div className="text-xs text-[#71717A]">暂无评论</div>
+      {effectiveTab === 'comments' ? (
+        sortedComments.length === 0 ? (
+          <div className="text-xs text-[#71717A]">暂无评论</div>
+        ) : (
+          <div className="space-y-2.5">{sortedComments.map((c) => renderCommentCard(c, `c-${c.id}`))}</div>
+        )
+      ) : effectiveTab === 'activities' ? (
+        activities.length === 0 ? (
+          <div className="text-xs text-[#71717A]">暂无动态记录</div>
+        ) : (
+          <div className="space-y-1">
+            {activities.map((act, idx) => renderActivityRow(act, idx < activities.length - 1, `a-${act.id}`))}
+          </div>
+        )
+      ) : mergedTimeline.length === 0 ? (
+        <div className="text-xs text-[#71717A]">暂无动态与评论</div>
       ) : (
         <div className="space-y-2.5">
-          {comments.map((c) => (
-            <div
-              key={c.id}
-              className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-3.5 space-y-1.5"
-            >
-              <div className="flex items-center justify-between text-[11px] text-[#71717A]">
-                <span className="font-semibold text-[#111113]">{c.authorName}</span>
-                <span className="font-mono tabular-nums">
-                  {c.createdAt ? new Date(c.createdAt).toLocaleString('zh-CN') : ''}
-                </span>
-              </div>
-              <div className="text-xs text-[#3F3F46] leading-relaxed">
-                <MarkdownView content={c.content} onPreviewImg={onPreviewImg} />
-              </div>
-              {c.images.length > 0 && (
-                <div className="flex flex-wrap gap-2 pt-1">
-                  {c.images.map((img) => (
-                    <img
-                      key={img.fileId}
-                      src={img.proxyUrl}
-                      alt={img.name}
-                      onClick={() => onPreviewImg(img.proxyUrl)}
-                      className="rounded-md border border-[#E4E4E7] max-h-32 cursor-zoom-in bg-white"
-                    />
-                  ))}
-                </div>
-              )}
-            </div>
-          ))}
+          {mergedTimeline.map((entry, idx) =>
+            entry.kind === 'comment'
+              ? renderCommentCard(entry.comment, entry.key)
+              : renderActivityRow(
+                  entry.activity,
+                  idx < mergedTimeline.length - 1 && mergedTimeline[idx + 1]?.kind === 'activity',
+                  entry.key
+                )
+          )}
         </div>
       )}
 
@@ -825,6 +1035,9 @@ export const TaskDetailPane = memo(function TaskDetailPane({
     for (const img of userImages) {
       pushUnique(img.url, img.name);
     }
+    for (const mdImg of extractPreviewImagesFromMarkdown(detail.descriptionMarkdown || '')) {
+      pushUnique(mdImg.src, mdImg.caption);
+    }
     for (const img of detail.images || []) {
       pushUnique(img.proxyUrl, img.name);
     }
@@ -835,12 +1048,15 @@ export const TaskDetailPane = memo(function TaskDetailPane({
       }
     }
     for (const c of detail.comments || []) {
+      for (const mdImg of extractPreviewImagesFromMarkdown(c.content || '')) {
+        pushUnique(mdImg.src, mdImg.caption);
+      }
       for (const img of c.images || []) {
         pushUnique(img.proxyUrl, img.name);
       }
     }
     return items;
-  }, [userImages, detail.images, detail.attachments, detail.comments]);
+  }, [userImages, detail.descriptionMarkdown, detail.images, detail.attachments, detail.comments]);
   const [previewDoc, setPreviewDoc] = useState<{
     name: string;
     charCount: number;
@@ -1086,9 +1302,9 @@ export const TaskDetailPane = memo(function TaskDetailPane({
                   onClick={() => commentAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
                   className="hover:underline cursor-pointer inline-flex items-center gap-1"
                 >
-                  <span>评论</span>
+                  <span>{detail.isLocal && detail.comments.length === 0 ? '动态' : '动态与评论'}</span>
                   <span className="font-mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                    {detail.comments.length}
+                    {detail.comments.length + (detail.activities?.length || 0)}
                   </span>
                 </button>
               )}
@@ -1129,13 +1345,14 @@ export const TaskDetailPane = memo(function TaskDetailPane({
             />
           </div>
 
-          {/* Comments (Projex & local tasks only; Testhub v1 is read-only) */}
+          {/* Comments & Activities (Projex & local tasks only; Testhub v1 is read-only) */}
           {!detail.isTestcase && (
             <div ref={commentAnchorRef}>
               <CommentsSection
                 key={detail.id}
                 workitemId={detail.id}
                 comments={detail.comments}
+                activities={detail.activities}
                 isLocal={detail.isLocal}
                 onPreviewImg={setPreviewImg}
                 onPostComment={onPostComment}

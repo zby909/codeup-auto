@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { RUN_ASSETS_DIR } from '../config.js';
+import { normalizePathForCompare, RUN_ASSETS_DIR } from '../config.js';
 import { killChildProcessTree, resolveCliSpawnSpec, shouldHideChildWindow } from './detect.js';
 import {
   inferEffortFromModelId,
@@ -98,8 +98,22 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
     args.push('--conversation', params.resumeSessionId);
   }
 
+  const seenAddDirs = new Set<string>(
+    params.worktreePath ? [normalizePathForCompare(params.worktreePath)] : []
+  );
   if (fs.existsSync(assetsDir)) {
     args.push('--add-dir', assetsDir);
+    seenAddDirs.add(normalizePathForCompare(assetsDir));
+  }
+  if (!isReadOnly && Array.isArray(params.writableRoots)) {
+    for (const rawDir of params.writableRoots) {
+      const dir = (rawDir || '').trim();
+      if (!dir || !fs.existsSync(dir)) continue;
+      const norm = normalizePathForCompare(dir);
+      if (!norm || seenAddDirs.has(norm)) continue;
+      seenAddDirs.add(norm);
+      args.push('--add-dir', dir);
+    }
   }
 
   if (!spec || spec.shell) {

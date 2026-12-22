@@ -74,6 +74,27 @@ export const MOCK_WORKITEMS: YunxiaoWorkitemDetail[] = [
         images: [],
       },
     ],
+    activities: [
+      {
+        id: 'mock-act-2',
+        eventType: 'workitem.transitioned',
+        actionType: 'updated',
+        eventTime: Date.now() - 3600_000 * 2,
+        operatorName: 'Alex',
+        propertyName: '状态',
+        oldValue: '待处理',
+        newValue: '处理中',
+        summary: '将 状态 从 待处理 置为 处理中',
+      },
+      {
+        id: 'mock-act-1',
+        eventType: 'workitem.created',
+        actionType: 'created',
+        eventTime: Date.now() - 86400_000 * 3,
+        operatorName: 'Lin',
+        summary: '创建了 缺陷',
+      },
+    ],
     attachments: [],
     workflowStatuses: [
       { id: '100005', name: '待处理', displayName: '待处理' },
@@ -199,6 +220,7 @@ export function toSummary(item: YunxiaoWorkitemDetail): YunxiaoWorkitemSummary {
     descriptionHtml: _h,
     images: _i,
     comments: _c,
+    activities: _act,
     attachments: _a,
     workflowStatuses: _w,
     ...rest

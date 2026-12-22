@@ -131,14 +131,23 @@ export function RunsDrawer({
       else if (r.status === 'completed') completed++;
       else if (r.status === 'failed' || r.status === 'aborted') failed++;
 
-      if (
-        r.worktree_path &&
-        r.workspace_mode !== 'direct' &&
-        r.status !== 'running' &&
-        r.status !== 'waiting_review'
-      ) {
-        cleanableWorktrees++;
-        cleanableRunIds.push(r.id);
+      if (r.status !== 'running' && r.status !== 'waiting_review') {
+        const wsList = r.workspaces || [];
+        const cleanableCountForRun =
+          wsList.length > 0
+            ? wsList.filter(
+                (w) =>
+                  w.access === 'write' &&
+                  w.workspace_mode !== 'direct' &&
+                  Boolean(w.worktree_path)
+              ).length
+            : r.worktree_path && r.workspace_mode !== 'direct'
+              ? 1
+              : 0;
+        if (cleanableCountForRun > 0) {
+          cleanableWorktrees += cleanableCountForRun;
+          cleanableRunIds.push(r.id);
+        }
       }
     }
     return {
@@ -245,10 +254,30 @@ export function RunsDrawer({
     }
   };
 
+  const getCleanableWorktrees = (run: RunRecord) => {
+    const ws = run.workspaces || [];
+    if (ws.length > 0) {
+      return ws.filter(
+        (w) => w.access === 'write' && w.workspace_mode !== 'direct' && Boolean(w.worktree_path)
+      );
+    }
+    return [];
+  };
+
   const handleCleanupOne = async (run: RunRecord) => {
+    const cleanableWs = getCleanableWorktrees(run);
+    const hasLegacyWt =
+      (run.workspaces || []).length === 0 && run.workspace_mode !== 'direct' && Boolean(run.worktree_path);
+    if (cleanableWs.length === 0 && !hasLegacyWt) return;
+    const dirDesc =
+      cleanableWs.length > 1
+        ? `共 ${cleanableWs.length} 个隔离目录：\n${cleanableWs
+            .map((w) => `- ${w.repo_name || w.repo_id}: ${w.worktree_path}`)
+            .join('\n')}`
+        : `目录：${cleanableWs[0]?.worktree_path || run.worktree_path}`;
     const ok = await confirmDialog({
       title: '清理 Worktree 隔离目录',
-      message: `确认清理 ${run.workitem_serial} 的 Worktree 目录吗？\n\n目录：${run.worktree_path}\n\n⚠️ 目录内未提交的代码改动将会永久丢失（保留本地分支，不影响主仓库目录）。`,
+      message: `确认清理 ${run.workitem_serial} 的 Worktree 目录吗？\n\n${dirDesc}\n\n⚠️ 目录内未提交的代码改动将会永久丢失（保留本地分支，不影响主仓库目录）。`,
       confirmLabel: '放弃未提交改动并清理',
       tone: 'danger',
     });
@@ -256,8 +285,35 @@ export function RunsDrawer({
     setBusyId(run.id);
     setToast(null);
     try {
-      await api.cleanupRun(run.id, false);
-      setToast({ type: 'ok', text: `已清理 ${run.workitem_serial} 的隔离目录` });
+      if (cleanableWs.length > 0) {
+        const failed: string[] = [];
+        let removedCount = 0;
+        for (const ws of cleanableWs) {
+          try {
+            await api.cleanupRun(run.id, false, ws.id);
+            removedCount++;
+          } catch (err) {
+            failed.push(`${ws.repo_name || ws.id}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        if (failed.length > 0) {
+          setToast({
+            type: 'err',
+            text: `已清理 ${removedCount}/${cleanableWs.length} 个目录；部分失败：${failed.join('；')}`,
+          });
+        } else {
+          setToast({
+            type: 'ok',
+            text:
+              cleanableWs.length > 1
+                ? `已清理 ${run.workitem_serial} 的全部 ${cleanableWs.length} 个隔离目录`
+                : `已清理 ${run.workitem_serial} 的隔离目录`,
+          });
+        }
+      } else {
+        await api.cleanupRun(run.id, false);
+        setToast({ type: 'ok', text: `已清理 ${run.workitem_serial} 的隔离目录` });
+      }
       await onRefresh();
     } catch (e) {
       setToast({ type: 'err', text: e instanceof Error ? e.message : String(e) });
@@ -270,10 +326,12 @@ export function RunsDrawer({
     setBusyId(run.id);
     setToast(null);
     try {
-      await api.openRunWorktree(run.id, 'vscode');
+      const res = await api.openRunWorktree(run.id, 'vscode');
       setToast({
         type: 'ok',
-        text: `已调用 VS Code 打开 ${run.workitem_serial} 的${run.workspace_mode === 'direct' ? '本地主目录' : '隔离 Worktree'}`,
+        text: res.multiRoot
+          ? `已调用 VS Code 打开 ${run.workitem_serial} 的多根工作区`
+          : `已调用 VS Code 打开 ${run.workitem_serial} 的${run.workspace_mode === 'direct' ? '本地主目录' : '隔离 Worktree'}`,
       });
     } catch (e) {
       setToast({ type: 'err', text: e instanceof Error ? e.message : String(e) });
@@ -399,14 +457,33 @@ export function RunsDrawer({
             filtered.map((run) => {
               const isScratch = run.repo_id === SCRATCH_REPO_ID;
               const repoObj = repos.find((r) => r.id === run.repo_id);
-              const isNonGit =
-                isScratch ||
-                Boolean(repoObj && repoObj.is_git === false) ||
-                (run.workspace_mode === 'direct' && !run.branch_name);
+              const runWs = run.workspaces || [];
+              const isMultiWs = runWs.length > 1;
+              const cleanableWorktrees = getCleanableWorktrees(run);
+              const hasCleanableWorktree =
+                cleanableWorktrees.length > 0 ||
+                (runWs.length === 0 && run.workspace_mode !== 'direct' && Boolean(run.worktree_path));
+              const hasAnyWritableGit = isMultiWs
+                ? runWs.some((w) => w.access === 'write' && w.is_git)
+                : !isScratch &&
+                  repoObj?.is_git !== false &&
+                  !(run.workspace_mode === 'direct' && !run.branch_name);
+              const isNonGit = isScratch || !hasAnyWritableGit;
+              const hasAnyOpenablePath =
+                runWs.length > 0
+                  ? runWs.some((w) =>
+                      w.workspace_mode === 'worktree'
+                        ? Boolean(w.worktree_path)
+                        : Boolean(w.worktree_path || w.source_path)
+                    )
+                  : Boolean(run.worktree_path);
               const st = statusMeta(run, isNonGit);
-              const repoName = isScratch
+              const primaryRepoName = isScratch
                 ? '独立测试工作区'
-                : repoNameMap.get(run.repo_id) || '未知目录';
+                : repoNameMap.get(run.repo_id) || runWs[0]?.repo_name || '未知目录';
+              const repoName = isMultiWs
+                ? `${primaryRepoName} +${runWs.length - 1}`
+                : primaryRepoName;
               const isCurrent = run.id === activeRunId;
               const isBusy = busyId === run.id;
 
@@ -491,7 +568,7 @@ export function RunsDrawer({
                     <span className="font-mono text-[10.5px] text-[var(--ink-muted)]">
                       {run.runner.toUpperCase()} / {run.actual_model || run.model || '默认'}
                     </span>
-                    {!run.worktree_path && (
+                    {!hasAnyOpenablePath && (
                       <span className="text-[10.5px] text-[var(--ink-muted)]">· 目录已清理</span>
                     )}
                   </div>
@@ -514,7 +591,7 @@ export function RunsDrawer({
                         <span>定位查看</span>
                       </button>
 
-                      {run.worktree_path && (
+                      {hasAnyOpenablePath && (
                         <>
                           {!isNonGit && (
                             <button
@@ -533,9 +610,11 @@ export function RunsDrawer({
                             onClick={() => void handleOpenVscode(run)}
                             className="hidden md:inline-flex btn-secondary px-2.5 py-1 text-[11px]"
                             title={
-                              run.workspace_mode === 'direct'
-                                ? '在 VS Code 中打开本地主目录'
-                                : '在 VS Code 中打开隔离 Worktree'
+                              isMultiWs
+                                ? `在 VS Code 中以多根工作区打开全部 ${runWs.length} 个目录`
+                                : run.workspace_mode === 'direct'
+                                  ? '在 VS Code 中打开本地主目录'
+                                  : '在 VS Code 中打开隔离 Worktree'
                             }
                           >
                             <Code2 className="w-3 h-3 text-[var(--ink-muted)]" />
@@ -570,16 +649,24 @@ export function RunsDrawer({
                               <span>标记完成</span>
                             </button>
                           )}
-                          {run.worktree_path && run.workspace_mode !== 'direct' && (
+                          {hasCleanableWorktree && (
                             <button
                               type="button"
                               disabled={isBusy}
                               onClick={() => void handleCleanupOne(run)}
                               className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-[var(--ink-muted)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer disabled:opacity-45 transition"
-                              title="清理此运行的 Worktree 目录"
+                              title={
+                                cleanableWorktrees.length > 1
+                                  ? `清理此运行的全部 ${cleanableWorktrees.length} 个 Worktree 目录`
+                                  : '清理此运行的 Worktree 目录'
+                              }
                             >
                               <Trash2 className="w-3 h-3" />
-                              <span>清理目录</span>
+                              <span>
+                                {cleanableWorktrees.length > 1
+                                  ? `清理目录 (${cleanableWorktrees.length})`
+                                  : '清理目录'}
+                              </span>
                             </button>
                           )}
                         </>

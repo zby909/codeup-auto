@@ -14,9 +14,9 @@ import {
   type CrossUserInterjection,
   type RunEventRecord,
   type RunRecord,
+  type RunWorkspaceRecord,
 } from '../db/index.js';
 import {
-  assertWorktreeBranchMatch,
   getGitHeadOid,
   getWorktreeDiff,
   isGitAncestor,
@@ -41,6 +41,11 @@ import {
   getRunnerModelsCatalog,
   resolveEffectiveEffort,
 } from './models.js';
+import {
+  buildMultiRepoRulesBlock,
+  buildWorkspacesFactBlock,
+  type PromptWorkspaceInfo,
+} from './prompt.js';
 import { hasQueuedFollowups } from './queue-store.js';
 import {
   buildCoderContextBriefPrompt,
@@ -52,16 +57,29 @@ import {
 } from './review.js';
 import {
   acquireRunControlLock,
-  acquireWorkspaceWriteLock,
+  acquireWorkspaceWriteLocks,
   activeHandles,
   createPendingHandle,
-  hasActiveDirectRunOnRepo,
   isRepoMergeActive,
   steeredAbortHandles,
   steeringRuns,
 } from './runtime-state.js';
 import { broadcastToRun, recordAndEmit, updateAndBroadcastRun } from './stream-hub.js';
 import type { PermissionMode, RunMode, RunnerType, RunningHandle } from './types.js';
+import {
+  getEffectiveWorkspacePath,
+  getWritableGitRunWorkspaces,
+  getWritableRunWorkspaces,
+  computeAggregatedWorkspaceFingerprint,
+  invalidateModifiedWorkspaceDeliveries,
+  isWorkspaceGit,
+  precheckWritableRunWorkspaces,
+  resolveRunExecutionRoots,
+  resolveRunWorkspaces,
+  snapshotReferenceRoots,
+  validateExecutionRootIsolation,
+  verifyReferenceRootsUnchanged,
+} from './workspaces.js';
 
 const UNTIL_PASS_MAX_FIX_ROUNDS = 8;
 
@@ -118,6 +136,132 @@ export function interjectCrossReviewSession(input: {
 
 function hashDiffState(diff: WorktreeDiffResult): string {
   return diff.fingerprint || '';
+}
+
+export async function collectMultiWorkspaceDiff(
+  workspaces: RunWorkspaceRecord[],
+  scope: CrossReviewScope,
+  baseHeadOids?: Record<string, string>
+): Promise<{
+  diff: WorktreeDiffResult;
+  perWorkspaceHashes: Record<string, string>;
+}> {
+  const ordered = [...workspaces].sort(
+    (a, b) => a.sort_order - b.sort_order || a.id.localeCompare(b.id)
+  );
+  if (ordered.length === 0) {
+    return {
+      diff: {
+        exists: false,
+        branchName: '',
+        hasUncommitted: false,
+        commitCountAhead: 0,
+        scope,
+        files: [],
+        patch: '',
+        statusText: '',
+        fingerprint: '',
+      },
+      perWorkspaceHashes: {},
+    };
+  }
+  if (ordered.length === 1) {
+    const ws = ordered[0];
+    const wsPath = getEffectiveWorkspacePath(ws);
+    const diff = await getWorktreeDiff(wsPath, ws.base_branch || 'develop', {
+      scope,
+      baseHeadOid: baseHeadOids?.[ws.id],
+    });
+    return {
+      diff,
+      perWorkspaceHashes: diff.fingerprint ? { [ws.id]: diff.fingerprint } : {},
+    };
+  }
+
+  const results = await Promise.all(
+    ordered.map(async (ws) => {
+      const wsPath = getEffectiveWorkspacePath(ws);
+      const diff = await getWorktreeDiff(wsPath, ws.base_branch || 'develop', {
+        scope,
+        baseHeadOid: baseHeadOids?.[ws.id],
+      });
+      return {
+        ws,
+        label: ws.repo_name || ws.id,
+        diff,
+      };
+    })
+  );
+
+  const files: WorktreeDiffResult['files'] = [];
+  const patchSections: string[] = [];
+  const statusSections: string[] = [];
+  const perWorkspaceHashes: Record<string, string> = {};
+
+  for (const r of results) {
+    if (r.diff.fingerprint) {
+      perWorkspaceHashes[r.ws.id] = r.diff.fingerprint;
+    }
+    for (const f of r.diff.files) {
+      files.push({
+        ...f,
+        path: `[${r.label}] ${f.path}`,
+        ...(f.oldPath ? { oldPath: `[${r.label}] ${f.oldPath}` } : {}),
+      });
+    }
+    if (r.diff.patch.trim()) {
+      const branchLabel = r.diff.branchName || r.ws.branch_name || '-';
+      patchSections.push(
+        `### [${r.label}] (${branchLabel} → ${r.ws.base_branch || 'develop'})\n${r.diff.patch}`
+      );
+    }
+    if (r.diff.statusText.trim()) {
+      statusSections.push(`[${r.label}]\n${r.diff.statusText.trim()}`);
+    }
+  }
+
+  const fingerprint = computeAggregatedWorkspaceFingerprint(
+    ordered.map((w) => w.id),
+    perWorkspaceHashes
+  );
+  const primaryDiff = results[0].diff;
+
+  return {
+    diff: {
+      exists: results.every((r) => r.diff.exists),
+      branchName: results
+        .map((r) => `${r.label}:${r.diff.branchName || r.ws.branch_name || '-'}`)
+        .join(', '),
+      hasUncommitted: results.some((r) => r.diff.hasUncommitted),
+      commitCountAhead: results.reduce((sum, r) => sum + (r.diff.commitCountAhead || 0), 0),
+      scope,
+      baseHeadOid: primaryDiff.baseHeadOid,
+      files,
+      patch: patchSections.join('\n\n'),
+      statusText: statusSections.join('\n\n'),
+      truncated: results.some((r) => r.diff.truncated),
+      fingerprint,
+    },
+    perWorkspaceHashes,
+  };
+}
+
+function buildCrossPromptWorkspaceInfos(run: RunRecord): PromptWorkspaceInfo[] {
+  return resolveRunWorkspaces(run).map((ws) => {
+    const repo = getRepoById(ws.repo_id);
+    return {
+      role: ws.role,
+      repoName: ws.repo_name || repo?.name || ws.repo_id,
+      path: getEffectiveWorkspacePath(ws),
+      isGit: isWorkspaceGit(ws),
+      access: ws.access,
+      workspaceMode: ws.workspace_mode,
+      branchName: ws.branch_name || undefined,
+      baseBranch: ws.base_branch || undefined,
+      extraRules: repo?.extra_rules || undefined,
+      checkCommand: repo?.check_command || undefined,
+    };
+  });
 }
 
 export function extractIncrementalContext(runId: string): CrossReviewIncrementalContext {
@@ -192,7 +336,10 @@ export function getResumableCrossCheckpoint(
   run: RunRecord,
   events?: RunEventRecord[]
 ): CrossReviewCheckpoint | null {
-  if (!run.worktree_path) {
+  const writableGit = getWritableGitRunWorkspaces(run);
+  const hasAnyWorkspace =
+    Boolean(run.worktree_path) || writableGit.some((w) => Boolean(getEffectiveWorkspacePath(w)));
+  if (!hasAnyWorkspace) {
     return null;
   }
 
@@ -286,6 +433,18 @@ export function getResumableCrossCheckpoint(
     bannerMeta.reviewScope === 'uncommitted' ? 'uncommitted' : 'full';
   const baseHeadOid =
     typeof bannerMeta.baseHeadOid === 'string' ? bannerMeta.baseHeadOid : undefined;
+  let baseHeadOids: Record<string, string> | undefined;
+  if (
+    bannerMeta.baseHeadOids &&
+    typeof bannerMeta.baseHeadOids === 'object' &&
+    !Array.isArray(bannerMeta.baseHeadOids)
+  ) {
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(bannerMeta.baseHeadOids as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.trim()) clean[k] = v.trim();
+    }
+    if (Object.keys(clean).length > 0) baseHeadOids = clean;
+  }
 
   let reviewerSessionId = '';
   let pass = 1;
@@ -348,6 +507,7 @@ export function getResumableCrossCheckpoint(
     customPrompt,
     reviewScope,
     ...(baseHeadOid ? { baseHeadOid } : {}),
+    ...(baseHeadOids ? { baseHeadOids } : {}),
     reviewerSessionId,
     pass,
     stage,
@@ -375,6 +535,12 @@ async function launchCrossReviewLoop(
   // Reserve slot before async diff/inspect checks so concurrent clicks cannot launch two cross-reviews
   const pending = createPendingHandle(existing.id);
 
+  const writableGitWorkspaces = getWritableGitRunWorkspaces(existing);
+  const writableAllWorkspaces = getWritableRunWorkspaces(existing);
+  const isMultiGit = writableGitWorkspaces.length > 1;
+  const primaryGitWs = writableGitWorkspaces[0];
+
+  let execRoots = resolveRunExecutionRoots(existing);
   let initialDiff!: Awaited<ReturnType<typeof getWorktreeDiff>>;
   let revModel = '';
   let revProvider = '';
@@ -460,48 +626,67 @@ async function launchCrossReviewLoop(
   };
 
   try {
+    if (writableGitWorkspaces.length === 0) {
+      throw new Error('当前会话没有可写 Git 工作区，无法进行双 AI 互审');
+    }
+    // P0-01: Never elevate Coder to 'full' when readonly reference directories are bound!
+    const effectiveCoderPerm: PermissionMode =
+      existing.permission_mode === 'full' && execRoots.referenceRoots.length === 0
+        ? 'full'
+        : 'workspace';
+    execRoots = validateExecutionRootIsolation(existing, {
+      mode: autoFix ? 'execute' : 'plan',
+      permissionMode: autoFix ? effectiveCoderPerm : 'readonly',
+    });
+
     if (autoFix) {
-      if (existing.workspace_mode === 'direct') {
-        const busyDirect = hasActiveDirectRunOnRepo(existing.repo_id, existing.id);
-        if (busyDirect) {
-          throw new Error(
-            `同一仓库已有主目录直连任务 [${busyDirect.workitem_serial}] 正在运行，请等待其结束后再开启自动互审修复。`
-          );
-        }
-        if (isRepoMergeActive(existing.worktree_path)) {
-          throw new Error('主仓库当前正在执行本地分支合并，请等待合并完成后再开启自动互审修复。');
-        }
-      }
-      await assertWorktreeBranchMatch(existing.worktree_path, existing.branch_name, {
-        requireWritable: true,
+      // P1-04: Use shared live precheck covering ALL writable workspaces (Git + non-Git + direct + isolation)
+      execRoots = await precheckWritableRunWorkspaces(existing, {
+        mode: 'execute',
+        permissionMode: effectiveCoderPerm,
         actionLabel: '双 AI 自动修复写入',
-        branchRules: getRepoById(existing.repo_id),
-        expectedRepoIdentity: existing.repo_common_dir || undefined,
+        checkDirectConflicts: true,
+        excludeRunId: existing.id,
       });
     }
 
     let baseHeadOid = (initialCheckpoint.baseHeadOid || '').trim();
+    const baseHeadOids: Record<string, string> = { ...(initialCheckpoint.baseHeadOids || {}) };
+    if (primaryGitWs && baseHeadOid && !baseHeadOids[primaryGitWs.id]) {
+      baseHeadOids[primaryGitWs.id] = baseHeadOid;
+    }
+
     if (reviewScope === 'uncommitted') {
-      if (!isResume || !baseHeadOid) {
-        baseHeadOid = await getGitHeadOid(existing.worktree_path);
-      } else if (!(await isGitAncestor(existing.worktree_path, baseHeadOid, 'HEAD'))) {
-        throw new Error(
-          '增量互审基线提交已失效（分支可能被 rebase 或重置），请核对当前工作区后重新发起互审'
-        );
+      for (const ws of writableGitWorkspaces) {
+        const wsPath = getEffectiveWorkspacePath(ws);
+        const existingOid = (baseHeadOids[ws.id] || '').trim();
+        if (!isResume || !existingOid) {
+          baseHeadOids[ws.id] = await getGitHeadOid(wsPath);
+        } else if (!(await isGitAncestor(wsPath, existingOid, 'HEAD'))) {
+          throw new Error(
+            isMultiGit
+              ? `仓库「${ws.repo_name || ws.id}」的增量互审基线提交已失效（分支可能被 rebase 或重置），请核对工作区后重新发起互审`
+              : '增量互审基线提交已失效（分支可能被 rebase 或重置），请核对当前工作区后重新发起互审'
+          );
+        }
       }
-      initialDiff = await getWorktreeDiff(existing.worktree_path, existing.base_branch, {
-        scope: 'uncommitted',
-        baseHeadOid: baseHeadOid || undefined,
-      });
+      if (primaryGitWs && baseHeadOids[primaryGitWs.id]) {
+        baseHeadOid = baseHeadOids[primaryGitWs.id];
+      }
+      const collected = await collectMultiWorkspaceDiff(
+        writableGitWorkspaces,
+        'uncommitted',
+        baseHeadOids
+      );
+      initialDiff = collected.diff;
       if (!isResume && initialDiff.files.length === 0 && !initialDiff.patch.trim()) {
         throw new Error(
           '当前工作区没有未提交的代码改动，无法以「仅未提交改动」模式启动互审（可切换到「全量需求」模式审查已提交的分支改动）'
         );
       }
     } else {
-      initialDiff = await getWorktreeDiff(existing.worktree_path, existing.base_branch, {
-        scope: 'full',
-      });
+      const collected = await collectMultiWorkspaceDiff(writableGitWorkspaces, 'full');
+      initialDiff = collected.diff;
       if (!isResume && initialDiff.files.length === 0 && !initialDiff.patch.trim()) {
         throw new Error('当前工作目录尚无代码变更，无需交叉验证');
       }
@@ -523,8 +708,12 @@ async function launchCrossReviewLoop(
     coderModel = resolvedCoder.model;
     coderProvider = resolvedCoder.provider;
     coderEffort = (existing.effort || '').trim();
-    // Auto-fix mode requires write access even if the run's last manual turn used readonly permission
-    coderPerm = existing.permission_mode === 'full' ? 'full' : 'workspace';
+    // Auto-fix mode requires write access even if the run's last manual turn used readonly permission,
+    // but NEVER elevates to 'full' bypass when readonly reference directories are bound (P0-01).
+    coderPerm =
+      existing.permission_mode === 'full' && execRoots.referenceRoots.length === 0
+        ? 'full'
+        : 'workspace';
 
     crossSessionId = initialCheckpoint.crossSessionId;
     reviewerTag = `${initialCheckpoint.reviewerRunner.toUpperCase()}${revModel ? `/${revModel}` : ''}`;
@@ -541,6 +730,7 @@ async function launchCrossReviewLoop(
       customPrompt,
       reviewScope,
       ...(baseHeadOid ? { baseHeadOid } : {}),
+      ...(Object.keys(baseHeadOids).length > 0 ? { baseHeadOids } : {}),
       ...(incrementalContext ? { incrementalContext } : {}),
       userInterjections: userInterjections.map((item) => ({ ...item })),
       status: 'running',
@@ -659,7 +849,9 @@ async function launchCrossReviewLoop(
   const bannerMetaParts = [
     scopeLabel,
     `当前变更文件：${initialDiff.files.length} 个`,
-    `分支：${existing.branch_name || '-'} → ${existing.base_branch}`,
+    isMultiGit
+      ? `多仓库：${writableGitWorkspaces.map((w) => w.repo_name || w.id).join(' + ')}`
+      : `分支：${existing.branch_name || '-'} → ${existing.base_branch}`,
   ];
   if (customPrompt) {
     bannerMetaParts.push(
@@ -689,6 +881,7 @@ async function launchCrossReviewLoop(
         customPrompt,
         reviewScope,
         ...(checkpoint.baseHeadOid ? { baseHeadOid: checkpoint.baseHeadOid } : {}),
+        ...(checkpoint.baseHeadOids ? { baseHeadOids: checkpoint.baseHeadOids } : {}),
         reviewerRunner: initialCheckpoint.reviewerRunner,
         reviewerModel: revModel,
         coderRunner: existing.runner,
@@ -714,6 +907,7 @@ async function launchCrossReviewLoop(
         customPrompt,
         reviewScope,
         ...(checkpoint.baseHeadOid ? { baseHeadOid: checkpoint.baseHeadOid } : {}),
+        ...(checkpoint.baseHeadOids ? { baseHeadOids: checkpoint.baseHeadOids } : {}),
         reviewerRunner: initialCheckpoint.reviewerRunner,
         reviewerModel: revModel,
         coderRunner: existing.runner,
@@ -773,15 +967,56 @@ async function launchCrossReviewLoop(
       let capturedSummary = '';
       stepTurn++;
 
-      const releaseActorWriteLock =
-        cfg.actor === 'coder' && cfg.mode === 'execute'
-          ? acquireWorkspaceWriteLock(existing.worktree_path, '双 AI 互审自动修复', existing.id)
-          : null;
+      const latestRunForActor = getRunById(existing.id) || existing;
+      const latestWritableForActor = getWritableRunWorkspaces(latestRunForActor);
+      const writableLockPaths = (
+        latestWritableForActor.length > 0 ? latestWritableForActor : writableAllWorkspaces
+      )
+        .map((w) => getEffectiveWorkspacePath(w))
+        .filter(Boolean);
+      const isCoderWriteStep = cfg.actor === 'coder' && cfg.mode === 'execute';
+      const releaseActorWriteLock = isCoderWriteStep
+        ? acquireWorkspaceWriteLocks(
+            writableLockPaths.length > 0 ? writableLockPaths : [existing.worktree_path],
+            '双 AI 互审自动修复',
+            existing.id
+          )
+        : null;
+      // NEW-P1-02 & P1-04 & NEW-P1-01: Put ALL post-lock live prechecks, reference snapshots,
+      // final abort check, CLI launch, and post-turn verification inside ONE outer try/finally!
       try {
+        let turnExecRoots = execRoots;
+        if (isCoderWriteStep) {
+          turnExecRoots = await precheckWritableRunWorkspaces(latestRunForActor, {
+            mode: 'execute',
+            permissionMode: cfg.permissionMode,
+            actionLabel: `第 ${cfg.round} 轮 Coder 自动修复写入`,
+            checkDirectConflicts: true,
+            excludeRunId: existing.id,
+          });
+          execRoots = turnExecRoots;
+        }
+        const refSnapshots =
+          isCoderWriteStep && turnExecRoots.referenceRoots.length > 0
+            ? await snapshotReferenceRoots(turnExecRoots.referenceRoots)
+            : [];
+        // Zero-await final abort guard right before spawning child process
+        if (aborted) {
+          return {
+            exitCode: 130,
+            summary: '',
+            error: '已手动中止执行',
+            actualModel,
+            durationMs: Date.now() - t0,
+          };
+        }
+
         const handle = launchRunnerProcess(cfg.runner, {
           runId: existing.id,
           turnIndex: stepTurn,
-          worktreePath: existing.worktree_path,
+          worktreePath: turnExecRoots.cwd || existing.worktree_path,
+          writableRoots: cfg.mode === 'execute' ? turnExecRoots.writableRoots : undefined,
+          referenceRoots: turnExecRoots.referenceRoots,
           mode: cfg.mode,
           permissionMode: cfg.permissionMode,
           prompt: cfg.prompt,
@@ -856,6 +1091,52 @@ async function launchCrossReviewLoop(
         currentChild = null;
         broadcastToRun(existing.id, 'stream_delta', { done: true, crossSessionId });
 
+        let readonlyViolationMsg = '';
+        if (isCoderWriteStep) {
+          if (refSnapshots.length > 0) {
+            try {
+              const refItems = await verifyReferenceRootsUnchanged(refSnapshots);
+              const violations = refItems.filter((x) => x.severity === 'violation');
+              const incomplete = refItems.filter((x) => x.severity === 'incomplete');
+              if (violations.length > 0) {
+                const detailText = violations.map((v) => `- ${v.dirPath}: ${v.detail}`).join('\n');
+                readonlyViolationMsg = `检测到只读参考目录在自动修复期间发生变更，已中止后续互审循环，请人工核查：\n${detailText}`;
+                recordAndEmit(existing.id, {
+                  kind: 'error',
+                  title: '安全拦截：检测到只读参考目录在自动修复期间发生变更',
+                  content: detailText,
+                  meta: { isCrossDialogue: true, crossSessionId, readonlyViolation: true },
+                });
+              }
+              if (incomplete.length > 0) {
+                recordAndEmit(existing.id, {
+                  kind: 'system',
+                  title: '只读参考目录核验范围说明',
+                  content: incomplete.map((v) => `- ${v.dirPath}: ${v.detail}`).join('\n'),
+                  meta: { isCrossDialogue: true, crossSessionId, readonlyIncomplete: true },
+                });
+              }
+            } catch {
+              // non-fatal
+            }
+          }
+          const latestRunNow = getRunById(existing.id);
+          if (latestRunNow) {
+            await invalidateModifiedWorkspaceDeliveries(latestRunNow).catch(() => {});
+          }
+        }
+
+        // P1-03: On confirmed readonly violation during Coder AutoFix, fail the turn so the loop stops with checkpoint intact
+        if (readonlyViolationMsg && res.exitCode !== 130) {
+          return {
+            exitCode: res.exitCode || 1,
+            summary: (res.summary || capturedSummary).trim(),
+            error: readonlyViolationMsg,
+            actualModel,
+            durationMs: Date.now() - t0,
+          };
+        }
+
         return {
           exitCode: res.exitCode,
           summary: (res.summary || capturedSummary).trim(),
@@ -873,7 +1154,7 @@ async function launchCrossReviewLoop(
       const [workitem, repo] = await Promise.all([
         isUncommittedScope
           ? Promise.resolve(null)
-          : getWorkitemDetail(existing.workitem_id).catch(() => null),
+          : getWorkitemDetail(existing.workitem_id, { includeActivities: false }).catch(() => null),
         Promise.resolve(getRepoById(existing.repo_id) || null),
       ]);
       if (aborted) {
@@ -938,6 +1219,13 @@ async function launchCrossReviewLoop(
               `xr-doc-${crossSessionId.slice(-4)}`
             )
           : [];
+
+      const promptWorkspaces = buildCrossPromptWorkspaceInfos(existing);
+      const workspacesFactBlock = buildWorkspacesFactBlock(promptWorkspaces);
+      const effectiveRepoExtraRules =
+        promptWorkspaces.length > 1
+          ? buildMultiRepoRulesBlock(promptWorkspaces)
+          : repo?.extra_rules || '';
 
       let coderBrief = (checkpoint.coderBrief || '').trim();
       const shouldRunCoderBrief =
@@ -1120,18 +1408,25 @@ async function launchCrossReviewLoop(
         if (!resumeDirectlyIntoCoder) {
           persistCheckpoint({ pass, stage: 'reviewer', status: 'running' });
 
-          if (isUncommittedScope && checkpoint.baseHeadOid) {
-            const validBase = await isGitAncestor(
-              existing.worktree_path,
-              checkpoint.baseHeadOid,
-              'HEAD'
-            );
-            if (!validBase) {
+          if (isUncommittedScope) {
+            const baseOidsMap = checkpoint.baseHeadOids || (primaryGitWs && checkpoint.baseHeadOid ? { [primaryGitWs.id]: checkpoint.baseHeadOid } : {});
+            let invalidatedLabel = '';
+            for (const ws of writableGitWorkspaces) {
+              const oid = baseOidsMap[ws.id];
+              if (!oid) continue;
+              const validBase = await isGitAncestor(getEffectiveWorkspacePath(ws), oid, 'HEAD');
+              if (!validBase) {
+                invalidatedLabel = ws.repo_name || ws.id;
+                break;
+              }
+            }
+            if (invalidatedLabel) {
               recordAndEmit(existing.id, {
                 kind: 'done',
                 title: '双 AI 增量互审已停止：基准提交已失效',
-                content:
-                  '检测到当前分支在互审期间发生了 rebase 或 reset，已脱离启动时的基线提交。为避免混入无关改动，已安全停止互审，请核对工作区后重新发起。',
+                content: isMultiGit
+                  ? `检测到仓库「${invalidatedLabel}」在互审期间发生了 rebase 或 reset，已脱离启动时的基线提交。为避免混入无关改动，已安全停止互审，请核对工作区后重新发起。`
+                  : '检测到当前分支在互审期间发生了 rebase 或 reset，已脱离启动时的基线提交。为避免混入无关改动，已安全停止互审，请核对工作区后重新发起。',
                 meta: { isCrossDialogue: true, crossSessionId, reviewScope, baseInvalidated: true },
               });
               updateAndBroadcastRun(existing.id, {
@@ -1147,6 +1442,7 @@ async function launchCrossReviewLoop(
 
           let curDiff!: Awaited<ReturnType<typeof getWorktreeDiff>>;
           let curDiffHash = '';
+          let curPerWorkspaceHashes: Record<string, string> = {};
           let unchangedSinceLastReview = false;
           let revRes!: Awaited<ReturnType<typeof runActorTurn>>;
           let reviewerReinterjected = false;
@@ -1154,13 +1450,20 @@ async function launchCrossReviewLoop(
 
           while (!aborted) {
             reviewerAttempt++;
-            curDiff =
-              pass === 1 && !isResume && !reviewerReinterjected && !userFollowupReadonlyPass
-                ? initialDiff
-                : await getWorktreeDiff(existing.worktree_path, existing.base_branch, {
-                    scope: reviewScope,
-                    baseHeadOid: checkpoint.baseHeadOid,
-                  });
+            if (pass === 1 && !isResume && !reviewerReinterjected && !userFollowupReadonlyPass) {
+              curDiff = initialDiff;
+            } else {
+              const collected = await collectMultiWorkspaceDiff(
+                writableGitWorkspaces,
+                reviewScope,
+                checkpoint.baseHeadOids ||
+                  (primaryGitWs && checkpoint.baseHeadOid
+                    ? { [primaryGitWs.id]: checkpoint.baseHeadOid }
+                    : undefined)
+              );
+              curDiff = collected.diff;
+              curPerWorkspaceHashes = collected.perWorkspaceHashes;
+            }
             if (aborted) break;
 
             // If Coder reverted all changes so diff against baseline became empty on pass >= 2,
@@ -1230,7 +1533,8 @@ async function launchCrossReviewLoop(
                     workitemDescription: workitem?.descriptionMarkdown || '',
                     workitemComments: reviewComments,
                     workitemNonImageAttachments: reviewNonImageYunxiaoAttachments,
-                    repoExtraRules: repo?.extra_rules || '',
+                    repoExtraRules: effectiveRepoExtraRules,
+                    workspacesBlock: workspacesFactBlock,
                     userNotes: reviewUserNotes,
                     attachments: reviewAttachments,
                     imageCount: reviewImagePaths.length,
@@ -1366,7 +1670,12 @@ async function launchCrossReviewLoop(
           lastSummary = revRes.summary;
           lastReviewerActualModel = revRes.actualModel;
           lastReviewDiffHash = curDiffHash;
-          persistCheckpoint({ lastDiffHash: curDiffHash });
+          persistCheckpoint({
+            lastDiffHash: curDiffHash,
+            ...(Object.keys(curPerWorkspaceHashes).length > 0
+              ? { lastDiffHashes: curPerWorkspaceHashes }
+              : {}),
+          });
           const verdict = parseReviewVerdict(revRes.summary);
           const brandNewInterjections = getBrandNewInterjections();
 
@@ -1378,12 +1687,16 @@ async function launchCrossReviewLoop(
               // Content could not be reliably hashed (e.g. git diff exceeded 10MB buffer)
               staleVerdict = true;
             } else {
-              const postDiff = await getWorktreeDiff(existing.worktree_path, existing.base_branch, {
-                scope: reviewScope,
-                baseHeadOid: checkpoint.baseHeadOid,
-              });
+              const postCollected = await collectMultiWorkspaceDiff(
+                writableGitWorkspaces,
+                reviewScope,
+                checkpoint.baseHeadOids ||
+                  (primaryGitWs && checkpoint.baseHeadOid
+                    ? { [primaryGitWs.id]: checkpoint.baseHeadOid }
+                    : undefined)
+              );
               if (aborted) break;
-              const postHash = hashDiffState(postDiff);
+              const postHash = hashDiffState(postCollected.diff);
               if (!postHash || postHash !== curDiffHash) {
                 staleVerdict = true;
               } else {
@@ -1391,13 +1704,12 @@ async function launchCrossReviewLoop(
                 if (reviewScope === 'full') {
                   passFullDiffFingerprint = postHash;
                 } else {
-                  const fullPostDiff = await getWorktreeDiff(
-                    existing.worktree_path,
-                    existing.base_branch,
-                    { scope: 'full' }
+                  const fullCollected = await collectMultiWorkspaceDiff(
+                    writableGitWorkspaces,
+                    'full'
                   );
                   if (aborted) break;
-                  passFullDiffFingerprint = hashDiffState(fullPostDiff);
+                  passFullDiffFingerprint = hashDiffState(fullCollected.diff);
                   if (!passFullDiffFingerprint) {
                     staleVerdict = true;
                   }
@@ -1594,15 +1906,14 @@ async function launchCrossReviewLoop(
 
         while (!aborted) {
           coderAttempt++;
-          // Verify writable branch match BEFORE advancing synced_* markers or invoking Coder
-          if (existing.workspace_mode === 'direct' && isRepoMergeActive(existing.worktree_path)) {
-            throw new Error(`主仓库正在执行本地分支合并，已中止第 ${pass} 轮 Coder 自动修复写入。`);
-          }
-          await assertWorktreeBranchMatch(existing.worktree_path, existing.branch_name, {
-            requireWritable: true,
+          // P1-04: Precheck ALL writable workspaces (Git + non-Git + direct + isolation) BEFORE advancing synced_* or invoking Coder
+          const latestRunPreCoder = getRunById(existing.id) || existing;
+          execRoots = await precheckWritableRunWorkspaces(latestRunPreCoder, {
+            mode: 'execute',
+            permissionMode: coderPerm,
             actionLabel: `第 ${pass} 轮 Coder 自动修复写入`,
-            branchRules: getRepoById(existing.repo_id),
-            expectedRepoIdentity: existing.repo_common_dir || undefined,
+            checkDirectConflicts: true,
+            excludeRunId: existing.id,
           });
 
           const latestRunForCoder = getRunById(existing.id) || existing;
@@ -1646,6 +1957,8 @@ async function launchCrossReviewLoop(
           );
 
           const reviewerLabel = `${initialCheckpoint.reviewerRunner.toUpperCase()} (${lastReviewerActualModel})`;
+          const freshCoderWorkspacesBlock = !coderSessionId ? workspacesFactBlock : undefined;
+          const freshCoderRepoRules = !coderSessionId ? effectiveRepoExtraRules : undefined;
           const coderPrompt =
             isResumingCoderThisPass || coderReinterjected
               ? buildCoderResumeFixPrompt({
@@ -1655,6 +1968,8 @@ async function launchCrossReviewLoop(
                   hasExistingSession: Boolean(coderSessionId),
                   customPrompt,
                   reviewScope,
+                  workspacesBlock: freshCoderWorkspacesBlock,
+                  repoExtraRules: freshCoderRepoRules,
                   updatedUserNotes: coderDelta.notesChanged ? coderDelta.latestNotes : undefined,
                   newAttachments: coderDeltaAttachments,
                   newImagesCount: coderDeltaImages.length,
@@ -1670,6 +1985,8 @@ async function launchCrossReviewLoop(
                   round: pass,
                   customPrompt,
                   reviewScope,
+                  workspacesBlock: freshCoderWorkspacesBlock,
+                  repoExtraRules: freshCoderRepoRules,
                   updatedUserNotes: coderDelta.notesChanged ? coderDelta.latestNotes : undefined,
                   newAttachments: coderDeltaAttachments,
                   newImagesCount: coderDeltaImages.length,
@@ -1801,12 +2118,16 @@ async function launchCrossReviewLoop(
         // confirmed the user's interjection required no code edits (diff hash unchanged & no newer interjection),
         // finish immediately with PASS without wasting an extra Reviewer round!
         if (passedDiffHashBeforeInterjection && getBrandNewInterjections().length === 0) {
-          const postCoderDiff = await getWorktreeDiff(existing.worktree_path, existing.base_branch, {
-            scope: reviewScope,
-            baseHeadOid: checkpoint.baseHeadOid,
-          });
+          const postCoderCollected = await collectMultiWorkspaceDiff(
+            writableGitWorkspaces,
+            reviewScope,
+            checkpoint.baseHeadOids ||
+              (primaryGitWs && checkpoint.baseHeadOid
+                ? { [primaryGitWs.id]: checkpoint.baseHeadOid }
+                : undefined)
+          );
           if (aborted) break;
-          const postCoderHash = hashDiffState(postCoderDiff);
+          const postCoderHash = hashDiffState(postCoderCollected.diff);
           if (
             getBrandNewInterjections().length === 0 &&
             Boolean(postCoderHash) &&
@@ -1814,13 +2135,12 @@ async function launchCrossReviewLoop(
           ) {
             let fullPassFp = reviewScope === 'full' ? postCoderHash : '';
             if (!fullPassFp) {
-              const fullPostDiff = await getWorktreeDiff(
-                existing.worktree_path,
-                existing.base_branch,
-                { scope: 'full' }
+              const fullPostCollected = await collectMultiWorkspaceDiff(
+                writableGitWorkspaces,
+                'full'
               );
               if (aborted) break;
-              fullPassFp = hashDiffState(fullPostDiff);
+              fullPassFp = hashDiffState(fullPostCollected.diff);
             }
             // Re-check interjections AFTER the final async full-diff fetch so instructions accepted mid-await are never swallowed
             if (getBrandNewInterjections().length === 0) {
@@ -1959,14 +2279,23 @@ export async function startCrossReviewLoopSession(
     if (activeHandles.has(input.runId) || steeringRuns.has(input.runId)) {
       throw new Error('该任务当前正在运行中，请等待本轮结束或先中止后再启动交叉验证');
     }
-    if (!existing.worktree_path || !fs.existsSync(existing.worktree_path)) {
-      throw new Error('当前任务没有可用的工作目录（可能已被清理）');
+    const writableGit = getWritableGitRunWorkspaces(existing);
+    if (writableGit.length === 0) {
+      throw new Error('当前会话没有可写 Git 工作区，无法启动交叉验证');
     }
-    if (isRepoMergeActive(existing.worktree_path)) {
-      throw Object.assign(
-        new Error('当前工作目录正在执行写入或目录清理，请稍候完成后再启动交叉验证'),
-        { status: 409 }
-      );
+    for (const ws of writableGit) {
+      const wsPath = getEffectiveWorkspacePath(ws);
+      if (!wsPath || !fs.existsSync(wsPath)) {
+        throw new Error(
+          `工作区「${ws.repo_name || ws.id}」的目录不存在或已被清理，请先恢复工作区后再启动交叉验证`
+        );
+      }
+      if (isRepoMergeActive(wsPath)) {
+        throw Object.assign(
+          new Error(`工作区「${ws.repo_name || ws.id}」正在执行写入或目录清理，请稍候完成后再启动交叉验证`),
+          { status: 409 }
+        );
+      }
     }
 
     const autoFix = input.autoFix === true;
@@ -2021,14 +2350,23 @@ export async function resumeCrossReviewLoopSession(
     if (activeHandles.has(runId) || steeringRuns.has(runId)) {
       throw new Error('该任务当前正在运行中，请等待本轮结束或先中止');
     }
-    if (!existing.worktree_path || !fs.existsSync(existing.worktree_path)) {
-      throw new Error('当前任务没有可用的工作目录（可能已被清理）');
+    const writableGit = getWritableGitRunWorkspaces(existing);
+    if (writableGit.length === 0) {
+      throw new Error('当前会话没有可写 Git 工作区，无法续跑交叉验证');
     }
-    if (isRepoMergeActive(existing.worktree_path)) {
-      throw Object.assign(
-        new Error('当前工作目录正在执行写入或目录清理，请稍候完成后再续跑交叉验证'),
-        { status: 409 }
-      );
+    for (const ws of writableGit) {
+      const wsPath = getEffectiveWorkspacePath(ws);
+      if (!wsPath || !fs.existsSync(wsPath)) {
+        throw new Error(
+          `工作区「${ws.repo_name || ws.id}」的目录不存在或已被清理，无法续跑交叉验证`
+        );
+      }
+      if (isRepoMergeActive(wsPath)) {
+        throw Object.assign(
+          new Error(`工作区「${ws.repo_name || ws.id}」正在执行写入或目录清理，请稍候完成后再续跑交叉验证`),
+          { status: 409 }
+        );
+      }
     }
 
     const checkpoint = getResumableCrossCheckpoint(existing);

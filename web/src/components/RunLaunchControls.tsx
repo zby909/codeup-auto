@@ -36,6 +36,7 @@ import {
   SCRATCH_REPO_ID,
   type CdpStatusResult,
   type CliInfo,
+  type LinkedWorkspaceDraft,
   type ModelOption,
   type PermissionMode,
   type QuickPromptPreset,
@@ -47,6 +48,7 @@ import {
   type SafeTestEnvProfile,
   type UploadedAttachment,
   type UploadedImage,
+  type WorkspaceAccess,
   type WorkspaceMode,
 } from '../types';
 
@@ -57,6 +59,7 @@ export interface LaunchConfigProps {
   selectedRepoObj?: RepoRecord;
   selectedWorkspaceMode: WorkspaceMode;
   baseBranchOverride: string;
+  linkedWorkspaces: LinkedWorkspaceDraft[];
   testEnvProfiles: SafeTestEnvProfile[];
   selectedTestEnvId: string;
   clis: CliInfo[];
@@ -74,6 +77,7 @@ export interface LaunchConfigProps {
   onChangeWorkspaceMode: (mode: WorkspaceMode) => void;
   onChangeBaseBranch: (branch: string) => void;
   onBlurBaseBranch: () => void;
+  onChangeLinkedWorkspaces: (next: LinkedWorkspaceDraft[]) => void;
   onChangeTestEnv: (envId: string) => void;
   onTestEnvProfilesUpdated?: (next: SafeTestEnvProfile[]) => void;
   onChangeRunner: (runner: RunnerType) => void;
@@ -96,6 +100,251 @@ export interface StepOneLaunchBarProps extends LaunchConfigProps {
 
 const DECK_FIELD_CLS =
   'w-full h-8 rounded-md px-2.5 text-[12px] wb-input cursor-pointer disabled:opacity-50';
+
+const MAX_LINKED_WORKSPACES = 4;
+
+type LinkedModeValue = 'worktree' | 'direct' | 'readonly';
+
+function toLinkedModeValue(item: LinkedWorkspaceDraft, isGit: boolean): LinkedModeValue {
+  if (item.access === 'readonly') return 'readonly';
+  if (!isGit) return 'direct';
+  return item.workspaceMode === 'direct' ? 'direct' : 'worktree';
+}
+
+function LinkedWorkspacesEditor({
+  repos,
+  primaryRepoId,
+  linkedWorkspaces,
+  onChange,
+  variant = 'deck',
+}: {
+  repos: RepoRecord[];
+  primaryRepoId: string;
+  linkedWorkspaces: LinkedWorkspaceDraft[];
+  onChange: (next: LinkedWorkspaceDraft[]) => void;
+  variant?: 'deck' | 'modal';
+}) {
+  if (!primaryRepoId || primaryRepoId === SCRATCH_REPO_ID || repos.length < 2) {
+    return null;
+  }
+
+  const usedIds = new Set<string>([primaryRepoId, ...linkedWorkspaces.map((w) => w.repoId)]);
+  const availableRepos = repos.filter((r) => !usedIds.has(r.id));
+  const canAddMore = linkedWorkspaces.length < MAX_LINKED_WORKSPACES && availableRepos.length > 0;
+
+  const handleAdd = () => {
+    const candidate = availableRepos[0];
+    if (!candidate) return;
+    const isGit = candidate.is_git !== false;
+    onChange([
+      ...linkedWorkspaces,
+      {
+        repoId: candidate.id,
+        access: 'write',
+        workspaceMode: isGit ? 'worktree' : 'direct',
+        baseBranch: isGit ? candidate.base_branch || 'develop' : undefined,
+      },
+    ]);
+  };
+
+  const handleUpdate = (idx: number, patch: Partial<LinkedWorkspaceDraft>) => {
+    onChange(
+      linkedWorkspaces.map((item, i) => (i === idx ? { ...item, ...patch } : item))
+    );
+  };
+
+  const handleRemove = (idx: number) => {
+    onChange(linkedWorkspaces.filter((_, i) => i !== idx));
+  };
+
+  const selectCls =
+    variant === 'modal'
+      ? 'h-7 bg-white border border-[#E4E4E7] rounded-md px-2 text-[11.5px] text-[#111113] focus:outline-none focus:border-[#18181B] transition cursor-pointer'
+      : 'h-7 rounded-md px-2 text-[11.5px] wb-input cursor-pointer';
+
+  if (linkedWorkspaces.length === 0) {
+    return (
+      <div className={variant === 'deck' ? 'grid grid-cols-[68px_minmax(0,1fr)] items-center gap-2' : ''}>
+        {variant === 'deck' && <span />}
+        <button
+          type="button"
+          data-testid={`add-linked-workspace-btn-${variant}`}
+          onClick={handleAdd}
+          className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[#2563EB] hover:text-[#1D4ED8] hover:underline cursor-pointer w-fit"
+          title="同时挂载其他本地仓库或目录（如用户端 + 管理端或只读参考目录），最多联动 4 个"
+        >
+          <Plus className="w-3 h-3" />
+          <span>联动目录（多仓库协作）</span>
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-testid={`linked-workspaces-editor-${variant}`}
+      className={
+        variant === 'modal'
+          ? 'rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-2.5 space-y-2'
+          : 'rounded-lg border border-[var(--line)] bg-[var(--surface-editor)] p-2 space-y-2'
+      }
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span
+          className="text-[11px] font-semibold inline-flex items-center gap-1"
+          style={{ color: 'var(--ink-primary)' }}
+        >
+          <FolderGit2 className="w-3 h-3 text-[#2563EB]" />
+          <span>联动目录（{linkedWorkspaces.length}/{MAX_LINKED_WORKSPACES}）</span>
+        </span>
+        {canAddMore && (
+          <button
+            type="button"
+            data-testid={`add-linked-workspace-btn-${variant}`}
+            onClick={handleAdd}
+            className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[#2563EB] hover:underline cursor-pointer"
+          >
+            <Plus className="w-3 h-3" />
+            <span>再加一个</span>
+          </button>
+        )}
+      </div>
+
+      <div className="space-y-1.5">
+        {linkedWorkspaces.map((item, idx) => {
+          const repoObj = repos.find((r) => r.id === item.repoId);
+          const isGit = repoObj ? repoObj.is_git !== false : true;
+          const modeVal = toLinkedModeValue(item, isGit);
+          const otherUsed = new Set<string>([
+            primaryRepoId,
+            ...linkedWorkspaces.filter((_, i) => i !== idx).map((w) => w.repoId),
+          ]);
+
+          return (
+            <div
+              key={`${item.repoId}-${idx}`}
+              data-testid={`linked-workspace-row-${variant}-${idx}`}
+              className="rounded-md border border-[var(--line-subtle)] bg-[var(--surface-nav)]/60 p-1.5 space-y-1.5"
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                <select
+                  value={item.repoId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    const nextRepo = repos.find((r) => r.id === nextId);
+                    const nextIsGit = nextRepo ? nextRepo.is_git !== false : true;
+                    const nextAccess: WorkspaceAccess = item.access;
+                    // P2-06: When switching from a non-Git repo to a Git repo, restore default 'worktree' mode
+                    const nextWorkspaceMode: WorkspaceMode =
+                      nextAccess === 'readonly' || !nextIsGit
+                        ? 'direct'
+                        : !isGit
+                          ? 'worktree'
+                          : item.workspaceMode;
+                    handleUpdate(idx, {
+                      repoId: nextId,
+                      workspaceMode: nextWorkspaceMode,
+                      baseBranch:
+                        nextIsGit && nextAccess === 'write' && nextWorkspaceMode === 'worktree'
+                          ? nextRepo?.base_branch || 'develop'
+                          : undefined,
+                    });
+                  }}
+                  className={`${selectCls} flex-1 min-w-0 font-medium`}
+                  title="选择联动项目目录"
+                >
+                  {repos.map((r) => {
+                    const disabled = otherUsed.has(r.id);
+                    return (
+                      <option key={r.id} value={r.id} disabled={disabled}>
+                        {r.name}
+                        {r.is_git === false ? ' [非Git]' : ''}
+                        {disabled ? ' (已选)' : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => handleRemove(idx)}
+                  aria-label="移除联动目录"
+                  title="移除此联动目录"
+                  className="h-7 w-7 shrink-0 rounded-md inline-flex items-center justify-center text-[#71717A] hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5 min-w-0">
+                <select
+                  value={modeVal}
+                  onChange={(e) => {
+                    const val = e.target.value as LinkedModeValue;
+                    if (val === 'readonly') {
+                      handleUpdate(idx, {
+                        access: 'readonly',
+                        workspaceMode: 'direct',
+                        baseBranch: undefined,
+                      });
+                    } else if (val === 'direct') {
+                      handleUpdate(idx, {
+                        access: 'write',
+                        workspaceMode: 'direct',
+                        baseBranch: undefined,
+                      });
+                    } else {
+                      handleUpdate(idx, {
+                        access: 'write',
+                        workspaceMode: 'worktree',
+                        baseBranch: item.baseBranch || repoObj?.base_branch || 'develop',
+                      });
+                    }
+                  }}
+                  className={`${selectCls} flex-1 min-w-0`}
+                  title="选择该联动目录的隔离模式或只读参考模式"
+                >
+                  {isGit ? (
+                    <>
+                      <option value="worktree">隔离 Worktree（可写）</option>
+                      <option value="direct">主目录直连（可写）</option>
+                      <option value="readonly">只读参考（不建 Worktree）</option>
+                    </>
+                  ) : (
+                    <>
+                      <option value="direct">普通目录（可写）</option>
+                      <option value="readonly">只读参考</option>
+                    </>
+                  )}
+                </select>
+
+                {isGit && modeVal === 'worktree' && (
+                  <input
+                    type="text"
+                    value={item.baseBranch || ''}
+                    onChange={(e) => handleUpdate(idx, { baseBranch: e.target.value })}
+                    onBlur={() =>
+                      handleUpdate(idx, {
+                        baseBranch: (item.baseBranch || '').trim() || repoObj?.base_branch || 'develop',
+                      })
+                    }
+                    placeholder={repoObj?.base_branch || 'develop'}
+                    className={`${selectCls} w-[84px] font-mono shrink-0 cursor-text`}
+                    title="该联动仓库创建 Worktree 的基准分支"
+                  />
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      {linkedWorkspaces.some((w) => w.access === 'readonly') && (
+        <div className="text-[10.5px] leading-relaxed text-[var(--ink-muted)] px-0.5">
+          只读参考目录不建 Worktree、不参与 Git 交付且禁选「完全放开 (Full)」权限；Codex 默认模式由沙盒硬拦截写入，其余引擎将在执行后自动核验变更。
+        </div>
+      )}
+    </div>
+  );
+}
 
 function formatShortMs(absMs: number): string {
   const mins = Math.max(1, Math.round(absMs / 60_000));
@@ -518,6 +767,7 @@ export function StepOneCommandBody(props: StepOneLaunchBarProps) {
     selectedRepoObj,
     selectedWorkspaceMode,
     baseBranchOverride,
+    linkedWorkspaces,
     testEnvProfiles,
     selectedTestEnvId,
     clis,
@@ -534,6 +784,7 @@ export function StepOneCommandBody(props: StepOneLaunchBarProps) {
     onChangeWorkspaceMode,
     onChangeBaseBranch,
     onBlurBaseBranch,
+    onChangeLinkedWorkspaces,
     onChangeTestEnv,
     onTestEnvProfilesUpdated,
     onChangeRunner,
@@ -616,10 +867,21 @@ export function StepOneCommandBody(props: StepOneLaunchBarProps) {
               <span
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium"
                 style={{ backgroundColor: 'var(--surface-subtle)', color: 'var(--ink-primary)' }}
-                title={activeRunRepo.local_path}
+                title={
+                  (activeRun.workspaces?.length || 0) > 1
+                    ? activeRun.workspaces!
+                        .map((w) => `${w.repo_name}${w.access === 'readonly' ? '(只读)' : ''}`)
+                        .join(' + ')
+                    : activeRunRepo.local_path
+                }
               >
                 <FolderGit2 className="w-3 h-3 shrink-0" style={{ color: 'var(--ink-muted)' }} />
-                <span className="truncate max-w-[160px]">{activeRunRepo.name}</span>
+                <span className="truncate max-w-[140px]">{activeRunRepo.name}</span>
+                {(activeRun.workspaces?.length || 0) > 1 && (
+                  <span className="px-1 rounded text-[10px] font-mono bg-[#EFF6FF] text-[#2563EB] shrink-0">
+                    +{activeRun.workspaces!.length - 1}
+                  </span>
+                )}
               </span>
             ) : null}
             <span
@@ -812,6 +1074,15 @@ export function StepOneCommandBody(props: StepOneLaunchBarProps) {
           )}
         </div>
 
+        {/* Linked Workspaces (Optional Multi-Directory Support) */}
+        <LinkedWorkspacesEditor
+          repos={repos}
+          primaryRepoId={isScratch ? SCRATCH_REPO_ID : selectedRepoId}
+          linkedWorkspaces={linkedWorkspaces}
+          onChange={onChangeLinkedWorkspaces}
+          variant="deck"
+        />
+
         {/* Test Environment Profile (Optional for workitems, super handy for QA / testcases) */}
         <div className="space-y-1.5">
           <div className="grid grid-cols-[68px_minmax(0,1fr)] items-center gap-2">
@@ -939,6 +1210,7 @@ export function StepOneCommandBody(props: StepOneLaunchBarProps) {
               runner={selectedRunner}
               value={selectedPermission}
               onChange={onChangePermission}
+              disableFull={linkedWorkspaces.some((w) => w.access === 'readonly')}
               size="sm"
               popoverDirection="up"
               popoverAlign="right"
@@ -1101,6 +1373,7 @@ export function NewRunModal(props: NewRunModalProps) {
     selectedRepoObj,
     selectedWorkspaceMode,
     baseBranchOverride,
+    linkedWorkspaces,
     testEnvProfiles,
     selectedTestEnvId,
     clis,
@@ -1118,6 +1391,7 @@ export function NewRunModal(props: NewRunModalProps) {
     onChangeWorkspaceMode,
     onChangeBaseBranch,
     onBlurBaseBranch,
+    onChangeLinkedWorkspaces,
     onChangeTestEnv,
     onTestEnvProfilesUpdated,
     onChangeRunner,
@@ -1387,6 +1661,15 @@ export function NewRunModal(props: NewRunModalProps) {
               上工作，保留本地所有未入 Git 文件。
             </div>
           )}
+
+          {/* Linked Workspaces (Optional Multi-Directory Support) */}
+          <LinkedWorkspacesEditor
+            repos={repos}
+            primaryRepoId={isScratch ? SCRATCH_REPO_ID : selectedRepoId}
+            linkedWorkspaces={linkedWorkspaces}
+            onChange={onChangeLinkedWorkspaces}
+            variant="modal"
+          />
 
           {/* Test Environment Profile */}
           <div className="space-y-1.5">
@@ -1751,6 +2034,7 @@ export function NewRunModal(props: NewRunModalProps) {
                 runner={selectedRunner}
                 value={selectedPermission}
                 onChange={onChangePermission}
+                disableFull={linkedWorkspaces.some((w) => w.access === 'readonly')}
                 size="sm"
                 popoverDirection="up"
               />

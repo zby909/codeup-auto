@@ -48,6 +48,7 @@ import {
   SCRATCH_REPO_ID,
   type CliInfo,
   type CrossReviewCheckpoint,
+  type LinkedWorkspaceDraft,
   type PermissionMode,
   type QueuedFollowupItem,
   type RepoRecord,
@@ -602,6 +603,17 @@ export default function App() {
   const [selectedPermission, setSelectedPermission] = useState<PermissionMode>('workspace');
   const [selectedWorkspaceMode, setSelectedWorkspaceMode] = useState<WorkspaceMode>('worktree');
   const [baseBranchOverride, setBaseBranchOverride] = useState('develop');
+  const [linkedWorkspaces, setLinkedWorkspaces] = useState<LinkedWorkspaceDraft[]>([]);
+  // FE-P1-4: Keep linkedWorkspaces pruned whenever repos reload (e.g. repo deleted in Settings) or primary changes
+  useEffect(() => {
+    setLinkedWorkspaces((prev) => {
+      if (prev.length === 0) return prev;
+      if (selectedRepoId === SCRATCH_REPO_ID) return [];
+      const validIds = new Set(repos.map((r) => r.id));
+      const filtered = prev.filter((w) => w.repoId !== selectedRepoId && validIds.has(w.repoId));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [repos, selectedRepoId]);
   const [userNotesMap, setUserNotesMap] = useState<Record<string, string>>({});
   const [userImagesMap, setUserImagesMap] = useState<Record<string, UploadedImage[]>>({});
   const [userAttachmentsMap, setUserAttachmentsMap] = useState<
@@ -666,6 +678,7 @@ export default function App() {
     testEnvId: selectedTestEnvId,
     workspaceMode: selectedWorkspaceMode,
     baseBranch: baseBranchOverride,
+    linkedWorkspaces,
     runner: selectedRunner,
     model: selectedModel,
     effort: selectedEffort,
@@ -676,6 +689,7 @@ export default function App() {
     testEnvId: selectedTestEnvId,
     workspaceMode: selectedWorkspaceMode,
     baseBranch: baseBranchOverride,
+    linkedWorkspaces,
     runner: selectedRunner,
     model: selectedModel,
     effort: selectedEffort,
@@ -735,6 +749,7 @@ export default function App() {
   const updatingStatusIdsRef = useRef<Set<string>>(new Set());
   const [uploadingDetailFiles, setUploadingDetailFiles] = useState(false);
   const [activeRunWorktreeExists, setActiveRunWorktreeExists] = useState(true);
+  const [activeRunMissingWorkspaceIds, setActiveRunMissingWorkspaceIds] = useState<string[]>([]);
   const [loadingActiveRun, setLoadingActiveRun] = useState(false);
   const [runLoadError, setRunLoadError] = useState('');
   const activeRunRef = useRef<RunRecord | null>(null);
@@ -1426,6 +1441,29 @@ export default function App() {
           : 'worktree';
       setSelectedWorkspaceMode(resolvedWsMode);
 
+      // Hydrate per-workitem linked workspaces (filtering deleted repos & primary duplicate)
+      const rawLinked: LinkedWorkspaceDraft[] =
+        resolvedRepoId === SCRATCH_REPO_ID
+          ? []
+          : Array.isArray(prefs?.linked_workspaces)
+            ? prefs!.linked_workspaces
+            : (latestRun?.workspaces || [])
+                .filter((w) => w.role === 'linked')
+                .map((w) => ({
+                  repoId: w.repo_id,
+                  access: w.access,
+                  workspaceMode: w.workspace_mode,
+                  ...(w.base_branch ? { baseBranch: w.base_branch } : {}),
+                }));
+      const seenLinked = new Set<string>([resolvedRepoId]);
+      const validLinked = rawLinked.filter((item) => {
+        if (!item?.repoId || seenLinked.has(item.repoId)) return false;
+        if (!curRepos.some((r) => r.id === item.repoId)) return false;
+        seenLinked.add(item.repoId);
+        return true;
+      });
+      setLinkedWorkspaces(validLinked);
+
       const hasExplicitPrefsOrRun = Boolean(prefs?.runner || latestRun?.runner);
       const rawResolvedRunner = ((prefs?.runner ||
         latestRun?.runner ||
@@ -1454,12 +1492,16 @@ export default function App() {
           : latestRun?.effort ||
               (canInheritGlobalLastModel ? curSettings?.last_used_effort || '' : '')
       );
+      const restoredPerm = ((prefs?.permission_mode ||
+        latestRun?.permission_mode ||
+        curSettings?.last_used_permission_mode ||
+        curSettings?.default_permission_mode ||
+        'workspace') as PermissionMode);
+      // P0-01 E: Never restore 'full' when readonly reference workspaces are attached
       setSelectedPermission(
-        ((prefs?.permission_mode ||
-          latestRun?.permission_mode ||
-          curSettings?.last_used_permission_mode ||
-          curSettings?.default_permission_mode ||
-          'workspace') as PermissionMode)
+        restoredPerm === 'full' && validLinked.some((w) => w.access === 'readonly')
+          ? 'workspace'
+          : restoredPerm
       );
 
       if (prefs) {
@@ -1623,6 +1665,9 @@ export default function App() {
         }
         setActiveRun(res.run);
         setActiveRunWorktreeExists(res.worktreeExists !== false);
+        setActiveRunMissingWorkspaceIds(
+          Array.isArray(res.missingWorkspaceIds) ? res.missingWorkspaceIds : []
+        );
         setActiveRunBugs(Array.isArray(res.runBugs) ? res.runBugs : []);
         if (Array.isArray(res.workitemBugs)) {
           setWorkitemBugs(res.workitemBugs);
@@ -1763,6 +1808,7 @@ export default function App() {
       prevStreamingRunIdRef.current = null;
       setActiveRun(null);
       setActiveRunWorktreeExists(true);
+      setActiveRunMissingWorkspaceIds([]);
       setLoadingActiveRun(false);
       setRunLoadError('');
       setServerCrossCheckpoint(null);
@@ -1776,6 +1822,7 @@ export default function App() {
     }
     setActiveRun((prev) => (prev?.id === activeRunId ? prev : null));
     setActiveRunWorktreeExists(true);
+    setActiveRunMissingWorkspaceIds([]);
     setRunLoadError('');
     setLoadingActiveRun(true);
     setServerCrossCheckpoint(null);
@@ -1973,8 +2020,32 @@ export default function App() {
         const updated = JSON.parse((e as MessageEvent).data) as RunRecord;
         currentRunStatus = updated.status;
         observeRunStatus(updated);
-        if (updated.worktree_path && !activeRunRef.current?.worktree_path) {
+        const prevWsPaths = (activeRunRef.current?.workspaces || [])
+          .filter((w) => w.access === 'write')
+          .map((w) => `${w.id}:${w.worktree_path || ''}`)
+          .join('|');
+        const nextWsPaths = (updated.workspaces || [])
+          .filter((w) => w.access === 'write')
+          .map((w) => `${w.id}:${w.worktree_path || ''}`)
+          .join('|');
+        if (updated.workspaces && updated.workspaces.length > 0) {
+          const clearedWorktreeIds = updated.workspaces
+            .filter((w) => w.access === 'write' && w.workspace_mode === 'worktree' && !w.worktree_path)
+            .map((w) => w.id);
+          if (clearedWorktreeIds.length > 0) {
+            setActiveRunWorktreeExists(false);
+            setActiveRunMissingWorkspaceIds((prev) =>
+              Array.from(new Set([...prev, ...clearedWorktreeIds]))
+            );
+          } else if (nextWsPaths !== prevWsPaths) {
+            setActiveRunWorktreeExists(true);
+            setActiveRunMissingWorkspaceIds([]);
+          }
+        } else if (updated.worktree_path && !activeRunRef.current?.worktree_path) {
           setActiveRunWorktreeExists(true);
+          setActiveRunMissingWorkspaceIds([]);
+        } else if (!updated.worktree_path && updated.workspace_mode !== 'direct') {
+          setActiveRunWorktreeExists(false);
         }
         setActiveRun(updated);
         if (updated.status !== 'running') {
@@ -2378,6 +2449,12 @@ export default function App() {
         cfg.testEnvId && testEnvProfilesRef.current.some((e) => e.id === cfg.testEnvId)
           ? cfg.testEnvId
           : '';
+      const effectiveLaunchPerm: PermissionMode =
+        cfg.permissionMode === 'full' &&
+        !isScratch &&
+        cfg.linkedWorkspaces.some((w) => w.access === 'readonly')
+          ? 'workspace'
+          : cfg.permissionMode;
       const { run } = await api.startRun({
         workitemId: launchWid,
         repoId: isScratch ? SCRATCH_REPO_ID : cfg.repoId,
@@ -2385,8 +2462,10 @@ export default function App() {
         runner: cfg.runner,
         model: cfg.model || undefined,
         effort: cfg.effort || undefined,
-        permissionMode: cfg.permissionMode,
+        permissionMode: effectiveLaunchPerm,
         workspaceMode: isNonGit ? 'direct' : cfg.workspaceMode,
+        linkedWorkspaces:
+          !isScratch && cfg.linkedWorkspaces.length > 0 ? cfg.linkedWorkspaces : undefined,
         mode,
         baseBranch: isNonGit ? '' : cfg.baseBranch,
         userNotes: userNotesMapRef.current[launchWid] || '',
@@ -2707,6 +2786,25 @@ export default function App() {
           : reposRef.current.find((r) => r.id === sourceRun.repo_id);
         const isNonGit = isScratch || targetRepoObj?.is_git === false;
 
+        const sourceLinkedWorkspaces: LinkedWorkspaceDraft[] | undefined =
+          !isScratch && (sourceRun.workspaces?.length || 0) > 1
+            ? sourceRun.workspaces!
+                .filter((w) => w.role === 'linked' && reposRef.current.some((r) => r.id === w.repo_id))
+                .map((w) => ({
+                  repoId: w.repo_id,
+                  access: w.access,
+                  workspaceMode: w.workspace_mode,
+                  ...(w.base_branch ? { baseBranch: w.base_branch } : {}),
+                }))
+            : undefined;
+        // P0-01 E: Normalize 'full' -> 'workspace' when retest inherits readonly reference directories
+        if (
+          effectivePerm === 'full' &&
+          sourceLinkedWorkspaces?.some((w) => w.access === 'readonly')
+        ) {
+          effectivePerm = 'workspace';
+        }
+
         const { run } = await api.startRun({
           workitemId: targetWid,
           repoId: sourceRun.repo_id || SCRATCH_REPO_ID,
@@ -2717,6 +2815,10 @@ export default function App() {
           effort: sourceRun.effort || undefined,
           permissionMode: effectivePerm,
           workspaceMode: isNonGit ? 'direct' : sourceRun.workspace_mode || 'worktree',
+          linkedWorkspaces:
+            sourceLinkedWorkspaces && sourceLinkedWorkspaces.length > 0
+              ? sourceLinkedWorkspaces
+              : undefined,
           mode: 'execute',
           baseBranch: isNonGit ? '' : sourceRun.base_branch || undefined,
           userNotes: userNotesMapRef.current[targetWid] ?? sourceRun.user_notes ?? '',
@@ -2954,6 +3056,7 @@ export default function App() {
     if (curRunId) {
       await resyncActiveRun(curRunId);
     }
+    setDiffRefreshSeq((n) => n + 1);
     await refreshAllRuns();
     await handleRefreshWorkitems(false);
   }, [resyncActiveRun, refreshAllRuns, handleRefreshWorkitems]);
@@ -3007,12 +3110,22 @@ export default function App() {
     }
     const targetRun = taskRuns.find((r) => r.id === runId) || allRuns.find((r) => r.id === runId);
     const isScratch = targetRun?.repo_id === SCRATCH_REPO_ID;
-    const isDirect = targetRun?.workspace_mode === 'direct';
+    const managedWorktreeWs = (targetRun?.workspaces || []).filter(
+      (w) => w.access === 'write' && w.workspace_mode !== 'direct' && Boolean(w.worktree_path)
+    );
+    const hasManagedWorktrees =
+      managedWorktreeWs.length > 0 ||
+      ((targetRun?.workspaces || []).length === 0 &&
+        targetRun?.workspace_mode !== 'direct' &&
+        Boolean(targetRun?.worktree_path));
+    const isDirectOnly = !isScratch && !hasManagedWorktrees;
     const confirmMsg = isScratch
       ? '确认删除该次测试用例运行记录并清理其独立临时测试目录吗？'
-      : isDirect
-        ? '确认删除该次运行记录吗？\n\n直连模式：仅删除运行记录，绝不会删除你的本地代码目录与文件。'
-        : '确认删除该次运行记录并清理其临时 Worktree 目录吗？\n\n若该 Worktree 仍有未提交改动，系统会再次提醒确认；绝不会影响你的主代码仓库。';
+      : isDirectOnly
+        ? '确认删除该次运行记录吗？\n\n直连/已清理目录模式：仅删除运行记录，绝不会删除你的本地代码目录与文件。'
+        : managedWorktreeWs.length > 1
+          ? `确认删除该次运行记录并清理全部 ${managedWorktreeWs.length} 个临时 Worktree 目录（${managedWorktreeWs.map((w) => w.repo_name).filter(Boolean).join('、')}）吗？\n\n若任一 Worktree 仍有未提交改动，系统会汇总提醒确认；绝不会影响你的主代码仓库。`
+          : '确认删除该次运行记录并清理其临时 Worktree 目录吗？\n\n若该 Worktree 仍有未提交改动，系统会再次提醒确认；绝不会影响你的主代码仓库。';
     const ok = await confirmDialog({
       title: '删除运行记录',
       message: confirmMsg,
@@ -3026,7 +3139,7 @@ export default function App() {
     setBannerError('');
     const pendingMsg = isScratch
       ? '正在删除测试运行记录并清理独立目录...'
-      : isDirect
+      : isDirectOnly
         ? '正在删除运行记录...'
         : '正在删除运行记录并清理临时 Worktree 目录，请稍候...';
     showNotifToast('info', pendingMsg, 0, true);
@@ -3089,10 +3202,12 @@ export default function App() {
       const apiErr = e as Error & { code?: string };
       if (apiErr?.code === 'WORKTREE_DIRTY') {
         clearNotifToast();
+        const dirtyDetail = apiErr.message
+          ? `${apiErr.message}\n\n确认放弃上述未提交改动并强制删除吗？（绝不会影响你的主代码仓库）`
+          : '检测到该隔离 Worktree 内仍有尚未提交的代码改动！\n\n强制删除将永久丢弃这些未提交改动（不会影响主仓库）。确认放弃未提交改动并强制删除吗？';
         const forceOk = await confirmDialog({
           title: 'Worktree 存在未提交改动',
-          message:
-            '检测到该隔离 Worktree 内仍有尚未提交的代码改动！\n\n强制删除将永久丢弃这些未提交改动（不会影响主仓库）。确认放弃未提交改动并强制删除吗？',
+          message: dirtyDetail,
           confirmLabel: '放弃改动并强制删除',
           tone: 'danger',
         });
@@ -3295,16 +3410,17 @@ export default function App() {
   const effectiveActiveRepo = effectiveActiveRun?.repo_id
     ? repos.find((r) => r.id === effectiveActiveRun.repo_id)
     : activeRepo;
+  const effectiveRunHasWritableGit = Boolean(
+    effectiveActiveRun &&
+      (effectiveActiveRun.workspaces && effectiveActiveRun.workspaces.length > 0
+        ? effectiveActiveRun.workspaces.some((w) => w.access === 'write' && w.is_git)
+        : effectiveActiveRun.repo_id &&
+          effectiveActiveRun.repo_id !== SCRATCH_REPO_ID &&
+          effectiveActiveRepo?.is_git !== false)
+  );
   const showStep3Tab = Boolean(
-    (!detail?.isTestcase &&
-      (!effectiveActiveRun ||
-        (effectiveActiveRun.repo_id !== SCRATCH_REPO_ID &&
-          effectiveActiveRepo?.is_git !== false))) ||
-      (detail?.isTestcase &&
-        effectiveActiveRun &&
-        effectiveActiveRun.repo_id &&
-        effectiveActiveRun.repo_id !== SCRATCH_REPO_ID &&
-        effectiveActiveRepo?.is_git !== false)
+    (!detail?.isTestcase && (!effectiveActiveRun || effectiveRunHasWritableGit)) ||
+      (detail?.isTestcase && effectiveRunHasWritableGit)
   );
   showStep3TabRef.current = showStep3Tab;
 
@@ -3772,6 +3888,7 @@ export default function App() {
                   isTestcase: Boolean(detail.isTestcase),
                   selectedWorkspaceMode,
                   baseBranchOverride,
+                  linkedWorkspaces,
                   testEnvProfiles,
                   selectedTestEnvId,
                   clis,
@@ -3809,12 +3926,33 @@ export default function App() {
                       setSelectedWorkspaceMode('worktree');
                       nextWsModePatch.workspace_mode = 'worktree';
                     }
+                    const nextLinked = isScratchNext
+                      ? []
+                      : linkedWorkspaces.filter((w) => w.repoId !== nextRepoId);
+                    const linkedChanged = nextLinked.length !== linkedWorkspaces.length;
+                    if (linkedChanged) {
+                      setLinkedWorkspaces(nextLinked);
+                    }
                     persistPrefs(detail.id, {
                       repo_id: nextRepoId,
                       base_branch: nextBase,
                       ...nextWsModePatch,
+                      ...(linkedChanged ? { linked_workspaces: nextLinked } : {}),
                       updateLastUsed: !isScratchNext,
                     });
+                  },
+                  onChangeLinkedWorkspaces: (nextLinked) => {
+                    setLinkedWorkspaces(nextLinked);
+                    const hasReadonly = nextLinked.some((w) => w.access === 'readonly');
+                    if (hasReadonly && selectedPermission === 'full') {
+                      setSelectedPermission('workspace');
+                      persistPrefs(detail.id, {
+                        linked_workspaces: nextLinked,
+                        permission_mode: 'workspace',
+                      });
+                    } else {
+                      persistPrefs(detail.id, { linked_workspaces: nextLinked });
+                    }
                   },
                   onChangeWorkspaceMode: (nextMode) => {
                     setSelectedWorkspaceMode(nextMode);
@@ -3962,6 +4100,7 @@ export default function App() {
                       <RunStreamPane
                         run={activeRun}
                         worktreeExists={activeRunWorktreeExists}
+                        missingWorkspaceIds={activeRunMissingWorkspaceIds}
                         loadingRun={loadingActiveRun}
                         runLoadError={runLoadError}
                         onRetryLoadRun={() => {
@@ -4030,6 +4169,7 @@ export default function App() {
                         run={activeRun}
                         visible={workspaceTab === 'diff'}
                         repo={activeRepo}
+                        repos={repos}
                         workitem={detail}
                         workitemPrefs={workitemPrefs}
                         events={runEvents}

@@ -163,7 +163,23 @@ export function extractPreviewImagesFromMarkdown(
       while (pos < seg.length) {
         const openBracket = seg.indexOf('[', pos);
         if (openBracket < 0) break;
-        const closeBracket = seg.indexOf(']', openBracket + 1);
+        // Support balanced nested brackets inside alt/label text (e.g. `![[测试]报错.png](url)`)
+        let bDepth = 1;
+        let closeBracket = -1;
+        for (let k = openBracket + 1; k < seg.length; k++) {
+          if (seg[k] === '\\' && k + 1 < seg.length) {
+            k++;
+            continue;
+          }
+          if (seg[k] === '[') bDepth++;
+          else if (seg[k] === ']') {
+            bDepth--;
+            if (bDepth === 0) {
+              closeBracket = k;
+              break;
+            }
+          }
+        }
         if (closeBracket < 0) break;
         if (seg[closeBracket + 1] !== '(') {
           pos = closeBracket + 1;
@@ -192,7 +208,7 @@ export function extractPreviewImagesFromMarkdown(
             j++;
           }
           pos = j;
-          rawDest = rawDest.trim().replace(/\s+"[^"]*"$/, '').trim();
+          rawDest = rawDest.trim().replace(/\s+(?:"[^"]*"|'[^']*')$/, '').trim();
         }
         if (!rawDest) continue;
         const safeDest = safeMarkdownUrlTransform(rawDest);

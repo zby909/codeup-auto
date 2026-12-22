@@ -49,6 +49,20 @@ export interface YunxiaoComment {
   images: YunxiaoImageRef[];
 }
 
+export interface YunxiaoActivity {
+  id: string;
+  eventType: string;
+  actionType: string;
+  eventTime: number;
+  operatorId?: string;
+  operatorName: string;
+  propertyName?: string;
+  propertyType?: string;
+  oldValue?: string;
+  newValue?: string;
+  summary: string;
+}
+
 export interface YunxiaoAttachment {
   id: string;
   name: string;
@@ -95,6 +109,7 @@ export interface YunxiaoWorkitemDetail extends YunxiaoWorkitemSummary {
   descriptionHtml?: string;
   images: YunxiaoImageRef[];
   comments: YunxiaoComment[];
+  activities?: YunxiaoActivity[];
   attachments: YunxiaoAttachment[];
   workflowStatuses: YunxiaoWorkflowStatus[];
   // Optional structured fields populated when this item originates from Testhub

@@ -17,6 +17,7 @@ import {
 import { MOCK_PROJECTS, MOCK_SPRINTS, MOCK_USER, MOCK_WORKITEMS, toSummary } from './mock.js';
 import { parseYunxiaoRichText } from './richtext.js';
 import type {
+  YunxiaoActivity,
   YunxiaoAttachment,
   YunxiaoComment,
   YunxiaoCreatedBugResult,
@@ -332,12 +333,17 @@ export async function yunxiaoFetch<T>(
   method: string,
   apiPath: string,
   body?: unknown,
-  authOverride?: { token: string; domain: string }
+  authOverride?: { token: string; domain: string },
+  opts?: { timeoutMs?: number }
 ): Promise<{ data: T; headers: Headers }> {
   const { token, domain } = authOverride || resolveYunxiaoAuth();
   if (!token) {
     throw new Error('未配置云效个人访问令牌，请在「设置 → 云效连接」中填写，或配置环境变量 YUNXIAO_TOKEN');
   }
+  const timeoutMs =
+    typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : 30_000;
 
   const res = await fetchSameOriginAuthed(domain, apiPath, {
     method,
@@ -346,7 +352,7 @@ export async function yunxiaoFetch<T>(
       'Content-Type': 'application/json',
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   const text = await res.text();
@@ -363,7 +369,9 @@ export async function yunxiaoFetch<T>(
       errObj?.errorMessage ||
       errObj?.message ||
       (typeof parsed === 'string' ? parsed.slice(0, 240) : `HTTP ${res.status}`);
-    throw new Error(`云效接口错误 (${res.status}): ${msg}`);
+    const err = new Error(`云效接口错误 (${res.status}): ${msg}`) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
 
   return { data: parsed as T, headers: res.headers };
@@ -846,7 +854,10 @@ async function getWorkflowStatuses(
   }
 }
 
-export async function getWorkitemDetail(workitemId: string): Promise<YunxiaoWorkitemDetail> {
+export async function getWorkitemDetail(
+  workitemId: string,
+  opts?: { includeActivities?: boolean }
+): Promise<YunxiaoWorkitemDetail> {
   // 1. Check local manual tasks
   if (workitemId.startsWith('local-')) {
     const local = listLocalTasks().find((t) => t.id === workitemId);
@@ -875,6 +886,16 @@ export async function getWorkitemDetail(workitemId: string): Promise<YunxiaoWork
       descriptionMarkdown: local.description,
       images: [],
       comments: [],
+      activities: [
+        {
+          id: `local-create-${local.id}`,
+          eventType: 'workitem.created',
+          actionType: 'created',
+          eventTime: local.created_at,
+          operatorName: '我',
+          summary: `创建了 ${local.category === 'Bug' ? '缺陷' : local.category === 'Req' ? '需求' : '本地任务'}`,
+        },
+      ],
       attachments: [],
       workflowStatuses: [],
     };
@@ -891,7 +912,8 @@ export async function getWorkitemDetail(workitemId: string): Promise<YunxiaoWork
   // 3. Real Yunxiao API
   const orgSeg = encodeURIComponent(id.orgId);
   const wiSeg = encodeURIComponent(workitemId);
-  const [detailRes, commentsRes, attachmentsRes] = await Promise.all([
+  const includeActivities = opts?.includeActivities !== false;
+  const [detailRes, commentsRes, attachmentsRes, rawActivities] = await Promise.all([
     yunxiaoFetch<Record<string, unknown>>(
       'GET',
       `/oapi/v1/projex/organizations/${orgSeg}/workitems/${wiSeg}`
@@ -904,6 +926,9 @@ export async function getWorkitemDetail(workitemId: string): Promise<YunxiaoWork
       'GET',
       `/oapi/v1/projex/organizations/${orgSeg}/workitems/${wiSeg}/attachments`
     ).catch(() => ({ data: [] as Array<Record<string, unknown>> })),
+    includeActivities
+      ? fetchWorkitemActivitiesRaw(orgSeg, wiSeg)
+      : Promise.resolve([] as Array<Record<string, unknown>>),
   ]);
 
   const raw = detailRes.data;
@@ -924,11 +949,13 @@ export async function getWorkitemDetail(workitemId: string): Promise<YunxiaoWork
         rawContent,
         authorName: String(user?.name || '未知'),
         authorId: user?.id ? String(user.id) : undefined,
-        createdAt: Number(c.createTime || c.gmtCreate || 0),
+        createdAt: parseActivityTimestamp(c.createTime ?? c.gmtCreate),
         images: parsed.images,
       };
     }
   );
+
+  const activities = normalizeWorkitemActivities(rawActivities, summary.workitemTypeName);
 
   const attachments: YunxiaoAttachment[] = (
     Array.isArray(attachmentsRes.data) ? attachmentsRes.data : []
@@ -968,9 +995,308 @@ export async function getWorkitemDetail(workitemId: string): Promise<YunxiaoWork
     descriptionHtml: parsedDesc.html,
     images: parsedDesc.images,
     comments,
+    activities,
     attachments,
     workflowStatuses,
   };
+}
+
+const ACTIVITY_PROPERTY_LABEL_MAP: Record<string, string> = {
+  status: '状态',
+  assignedto: '负责人',
+  assignee: '负责人',
+  priority: '优先级',
+  seriouslevel: '严重程度',
+  sprint: '迭代',
+  subject: '标题',
+  description: '描述',
+  verifier: '验证人',
+  participant: '参与者',
+  participants: '参与者',
+  tracker: '抄送人',
+  tag: '标签',
+  tags: '标签',
+  attachment: '附件',
+  workitemtype: '类型',
+  planstarttime: '计划开始时间',
+  planendtime: '计划完成时间',
+};
+
+function parseActivityTimestamp(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 0 && raw < 1e11 ? raw * 1000 : raw;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const asNum = Number(raw.trim());
+    if (Number.isFinite(asNum) && asNum > 0) {
+      return asNum < 1e11 ? asNum * 1000 : asNum;
+    }
+    const parsed = Date.parse(raw.trim());
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+function formatActivityValueList(raw: unknown): string {
+  if (raw === null || raw === undefined) return '';
+  const items = Array.isArray(raw) ? raw : [raw];
+  const texts: string[] = [];
+  for (const item of items) {
+    if (item === null || item === undefined) continue;
+    if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+      const s = String(item).trim();
+      if (s) texts.push(s);
+      continue;
+    }
+    if (typeof item === 'object') {
+      const rec = item as Record<string, unknown>;
+      const rawVal =
+        rec.displayValue ??
+        rec.name ??
+        rec.plainValue ??
+        rec.value ??
+        rec.identifier;
+      const val =
+        typeof rawVal === 'string'
+          ? rawVal.trim()
+          : typeof rawVal === 'number' || typeof rawVal === 'boolean'
+            ? String(rawVal)
+            : '';
+      if (val) texts.push(val);
+    }
+  }
+  const joined = texts.join('、').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+  if (joined.length > 120) return `${joined.slice(0, 120)}…`;
+  return joined;
+}
+
+function hasRichTextPayloadEnvelope(raw: unknown): boolean {
+  const check = (val: unknown): boolean => {
+    if (typeof val === 'string') {
+      return val.includes('"htmlValue"') || val.includes('"jsonMLValue"');
+    }
+    if (Array.isArray(val)) return val.some(check);
+    if (val && typeof val === 'object') {
+      const rec = val as Record<string, unknown>;
+      return (
+        'htmlValue' in rec ||
+        'jsonMLValue' in rec ||
+        check(rec.plainValue) ||
+        check(rec.value) ||
+        check(rec.displayValue)
+      );
+    }
+    return false;
+  };
+  return check(raw);
+}
+
+function extractActivityListPayload(data: unknown): {
+  recognized: boolean;
+  list: Array<Record<string, unknown>>;
+} {
+  if (Array.isArray(data)) {
+    return {
+      recognized: true,
+      list: data.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')),
+    };
+  }
+  if (data && typeof data === 'object') {
+    const obj = data as Record<string, unknown>;
+    const directList = obj.activities ?? obj.result ?? obj.items ?? obj.data;
+    if (Array.isArray(directList)) {
+      return {
+        recognized: true,
+        list: directList.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')),
+      };
+    }
+    if (obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)) {
+      const nested = obj.data as Record<string, unknown>;
+      const nestedList = nested.activities ?? nested.result ?? nested.items;
+      if (Array.isArray(nestedList)) {
+        return {
+          recognized: true,
+          list: nestedList.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')),
+        };
+      }
+    }
+  }
+  return { recognized: false, list: [] };
+}
+
+const ACTIVITIES_TOTAL_BUDGET_MS = 3_500;
+
+async function fetchWorkitemActivitiesRaw(
+  orgSeg: string,
+  wiSeg: string
+): Promise<Array<Record<string, unknown>>> {
+  const deadline = Date.now() + ACTIVITIES_TOTAL_BUDGET_MS;
+  const primaryPath = `/oapi/v1/projex/organizations/${orgSeg}/workitems/${wiSeg}/activities`;
+  try {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return [];
+    }
+    const res = await yunxiaoFetch<unknown>('GET', primaryPath, undefined, undefined, {
+      timeoutMs: remaining,
+    });
+    const extracted = extractActivityListPayload(res.data);
+    // Do NOT fall back to `/getActivity` on a 2xx response even if payload shape is unrecognized
+    return extracted.recognized ? extracted.list : [];
+  } catch (err) {
+    const status = (err as { status?: number } | null)?.status;
+    // P1-05: Only fall back to legacy `/getActivity` when `/activities` explicitly returns HTTP 404/405
+    if (status !== 404 && status !== 405) {
+      return [];
+    }
+  }
+  const remainingForFallback = deadline - Date.now();
+  if (remainingForFallback <= 0) {
+    return [];
+  }
+  try {
+    const res = await yunxiaoFetch<unknown>(
+      'GET',
+      `/oapi/v1/projex/organizations/${orgSeg}/workitems/${wiSeg}/getActivity`,
+      undefined,
+      undefined,
+      { timeoutMs: remainingForFallback }
+    );
+    return extractActivityListPayload(res.data).list;
+  } catch {
+    return [];
+  }
+}
+
+export function normalizeWorkitemActivities(
+  rawList: Array<Record<string, unknown>>,
+  workitemTypeName = '工作项'
+): YunxiaoActivity[] {
+  const activities: YunxiaoActivity[] = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const row = rawList[i];
+    const eventType = String(row.eventType || '').trim();
+    const actionType = String(row.actionType || '').trim();
+    if (
+      eventType.toLowerCase().includes('comment') ||
+      actionType.toLowerCase().includes('comment')
+    ) {
+      continue;
+    }
+
+    const operatorObj = (row.operator || row.user || row.creator) as
+      | Record<string, unknown>
+      | null
+      | undefined;
+    const operatorName =
+      (typeof operatorObj?.name === 'string' && operatorObj.name.trim()) ||
+      (typeof operatorObj?.displayName === 'string' && operatorObj.displayName.trim()) ||
+      (typeof operatorObj?.nickName === 'string' && operatorObj.nickName.trim()) ||
+      (typeof row.operatorName === 'string' && row.operatorName.trim()) ||
+      '系统';
+    const operatorId =
+      typeof operatorObj?.id === 'string'
+        ? operatorObj.id
+        : typeof operatorObj?.identifier === 'string'
+          ? operatorObj.identifier
+          : undefined;
+
+    const eventTime = parseActivityTimestamp(
+      row.eventTime ?? row.gmtCreate ?? row.createTime ?? row.timestamp
+    );
+
+    const propObj = (row.property || {}) as Record<string, unknown>;
+    const propDisplayName =
+      typeof propObj.displayName === 'string' ? propObj.displayName.trim() : '';
+    const rawPropKey =
+      (typeof propObj.propertyName === 'string' && propObj.propertyName.trim()) ||
+      (typeof propObj.name === 'string' && propObj.name.trim()) ||
+      (typeof propObj.propertyIdentifier === 'string' && propObj.propertyIdentifier.trim()) ||
+      (typeof propObj.propertyId === 'string' && propObj.propertyId.trim()) ||
+      '';
+    const mappedLabel =
+      ACTIVITY_PROPERTY_LABEL_MAP[rawPropKey.toLowerCase().replace(/[\s_-]+/g, '')] ||
+      (propDisplayName
+        ? ACTIVITY_PROPERTY_LABEL_MAP[propDisplayName.toLowerCase().replace(/[\s_-]+/g, '')]
+        : '');
+    const propertyName = mappedLabel || propDisplayName || rawPropKey;
+    const propertyType =
+      typeof propObj.propertyType === 'string' ? propObj.propertyType.trim() : undefined;
+
+    const isRichField =
+      propertyName === '描述' ||
+      rawPropKey.toLowerCase().includes('description') ||
+      rawPropKey.toLowerCase().includes('richtext') ||
+      /(?:richtext|html)/i.test(propertyType || '') ||
+      hasRichTextPayloadEnvelope(row.oldValue) ||
+      hasRichTextPayloadEnvelope(row.newValue);
+    const oldVal = isRichField ? '' : formatActivityValueList(row.oldValue);
+    const newVal = isRichField ? '' : formatActivityValueList(row.newValue);
+
+    const evtLower = eventType.toLowerCase();
+    const actLower = actionType.toLowerCase();
+    let summary = '';
+    if (
+      evtLower === 'workitem.created' ||
+      evtLower === 'workitem_create' ||
+      evtLower.endsWith('.created') ||
+      evtLower.endsWith('_create') ||
+      ((actLower === 'created' || actLower === 'create') && !propertyName)
+    ) {
+      summary = `创建了 ${propertyName || workitemTypeName || '工作项'}`;
+    } else if (evtLower.includes('attachment') || propertyName === '附件') {
+      if (actLower === 'delete' || actLower === 'deleted' || (!newVal && oldVal)) {
+        summary = oldVal ? `删除了 附件「${oldVal}」` : '删除了 附件';
+      } else {
+        summary = newVal ? `上传了 附件「${newVal}」` : '上传了 附件';
+      }
+    } else if (evtLower.includes('association') || actLower === 'associate' || actLower === 'unassociate') {
+      if (actLower === 'unassociate' || actLower === 'delete' || (!newVal && oldVal)) {
+        summary = `取消关联 ${propertyName ? `${propertyName} ` : ''}${oldVal || newVal}`.trim();
+      } else {
+        summary = `关联了 ${propertyName ? `${propertyName} ` : ''}${newVal || oldVal}`.trim();
+      }
+    } else if (isRichField) {
+      summary = `更新了 ${propertyName || '描述'}`;
+    } else if (propertyName) {
+      if (oldVal && newVal) {
+        summary = `将 ${propertyName} 从 ${oldVal} 置为 ${newVal}`;
+      } else if (newVal) {
+        summary = `将 ${propertyName} 置为 ${newVal}`;
+      } else if (oldVal) {
+        summary = `清空了 ${propertyName}（原值：${oldVal}）`;
+      } else {
+        summary = `更新了 ${propertyName}`;
+      }
+    } else if (oldVal && newVal) {
+      summary = `从 ${oldVal} 更新为 ${newVal}`;
+    } else if (newVal) {
+      summary = `更新为 ${newVal}`;
+    } else {
+      summary =
+        actLower === 'delete' || actLower === 'deleted'
+          ? `删除了 ${workitemTypeName || '工作项'}`
+          : `更新了 ${workitemTypeName || '工作项'}`;
+    }
+
+    const id = String(row.eventId ?? row.id ?? `act-${eventTime || i}-${i}`);
+    activities.push({
+      id,
+      eventType,
+      actionType,
+      eventTime,
+      ...(operatorId ? { operatorId } : {}),
+      operatorName,
+      ...(propertyName ? { propertyName } : {}),
+      ...(propertyType ? { propertyType } : {}),
+      ...(oldVal && !isRichField ? { oldValue: oldVal } : {}),
+      ...(newVal && !isRichField ? { newValue: newVal } : {}),
+      summary,
+    });
+  }
+
+  activities.sort((a, b) => b.eventTime - a.eventTime);
+  return activities;
 }
 
 const SUFFIX_MIME_MAP: Record<string, string> = {

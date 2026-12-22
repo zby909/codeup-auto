@@ -5,6 +5,7 @@ import type {
   CrossReviewScope,
   CrossUserInterjection,
   DeliveryDraft,
+  LinkedWorkspaceDraft,
   OpenWorktreeTarget,
   PermissionMode,
   QueuedFollowupItem,
@@ -19,6 +20,7 @@ import type {
   RunnerType,
   RunRecord,
   RunScreenshotItem,
+  RunWorkspaceDiffSummary,
   SafeSettings,
   SafeTestEnvProfile,
   SafeYunxiaoProfile,
@@ -377,6 +379,7 @@ export const api = {
     effort?: string;
     permissionMode?: PermissionMode;
     workspaceMode?: WorkspaceMode;
+    linkedWorkspaces?: LinkedWorkspaceDraft[];
     mode: RunMode;
     baseBranch?: string;
     userNotes?: string;
@@ -412,6 +415,7 @@ export const api = {
       eventsMeta?: RunEventsMeta;
       active: boolean;
       worktreeExists?: boolean;
+      missingWorkspaceIds?: string[];
       crossCheckpoint?: CrossReviewCheckpoint | null;
       queue?: QueuedFollowupItem[];
       runBugs?: RunBugRecord[];
@@ -529,25 +533,52 @@ export const api = {
       `/api/runs/${encodeURIComponent(runId)}/abort`,
       { method: 'POST' }
     ),
-  getRunDiff: (runId: string) =>
-    request<{ diff: WorktreeDiffResult }>(
-      `/api/runs/${encodeURIComponent(runId)}/diff`
-    ),
-  isolateRunDeps: (runId: string) =>
-    request<{ ok: boolean; message: string; unlinkedPaths: string[] }>(
+  getRunDiffs: (runId: string, scope?: CrossReviewScope) => {
+    const qs = scope ? `?scope=${encodeURIComponent(scope)}` : '';
+    return request<{
+      scope: CrossReviewScope;
+      workspaces: RunWorkspaceDiffSummary[];
+      aggregatedFingerprint?: string;
+    }>(`/api/runs/${encodeURIComponent(runId)}/diffs${qs}`);
+  },
+  getRunDiff: (runId: string, opts?: { workspaceId?: string; scope?: CrossReviewScope }) => {
+    const q = new URLSearchParams();
+    if (opts?.workspaceId) q.set('workspaceId', opts.workspaceId);
+    if (opts?.scope) q.set('scope', opts.scope);
+    const qs = q.toString();
+    return request<{ diff: WorktreeDiffResult; workspaceId?: string; repoName?: string }>(
+      `/api/runs/${encodeURIComponent(runId)}/diff${qs ? `?${qs}` : ''}`
+    );
+  },
+  isolateRunDeps: (runId: string, workspaceId?: string) =>
+    request<{ ok: boolean; message: string; unlinkedPaths: string[]; workspaceId?: string }>(
       `/api/runs/${encodeURIComponent(runId)}/isolate-deps`,
-      { method: 'POST' }
+      { method: 'POST', body: JSON.stringify(workspaceId ? { workspaceId } : {}) }
     ),
-  draftDelivery: (runId: string, target: 'commit' | 'comment' | 'all' = 'all') =>
+  draftDelivery: (
+    runId: string,
+    target: 'commit' | 'comment' | 'all' = 'all',
+    workspaceId?: string
+  ) =>
     request<{ draft: DeliveryDraft }>(
       `/api/runs/${encodeURIComponent(runId)}/draft-delivery`,
-      { method: 'POST', body: JSON.stringify({ target }) }
+      {
+        method: 'POST',
+        body: JSON.stringify({ target, ...(workspaceId ? { workspaceId } : {}) }),
+      }
     ),
-  commitPush: (runId: string, commitMessage: string, push: boolean) =>
-    request<{ committed: boolean; pushed: boolean; commitHash: string; output: string }>(
-      `/api/runs/${encodeURIComponent(runId)}/commit-push`,
-      { method: 'POST', body: JSON.stringify({ commitMessage, push }) }
-    ),
+  commitPush: (runId: string, commitMessage: string, push: boolean, workspaceId?: string) =>
+    request<{
+      committed: boolean;
+      pushed: boolean;
+      commitHash: string;
+      output: string;
+      workspaceId?: string;
+      repoName?: string;
+    }>(`/api/runs/${encodeURIComponent(runId)}/commit-push`, {
+      method: 'POST',
+      body: JSON.stringify({ commitMessage, push, ...(workspaceId ? { workspaceId } : {}) }),
+    }),
   mergeLocal: (
     runId: string,
     payload: {
@@ -555,6 +586,7 @@ export const api = {
       targetBranch: string;
       pushTarget: boolean;
       allowReleaseTarget?: boolean;
+      workspaceId?: string;
     }
   ) =>
     request<{
@@ -576,6 +608,8 @@ export const api = {
       warningCodes?: string[];
       restoredBranch?: string;
       output: string;
+      workspaceId?: string;
+      repoName?: string;
     }>(`/api/runs/${encodeURIComponent(runId)}/merge-local`, {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -588,18 +622,19 @@ export const api = {
       codeupRepoId?: string;
       sourceBranch?: string;
       targetBranch?: string;
+      workspaceId?: string;
     }
   ) =>
-    request<{ mr: { webUrl: string; localId?: number } }>(
+    request<{ mr: { webUrl: string; localId?: number }; workspaceId?: string; repoName?: string }>(
       `/api/runs/${encodeURIComponent(runId)}/create-mr`,
       { method: 'POST', body: JSON.stringify(payload) }
     ),
-  cleanupRun: (runId: string, deleteBranch = false) =>
+  cleanupRun: (runId: string, deleteBranch = false, workspaceId?: string) =>
     request<{ ok: boolean }>(`/api/runs/${encodeURIComponent(runId)}/cleanup`, {
       method: 'POST',
-      body: JSON.stringify({ deleteBranch }),
+      body: JSON.stringify({ deleteBranch, ...(workspaceId ? { workspaceId } : {}) }),
     }),
-  recreateRunWorktree: (runId: string) =>
+  recreateRunWorktree: (runId: string, workspaceId?: string) =>
     request<{
       run: RunRecord;
       worktree: {
@@ -611,6 +646,7 @@ export const api = {
       };
     }>(`/api/runs/${encodeURIComponent(runId)}/recreate-worktree`, {
       method: 'POST',
+      body: JSON.stringify(workspaceId ? { workspaceId } : {}),
     }),
   cleanupCompletedRuns: (runIds?: string[]) =>
     request<{
@@ -622,12 +658,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(runIds ? { runIds } : {}),
     }),
-  openRunWorktree: (runId: string, target: OpenWorktreeTarget) =>
-    request<{ ok: boolean; target: OpenWorktreeTarget; launched: string; path: string }>(
+  openRunWorktree: (runId: string, target: OpenWorktreeTarget, workspaceId?: string) =>
+    request<{ ok: boolean; target: OpenWorktreeTarget; launched: string; path: string; multiRoot?: boolean }>(
       `/api/runs/${encodeURIComponent(runId)}/open`,
       {
         method: 'POST',
-        body: JSON.stringify({ target }),
+        body: JSON.stringify({ target, ...(workspaceId ? { workspaceId } : {}) }),
       }
     ),
   openRunFile: (runId: string, filePath: string) =>
@@ -638,12 +674,16 @@ export const api = {
         body: JSON.stringify({ path: filePath }),
       }
     ),
-  revertRunFile: (runId: string, filePath: string, oldPath?: string) =>
-    request<{ ok: boolean; action: 'reverted' | 'deleted'; filePath: string }>(
+  revertRunFile: (runId: string, filePath: string, oldPath?: string, workspaceId?: string) =>
+    request<{ ok: boolean; action: 'reverted' | 'deleted'; filePath: string; workspaceId?: string }>(
       `/api/runs/${encodeURIComponent(runId)}/revert-file`,
       {
         method: 'POST',
-        body: JSON.stringify({ filePath, ...(oldPath ? { oldPath } : {}) }),
+        body: JSON.stringify({
+          filePath,
+          ...(oldPath ? { oldPath } : {}),
+          ...(workspaceId ? { workspaceId } : {}),
+        }),
       }
     ),
   reviewRunDiff: (

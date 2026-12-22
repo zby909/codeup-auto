@@ -79,6 +79,7 @@ import {
   RunnerModelsCatalog,
   RunnerType,
   RunRecord,
+  RunWorkspaceDiffSummary,
   WorkitemDetail,
   WorkitemPrefs,
   WorktreeDiffResult,
@@ -89,6 +90,7 @@ export { clearRunDeliveryDraft };
 interface DiffDeliveryPaneProps {
   run: RunRecord | null;
   repo: RepoRecord | undefined;
+  repos?: RepoRecord[];
   workitem: WorkitemDetail;
   workitemPrefs: WorkitemPrefs | null;
   events: RunEventRecord[];
@@ -113,6 +115,7 @@ interface DiffDeliveryPaneProps {
 export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   run,
   repo,
+  repos = [],
   workitem,
   workitemPrefs,
   events,
@@ -135,9 +138,66 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 }: DiffDeliveryPaneProps) {
   const [diff, setDiff] = useState<WorktreeDiffResult | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
+  const [workspaceDiffSummaries, setWorkspaceDiffSummaries] = useState<RunWorkspaceDiffSummary[]>([]);
+  const [aggregatedDiffFingerprint, setAggregatedDiffFingerprint] = useState('');
+  const [aggregatedFpStatus, setAggregatedFpStatus] = useState<'idle' | 'checking' | 'ready' | 'error'>('idle');
   const [previewImg, setPreviewImg] = useState<string | null>(null);
   const [openingTarget, setOpeningTarget] = useState<OpenWorktreeTarget | null>(null);
   const [revertingPath, setRevertingPath] = useState<string | null>(null);
+
+  const boundWorkspaces = useMemo(() => run?.workspaces || [], [run?.workspaces]);
+  const writableGitWorkspaces = useMemo(
+    () => boundWorkspaces.filter((w) => w.access === 'write' && w.is_git),
+    [boundWorkspaces]
+  );
+  const readonlyWorkspaces = useMemo(
+    () => boundWorkspaces.filter((w) => w.access === 'readonly'),
+    [boundWorkspaces]
+  );
+  const isMultiWorkspace = boundWorkspaces.length > 1;
+  const isMultiGit = writableGitWorkspaces.length > 1;
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>('');
+  const activeWorkspace = useMemo(() => {
+    if (writableGitWorkspaces.length === 0) return null;
+    return (
+      writableGitWorkspaces.find((w) => w.id === activeWorkspaceId) ||
+      writableGitWorkspaces[0] ||
+      null
+    );
+  }, [writableGitWorkspaces, activeWorkspaceId]);
+  const effectiveWorkspaceId = activeWorkspace?.id || '';
+  const activeRepo = useMemo(() => {
+    if (activeWorkspace) {
+      return repos.find((r) => r.id === activeWorkspace.repo_id) || (repo?.id === activeWorkspace.repo_id ? repo : undefined);
+    }
+    return repo;
+  }, [activeWorkspace, repos, repo]);
+  const activeRepoId = activeRepo?.id || activeWorkspace?.repo_id || run?.repo_id || '';
+  const activeBranchName = activeWorkspace?.branch_name ?? run?.branch_name ?? '';
+  const activeBaseBranch = activeWorkspace?.base_branch ?? run?.base_branch ?? '';
+  const activeWorktreePath = activeWorkspace
+    ? activeWorkspace.workspace_mode === 'worktree'
+      ? activeWorkspace.worktree_path
+      : activeWorkspace.worktree_path || activeWorkspace.source_path
+    : run?.worktree_path || '';
+  const activeWorkspaceMode = activeWorkspace?.workspace_mode ?? run?.workspace_mode ?? 'worktree';
+  const activeMrUrl = activeWorkspace ? activeWorkspace.mr_url : run?.mr_url || '';
+  const deliveryKey = run
+    ? isMultiGit && effectiveWorkspaceId
+      ? `${run.id}:${effectiveWorkspaceId}`
+      : run.id
+    : '';
+  const yunxiaoKey = run?.id || '';
+
+  useEffect(() => {
+    if (writableGitWorkspaces.length === 0) {
+      setActiveWorkspaceId('');
+      return;
+    }
+    setActiveWorkspaceId((prev) =>
+      prev && writableGitWorkspaces.some((w) => w.id === prev) ? prev : writableGitWorkspaces[0].id
+    );
+  }, [run?.id, writableGitWorkspaces]);
 
   // Cross-engine Live Dual-AI config (hydrated & persisted per workitem)
   const [reviewRunner, setReviewRunner] = useState<RunnerType>('codex');
@@ -174,7 +234,11 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const [commitMsg, setCommitMsg] = useState('');
   const [commentBody, setCommentBody] = useState('');
   const [mrTitle, setMrTitle] = useState('');
-  const [draftingTarget, setDraftingTarget] = useState<'commit' | 'comment' | null>(null);
+  // P1-10: Split commit vs comment draft loading states cleanly so switching workspaces never strands comment loading!
+  const [draftingCommitKeys, setDraftingCommitKeys] = useState<string[]>([]);
+  const [draftingCommentRunId, setDraftingCommentRunId] = useState<string | null>(null);
+  const isDraftingCommit = Boolean(deliveryKey && draftingCommitKeys.includes(deliveryKey));
+  const isDraftingComment = Boolean(run?.id && draftingCommentRunId === run.id);
   const [draftHint, setDraftHint] = useState<{
     commit?: { text: string; isAi: boolean };
     comment?: { text: string; isAi: boolean };
@@ -207,38 +271,43 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const [nextStatusId, setNextStatusId] = useState('');
   const activeRunIdRef = useRef<string>(run?.id || '');
   activeRunIdRef.current = run?.id || '';
+  const activeDeliveryKeyRef = useRef<string>(deliveryKey);
+  activeDeliveryKeyRef.current = deliveryKey;
+  const activeWorkspaceIdRef = useRef<string>(effectiveWorkspaceId);
+  activeWorkspaceIdRef.current = effectiveWorkspaceId;
   const [deliveryState, setDeliveryState] = useState<RunDeliveryState>(() =>
-    getRunDeliveryState(run?.id || '')
+    getRunDeliveryState(deliveryKey)
   );
+  const [yunxiaoState, setYunxiaoState] = useState<RunDeliveryState>(() =>
+    getRunDeliveryState(yunxiaoKey)
+  );
+  const { submitting: wsSubmitting, commitResult, mergeResult, mrResult, feedback } = deliveryState;
   const {
-    submitting,
-    commitResult,
-    mergeResult,
-    mrResult,
+    submitting: yxSubmitting,
     yunxiaoResult,
-    feedback,
     commentSynced,
     lastPostedComment,
-  } = deliveryState;
+  } = deliveryKey === yunxiaoKey ? deliveryState : yunxiaoState;
+  const submitting = wsSubmitting || (deliveryKey !== yunxiaoKey && yxSubmitting === 'yunxiao' ? 'yunxiao' : null);
   const setCommitResult = useCallback((val: CommitResultState | null) => {
-    const id = activeRunIdRef.current;
-    if (id) patchRunDeliveryState(id, { commitResult: val });
+    const key = activeDeliveryKeyRef.current;
+    if (key) patchRunDeliveryState(key, { commitResult: val });
   }, []);
   const setMergeResult = useCallback((val: MergeResultState | null) => {
-    const id = activeRunIdRef.current;
-    if (id) patchRunDeliveryState(id, { mergeResult: val });
+    const key = activeDeliveryKeyRef.current;
+    if (key) patchRunDeliveryState(key, { mergeResult: val });
   }, []);
   const setMrResult = useCallback((val: MrResultState | null) => {
-    const id = activeRunIdRef.current;
-    if (id) patchRunDeliveryState(id, { mrResult: val });
+    const key = activeDeliveryKeyRef.current;
+    if (key) patchRunDeliveryState(key, { mrResult: val });
   }, []);
   const setYunxiaoResult = useCallback((val: YunxiaoResultState | null) => {
     const id = activeRunIdRef.current;
     if (id) patchRunDeliveryState(id, { yunxiaoResult: val });
   }, []);
   const setFeedback = useCallback((val: DeliveryFeedbackState | null) => {
-    const id = activeRunIdRef.current;
-    if (id) patchRunDeliveryState(id, { feedback: val });
+    const key = activeDeliveryKeyRef.current;
+    if (key) patchRunDeliveryState(key, { feedback: val });
   }, []);
   const setCommentSynced = useCallback((val: boolean) => {
     const id = activeRunIdRef.current;
@@ -247,8 +316,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const diffReqSeqRef = useRef(0);
   const branchReqSeqRef = useRef(0);
   const lastHandledDiffSeqRef = useRef(diffRefreshSeq);
-  const loadedDiffRunIdRef = useRef<string>('');
+  const loadedDiffKeyRef = useRef<string>('');
   const loadedBranchesRepoIdRef = useRef<string>('');
+  const draftOwnerKeyRef = useRef<string>(deliveryKey);
   const draftOwnerRunIdRef = useRef<string>(run?.id || '');
   const latestDraftEntryRef = useRef<DeliveryDraftCacheEntry>({
     commitMsg,
@@ -256,25 +326,58 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     commentBody,
     draftHint,
   });
-  // Only mirror form fields into ref when state belongs to the currently active run
-  if (run?.id && draftOwnerRunIdRef.current === run.id) {
+  // Only mirror form fields into ref when state belongs to the currently active deliveryKey
+  if (deliveryKey && draftOwnerKeyRef.current === deliveryKey) {
     latestDraftEntryRef.current = { commitMsg, mrTitle, commentBody, draftHint };
   }
+  const syncRunCommentCache = useCallback(
+    (targetRunId: string, nextCommentBody: string, commentHint?: { text: string; isAi: boolean }) => {
+      if (!targetRunId) return;
+      const prevGlobal = deliveryDraftsByRun.get(targetRunId);
+      saveDeliveryDraft(targetRunId, {
+        commitMsg: prevGlobal?.commitMsg || latestDraftEntryRef.current.commitMsg,
+        mrTitle: prevGlobal?.mrTitle || latestDraftEntryRef.current.mrTitle,
+        commentBody: nextCommentBody,
+        draftHint: {
+          ...(prevGlobal?.draftHint || {}),
+          ...(commentHint ? { comment: commentHint } : {}),
+        },
+      });
+    },
+    []
+  );
 
-  const draftReqSeqRef = useRef(0);
-  const commitMsgEditSeqRef = useRef(0);
-  const mrTitleEditSeqRef = useRef(0);
+  const commitDraftReqSeqByKeyRef = useRef<Map<string, number>>(new Map());
+  const commentDraftReqSeqRef = useRef(0);
+  const commitMsgEditSeqByKeyRef = useRef<Map<string, number>>(new Map());
+  const mrTitleEditSeqByKeyRef = useRef<Map<string, number>>(new Map());
   const commentBodyEditSeqRef = useRef(0);
+  const bumpCommitEditSeq = (key: string) => {
+    if (!key) return;
+    commitMsgEditSeqByKeyRef.current.set(key, (commitMsgEditSeqByKeyRef.current.get(key) || 0) + 1);
+  };
+  const bumpMrTitleEditSeq = (key: string) => {
+    if (!key) return;
+    mrTitleEditSeqByKeyRef.current.set(key, (mrTitleEditSeqByKeyRef.current.get(key) || 0) + 1);
+  };
 
-  // Persist user-edited Commit / MR / Comment drafts on unmount
+  // Persist user-edited Commit / MR / Comment drafts on unmount (both per-workspace AND run-level comment cache)
   useEffect(() => {
     return () => {
-      const ownerId = draftOwnerRunIdRef.current;
-      if (ownerId) {
-        saveDeliveryDraft(ownerId, latestDraftEntryRef.current);
+      const ownerKey = draftOwnerKeyRef.current;
+      const ownerRunId = draftOwnerRunIdRef.current;
+      if (ownerKey) {
+        saveDeliveryDraft(ownerKey, latestDraftEntryRef.current);
+      }
+      if (ownerRunId && ownerKey !== ownerRunId) {
+        syncRunCommentCache(
+          ownerRunId,
+          latestDraftEntryRef.current.commentBody,
+          latestDraftEntryRef.current.draftHint.comment
+        );
       }
     };
-  }, []);
+  }, [syncRunCommentCache]);
 
   const loadRepoBranches = useCallback(async (repoId: string, refresh = false) => {
     const seq = ++branchReqSeqRef.current;
@@ -342,8 +445,8 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   }, [yunxiaoResult]);
 
   useEffect(() => {
-    const targetRepoId = repo?.id || run?.repo_id || '';
-    if (!targetRepoId || targetRepoId === SCRATCH_REPO_ID || repo?.is_git === false) {
+    const targetRepoId = activeRepoId;
+    if (!targetRepoId || targetRepoId === SCRATCH_REPO_ID || activeRepo?.is_git === false) {
       loadedBranchesRepoIdRef.current = '';
       setRepoBranches([]);
       setRecentMergeTargets([]);
@@ -358,48 +461,76 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     if (loadedBranchesRepoIdRef.current === targetRepoId) return;
     loadedBranchesRepoIdRef.current = targetRepoId;
     void loadRepoBranches(targetRepoId, false);
-  }, [repo?.id, run?.repo_id, visible, loadRepoBranches]);
+  }, [activeRepoId, activeRepo?.is_git, visible, loadRepoBranches]);
 
-  const loadDiff = useCallback(async (runId: string) => {
-    const seq = ++diffReqSeqRef.current;
-    setLoadingDiff(true);
-    try {
-      const res = await api.getRunDiff(runId);
-      if (seq !== diffReqSeqRef.current || activeRunIdRef.current !== runId) return;
-      setDiff(res.diff);
-    } catch (e) {
-      if (seq !== diffReqSeqRef.current || activeRunIdRef.current !== runId) return;
-      setDiff(null);
-      setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
-    } finally {
-      if (seq === diffReqSeqRef.current) {
-        setLoadingDiff(false);
+  const loadDiff = useCallback(
+    async (runId: string, workspaceId?: string, fetchAllSummaries = false) => {
+      const seq = ++diffReqSeqRef.current;
+      setLoadingDiff(true);
+      if (fetchAllSummaries) {
+        setAggregatedFpStatus('checking');
+        setAggregatedDiffFingerprint('');
       }
-    }
-  }, []);
+      try {
+        const [res, summariesRes] = await Promise.all([
+          api.getRunDiff(runId, workspaceId ? { workspaceId } : undefined),
+          fetchAllSummaries ? api.getRunDiffs(runId).catch(() => null) : Promise.resolve(null),
+        ]);
+        if (
+          seq !== diffReqSeqRef.current ||
+          activeRunIdRef.current !== runId ||
+          (workspaceId && activeWorkspaceIdRef.current && activeWorkspaceIdRef.current !== workspaceId)
+        ) {
+          return;
+        }
+        setDiff(res.diff);
+        if (fetchAllSummaries) {
+          if (summariesRes) {
+            setWorkspaceDiffSummaries(summariesRes.workspaces || []);
+            setAggregatedDiffFingerprint(summariesRes.aggregatedFingerprint || '');
+            setAggregatedFpStatus('ready');
+          } else {
+            // P1-09: Fail closed when aggregated diff fetch fails — never reuse stale fingerprint or summaries!
+            setWorkspaceDiffSummaries([]);
+            setAggregatedDiffFingerprint('');
+            setAggregatedFpStatus('error');
+          }
+        }
+      } catch (e) {
+        if (seq !== diffReqSeqRef.current || activeRunIdRef.current !== runId) return;
+        setDiff(null);
+        if (fetchAllSummaries) {
+          setWorkspaceDiffSummaries([]);
+          setAggregatedDiffFingerprint('');
+          setAggregatedFpStatus('error');
+        }
+        setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+      } finally {
+        if (seq === diffReqSeqRef.current) {
+          setLoadingDiff(false);
+        }
+      }
+    },
+    [setFeedback]
+  );
 
+  // Hydrate run-level review preferences & clear workspace summaries when run changes
   useEffect(() => {
-    // Save previous run's draft BEFORE switching draftOwnerRunIdRef & hydrating the next run
-    const prevOwner = draftOwnerRunIdRef.current;
-    if (prevOwner && prevOwner !== (run?.id || '')) {
-      saveDeliveryDraft(prevOwner, latestDraftEntryRef.current);
-    }
-    draftOwnerRunIdRef.current = run?.id || '';
-
-    setDiff(null);
-    setDraftingTarget(null);
+    setWorkspaceDiffSummaries([]);
+    setAggregatedDiffFingerprint('');
+    setAggregatedFpStatus('idle');
+    setDraftingCommitKeys([]);
+    setDraftingCommentRunId(null);
+    commitDraftReqSeqByKeyRef.current.clear();
+    commitMsgEditSeqByKeyRef.current.clear();
+    mrTitleEditSeqByKeyRef.current.clear();
+    commentDraftReqSeqRef.current += 1;
     setStartingReview(false);
     setRevertingPath(null);
     setShowReviewPreview(false);
     setNextStatusId('');
-    setPushBaseOnMerge(false);
-    setTargetDropdownOpen(false);
-    setTargetQuery('');
-    setTargetSearching(false);
-    setIntegrateMode('merge');
     setYunxiaoOpen(true);
     setWorkspaceMenuOpen(false);
-    setDismissedBanners({});
     hydratedHistoryRunRef.current = '';
     lastHandledDiffSeqRef.current = diffRefreshSeq;
     if (run) {
@@ -431,37 +562,90 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       );
       setReviewCustomPrompt(workitemPrefs?.review_custom_prompt || '');
       setReviewScope(crossCheckpoint?.reviewScope === 'uncommitted' ? 'uncommitted' : 'full');
+    } else {
+      setDiff(null);
+      setDraftHint({});
+    }
+  }, [run?.id, workitem.id]);
 
-      const srcBranch = run.branch_name || run.base_branch || 'develop';
+  // Hydrate per-workspace (or single-run) Commit/Merge/MR drafts & branch defaults when run OR active workspace switches
+  useEffect(() => {
+    const prevOwner = draftOwnerKeyRef.current;
+    const prevRunId = draftOwnerRunIdRef.current;
+    if (prevOwner && prevOwner !== deliveryKey) {
+      saveDeliveryDraft(prevOwner, latestDraftEntryRef.current);
+      // P1-10: Always save commentBody into the PREVIOUS run's global comment cache (even across run switches!)
+      if (prevRunId && prevOwner !== prevRunId) {
+        syncRunCommentCache(
+          prevRunId,
+          latestDraftEntryRef.current.commentBody,
+          latestDraftEntryRef.current.draftHint.comment
+        );
+      }
+    }
+    draftOwnerKeyRef.current = deliveryKey;
+    draftOwnerRunIdRef.current = run?.id || '';
+    // P1-10: Workspace switch keeps comment draft loading & per-key commit requests completely independent!
+
+    setDiff(null);
+    setRevertingPath(null);
+    setPushBaseOnMerge(false);
+    setTargetDropdownOpen(false);
+    setTargetQuery('');
+    setTargetSearching(false);
+    setIntegrateMode('merge');
+    setWorkspaceMenuOpen(false);
+    setDismissedBanners({});
+    loadedDiffKeyRef.current = '';
+
+    if (run && deliveryKey) {
+      const srcBranch = activeBranchName || activeBaseBranch || 'develop';
       setMergeSourceBranch(srcBranch);
-      const recents = loadRecentMergeTargets(repo?.id || run.repo_id);
+      const recents = loadRecentMergeTargets(activeRepoId);
       setRecentMergeTargets(recents);
-      if (run.workspace_mode !== 'direct' && run.base_branch && run.base_branch !== srcBranch) {
-        setMergeTargetBranch(run.base_branch);
+      if (activeWorkspaceMode !== 'direct' && activeBaseBranch && activeBaseBranch !== srcBranch) {
+        setMergeTargetBranch(activeBaseBranch);
       } else {
         const firstOther = recents.find(
-          (b) => b !== srcBranch && !isHardProtectedBranchName(b, repo?.protected_branches)
+          (b) => b !== srcBranch && !isHardProtectedBranchName(b, activeRepo?.protected_branches)
         );
         setMergeTargetBranch(firstOther || '');
       }
 
-      const cachedDraft = deliveryDraftsByRun.get(run.id);
+      const cachedDraft = deliveryDraftsByRun.get(deliveryKey);
+      const runGlobalDraft = deliveryKey !== run.id ? deliveryDraftsByRun.get(run.id) : undefined;
+      const runGlobalCommentDraft = runGlobalDraft?.commentBody;
+      const runGlobalCommentHint = runGlobalDraft?.draftHint?.comment;
       if (cachedDraft) {
+        const mergedDraftHint = {
+          ...cachedDraft.draftHint,
+          ...(runGlobalCommentHint ? { comment: runGlobalCommentHint } : {}),
+        };
         setCommitMsg(cachedDraft.commitMsg);
         setMrTitle(cachedDraft.mrTitle);
-        setCommentBody(cachedDraft.commentBody);
-        setDraftHint(cachedDraft.draftHint);
-        latestDraftEntryRef.current = cachedDraft;
+        setCommentBody(runGlobalCommentDraft ?? cachedDraft.commentBody);
+        setDraftHint(mergedDraftHint);
+        latestDraftEntryRef.current = {
+          ...cachedDraft,
+          commentBody: runGlobalCommentDraft ?? cachedDraft.commentBody,
+          draftHint: mergedDraftHint,
+        };
       } else {
         const prefix =
           workitem.category === 'Bug' || workitem.workitemTypeName.includes('缺陷') ? 'fix' : 'feat';
+        const branchDesc = isMultiGit
+          ? writableGitWorkspaces.map((w) => `${w.repo_name}:${w.branch_name || '-'}`).join(' / ')
+          : activeBranchName;
+        const defaultComment =
+          runGlobalCommentDraft ??
+          (run.summary
+            ? `已完成 **${run.workitem_serial}** 修改（分支 \`${branchDesc}\`）：\n\n${run.summary.slice(0, 600)}`
+            : `已完成 **${run.workitem_serial}** 修改（分支 \`${branchDesc}\`）。`);
         const nextEntry: DeliveryDraftCacheEntry = {
           commitMsg: `${prefix}(${run.workitem_serial}): ${run.workitem_subject}`,
           mrTitle: `[${run.workitem_serial}] ${run.workitem_subject}`,
-          commentBody: run.summary
-            ? `已完成 **${run.workitem_serial}** 修改（分支 \`${run.branch_name}\`）：\n\n${run.summary.slice(0, 600)}`
-            : `已完成 **${run.workitem_serial}** 修改（分支 \`${run.branch_name}\`）。`,
-          draftHint: {},
+          commentBody: defaultComment,
+          draftHint: runGlobalCommentHint ? { comment: runGlobalCommentHint } : {},
         };
         setCommitMsg(nextEntry.commitMsg);
         setMrTitle(nextEntry.mrTitle);
@@ -469,49 +653,47 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         setDraftHint(nextEntry.draftHint);
         latestDraftEntryRef.current = nextEntry;
       }
-      loadedDiffRunIdRef.current = '';
     } else {
-      loadedDiffRunIdRef.current = '';
       setDiff(null);
       setDraftHint({});
     }
-  }, [run?.id, workitem.id]);
+  }, [run?.id, deliveryKey, workitem.id]);
 
-  // Keep merge source branch & delivery state synced when worktree is recreated in-place for the same run
-  const lastRunWtRef = useRef<{ runId: string; branch: string; wtPath: string }>({
-    runId: '',
+  // Keep merge source branch & delivery state synced when worktree is recreated in-place for the same workspace
+  const lastRunWtRef = useRef<{ key: string; branch: string; wtPath: string }>({
+    key: '',
     branch: '',
     wtPath: '',
   });
   useEffect(() => {
-    const curRunId = run?.id || '';
-    const curBranch = run?.branch_name || '';
-    const curWt = run?.worktree_path || '';
+    const curKey = deliveryKey;
+    const curBranch = activeBranchName;
+    const curWt = activeWorktreePath;
     const prev = lastRunWtRef.current;
-    lastRunWtRef.current = { runId: curRunId, branch: curBranch, wtPath: curWt };
-    if (!curRunId || prev.runId !== curRunId) return;
+    lastRunWtRef.current = { key: curKey, branch: curBranch, wtPath: curWt };
+    if (!curKey || prev.key !== curKey) return;
     if (curBranch !== prev.branch || (curWt && curWt !== prev.wtPath)) {
-      const nextSrc = curBranch || run?.base_branch || 'develop';
+      const nextSrc = curBranch || activeBaseBranch || 'develop';
       setMergeSourceBranch(nextSrc);
-      patchRunDeliveryState(curRunId, {
+      patchRunDeliveryState(curKey, {
         commitResult: null,
         mergeResult: null,
         mrResult: null,
       });
-      const targetRepoId = repo?.id || run?.repo_id;
-      if (targetRepoId) {
-        void loadRepoBranches(targetRepoId, false);
+      if (activeRepoId) {
+        void loadRepoBranches(activeRepoId, false);
       }
     }
-  }, [run?.id, run?.branch_name, run?.worktree_path, run?.base_branch, run?.repo_id, repo?.id, loadRepoBranches]);
+  }, [deliveryKey, activeBranchName, activeWorktreePath, activeBaseBranch, activeRepoId, loadRepoBranches]);
 
-  // Hydrate & live-subscribe per-run delivery action states (commit/push/merge/MR/check/Yunxiao)
-  // so switching tasks mid-operation preserves spinners and displays results upon returning.
+  // Hydrate & live-subscribe per-workspace delivery action states (commit/push/merge/MR) + run-global Yunxiao state
   useEffect(() => {
-    const id = run?.id || '';
-    setDeliveryState(getRunDeliveryState(id));
-    if (!id) return;
-    return subscribeRunDeliveryState(id, (next, prev) => {
+    setDeliveryState(getRunDeliveryState(deliveryKey));
+    if (!deliveryKey || !run?.id) return;
+    const curRunId = run.id;
+    const curWsId = effectiveWorkspaceId;
+    const shouldFetchSummaries = isMultiWorkspace;
+    return subscribeRunDeliveryState(deliveryKey, (next, prev) => {
       setDeliveryState(next);
       if (
         (prev.submitting === 'commit' ||
@@ -519,7 +701,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           prev.submitting === 'isolate-deps') &&
         next.submitting === null
       ) {
-        void loadDiff(id);
+        void loadDiff(curRunId, curWsId || undefined, shouldFetchSummaries);
       }
       if (
         prev.submitting === 'merge' &&
@@ -527,17 +709,35 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         (next.mergeResult?.type === 'ok' ||
           (next.mergeResult?.type === 'warn' && next.mergeResult.localMerged))
       ) {
-        const targetRepoId = repo?.id || run?.repo_id;
-        if (targetRepoId) {
-          setRecentMergeTargets(loadRecentMergeTargets(targetRepoId));
-          void loadRepoBranches(targetRepoId, false);
+        if (activeRepoId) {
+          setRecentMergeTargets(loadRecentMergeTargets(activeRepoId));
+          void loadRepoBranches(activeRepoId, false);
+        }
+        if (shouldFetchSummaries) {
+          void loadDiff(curRunId, curWsId || undefined, true);
         }
       }
       if (prev.submitting === 'cleanup' && next.submitting === null && next.feedback?.type === 'ok') {
+        // P1-09: Immediately clear cached diff, summaries & aggregated fingerprint so stale PASS is invalidated!
         setDiff(null);
+        setWorkspaceDiffSummaries([]);
+        setAggregatedDiffFingerprint('');
+        setAggregatedFpStatus('idle');
+        loadedDiffKeyRef.current = '';
+        if (shouldFetchSummaries) {
+          void loadDiff(curRunId, curWsId || undefined, true);
+        }
       }
     });
-  }, [run?.id, run?.repo_id, repo?.id, loadDiff, loadRepoBranches]);
+  }, [deliveryKey, run?.id, effectiveWorkspaceId, isMultiWorkspace, activeRepoId, loadDiff, loadRepoBranches]);
+
+  useEffect(() => {
+    setYunxiaoState(getRunDeliveryState(yunxiaoKey));
+    if (!yunxiaoKey || yunxiaoKey === deliveryKey) return;
+    return subscribeRunDeliveryState(yunxiaoKey, (next) => {
+      setYunxiaoState(next);
+    });
+  }, [yunxiaoKey, deliveryKey]);
 
   // Re-validate reviewRunner if CLI availability changes (e.g. after re-detect in Settings)
   useEffect(() => {
@@ -552,15 +752,35 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     }
   }, [clis, reviewRunner, run?.runner]);
 
-  // Lazy-fetch diff when Tab 03 becomes visible (kept mounted via CSS hidden so tab switches preserve state)
+  // P1-09: Invalidate aggregated fingerprint whenever any workspace path/branch topology changes (e.g. cleanup or recreate)
+  const workspacesTopologySig = (run?.workspaces || [])
+    .map((w) => `${w.id}:${w.worktree_path || ''}:${w.branch_name || ''}`)
+    .join('|');
+  const prevTopologySigRef = useRef<string>('');
+  useEffect(() => {
+    const nextSig = `${run?.id || ''}|${workspacesTopologySig}`;
+    const prevSig = prevTopologySigRef.current;
+    prevTopologySigRef.current = nextSig;
+    if (!prevSig || !run || !prevSig.startsWith(`${run.id}|`) || prevSig === nextSig) return;
+    setAggregatedDiffFingerprint('');
+    setAggregatedFpStatus('idle');
+    setWorkspaceDiffSummaries([]);
+    loadedDiffKeyRef.current = '';
+    if (visible) {
+      void loadDiff(run.id, effectiveWorkspaceId || undefined, isMultiWorkspace);
+    }
+  }, [run?.id, workspacesTopologySig, visible, effectiveWorkspaceId, isMultiWorkspace, loadDiff]);
+
+  // Lazy-fetch diff when Tab 03 becomes visible or active workspace switches
   useEffect(() => {
     if (!visible || !run) return;
-    if (loadedDiffRunIdRef.current !== run.id || diffRefreshSeq !== lastHandledDiffSeqRef.current) {
-      loadedDiffRunIdRef.current = run.id;
+    const reqKey = `${run.id}:${effectiveWorkspaceId}`;
+    if (loadedDiffKeyRef.current !== reqKey || diffRefreshSeq !== lastHandledDiffSeqRef.current) {
+      loadedDiffKeyRef.current = reqKey;
       lastHandledDiffSeqRef.current = diffRefreshSeq;
-      void loadDiff(run.id);
+      void loadDiff(run.id, effectiveWorkspaceId || undefined, isMultiWorkspace);
     }
-  }, [visible, run?.id, diffRefreshSeq, loadDiff]);
+  }, [visible, run?.id, effectiveWorkspaceId, isMultiWorkspace, diffRefreshSeq, loadDiff]);
 
   // Fallback hydration from legacy cross-review banner if no saved review_runner in SQLite yet
   useEffect(() => {
@@ -705,12 +925,17 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     };
   }, [events]);
 
+  const currentFullFingerprintForPass = isMultiGit
+    ? aggregatedFpStatus === 'ready'
+      ? aggregatedDiffFingerprint
+      : ''
+    : diff?.fingerprint || '';
+
   const isPassVerifying = Boolean(
     crossSummary.latestVerdict === 'PASS' &&
       !crossSummary.latestStaleVerdict &&
       !crossSummary.hasCodingEventAfterPass &&
-      loadingDiff &&
-      !diff
+      ((loadingDiff && !diff) || (isMultiGit && aggregatedFpStatus === 'checking'))
   );
 
   const isPassVerdictStale = Boolean(
@@ -718,10 +943,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       (crossSummary.latestVerdict === 'PASS' &&
         !isPassVerifying &&
         (crossSummary.hasCodingEventAfterPass ||
-          !diff ||
-          !diff.fingerprint ||
+          !currentFullFingerprintForPass ||
           !crossSummary.latestPassFullDiffFingerprint ||
-          crossSummary.latestPassFullDiffFingerprint !== diff.fingerprint))
+          crossSummary.latestPassFullDiffFingerprint !== currentFullFingerprintForPass))
   );
 
   const isCrossRunning = Boolean(
@@ -773,16 +997,16 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     );
   }, [diff]);
 
-  const effectiveSourceBranch = (mergeSourceBranch || run?.branch_name || '').trim();
+  const effectiveSourceBranch = (mergeSourceBranch || activeBranchName || '').trim();
   const effectiveTargetBranch = mergeTargetBranch.trim();
 
   const selectableTargetBranches = useMemo(() => {
     return repoBranches.filter(
       (b) =>
-        !isHardProtectedBranchName(b.name, repo?.protected_branches) &&
+        !isHardProtectedBranchName(b.name, activeRepo?.protected_branches) &&
         b.name !== effectiveSourceBranch
     );
-  }, [repoBranches, effectiveSourceBranch, repo?.protected_branches]);
+  }, [repoBranches, effectiveSourceBranch, activeRepo?.protected_branches]);
 
   const filteredTargetBranches = useMemo(() => {
     const q = targetSearching ? targetQuery.trim().toLowerCase() : '';
@@ -799,14 +1023,14 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       if (
         !clean ||
         clean === effectiveSourceBranch ||
-        isHardProtectedBranchName(clean, repo?.protected_branches) ||
+        isHardProtectedBranchName(clean, activeRepo?.protected_branches) ||
         picked.includes(clean)
       ) {
         return;
       }
       picked.push(clean);
     };
-    if (run?.base_branch) addIfValid(run.base_branch);
+    if (activeBaseBranch) addIfValid(activeBaseBranch);
     for (const r of recentMergeTargets) addIfValid(r);
     for (const b of selectableTargetBranches) {
       if (picked.length >= 4) break;
@@ -815,44 +1039,50 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     }
     return picked.slice(0, 4);
   }, [
-    run?.base_branch,
+    activeBaseBranch,
     recentMergeTargets,
     selectableTargetBranches,
     effectiveSourceBranch,
-    repo?.protected_branches,
+    activeRepo?.protected_branches,
   ]);
 
   const otherLocalSourceBranches = useMemo(() => {
     return repoBranches.filter(
       (b) =>
         b.hasLocal &&
-        !isHardProtectedBranchName(b.name, repo?.protected_branches) &&
-        b.name !== run?.branch_name &&
-        b.name !== run?.base_branch
+        !isHardProtectedBranchName(b.name, activeRepo?.protected_branches) &&
+        b.name !== activeBranchName &&
+        b.name !== activeBaseBranch
     );
-  }, [repoBranches, run?.branch_name, run?.base_branch, repo?.protected_branches]);
+  }, [repoBranches, activeBranchName, activeBaseBranch, activeRepo?.protected_branches]);
 
   const selectedTargetIsRelease = useMemo(
     () =>
       Boolean(
         effectiveTargetBranch &&
-          isReleaseBranchName(effectiveTargetBranch, repo?.release_branches)
+          isReleaseBranchName(effectiveTargetBranch, activeRepo?.release_branches)
       ),
-    [effectiveTargetBranch, repo?.release_branches]
+    [effectiveTargetBranch, activeRepo?.release_branches]
   );
   const selectedTargetIsHardProtected = useMemo(
     () =>
       Boolean(
         effectiveTargetBranch &&
-          isHardProtectedBranchName(effectiveTargetBranch, repo?.protected_branches)
+          isHardProtectedBranchName(effectiveTargetBranch, activeRepo?.protected_branches)
       ),
-    [effectiveTargetBranch, repo?.protected_branches]
+    [effectiveTargetBranch, activeRepo?.protected_branches]
   );
 
   const handleRevertFile = useCallback(
     async (filePath: string, status: string, oldPath?: string) => {
       if (!run) return;
       const requestRunId = run.id;
+      const requestWsId = activeWorkspaceIdRef.current || undefined;
+      const requestDeliveryKey = activeDeliveryKeyRef.current;
+      const isSameContext = () =>
+        activeRunIdRef.current === requestRunId &&
+        (!requestWsId || activeWorkspaceIdRef.current === requestWsId) &&
+        activeDeliveryKeyRef.current === requestDeliveryKey;
       const isRename = status === 'R' && Boolean(oldPath);
       const isUntracked = !isRename && (status === '?' || status === '??' || status === 'A');
       const ok = await confirmDialog({
@@ -869,8 +1099,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       setRevertingPath(filePath);
       setFeedback(null);
       try {
-        const res = await api.revertRunFile(requestRunId, filePath, oldPath);
-        if (activeRunIdRef.current === requestRunId) {
+        const res = await api.revertRunFile(requestRunId, filePath, oldPath, requestWsId);
+        // P1-10: Only refresh the currently active workspace so Repo A revert never clobbers Repo B's diff load!
+        if (isSameContext()) {
           setFeedback({
             type: 'ok',
             text:
@@ -880,20 +1111,20 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   ? `已撤销重命名并还原：${oldPath}`
                   : `已撤销文件改动：${res.filePath}`,
           });
-          await loadDiff(requestRunId);
+          await loadDiff(requestRunId, requestWsId, isMultiWorkspace);
         }
         await onRunUpdated();
       } catch (e) {
-        if (activeRunIdRef.current === requestRunId) {
+        if (isSameContext()) {
           setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
         }
       } finally {
-        if (activeRunIdRef.current === requestRunId) {
+        if (isSameContext()) {
           setRevertingPath(null);
         }
       }
     },
-    [run, loadDiff, onRunUpdated]
+    [run, isMultiWorkspace, loadDiff, onRunUpdated, setFeedback]
   );
 
   if (!run) {
@@ -906,15 +1137,32 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
   const handleGenerateDraft = async (target: 'commit' | 'comment') => {
     const requestRunId = run.id;
-    const reqSeq = ++draftReqSeqRef.current;
-    const startCommitEditSeq = commitMsgEditSeqRef.current;
-    const startMrTitleEditSeq = mrTitleEditSeqRef.current;
+    const requestWsId = target === 'commit' ? effectiveWorkspaceId || undefined : undefined;
+    const requestDeliveryKey = deliveryKey;
+    const commitReqSeq =
+      target === 'commit'
+        ? (commitDraftReqSeqByKeyRef.current.get(requestDeliveryKey) || 0) + 1
+        : 0;
+    const commentReqSeq = target === 'comment' ? ++commentDraftReqSeqRef.current : 0;
+    const startCommitEditSeq =
+      target === 'commit' ? commitMsgEditSeqByKeyRef.current.get(requestDeliveryKey) || 0 : 0;
+    const startMrTitleEditSeq =
+      target === 'commit' ? mrTitleEditSeqByKeyRef.current.get(requestDeliveryKey) || 0 : 0;
     const startCommentEditSeq = commentBodyEditSeqRef.current;
-    setDraftingTarget(target);
+
+    if (target === 'commit') {
+      commitDraftReqSeqByKeyRef.current.set(requestDeliveryKey, commitReqSeq);
+      setDraftingCommitKeys((prev) =>
+        prev.includes(requestDeliveryKey) ? prev : [...prev, requestDeliveryKey]
+      );
+    } else {
+      setDraftingCommentRunId(requestRunId);
+    }
     setFeedback(null);
+
     try {
-      const { draft } = await api.draftDelivery(requestRunId, target);
-      if (activeRunIdRef.current !== requestRunId || reqSeq !== draftReqSeqRef.current) return;
+      const { draft } = await api.draftDelivery(requestRunId, target, requestWsId);
+      if (activeRunIdRef.current !== requestRunId) return;
 
       const sourceLabel =
         draft.source === 'pi'
@@ -928,16 +1176,44 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 : '内置模板';
 
       if (target === 'commit') {
+        if (commitDraftReqSeqByKeyRef.current.get(requestDeliveryKey) !== commitReqSeq) return;
+        const commitEdited =
+          (commitMsgEditSeqByKeyRef.current.get(requestDeliveryKey) || 0) !== startCommitEditSeq;
+        const mrEdited =
+          (mrTitleEditSeqByKeyRef.current.get(requestDeliveryKey) || 0) !== startMrTitleEditSeq;
+
+        // P1-10: If user switched to another repo while commit draft was generating,
+        // save ONLY unedited fields into the original repo's cache without overwriting manual edits!
+        if (activeDeliveryKeyRef.current !== requestDeliveryKey) {
+          const cached = deliveryDraftsByRun.get(requestDeliveryKey);
+          saveDeliveryDraft(requestDeliveryKey, {
+            commitMsg:
+              !commitEdited && draft.commitMessage
+                ? draft.commitMessage
+                : cached?.commitMsg || '',
+            mrTitle:
+              !mrEdited && draft.mrTitle
+                ? draft.mrTitle
+                : cached?.mrTitle || '',
+            commentBody: cached?.commentBody || '',
+            draftHint: {
+              ...(cached?.draftHint || {}),
+              commit: { text: `已由 ${sourceLabel} 生成`, isAi: draft.usedLlm },
+            },
+          });
+          return;
+        }
+
         const skippedEdited: string[] = [];
         if (draft.commitMessage) {
-          if (commitMsgEditSeqRef.current === startCommitEditSeq) {
+          if (!commitEdited) {
             setCommitMsg(draft.commitMessage);
           } else {
             skippedEdited.push('Commit Message');
           }
         }
         if (draft.mrTitle) {
-          if (mrTitleEditSeqRef.current === startMrTitleEditSeq) {
+          if (!mrEdited) {
             setMrTitle(draft.mrTitle);
           } else {
             skippedEdited.push('MR 标题');
@@ -947,7 +1223,8 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           ...prev,
           commit: { text: `已由 ${sourceLabel} 生成`, isAi: draft.usedLlm },
         }));
-        const keepNote = skippedEdited.length > 0 ? `（已保留你手动修改的 ${skippedEdited.join('、')}）` : '';
+        const keepNote =
+          skippedEdited.length > 0 ? `（已保留你手动修改的 ${skippedEdited.join('、')}）` : '';
         setFeedback({
           type: 'ok',
           text:
@@ -956,15 +1233,28 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
               : `已通过 ${sourceLabel} 根据当前 Diff 生成 Commit Message 与 MR 标题${keepNote}`,
         });
       } else {
+        if (commentReqSeq !== commentDraftReqSeqRef.current) return;
         const keptManualComment = commentBodyEditSeqRef.current !== startCommentEditSeq;
         if (draft.commentBody && !keptManualComment) {
           setCommentBody(draft.commentBody);
+          const prevGlobal = deliveryDraftsByRun.get(requestRunId);
+          saveDeliveryDraft(requestRunId, {
+            commitMsg: prevGlobal?.commitMsg || latestDraftEntryRef.current.commitMsg,
+            mrTitle: prevGlobal?.mrTitle || latestDraftEntryRef.current.mrTitle,
+            commentBody: draft.commentBody,
+            draftHint: {
+              ...(prevGlobal?.draftHint || {}),
+              comment: { text: `已由 ${sourceLabel} 生成`, isAi: draft.usedLlm },
+            },
+          });
         }
         setDraftHint((prev) => ({
           ...prev,
           comment: { text: `已由 ${sourceLabel} 生成`, isAi: draft.usedLlm },
         }));
-        const keepNote = keptManualComment ? '（检测到你在等待期间已手动编辑，已保留你的正文）' : '';
+        const keepNote = keptManualComment
+          ? '（检测到你在等待期间已手动编辑，已保留你的正文）'
+          : '';
         setFeedback({
           type: 'ok',
           text:
@@ -974,23 +1264,39 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         });
       }
     } catch (e) {
-      if (activeRunIdRef.current !== requestRunId || reqSeq !== draftReqSeqRef.current) return;
+      if (activeRunIdRef.current !== requestRunId) return;
+      if (target === 'commit') {
+        if (
+          commitDraftReqSeqByKeyRef.current.get(requestDeliveryKey) !== commitReqSeq ||
+          activeDeliveryKeyRef.current !== requestDeliveryKey
+        ) {
+          return;
+        }
+      } else if (commentReqSeq !== commentDraftReqSeqRef.current) {
+        return;
+      }
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
     } finally {
-      if (reqSeq === draftReqSeqRef.current) {
-        setDraftingTarget((prev) => (prev === target ? null : prev));
+      if (target === 'commit') {
+        if (commitDraftReqSeqByKeyRef.current.get(requestDeliveryKey) === commitReqSeq) {
+          setDraftingCommitKeys((prev) => prev.filter((k) => k !== requestDeliveryKey));
+        }
+      } else if (commentReqSeq === commentDraftReqSeqRef.current) {
+        setDraftingCommentRunId((prev) => (prev === requestRunId ? null : prev));
       }
     }
   };
 
   const handleCommitPush = async (push: boolean) => {
     const requestRunId = run.id;
-    patchRunDeliveryState(requestRunId, {
+    const requestKey = deliveryKey;
+    const requestWsId = effectiveWorkspaceId || undefined;
+    patchRunDeliveryState(requestKey, {
       submitting: push ? 'push' : 'commit',
       commitResult: null,
     });
     try {
-      const res = await api.commitPush(requestRunId, commitMsg, push);
+      const res = await api.commitPush(requestRunId, commitMsg, push, requestWsId);
       const cleanedLines = (res.output || '')
         .split(/\r?\n/)
         .map((l) => l.trim())
@@ -1002,7 +1308,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
             !/^branch\s+['"].+['"]\s+set up to track/i.test(l)
         )
         .slice(0, 4);
-      patchRunDeliveryState(requestRunId, {
+      patchRunDeliveryState(requestKey, {
         commitResult: {
           type: 'ok',
           title: `${push ? '提交并推送分支成功' : '本地提交成功'} (${res.commitHash})`,
@@ -1012,7 +1318,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       });
       await onRunUpdated();
     } catch (e) {
-      patchRunDeliveryState(requestRunId, {
+      patchRunDeliveryState(requestKey, {
         commitResult: {
           type: 'err',
           title: push ? '提交或推送失败' : '本地提交失败',
@@ -1034,8 +1340,8 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       setMergeResult({ type: 'err', text: `源分支与目标分支相同（${source}），请选择其他目标分支` });
       return;
     }
-    if (isHardProtectedBranchName(target, repo?.protected_branches)) {
-      const ruleText = repo?.protected_branches?.trim() || DEFAULT_PROTECTED_BRANCH_SPEC;
+    if (isHardProtectedBranchName(target, activeRepo?.protected_branches)) {
+      const ruleText = activeRepo?.protected_branches?.trim() || DEFAULT_PROTECTED_BRANCH_SPEC;
       setMergeResult({
         type: 'err',
         text: `硬护栏拦截：禁止一键合并到受保护主干/生产分支 ${target}（规则：${ruleText}，可在仓库设置中调整）`,
@@ -1043,7 +1349,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       return;
     }
 
-    const isRelease = isReleaseBranchName(target, repo?.release_branches);
+    const isRelease = isReleaseBranchName(target, activeRepo?.release_branches);
     const behaviorNote =
       '工作台不会切换主仓库当前分支：若目标分支未被任何工作区检出，将在独立临时工作区完成合并并自动清理；若已检出在安全工作区，将原地更新该目录文件。若源分支是未推送到远程的隔离任务分支且目标已前进，工作台会先尝试安全自动 rebase 以保持线性历史。';
     const confirmMsg = isRelease
@@ -1065,10 +1371,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     if (!ok) return;
 
     const requestRunId = run.id;
-    const requestBranchName = run.branch_name;
-    const requestBaseBranch = run.base_branch;
-    const targetRepoId = repo?.id || run.repo_id;
-    patchRunDeliveryState(requestRunId, { submitting: 'merge', mergeResult: null });
+    const requestKey = deliveryKey;
+    const requestWsId = effectiveWorkspaceId || undefined;
+    const requestBranchName = activeBranchName;
+    const requestBaseBranch = activeBaseBranch;
+    const targetRepoId = activeRepoId;
+    patchRunDeliveryState(requestKey, { submitting: 'merge', mergeResult: null });
     let shouldRefresh = false;
     try {
       const res = await api.mergeLocal(requestRunId, {
@@ -1076,10 +1384,11 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         targetBranch: target,
         pushTarget: pushBaseOnMerge,
         allowReleaseTarget: isRelease,
+        ...(requestWsId ? { workspaceId: requestWsId } : {}),
       });
       rememberMergeTarget(targetRepoId, res.targetBranch);
       shouldRefresh = Boolean(res.localMerged || res.localResultPresent || res.pushed);
-      patchRunDeliveryState(requestRunId, {
+      patchRunDeliveryState(requestKey, {
         mergeResult: buildMergeResultState(res, {
           requestBranchName,
           requestBaseBranch,
@@ -1088,7 +1397,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      patchRunDeliveryState(requestRunId, {
+      patchRunDeliveryState(requestKey, {
         mergeResult: { type: 'err', text: msg },
         submitting: null,
       });
@@ -1104,10 +1413,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   };
 
   const handlePromoteFromBase = () => {
-    const base = run.base_branch || 'develop';
+    const base = activeBaseBranch || 'develop';
     setMergeSourceBranch(base);
     const nextRecent = recentMergeTargets.find(
-      (b) => b !== base && !isHardProtectedBranchName(b, repo?.protected_branches)
+      (b) => b !== base && !isHardProtectedBranchName(b, activeRepo?.protected_branches)
     );
     setMergeTargetBranch(nextRecent || '');
     setPushBaseOnMerge(true);
@@ -1176,20 +1485,23 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       return;
     }
     const requestRunId = run.id;
-    patchRunDeliveryState(requestRunId, { submitting: 'mr', mrResult: null });
+    const requestKey = deliveryKey;
+    const requestWsId = effectiveWorkspaceId || undefined;
+    patchRunDeliveryState(requestKey, { submitting: 'mr', mrResult: null });
     try {
-      const mrSource = effectiveSourceBranch || run.branch_name;
+      const mrSource = effectiveSourceBranch || activeBranchName;
       const mrTarget =
         effectiveTargetBranch && effectiveTargetBranch !== mrSource
           ? effectiveTargetBranch
-          : run.base_branch;
+          : activeBaseBranch;
       const { mr } = await api.createMr(requestRunId, {
         title: mrTitle.trim(),
         description: commentBody,
         sourceBranch: mrSource,
         targetBranch: mrTarget,
+        ...(requestWsId ? { workspaceId: requestWsId } : {}),
       });
-      patchRunDeliveryState(requestRunId, {
+      patchRunDeliveryState(requestKey, {
         mrResult: {
           type: 'ok',
           text: `Codeup MR (${mrSource} → ${mrTarget}) 已创建`,
@@ -1199,7 +1511,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       });
       await onRunUpdated();
     } catch (e) {
-      patchRunDeliveryState(requestRunId, {
+      patchRunDeliveryState(requestKey, {
         mrResult: { type: 'err', text: e instanceof Error ? e.message : String(e) },
         submitting: null,
       });
@@ -1208,16 +1520,17 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
   const handleMarkCompleted = async () => {
     const requestRunId = run.id;
-    patchRunDeliveryState(requestRunId, { submitting: 'complete', feedback: null });
+    const requestKey = deliveryKey;
+    patchRunDeliveryState(requestKey, { submitting: 'complete', feedback: null });
     try {
       await api.completeRun(requestRunId);
-      patchRunDeliveryState(requestRunId, {
+      patchRunDeliveryState(requestKey, {
         feedback: { type: 'ok', text: '已标记本轮任务为已完成' },
         submitting: null,
       });
       await onRunUpdated();
     } catch (e) {
-      patchRunDeliveryState(requestRunId, {
+      patchRunDeliveryState(requestKey, {
         feedback: { type: 'err', text: e instanceof Error ? e.message : String(e) },
         submitting: null,
       });
@@ -1233,16 +1546,18 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     });
     if (!ok) return;
     const requestRunId = run.id;
-    patchRunDeliveryState(requestRunId, { submitting: 'isolate-deps', feedback: null });
+    const requestKey = deliveryKey;
+    const requestWsId = effectiveWorkspaceId || undefined;
+    patchRunDeliveryState(requestKey, { submitting: 'isolate-deps', feedback: null });
     try {
-      const res = await api.isolateRunDeps(requestRunId);
-      patchRunDeliveryState(requestRunId, {
+      const res = await api.isolateRunDeps(requestRunId, requestWsId);
+      patchRunDeliveryState(requestKey, {
         feedback: { type: 'ok', text: res.message || '已完成 Worktree 依赖独立化' },
         submitting: null,
       });
       await onRunUpdated();
     } catch (e) {
-      patchRunDeliveryState(requestRunId, {
+      patchRunDeliveryState(requestKey, {
         feedback: { type: 'err', text: e instanceof Error ? e.message : String(e) },
         submitting: null,
       });
@@ -1252,22 +1567,24 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const handleCleanup = async () => {
     const ok = await confirmDialog({
       title: '清理隔离 Worktree 目录',
-      message: `确认清理隔离目录 ${run.worktree_path} 吗？\n\n将保留本地分支 ${run.branch_name}，但目录内未提交的改动会丢失。`,
+      message: `确认清理隔离目录 ${activeWorktreePath} 吗？\n\n将保留本地分支 ${activeBranchName}，但目录内未提交的改动会丢失。`,
       confirmLabel: '确认清理',
       tone: 'danger',
     });
     if (!ok) return;
     const requestRunId = run.id;
-    patchRunDeliveryState(requestRunId, { submitting: 'cleanup', feedback: null });
+    const requestKey = deliveryKey;
+    const requestWsId = effectiveWorkspaceId || undefined;
+    patchRunDeliveryState(requestKey, { submitting: 'cleanup', feedback: null });
     try {
-      await api.cleanupRun(requestRunId, false);
-      patchRunDeliveryState(requestRunId, {
+      await api.cleanupRun(requestRunId, false, requestWsId);
+      patchRunDeliveryState(requestKey, {
         feedback: { type: 'ok', text: 'Worktree 隔离目录已清理' },
         submitting: null,
       });
       await onRunUpdated();
     } catch (e) {
-      patchRunDeliveryState(requestRunId, {
+      patchRunDeliveryState(requestKey, {
         feedback: { type: 'err', text: e instanceof Error ? e.message : String(e) },
         submitting: null,
       });
@@ -1275,18 +1592,22 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   };
 
   const handleOpenExternal = async (target: OpenWorktreeTarget) => {
-    if (!run.worktree_path) return;
+    if (!activeWorktreePath && !run.worktree_path) return;
     const requestRunId = run.id;
+    const requestWsId =
+      target === 'vscode' && isMultiWorkspace ? undefined : effectiveWorkspaceId || undefined;
     setOpeningTarget(target);
     setFeedback(null);
     try {
-      await api.openRunWorktree(requestRunId, target);
+      const res = await api.openRunWorktree(requestRunId, target, requestWsId);
       if (activeRunIdRef.current !== requestRunId) return;
       setFeedback({
         type: 'ok',
         text:
           target === 'vscode'
-            ? '已调用 VS Code 打开工作区'
+            ? res.multiRoot
+              ? `已用 VS Code 打开多根工作区（${boundWorkspaces.length} 个目录）`
+              : '已调用 VS Code 打开工作区'
             : target === 'explorer'
               ? '已在资源管理器中打开目录'
               : '已在终端中打开当前目录',
@@ -1393,15 +1714,26 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     selectedReviewModelOpt?.defaultEffort ||
     (reviewRunnerEfforts.length > 0 ? reviewRunnerEfforts[reviewRunnerEfforts.length - 1] : '');
   const effectiveUncommittedCount =
-    diff?.uncommittedFileCount ?? (diff?.hasUncommitted ? diff.files.length : 0);
+    isMultiGit && workspaceDiffSummaries.length > 0
+      ? workspaceDiffSummaries
+          .filter((s) => s.access === 'write' && s.isGit && s.hasUncommitted)
+          .reduce((sum, s) => sum + (s.uncommittedFileCount ?? s.fileCount), 0)
+      : diff?.uncommittedFileCount ?? (diff?.hasUncommitted ? diff.files.length : 0);
+  const aggregatedFullFileCount =
+    isMultiGit && workspaceDiffSummaries.length > 0
+      ? workspaceDiffSummaries
+          .filter((s) => s.access === 'write' && s.isGit)
+          .reduce((sum, s) => sum + s.fileCount, 0)
+      : diff?.files.length ?? 0;
   const reviewScopeFileCount =
-    reviewScope === 'uncommitted' ? effectiveUncommittedCount : diff?.files.length ?? 0;
+    reviewScope === 'uncommitted' ? effectiveUncommittedCount : aggregatedFullFileCount;
 
   const isNonGitRunView =
-    Boolean(diff?.isNonGit) ||
-    run.repo_id === SCRATCH_REPO_ID ||
-    Boolean(repo && repo.is_git === false) ||
-    (run.workspace_mode === 'direct' && !run.branch_name);
+    writableGitWorkspaces.length === 0 &&
+    (Boolean(diff?.isNonGit) ||
+      run.repo_id === SCRATCH_REPO_ID ||
+      Boolean(activeRepo && activeRepo.is_git === false) ||
+      (activeWorkspaceMode === 'direct' && !activeBranchName));
 
   if (isNonGitRunView) {
     const isScratch = run.repo_id === SCRATCH_REPO_ID;
@@ -1522,7 +1854,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   };
 
   const scrollToIntegrate = (preferMr = false) => {
-    if (preferMr && repo?.codeup_repo_id) setIntegrateMode('mr');
+    if (preferMr && activeRepo?.codeup_repo_id) setIntegrateMode('mr');
     scrollToRef(integrateSectionRef);
   };
 
@@ -1680,13 +2012,13 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           title: mrResult.text,
           onClick: () => scrollToIntegrate(true),
         }
-      : mrResult?.type === 'ok' || Boolean(run.mr_url)
+      : mrResult?.type === 'ok' || Boolean(activeMrUrl)
         ? {
             id: 'merge',
             label: '分支集成',
             value: '已建 MR',
             tone: 'accent',
-            title: mrResult?.text || run.mr_url || 'Codeup MR 已创建',
+            title: mrResult?.text || activeMrUrl || 'Codeup MR 已创建',
             onClick: () => scrollToIntegrate(true),
           }
         : null;
@@ -1740,7 +2072,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
             spinning: true,
             onClick: () => scrollToIntegrate(true),
           }
-        : integrateMode === 'mr' && repo?.codeup_repo_id
+        : integrateMode === 'mr' && activeRepo?.codeup_repo_id
           ? mrChip ||
             localMergeChip || {
               id: 'merge',
@@ -1808,16 +2140,17 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   };
 
   const repoDisplayName =
-    repo?.name ||
-    (run.workspace_mode === 'direct' && run.worktree_path
-      ? run.worktree_path.split(/[\\/]/).filter(Boolean).pop() || ''
+    activeRepo?.name ||
+    activeWorkspace?.repo_name ||
+    (activeWorkspaceMode === 'direct' && activeWorktreePath
+      ? activeWorktreePath.split(/[\\/]/).filter(Boolean).pop() || ''
       : '');
 
-  const hardDisabled = /^(?:none|off|无)$/i.test((repo?.protected_branches || '').trim());
-  const relDisabled = /^(?:none|off|无)$/i.test((repo?.release_branches || '').trim());
+  const hardDisabled = /^(?:none|off|无)$/i.test((activeRepo?.protected_branches || '').trim());
+  const relDisabled = /^(?:none|off|无)$/i.test((activeRepo?.release_branches || '').trim());
   const bothGuardsDisabled = hardDisabled && relDisabled;
 
-  const showWorktreeMenu = Boolean(run.worktree_path && run.workspace_mode !== 'direct');
+  const showWorktreeMenu = Boolean(activeWorktreePath && activeWorkspaceMode !== 'direct');
   const showYunxiaoCard = !workitem.isTestcase && !workitem.isLocal;
 
   return (
@@ -1829,7 +2162,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
             <>
               <span
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--surface-subtle)] text-[var(--ink-primary)] font-medium shrink-0 max-w-[160px]"
-                title={repo?.local_path || run.worktree_path || repoDisplayName}
+                title={activeRepo?.local_path || activeWorktreePath || repoDisplayName}
               >
                 <FolderGit2 className="w-3 h-3 shrink-0 text-[var(--ink-secondary)]" />
                 <span className="truncate">{repoDisplayName}</span>
@@ -1840,17 +2173,17 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
           <span
             className={`inline-flex items-center gap-1 font-mono truncate min-w-0 ${
-              run.workspace_mode === 'direct'
+              activeWorkspaceMode === 'direct'
                 ? 'text-[var(--warning)] font-medium'
                 : 'text-[var(--ink-primary)] font-medium'
             }`}
-            title={run.worktree_path || ''}
+            title={activeWorktreePath || ''}
           >
             <GitBranch className="w-3 h-3 opacity-75 shrink-0" />
             <span className="truncate">
-              {run.workspace_mode === 'direct'
-                ? `主目录 · ${run.branch_name || '当前分支'}`
-                : `${run.branch_name || '-'} → ${run.base_branch}`}
+              {activeWorkspaceMode === 'direct'
+                ? `主目录 · ${activeBranchName || '当前分支'}`
+                : `${activeBranchName || '-'} → ${activeBaseBranch}`}
             </span>
           </span>
 
@@ -1877,7 +2210,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
             className={`hidden @[1040px]:inline-flex items-center gap-1 shrink-0 ml-0.5 ${
               bothGuardsDisabled ? 'text-[var(--ink-muted)]' : 'text-[var(--success)]'
             }`}
-            title={`受保护主干（禁止直改/合并）：${repo?.protected_branches?.trim() || DEFAULT_PROTECTED_BRANCH_SPEC}；发布分支（二次确认）：${repo?.release_branches?.trim() || DEFAULT_RELEASE_BRANCH_SPEC}（可在设置 → 仓库配置中自定义）`}
+            title={`受保护主干（禁止直改/合并）：${activeRepo?.protected_branches?.trim() || DEFAULT_PROTECTED_BRANCH_SPEC}；发布分支（二次确认）：${activeRepo?.release_branches?.trim() || DEFAULT_RELEASE_BRANCH_SPEC}（可在设置 → 仓库配置中自定义）`}
           >
             <ShieldCheck className="w-3 h-3" />
           </span>
@@ -1887,7 +2220,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           <button
             type="button"
             disabled={loadingDiff}
-            onClick={() => void loadDiff(run.id)}
+            onClick={() => void loadDiff(run.id, effectiveWorkspaceId || undefined, isMultiWorkspace)}
             className="inline-flex items-center gap-1 h-7 px-2 rounded text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] cursor-pointer transition"
             title="重新计算当前工作区 Diff"
           >
@@ -1895,14 +2228,18 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
             <span className="hidden @[760px]:inline">刷新</span>
           </button>
 
-          {run.worktree_path && (
+          {activeWorktreePath && (
             <>
               <button
                 type="button"
                 disabled={openingTarget !== null}
                 onClick={() => void handleOpenExternal('vscode')}
                 className="hidden md:inline-flex items-center gap-1 h-7 px-2 rounded text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition cursor-pointer disabled:opacity-45"
-                title={`在 VS Code 中打开 ${run.worktree_path}`}
+                title={
+                  isMultiWorkspace
+                    ? `在 VS Code 中以多根工作区一起打开全部 ${boundWorkspaces.length} 个目录`
+                    : `在 VS Code 中打开 ${activeWorktreePath}`
+                }
               >
                 <Code2 className="w-3 h-3 text-[var(--ink-muted)]" />
                 <span className="hidden @[820px]:inline">VS Code</span>
@@ -1912,7 +2249,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 disabled={openingTarget !== null}
                 onClick={() => void handleOpenExternal('explorer')}
                 className="hidden md:inline-flex items-center gap-1 h-7 px-2 rounded text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition cursor-pointer disabled:opacity-45"
-                title={`在资源管理器中打开 ${run.worktree_path}`}
+                title={`在资源管理器中打开 ${activeWorktreePath}`}
               >
                 <FolderOpen className="w-3 h-3 text-[var(--ink-muted)]" />
                 <span className="hidden @[920px]:inline">目录</span>
@@ -1922,7 +2259,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 disabled={openingTarget !== null}
                 onClick={() => void handleOpenExternal('terminal')}
                 className="hidden md:inline-flex items-center gap-1 h-7 px-2 rounded text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition cursor-pointer disabled:opacity-45"
-                title={`在终端中打开 ${run.worktree_path}`}
+                title={`在终端中打开 ${activeWorktreePath}`}
               >
                 <TerminalSquare className="w-3 h-3 text-[var(--ink-muted)]" />
                 <span className="hidden @[920px]:inline">终端</span>
@@ -1930,7 +2267,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
               <button
                 type="button"
                 onClick={() => {
-                  const targetPath = run.worktree_path;
+                  const targetPath = activeWorktreePath;
                   const requestRunId = run.id;
                   void copyTextSafe(targetPath).then((ok) => {
                     if (activeRunIdRef.current !== requestRunId) return;
@@ -1942,7 +2279,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   });
                 }}
                 className="h-7 w-7 inline-flex items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] transition cursor-pointer"
-                title={`复制目录路径：${run.worktree_path}`}
+                title={`复制目录路径：${activeWorktreePath}`}
               >
                 <Copy className="w-3 h-3" />
               </button>
@@ -2033,6 +2370,82 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         </div>
       </div>
 
+      {/* Multi-Workspace Repo Switcher Bar (hidden for single-repo runs) */}
+      {(isMultiGit || readonlyWorkspaces.length > 0) && (
+        <div
+          data-testid="diff-multi-workspace-bar"
+          className="px-3 md:px-5 py-1.5 border-b border-[var(--line)] bg-[var(--surface-nav)] flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0 text-[11.5px]"
+        >
+          {writableGitWorkspaces.map((ws) => {
+            const active = ws.id === effectiveWorkspaceId;
+            const summary = workspaceDiffSummaries.find((s) => s.workspaceId === ws.id);
+            const st = ws.delivery_status || summary?.deliveryStatus;
+            const isMissingDir = summary?.exists === false || (ws.workspace_mode === 'worktree' && !ws.worktree_path);
+            const stBadge =
+              summary?.hasUncommitted
+                ? { text: '未提交', cls: 'text-[var(--warning)] bg-[var(--warning-soft)]' }
+                : st === 'merged'
+                  ? { text: '已合并', cls: 'text-[var(--success)] bg-[var(--success-soft)]' }
+                  : st === 'mr_created'
+                    ? { text: '已建MR', cls: 'text-[var(--accent)] bg-[var(--accent-soft)]' }
+                    : st === 'pushed'
+                      ? { text: '已推送', cls: 'text-[var(--success)] bg-[var(--success-soft)]' }
+                      : st === 'local_committed'
+                        ? { text: '已提交', cls: 'text-[var(--ink-secondary)] bg-[var(--surface-subtle)]' }
+                        : null;
+            return (
+              <button
+                key={ws.id}
+                type="button"
+                data-testid={`diff-ws-tab-${ws.id}`}
+                onClick={() => setActiveWorkspaceId(ws.id)}
+                className={`inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border transition cursor-pointer whitespace-nowrap shrink-0 ${
+                  active
+                    ? 'border-[var(--accent-border)] bg-[var(--surface-editor)] text-[var(--ink-primary)] font-semibold shadow-2xs'
+                    : 'border-[var(--line)] bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]'
+                }`}
+                title={`${ws.repo_name} (${ws.branch_name || '-'} → ${ws.base_branch})`}
+              >
+                <FolderGit2 className={`w-3 h-3 shrink-0 ${active ? 'text-[var(--accent)]' : 'opacity-70'}`} />
+                <span>{ws.repo_name || ws.repo_id}</span>
+                {summary && (
+                  <span className="font-mono text-[10.5px] tabular-nums inline-flex items-center gap-0.5">
+                    {isMissingDir ? (
+                      <span className="text-[var(--warning)]">
+                        {ws.workspace_mode === 'worktree' ? '已清理' : '目录缺失'}
+                      </span>
+                    ) : summary.fileCount > 0 ? (
+                      <>
+                        <span className="diff-line-add-marker">+{summary.additions}</span>
+                        <span className="diff-line-del-marker">-{summary.deletions}</span>
+                      </>
+                    ) : summary.commitCountAhead > 0 ? (
+                      <span className="text-[var(--ink-muted)]">+{summary.commitCountAhead}笔</span>
+                    ) : (
+                      <span className="text-[var(--ink-muted)]">无改动</span>
+                    )}
+                  </span>
+                )}
+                {stBadge && (
+                  <span className={`px-1 py-0.25 rounded text-[9.5px] font-medium ${stBadge.cls}`}>
+                    {stBadge.text}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+          {readonlyWorkspaces.map((ws) => (
+            <span
+              key={ws.id}
+              className="inline-flex items-center gap-1 h-7 px-2 rounded-md border border-dashed border-[var(--line)] text-[10.5px] text-[var(--ink-muted)] whitespace-nowrap shrink-0"
+              title={`只读参考目录（不参与 Git 交付）：${ws.source_path}`}
+            >
+              <span>只读参考: {ws.repo_name || ws.repo_id}</span>
+            </span>
+          ))}
+        </div>
+      )}
+
       {/* Pinned Global Feedback Strip */}
       {feedback && (
         <div
@@ -2097,13 +2510,13 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
           {/* Row 2: Compact Collapsible Changed Files & Diff Bar (Collapsed by Default) */}
           <DiffViewerSection
-            runId={run.id}
+            runId={deliveryKey || run.id}
             visible={visible}
             diff={diff}
             totalStats={totalStats}
             loadingDiff={loadingDiff}
             canRevert={Boolean(
-              run.worktree_path && run.status !== 'running' && diff?.hasUncommitted
+              activeWorktreePath && run.status !== 'running' && diff?.hasUncommitted
             )}
             revertingPath={revertingPath}
             onRevertFile={handleRevertFile}
@@ -2126,17 +2539,17 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   </h3>
                   <button
                     type="button"
-                    disabled={Boolean(draftingTarget)}
+                    disabled={isDraftingCommit}
                     onClick={() => void handleGenerateDraft('commit')}
                     title="根据当前 Git Diff 自动提炼 Commit Message 与 MR 标题"
                     className="btn-secondary h-7 px-2.5 text-[11px]"
                   >
-                    {draftingTarget === 'commit' ? (
+                    {isDraftingCommit ? (
                       <Loader2 className="w-3 h-3 text-[var(--accent)] animate-spin" />
                     ) : (
                       <Sparkles className="w-3 h-3 text-[var(--accent)]" />
                     )}
-                    <span>{draftingTarget === 'commit' ? '生成中...' : 'AI 生成 Commit'}</span>
+                    <span>{isDraftingCommit ? '生成中...' : 'AI 生成 Commit'}</span>
                   </button>
                 </div>
 
@@ -2161,7 +2574,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     type="text"
                     value={commitMsg}
                     onChange={(e) => {
-                      commitMsgEditSeqRef.current += 1;
+                      bumpCommitEditSeq(deliveryKey);
                       setCommitMsg(e.target.value);
                     }}
                     placeholder="feat(serial): ..."
@@ -2175,7 +2588,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     disabled={
                       Boolean(submitting) ||
                       !commitMsg.trim() ||
-                      !run.worktree_path ||
+                      !activeWorktreePath ||
                       run.status === 'running'
                     }
                     onClick={() => void handleCommitPush(false)}
@@ -2193,7 +2606,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     disabled={
                       Boolean(submitting) ||
                       !commitMsg.trim() ||
-                      !run.worktree_path ||
+                      !activeWorktreePath ||
                       run.status === 'running'
                     }
                     onClick={() => void handleCommitPush(true)}
@@ -2207,7 +2620,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     <span>
                       {submitting === 'push'
                         ? '提交并推送中...'
-                        : `Commit 并推送 ${run.branch_name}`}
+                        : `Commit 并推送 ${activeBranchName}`}
                     </span>
                   </button>
                 </div>
@@ -2252,10 +2665,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   </div>
                 )}
 
-                {run.workspace_mode === 'direct' && (
+                {activeWorkspaceMode === 'direct' && (
                   <div className="text-[11px] text-[var(--warning)] bg-[var(--warning-soft)] border border-[var(--warning-border)] rounded-md px-3 py-1.5 leading-relaxed">
                     当前为「主目录当前分支」直连模式，Commit / Push 直接作用在{' '}
-                    <code className="font-mono font-semibold">{run.branch_name}</code>。
+                    <code className="font-mono font-semibold">{activeBranchName}</code>。
                   </div>
                 )}
               </section>
@@ -2271,7 +2684,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       <GitMerge className="w-3.5 h-3.5 text-[var(--ink-muted)]" />
                       <span>分支集成</span>
                     </h3>
-                    {repo?.codeup_repo_id && (
+                    {activeRepo?.codeup_repo_id && (
                       <div className="inline-flex items-center p-0.5 rounded-md border border-[var(--line)] bg-[var(--surface-subtle)] text-[11px]">
                         <button
                           type="button"
@@ -2301,10 +2714,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
 
                   <button
                     type="button"
-                    disabled={loadingBranches || !(repo?.id || run.repo_id)}
+                    disabled={loadingBranches || !activeRepoId}
                     onClick={() => {
-                      const rid = repo?.id || run.repo_id;
-                      if (rid) void loadRepoBranches(rid, true);
+                      if (activeRepoId) void loadRepoBranches(activeRepoId, true);
                     }}
                     title="执行 git fetch --prune origin 刷新最新远程分支列表"
                     className="inline-flex items-center gap-1 h-7 px-2 rounded text-[11px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-45 cursor-pointer transition"
@@ -2333,21 +2745,21 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                           const alt = recentMergeTargets.find(
                             (b) =>
                               b !== nextSrc &&
-                              !isHardProtectedBranchName(b, repo?.protected_branches)
+                              !isHardProtectedBranchName(b, activeRepo?.protected_branches)
                           );
                           setMergeTargetBranch(alt || '');
                         }
                       }}
                       className="wb-input w-full rounded-md px-2.5 py-1.5 text-xs font-mono cursor-pointer"
                     >
-                      {run.branch_name && (
-                        <option value={run.branch_name}>
-                          {run.branch_name}
-                          {run.workspace_mode === 'direct' ? '（当前分支）' : '（本次运行）'}
+                      {activeBranchName && (
+                        <option value={activeBranchName}>
+                          {activeBranchName}
+                          {activeWorkspaceMode === 'direct' ? '（当前分支）' : '（本次运行）'}
                         </option>
                       )}
-                      {run.base_branch && run.base_branch !== run.branch_name && (
-                        <option value={run.base_branch}>{run.base_branch}（基准分支）</option>
+                      {activeBaseBranch && activeBaseBranch !== activeBranchName && (
+                        <option value={activeBaseBranch}>{activeBaseBranch}（基准分支）</option>
                       )}
                       {otherLocalSourceBranches.length > 0 && (
                         <optgroup label="其他本地分支">
@@ -2502,7 +2914,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                                   常用
                                 </span>
                               )}
-                              {isReleaseBranchName(b.name, repo?.release_branches) && (
+                              {isReleaseBranchName(b.name, activeRepo?.release_branches) && (
                                 <span className="px-1.5 py-0.5 rounded bg-[var(--warning-soft)] text-[var(--warning)] text-[10px]">
                                   发布
                                 </span>
@@ -2518,7 +2930,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       })}
                     </div>
                     <div className="px-3 py-1.5 border-t border-[var(--line-subtle)] bg-[var(--surface-nav)] text-[10.5px] text-[var(--ink-muted)]">
-                      受保护分支规则：{repo?.protected_branches?.trim() || DEFAULT_PROTECTED_BRANCH_SPEC}
+                      受保护分支规则：{activeRepo?.protected_branches?.trim() || DEFAULT_PROTECTED_BRANCH_SPEC}
                     </div>
                   </div>
                 )}
@@ -2529,7 +2941,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     <span className="text-[10.5px] text-[var(--ink-muted)]">快捷目标:</span>
                     {quickTargetBranches.map((branchName) => {
                       const active = effectiveTargetBranch === branchName;
-                      const isRel = isReleaseBranchName(branchName, repo?.release_branches);
+                      const isRel = isReleaseBranchName(branchName, activeRepo?.release_branches);
                       return (
                         <button
                           key={branchName}
@@ -2561,7 +2973,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 )}
 
                 {/* Local Merge Controls */}
-                {(!repo?.codeup_repo_id || integrateMode === 'merge') && (
+                {(!activeRepo?.codeup_repo_id || integrateMode === 'merge') && (
                   <div className="space-y-2.5 pt-0.5">
                     {selectedTargetIsHardProtected && (
                       <div className="text-[11px] text-[var(--danger)] bg-[var(--danger-soft)] border border-[var(--danger-border)] rounded-md px-3 py-2 flex items-start gap-1.5">
@@ -2660,7 +3072,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                                 onClick={handlePromoteFromBase}
                                 className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-[var(--surface-editor)] border border-[var(--success-border)] text-[var(--success)] hover:bg-[var(--surface-hover)] font-medium cursor-pointer transition"
                               >
-                                <span>继续从 {run.base_branch} 合并到发版分支</span>
+                                <span>继续从 {activeBaseBranch} 合并到发版分支</span>
                                 <ArrowRight className="w-3 h-3" />
                               </button>
                             )}
@@ -2685,18 +3097,18 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                 )}
 
                 {/* Codeup MR Controls */}
-                {repo?.codeup_repo_id && integrateMode === 'mr' && (
+                {activeRepo?.codeup_repo_id && integrateMode === 'mr' && (
                   <div className="space-y-2.5 pt-0.5">
                     <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-muted)]">
                       <span className="font-mono truncate">
-                        MR 方向：{effectiveSourceBranch || run.branch_name} →{' '}
+                        MR 方向：{effectiveSourceBranch || activeBranchName} →{' '}
                         {effectiveTargetBranch && effectiveTargetBranch !== effectiveSourceBranch
                           ? effectiveTargetBranch
-                          : run.base_branch}
+                          : activeBaseBranch}
                       </span>
-                      {run.mr_url && (
+                      {activeMrUrl && (
                         <a
-                          href={run.mr_url}
+                          href={activeMrUrl}
                           target="_blank"
                           rel="noreferrer"
                           className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline shrink-0 font-medium"
@@ -2711,7 +3123,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                         type="text"
                         value={mrTitle}
                         onChange={(e) => {
-                          mrTitleEditSeqRef.current += 1;
+                          bumpMrTitleEditSeq(deliveryKey);
                           setMrTitle(e.target.value);
                         }}
                         placeholder="MR 标题"
@@ -2742,6 +3154,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                           commentBodyEditSeqRef.current += 1;
                           const nextVal = e.target.value;
                           setCommentBody(nextVal);
+                          syncRunCommentCache(run.id, nextVal, draftHint.comment);
                           setCommentSynced(
                             Boolean(lastPostedComment) && nextVal.trim() === lastPostedComment
                           );
@@ -2823,7 +3236,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     </div>
                     <button
                       type="button"
-                      disabled={Boolean(draftingTarget)}
+                      disabled={isDraftingComment}
                       onClick={(e) => {
                         e.stopPropagation();
                         setYunxiaoOpen(true);
@@ -2831,12 +3244,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       }}
                       className="btn-secondary h-7 px-2.5 text-[11px] shrink-0"
                     >
-                      {draftingTarget === 'comment' ? (
+                      {isDraftingComment ? (
                         <Loader2 className="w-3 h-3 text-[var(--accent)] animate-spin" />
                       ) : (
                         <Sparkles className="w-3 h-3 text-[var(--accent)]" />
                       )}
-                      <span>{draftingTarget === 'comment' ? '生成中...' : 'AI 生成评论'}</span>
+                      <span>{isDraftingComment ? '生成中...' : 'AI 生成评论'}</span>
                     </button>
                   </div>
 
@@ -2847,15 +3260,16 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                           <label className="text-[11px] font-medium text-[var(--ink-secondary)]">
                             评论内容（Markdown）
                           </label>
-                          {run.mr_url && !commentBody.includes(run.mr_url) && (
+                          {activeMrUrl && !commentBody.includes(activeMrUrl) && (
                             <button
                               type="button"
                               onClick={() => {
-                                setCommentBody((prev) =>
-                                  prev.trim()
-                                    ? `${prev.trim()}\n\nMR 链接：${run.mr_url}`
-                                    : `MR 链接：${run.mr_url}`
-                                );
+                                commentBodyEditSeqRef.current += 1;
+                                const nextVal = commentBody.trim()
+                                  ? `${commentBody.trim()}\n\nMR 链接：${activeMrUrl}`
+                                  : `MR 链接：${activeMrUrl}`;
+                                setCommentBody(nextVal);
+                                syncRunCommentCache(run.id, nextVal, draftHint.comment);
                                 setCommentSynced(false);
                               }}
                               className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
@@ -2883,6 +3297,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                           commentBodyEditSeqRef.current += 1;
                           const nextVal = e.target.value;
                           setCommentBody(nextVal);
+                          syncRunCommentCache(run.id, nextVal, draftHint.comment);
                           setCommentSynced(
                             Boolean(lastPostedComment) && nextVal.trim() === lastPostedComment
                           );
@@ -2970,6 +3385,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   <p className="text-[11px] text-[var(--ink-muted)] mt-0.5 leading-relaxed">
                     Reviewer ({reviewRunner.toUpperCase()}) ⇄ Coder ({run.runner.toUpperCase()}
                     )，启动后自动跳转「执行会话」实时观看。
+                    {isMultiGit && (
+                      <span className="text-[var(--accent)] font-medium">
+                        {' '}
+                        本次将聚合审查全部 {writableGitWorkspaces.length} 个可写 Git 仓库的改动。
+                      </span>
+                    )}
                   </p>
                 </div>
 
@@ -3072,10 +3493,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       className="wb-input h-7 rounded-md px-2 text-xs cursor-pointer"
                     >
                       <option value="full">
-                        全量需求{diff ? ` (${diff.files.length} 文件)` : ''}
+                        全量需求{diff || workspaceDiffSummaries.length > 0 ? ` (${aggregatedFullFileCount} 文件)` : ''}
                       </option>
                       <option value="uncommitted">
-                        仅未提交改动{diff ? ` (${effectiveUncommittedCount} 文件)` : ''}
+                        仅未提交改动{diff || workspaceDiffSummaries.length > 0 ? ` (${effectiveUncommittedCount} 文件)` : ''}
                       </option>
                     </select>
                   </div>
@@ -3205,8 +3626,8 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     type="button"
                     disabled={
                       startingReview ||
-                      !run.worktree_path ||
-                      !diff ||
+                      (!activeWorktreePath && !run.worktree_path) ||
+                      (!diff && workspaceDiffSummaries.length === 0) ||
                       reviewScopeFileCount === 0 ||
                       run.status === 'running'
                     }

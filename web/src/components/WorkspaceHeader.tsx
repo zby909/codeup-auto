@@ -613,7 +613,12 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
                             : r.status === 'failed'
                               ? '失败'
                               : r.status);
-                  const envOrBranch = r.test_env_name || r.branch_name || runRepoName || r.id.slice(0, 6);
+                  const linkedCount = Math.max(0, (r.workspaces?.length || 0) - 1);
+                  const envOrBranch =
+                    r.test_env_name ||
+                    (linkedCount > 0 && runRepoName
+                      ? `${runRepoName}+${linkedCount}`
+                      : r.branch_name || runRepoName || r.id.slice(0, 6));
                   return (
                     <option key={r.id} value={r.id}>
                       {ts} · {r.runner.toUpperCase()} · {envOrBranch} ({statusTag})

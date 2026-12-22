@@ -92,6 +92,13 @@ export function openWorktreeExternally(
   if (!worktreePath || !fs.existsSync(worktreePath)) {
     throw new Error('目标工作目录不存在或已被清理');
   }
+  const isWorkspaceFile =
+    target === 'vscode' &&
+    worktreePath.toLowerCase().endsWith('.code-workspace') &&
+    fs.statSync(worktreePath).isFile();
+  if (!isWorkspaceFile && target !== 'vscode' && !fs.statSync(worktreePath).isDirectory()) {
+    throw new Error('目标工作路径不是有效目录');
+  }
 
   if (process.platform === 'win32') {
     const winPath = path.win32.resolve(worktreePath);
@@ -332,6 +339,7 @@ export function resolveAllowedRunLocalFile(opts: {
   runId: string;
   worktreePath?: string;
   repoLocalPath?: string;
+  extraWorkspaceRoots?: string[];
   rawHref: string;
   kind: 'image' | 'code';
 }): { ok: true; file: ResolvedRunLocalFile } | { ok: false; status: number; error: string } {
@@ -352,6 +360,7 @@ export function resolveAllowedRunLocalFile(opts: {
       [
         opts.worktreePath || '',
         opts.repoLocalPath || '',
+        ...(opts.extraWorkspaceRoots || []),
         runAssetsDir,
         UPLOADS_DIR,
         os.tmpdir(),

@@ -256,23 +256,29 @@ export function isProtectedBranch(branch: string, rules?: BranchProtectionRules)
   return isHardProtectedBranch(branch, rules) || isReleaseBranch(branch, rules);
 }
 
+export type QuickPromptSource = 'system' | 'custom';
+
 export interface QuickPromptPreset {
   label: string;
   text: string;
+  source?: QuickPromptSource;
 }
 
 export const DEFAULT_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
   {
     label: '仅前端（接口先 Mock）',
     text: '仅负责前端实现；若后端接口尚未就绪，请先按需求定义清晰 TypeScript 类型与 Mock 占位，并在方案中列出接口契约。',
+    source: 'system',
   },
   {
     label: '最小范围修改',
     text: '请严格控制修改范围，不做无关文件格式化或重构，保持项目既有代码风格与公共组件复用。',
+    source: 'system',
   },
   {
     label: '浏览器测试复用调试端口',
     text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
+    source: 'system',
   },
 ];
 
@@ -280,22 +286,27 @@ export const DEFAULT_REVIEW_PROMPT_PRESETS: QuickPromptPreset[] = [
   {
     label: '禁止过度防御',
     text: '严禁过度防御性编程：不要为极窄时序窗口或低概率假设场景扩写兜底代码，禁止顺着上轮修复继续套娃加复杂度，也不要为小概率边界去牵连改动无关组件；修补成本远大于收益的边缘风险请直接放行或采用最简局部方案。',
+    source: 'system',
   },
   {
     label: '只查阻塞 Bug 忽略风格',
     text: '仅报告会导致功能错误、数据错乱、类型报错或回归的阻塞问题，忽略纯代码风格偏好。',
+    source: 'system',
   },
   {
     label: '核对需求有无遗漏',
     text: '逐条核对本次代码改动是否完整覆盖工作项需求与验收点，指出任何遗漏或偏差。',
+    source: 'system',
   },
   {
     label: '严查空值与边界态',
     text: '重点检查空数据、分页切换、异步竞态、接口失败重试与权限边界，防止运行时崩溃。',
+    source: 'system',
   },
   {
     label: '检查性能与重复请求',
     text: '重点排查是否存在不必要的重复接口请求、全量重渲染或内存/监听泄漏风险。',
+    source: 'system',
   },
 ];
 
@@ -303,22 +314,27 @@ export const DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
   {
     label: '按步骤实测并留关键截图',
     text: '严格按用例的前置条件、操作步骤与预期结果逐条实测，关键页面状态和失败现场必须截图保存到当前工作目录，并在结果表格中逐条附截图链接。',
+    source: 'system',
   },
   {
     label: '新开独立浏览器并行验证',
     text: '请新开独立空白浏览器（非无头可见窗口）执行本用例，不要复用本机共享调试端口，避免与其他并行测试窗口冲突。',
+    source: 'system',
   },
   {
     label: '浏览器测试复用调试端口',
     text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
+    source: 'system',
   },
   {
     label: '重点校验接口参数与返回码',
     text: '实测过程中同步观察 Network 请求或通过 Apifox CLI 核对接口请求参数、HTTP 状态码与响应体，若接口数据异常请记录具体 URL、Payload 与返回内容。',
+    source: 'system',
   },
   {
     label: '输出结构化缺陷复现说明',
     text: '若本条用例实测失败，请额外输出一段可直接提缺陷单的结构化复现说明（含测试环境、前置条件、复现步骤、预期结果、实际结果与关键截图路径）。',
+    source: 'system',
   },
 ];
 
@@ -337,6 +353,7 @@ export function sanitizeQuickPromptPresets(input: unknown): QuickPromptPreset[] 
     }
     const rawLabel = (item as Record<string, unknown>).label;
     const rawText = (item as Record<string, unknown>).text;
+    const rawSource = (item as Record<string, unknown>).source;
     const label = typeof rawLabel === 'string' ? rawLabel.trim() : '';
     const text = typeof rawText === 'string' ? rawText.trim() : '';
     if (!label || !text) {
@@ -348,7 +365,9 @@ export function sanitizeQuickPromptPresets(input: unknown): QuickPromptPreset[] 
     if (text.length > 1000) {
       throw new Error(`快捷指令「${label}」的正文不能超过 1000 字`);
     }
-    result.push({ label, text });
+    const source: QuickPromptSource | undefined =
+      rawSource === 'system' || rawSource === 'custom' ? rawSource : undefined;
+    result.push(source ? { label, text, source } : { label, text });
   }
   return result;
 }
@@ -359,12 +378,12 @@ export function parseQuickPromptPresets(
 ): QuickPromptPreset[] {
   const trimmed = (raw || '').trim();
   if (!trimmed) {
-    return defaults.map((item) => ({ ...item }));
+    return defaults.map((item) => ({ ...item, source: 'system' }));
   }
   try {
     const parsed = JSON.parse(trimmed);
     if (!Array.isArray(parsed)) {
-      return defaults.map((item) => ({ ...item }));
+      return defaults.map((item) => ({ ...item, source: 'system' }));
     }
     return parsed
       .filter(
@@ -375,13 +394,19 @@ export function parseQuickPromptPresets(
           typeof (item as Record<string, unknown>).text === 'string' &&
           Boolean((item as Record<string, unknown>).label && (item as Record<string, unknown>).text)
       )
-      .map((item) => ({
-        label: item.label.trim().slice(0, 40),
-        text: item.text.trim().slice(0, 1000),
-      }))
+      .map((item) => {
+        const rawSrc = (item as unknown as Record<string, unknown>).source;
+        const source: QuickPromptSource | undefined =
+          rawSrc === 'system' || rawSrc === 'custom' ? rawSrc : undefined;
+        return {
+          label: item.label.trim().slice(0, 40),
+          text: item.text.trim().slice(0, 1000),
+          ...(source ? { source } : {}),
+        };
+      })
       .filter((item) => item.label && item.text)
       .slice(0, 20);
   } catch {
-    return defaults.map((item) => ({ ...item }));
+    return defaults.map((item) => ({ ...item, source: 'system' }));
   }
 }

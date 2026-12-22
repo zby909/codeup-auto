@@ -1,4 +1,5 @@
 export {
+  isSameOrChildPath,
   redactSecretsInGitText,
   runGit,
   type GitCommandResult,
@@ -35,9 +36,14 @@ export {
   deleteWorktreeRegistryEntry,
   getWorktreeRegistryEntry,
   hasLocalIgnoredChanges,
+  hasManagedContainerMarker,
+  isManagedContainerPath,
   isManagedWorktreePath,
   isWorktreesRootSafeDirectory,
+  MANAGED_CONTAINER_MARKER_FILE,
+  removeEmptyManagedContainerDir,
   unlinkRecordedWorktreeNodeModules,
+  writeManagedContainerMarker,
   type WorktreeRegistryEntry,
 } from './worktree-registry.js';
 export {
@@ -50,7 +56,14 @@ export {
   type NodePackageManager,
   type WorktreeDepsDetection,
 } from './deps.js';
-export { cleanupWorktree, createTaskWorktree, prepareDirectWorkspace } from './worktree.js';
+export {
+  cleanupWorktree,
+  createMultiTaskWorktrees,
+  createTaskWorktree,
+  prepareDirectWorkspace,
+  type CreatedMultiWorktreeItem,
+  type MultiWorktreeCreateTarget,
+} from './worktree.js';
 export {
   getGitHeadOid,
   getWorktreeDiff,

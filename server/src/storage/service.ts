@@ -9,20 +9,25 @@ import {
   WORKTREES_DIR,
 } from '../config.js';
 import {
+  clearRunWorkspaceWorktreePathIfMatches,
   getDbPath,
   getDbStats,
   getRepoById,
   getRunById,
+  getRunWorkspaceById,
   hasStoredRunFollowups,
   isUploadFilenameReferenced,
   listAllRunFollowupQueueItems,
   listAllRuns,
+  listAllRunWorkspaces,
   listAllWorkitemPrefs,
   listRepos,
   listUserEventMetaStrings,
   updateRunRecord,
+  updateRunWorkspace,
   vacuumDatabase,
   type RunRecord,
+  type RunWorkspaceRecord,
 } from '../db/index.js';
 import {
   cleanupOrphanMergeWorktrees,
@@ -32,11 +37,15 @@ import {
   getWorktreeRegistryEntry,
   hasDirtyWorktree,
   hasLocalIgnoredChanges,
+  hasManagedContainerMarker,
   inspectWorktreeDotGit,
   isLinkedWorktreeDir,
+  isManagedContainerPath,
   isManagedWorktreePath,
   isWorktreesRootSafeDirectory,
   isRegisteredWorktreeOfRepo,
+  MANAGED_CONTAINER_MARKER_FILE,
+  removeEmptyManagedContainerDir,
   runGit,
   unlinkRecordedWorktreeNodeModules,
   type MergeArtifactsSummary,
@@ -50,6 +59,7 @@ import {
 } from '../runners/manager.js';
 import {
   acquireRepoSharedMetaOp,
+  acquireRunControlLock,
   acquireWorkspaceWriteLock,
   getPendingRunStartCount,
   isRepoCommonMergeActive,
@@ -88,6 +98,9 @@ export interface StorageWorktreeItem {
   protectionReason: string;
   canManualForceDelete: boolean;
   runId?: string;
+  workspaceId?: string;
+  repoName?: string;
+  containerName?: string;
   workitemSerial?: string;
   runStatus?: string;
   branchName?: string;
@@ -447,11 +460,53 @@ export type BatchCleanupWorktreeReason =
  * state, verifies strict ownership via `git worktree list --porcelain`, and performs a
  * non-force `git worktree remove` (never falling back to recursive `rmSync`).
  */
+/**
+ * Strictly verifies that `dirPath` is an authentic workbench-created multi-workspace container
+ * (NOT a regular single-repo worktree whose serial happens to start with `ws-`, and NOT a random directory).
+ */
+function isVerifiedManagedContainerDir(dirPath: string, knownContainerRun?: RunRecord): boolean {
+  if (!isManagedContainerPath(dirPath)) return false;
+  try {
+    const st = fs.lstatSync(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  // A real Git worktree or repo has a `.git` file/dir — NEVER treat it as a multi-workspace container (P0-03)
+  if (inspectWorktreeDotGit(dirPath) !== 'missing') return false;
+  if (hasManagedContainerMarker(dirPath)) return true;
+  if (knownContainerRun) return true;
+  const dirNorm = normPath(dirPath);
+  if (
+    listAllRuns().some(
+      (r) => r.workspace_root_path && normPath(r.workspace_root_path) === dirNorm
+    )
+  ) {
+    return true;
+  }
+  try {
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const ent of entries) {
+      if (ent.name === MANAGED_CONTAINER_MARKER_FILE || ent.isSymbolicLink() || !ent.isDirectory()) {
+        continue;
+      }
+      const reg = getWorktreeRegistryEntry(path.join(dirPath, ent.name));
+      if (reg?.containerPath && normPath(reg.containerPath) === dirNorm) {
+        return true;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
 export async function tryBatchCleanupWorktree(opts: {
   worktreePath: string;
   runId?: string;
+  workspaceId?: string;
 }): Promise<{ removed: boolean; reason?: BatchCleanupWorktreeReason; detail?: string }> {
-  const { worktreePath, runId } = opts;
+  const { worktreePath, runId, workspaceId } = opts;
   if (!isDataDirOwnedByDb(getDbPath())) {
     return { removed: false, reason: 'data_dir_mismatch' };
   }
@@ -466,12 +521,45 @@ export async function tryBatchCleanupWorktree(opts: {
     return { removed: false, reason: 'active' };
   }
 
+  let releaseRunControl: (() => void) | null = null;
   try {
-    const freshRun = runId ? getRunById(runId) : undefined;
-    if (freshRun) {
-      if (freshRun.workspace_mode === 'direct') {
-        return { removed: false, reason: 'protected_path' };
+    const resolvedNorm = normPath(worktreePath);
+    let matchedWs: RunWorkspaceRecord | undefined;
+    if (runId && workspaceId) {
+      const byId = getRunWorkspaceById(runId, workspaceId);
+      // P1-08: Verify current DB binding STILL points to `worktreePath` (prevent wiping recreated worktree!)
+      if (!byId || !byId.worktree_path || normPath(byId.worktree_path) !== resolvedNorm) {
+        return { removed: false, reason: 'unverified_ownership' };
       }
+      matchedWs = byId;
+    } else {
+      matchedWs = listAllRunWorkspaces().find(
+        (w) => w.worktree_path && normPath(w.worktree_path) === resolvedNorm
+      );
+    }
+    const effectiveRunId = runId || matchedWs?.run_id;
+    if (effectiveRunId) {
+      try {
+        releaseRunControl = acquireRunControlLock(effectiveRunId, '批量清理 Worktree');
+      } catch {
+        return { removed: false, reason: 'active' };
+      }
+    }
+    // Re-read after acquiring runControlLock so recreate/delivery cannot race past us
+    if (matchedWs) {
+      const recheckedWs = getRunWorkspaceById(matchedWs.run_id, matchedWs.id);
+      if (
+        !recheckedWs ||
+        !recheckedWs.worktree_path ||
+        normPath(recheckedWs.worktree_path) !== resolvedNorm
+      ) {
+        return { removed: false, reason: 'unverified_ownership' };
+      }
+      matchedWs = recheckedWs;
+    }
+    const freshRun = effectiveRunId ? getRunById(effectiveRunId) : undefined;
+
+    if (freshRun) {
       if (
         isRunActive(freshRun.id) ||
         freshRun.status === 'running' ||
@@ -487,9 +575,36 @@ export async function tryBatchCleanupWorktree(opts: {
       }
     }
 
+    // Handle empty managed multi-workspace container (`ws-*`) safely without recursive rm
+    if (isVerifiedManagedContainerDir(worktreePath)) {
+      const containerOwners = listAllRuns().filter(
+        (r) => r.workspace_root_path && normPath(r.workspace_root_path) === resolvedNorm
+      );
+      const activeSet = new Set(getActiveRunIds());
+      for (const owner of containerOwners) {
+        if (isRunProtected(owner, activeSet)) {
+          return { removed: false, reason: 'active' };
+        }
+      }
+      if (removeEmptyManagedContainerDir(worktreePath)) {
+        for (const owner of containerOwners) {
+          updateAndBroadcastRun(owner.id, { workspace_root_path: '' }, { preserveUpdatedAt: true });
+        }
+        return { removed: true };
+      }
+      return { removed: false, reason: 'protected_path', detail: 'container_not_empty' };
+    }
+
+    if (matchedWs) {
+      if (matchedWs.workspace_mode === 'direct' || matchedWs.access === 'readonly') {
+        return { removed: false, reason: 'protected_path' };
+      }
+    } else if (freshRun && freshRun.workspace_mode === 'direct') {
+      return { removed: false, reason: 'protected_path' };
+    }
+
     const registeredRepos = listRepos();
     const liveRegisteredSet = collectRegisteredRepoPaths();
-    const resolvedNorm = normPath(worktreePath);
     const realNorm = tryRealNormPath(worktreePath);
     if (
       liveRegisteredSet.has(resolvedNorm) ||
@@ -510,6 +625,9 @@ export async function tryBatchCleanupWorktree(opts: {
       if (freshRun && regEntry.runId && regEntry.runId !== freshRun.id) {
         return { removed: false, reason: 'unverified_ownership' };
       }
+      if (matchedWs && regEntry.workspaceId && regEntry.workspaceId !== matchedWs.id) {
+        return { removed: false, reason: 'unverified_ownership' };
+      }
       if ((await hasDirtyWorktree(worktreePath)) || (await hasLocalIgnoredChanges(worktreePath))) {
         return { removed: false, reason: 'dirty' };
       }
@@ -517,14 +635,16 @@ export async function tryBatchCleanupWorktree(opts: {
 
     // Resolve owning main repo strictly via `git worktree list --porcelain`
     let ownerRepoPath = '';
-    if (freshRun) {
-      const repo = getRepoById(freshRun.repo_id);
+    const candidateRepoId = matchedWs?.repo_id || freshRun?.repo_id || '';
+    if (candidateRepoId) {
+      const repo = getRepoById(candidateRepoId);
       if (repo?.local_path && fs.existsSync(repo.local_path)) {
         if (!dirExists || (await isRegisteredWorktreeOfRepo(repo.local_path, worktreePath))) {
           ownerRepoPath = repo.local_path;
         }
       }
-    } else if (dirExists) {
+    }
+    if (!ownerRepoPath && dirExists) {
       for (const repo of registeredRepos) {
         if (repo.local_path && (await isRegisteredWorktreeOfRepo(repo.local_path, worktreePath))) {
           ownerRepoPath = repo.local_path;
@@ -546,12 +666,18 @@ export async function tryBatchCleanupWorktree(opts: {
       return { removed: false, reason: 'active' };
     }
 
-    const res = await cleanupWorktree(ownerRepoPath, worktreePath, freshRun?.branch_name, false, {
-      force: false,
-      registeredRepoPaths: registeredRepos.map((r) => r.local_path),
-      expectedRunId: freshRun?.id,
-      requireRegistry: true,
-    });
+    const res = await cleanupWorktree(
+      ownerRepoPath,
+      worktreePath,
+      matchedWs?.branch_name || freshRun?.branch_name,
+      false,
+      {
+        force: false,
+        registeredRepoPaths: registeredRepos.map((r) => r.local_path),
+        expectedRunId: freshRun?.id,
+        requireRegistry: true,
+      }
+    );
     if (!res.removed) {
       const mappedReason: BatchCleanupWorktreeReason =
         res.reason === 'repo_merge_active'
@@ -568,11 +694,31 @@ export async function tryBatchCleanupWorktree(opts: {
       return { removed: false, reason: mappedReason, detail: res.reason };
     }
 
-    if (freshRun) {
-      updateAndBroadcastRun(freshRun.id, { worktree_path: '' });
+    const parentDir = path.dirname(path.resolve(worktreePath));
+    const removedEmptyContainer =
+      isManagedContainerPath(parentDir) && removeEmptyManagedContainerDir(parentDir);
+
+    if (matchedWs) {
+      // P1-08: Conditional DB clear — only clears if current DB worktree_path still equals `worktreePath`
+      clearRunWorkspaceWorktreePathIfMatches(matchedWs.run_id, matchedWs.id, worktreePath, {
+        clearContainerPath: removedEmptyContainer ? parentDir : undefined,
+      });
+      if (freshRun) {
+        updateAndBroadcastRun(freshRun.id, {}, { preserveUpdatedAt: true });
+      }
+    } else if (freshRun && freshRun.worktree_path && normPath(freshRun.worktree_path) === resolvedNorm) {
+      updateAndBroadcastRun(freshRun.id, {
+        worktree_path: '',
+        ...(removedEmptyContainer &&
+        freshRun.workspace_root_path &&
+        normPath(freshRun.workspace_root_path) === normPath(parentDir)
+          ? { workspace_root_path: '' }
+          : {}),
+      });
     }
     return { removed: true };
   } finally {
+    releaseRunControl?.();
     releaseLock();
   }
 }
@@ -586,6 +732,8 @@ interface ScannedWorktree {
   protectionReason: string;
   canManualForceDelete: boolean;
   run?: RunRecord;
+  workspace?: RunWorkspaceRecord;
+  containerName?: string;
 }
 
 interface ScannedEntry {
@@ -605,6 +753,8 @@ async function scanStorageInternals() {
   const runById = new Map<string, RunRecord>();
   const protectedRunIds = new Set<string>();
   const runByWorktreePath = new Map<string, RunRecord>();
+  const runByContainerPath = new Map<string, RunRecord>();
+  const wsByWorktreePath = new Map<string, RunWorkspaceRecord>();
 
   for (const run of runs) {
     runById.set(run.id, run);
@@ -614,12 +764,189 @@ async function scanStorageInternals() {
     if (run.worktree_path && run.workspace_mode !== 'direct') {
       runByWorktreePath.set(normPath(run.worktree_path), run);
     }
+    if (run.workspace_root_path) {
+      runByContainerPath.set(normPath(run.workspace_root_path), run);
+    }
+  }
+  for (const ws of listAllRunWorkspaces()) {
+    if (ws.worktree_path && ws.workspace_mode !== 'direct' && ws.access === 'write') {
+      wsByWorktreePath.set(normPath(ws.worktree_path), ws);
+    }
   }
 
   // 1. Worktrees (never scan/delete through a symlinked or junctioned WORKTREES_DIR root)
   const registeredRepoPaths = collectRegisteredRepoPaths();
   const worktrees: ScannedWorktree[] = [];
   const wtRootCheck = isWorktreesRootSafeDirectory();
+
+  const inspectWorktreeEntry = async (
+    ent: fs.Dirent,
+    fullPath: string,
+    displayName: string,
+    containerName?: string,
+    containerRun?: RunRecord
+  ): Promise<void> => {
+    const matchedWs = wsByWorktreePath.get(normPath(fullPath));
+    const matchedRun =
+      (matchedWs ? runById.get(matchedWs.run_id) : undefined) ||
+      runByWorktreePath.get(normPath(fullPath)) ||
+      containerRun;
+    let isProtected = false;
+    let protectionCode: StorageWorktreeProtectionCode = 'cleanable';
+    let protectionReason = '可安全自动清理';
+    let canManualForceDelete = true;
+
+    const suffixCheckName = containerName || ent.name;
+    const matchesActiveSuffix = activeIds.some(
+      (aid) =>
+        ent.name.endsWith(`-${aid}`) ||
+        ent.name.endsWith(`-${aid.slice(0, 6)}`) ||
+        suffixCheckName.endsWith(`-${aid}`) ||
+        suffixCheckName.endsWith(`-${aid.slice(0, 6)}`)
+    );
+    const dotGitKind = ent.isSymbolicLink() ? 'invalid' : inspectWorktreeDotGit(fullPath);
+
+    // Hard safety rails first: NEVER touch symlinks, non-dirs, registered repos, or standalone `.git/` repos
+    if (ent.isSymbolicLink()) {
+      isProtected = true;
+      protectionCode = 'protected_repo';
+      protectionReason = '顶层符号链接，禁止删除';
+      canManualForceDelete = false;
+    } else if (!ent.isDirectory()) {
+      isProtected = true;
+      protectionCode = 'protected_repo';
+      protectionReason = '非目录条目，受保护跳过';
+      canManualForceDelete = false;
+    } else if (overlapsRegisteredRepo(fullPath, registeredRepoPaths)) {
+      isProtected = true;
+      protectionCode = 'protected_repo';
+      protectionReason = '与已注册主仓库路径重叠，禁止删除';
+      canManualForceDelete = false;
+    } else if (dotGitKind === 'standalone_dir') {
+      isProtected = true;
+      protectionCode = 'protected_repo';
+      protectionReason = '独立 Git 仓库（含 .git 目录），禁止删除';
+      canManualForceDelete = false;
+    } else if (dotGitKind === 'invalid') {
+      isProtected = true;
+      protectionCode = 'protected_repo';
+      protectionReason = '目录结构异常（非受管 Worktree），受保护跳过';
+      canManualForceDelete = false;
+    } else if (
+      (matchedRun && (activeSet.has(matchedRun.id) || matchedRun.status === 'running')) ||
+      (!matchedRun && matchesActiveSuffix)
+    ) {
+      isProtected = true;
+      protectionCode = 'active';
+      protectionReason = '任务正在运行中，禁止清理';
+      canManualForceDelete = false;
+    } else if (dotGitKind === 'missing') {
+      // Broken/half-cleaned orphan directory with NO `.git` entry at all (e.g. interrupted cleanup)
+      isProtected = true;
+      protectionCode = 'broken_orphan';
+      protectionReason = '残留孤儿目录（缺少 .git 指针，自动瘦身跳过）';
+      canManualForceDelete = true;
+    } else if (matchedRun && matchedRun.status === 'waiting_review') {
+      isProtected = true;
+      protectionCode = 'waiting_review';
+      protectionReason = '任务待验收中（如需放弃可手动清理）';
+      canManualForceDelete = true;
+    } else if (matchedRun && hasProtectedCrossCheckpoint(matchedRun)) {
+      isProtected = true;
+      protectionCode = 'resumable';
+      protectionReason = '含可恢复的交叉审查断点';
+      canManualForceDelete = true;
+    } else if (matchedRun && hasStoredRunFollowups(matchedRun.id)) {
+      isProtected = true;
+      protectionCode = 'queued';
+      protectionReason = '存在待执行追问队列，请先处理队列';
+      canManualForceDelete = false;
+    }
+
+    if (!isProtected && !matchedRun) {
+      // Protect freshly created or in-flight worktrees whose worktree_path has not yet been written to SQLite
+      try {
+        const st = fs.statSync(fullPath);
+        if (now - st.mtimeMs < UPLOAD_GRACE_MS) {
+          isProtected = true;
+          protectionCode = 'grace_period';
+          protectionReason = '创建未满 30 分钟，自动瘦身暂保护';
+          canManualForceDelete = true;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // Protect ALL worktrees (including completed ones!) that have uncommitted changes,
+    // modified copied ignored files, resumable checkpoints, or missing/mismatched creation registry
+    if (!isProtected) {
+      const regEntry = getWorktreeRegistryEntry(fullPath);
+      if (!regEntry) {
+        isProtected = true;
+        protectionCode = 'legacy_unregistered';
+        const legacyDirty = await hasDirtyWorktree(fullPath);
+        protectionReason = legacyDirty
+          ? '旧版本创建（无登记册）且含未提交改动'
+          : '旧版本创建（无登记册记录，工作区干净）';
+        canManualForceDelete = true;
+      } else if (regEntry.runId && activeSet.has(regEntry.runId)) {
+        isProtected = true;
+        protectionCode = 'active';
+        protectionReason = '登记册关联的任务正在运行中，禁止清理';
+        canManualForceDelete = false;
+      } else if (matchedRun && regEntry.runId && regEntry.runId !== matchedRun.id) {
+        isProtected = true;
+        protectionCode = 'ownership_mismatch';
+        protectionReason = '目录归属与任务记录不一致，自动瘦身跳过';
+        canManualForceDelete = true;
+      } else if ((await hasDirtyWorktree(fullPath)) || (await hasLocalIgnoredChanges(fullPath))) {
+        isProtected = true;
+        protectionCode = 'dirty';
+        protectionReason = '含未提交改动或新增本地文件';
+        canManualForceDelete = true;
+      } else {
+        // Verify actual ownership by a registered main repo before marking cleanable
+        let verifiedOwner = false;
+        const ownerRepoId = matchedWs?.repo_id || matchedRun?.repo_id || '';
+        if (ownerRepoId) {
+          const ownerRepo = getRepoById(ownerRepoId);
+          if (ownerRepo?.local_path) {
+            verifiedOwner = await isRegisteredWorktreeOfRepo(ownerRepo.local_path, fullPath);
+          }
+        }
+        if (!verifiedOwner) {
+          for (const repo of listRepos()) {
+            if (repo.local_path && (await isRegisteredWorktreeOfRepo(repo.local_path, fullPath))) {
+              verifiedOwner = true;
+              break;
+            }
+          }
+        }
+        if (!verifiedOwner) {
+          isProtected = true;
+          protectionCode = 'unverified_owner';
+          protectionReason = '未在已注册主仓库的 worktree 列表中找到归属';
+          canManualForceDelete = true;
+        }
+      }
+    }
+
+    const bytes = await calcEntryBytesSafe(fullPath);
+    worktrees.push({
+      name: displayName,
+      fullPath,
+      bytes,
+      protected: isProtected,
+      protectionCode,
+      protectionReason,
+      canManualForceDelete,
+      run: matchedRun,
+      workspace: matchedWs,
+      containerName,
+    });
+  };
+
   if (wtRootCheck.ok) {
     let entries: fs.Dirent[] = [];
     try {
@@ -629,152 +956,90 @@ async function scanStorageInternals() {
     }
     for (const ent of entries) {
       const fullPath = path.join(WORKTREES_DIR, ent.name);
-      const matchedRun = runByWorktreePath.get(normPath(fullPath));
-      let isProtected = false;
-      let protectionCode: StorageWorktreeProtectionCode = 'cleanable';
-      let protectionReason = '可安全自动清理';
-      let canManualForceDelete = true;
-
-      const matchesActiveSuffix = activeIds.some(
-        (aid) => ent.name.endsWith(`-${aid}`) || ent.name.endsWith(`-${aid.slice(0, 6)}`)
-      );
-      const dotGitKind = ent.isSymbolicLink() ? 'invalid' : inspectWorktreeDotGit(fullPath);
-
-      // Hard safety rails first: NEVER touch symlinks, non-dirs, registered repos, or standalone `.git/` repos
-      if (ent.isSymbolicLink()) {
-        isProtected = true;
-        protectionCode = 'protected_repo';
-        protectionReason = '顶层符号链接，禁止删除';
-        canManualForceDelete = false;
-      } else if (!ent.isDirectory()) {
-        isProtected = true;
-        protectionCode = 'protected_repo';
-        protectionReason = '非目录条目，受保护跳过';
-        canManualForceDelete = false;
-      } else if (overlapsRegisteredRepo(fullPath, registeredRepoPaths)) {
-        isProtected = true;
-        protectionCode = 'protected_repo';
-        protectionReason = '与已注册主仓库路径重叠，禁止删除';
-        canManualForceDelete = false;
-      } else if (dotGitKind === 'standalone_dir') {
-        isProtected = true;
-        protectionCode = 'protected_repo';
-        protectionReason = '独立 Git 仓库（含 .git 目录），禁止删除';
-        canManualForceDelete = false;
-      } else if (dotGitKind === 'invalid') {
-        isProtected = true;
-        protectionCode = 'protected_repo';
-        protectionReason = '目录结构异常（非受管 Worktree），受保护跳过';
-        canManualForceDelete = false;
-      } else if (
-        (matchedRun && (activeSet.has(matchedRun.id) || matchedRun.status === 'running')) ||
-        (!matchedRun && matchesActiveSuffix)
+      // Inspect verified managed multi-workspace container (`ws-*`) children instead of misclassifying the container as `broken_orphan`
+      const containerRun = runByContainerPath.get(normPath(fullPath));
+      if (
+        !ent.isSymbolicLink() &&
+        ent.isDirectory() &&
+        !overlapsRegisteredRepo(fullPath, registeredRepoPaths) &&
+        isVerifiedManagedContainerDir(fullPath, containerRun)
       ) {
-        isProtected = true;
-        protectionCode = 'active';
-        protectionReason = '任务正在运行中，禁止清理';
-        canManualForceDelete = false;
-      } else if (dotGitKind === 'missing') {
-        // Broken/half-cleaned orphan directory with NO `.git` entry at all (e.g. interrupted cleanup)
-        isProtected = true;
-        protectionCode = 'broken_orphan';
-        protectionReason = '残留孤儿目录（缺少 .git 指针，自动瘦身跳过）';
-        canManualForceDelete = true;
-      } else if (matchedRun && matchedRun.status === 'waiting_review') {
-        isProtected = true;
-        protectionCode = 'waiting_review';
-        protectionReason = '任务待验收中（如需放弃可手动清理）';
-        canManualForceDelete = true;
-      } else if (matchedRun && hasProtectedCrossCheckpoint(matchedRun)) {
-        isProtected = true;
-        protectionCode = 'resumable';
-        protectionReason = '含可恢复的交叉审查断点';
-        canManualForceDelete = true;
-      } else if (matchedRun && hasStoredRunFollowups(matchedRun.id)) {
-        isProtected = true;
-        protectionCode = 'queued';
-        protectionReason = '存在待执行追问队列，请先处理队列';
-        canManualForceDelete = false;
-      }
-
-      if (!isProtected && !matchedRun) {
-        // Protect freshly created or in-flight worktrees whose worktree_path has not yet been written to SQLite
+        let childEntries: fs.Dirent[] = [];
         try {
-          const st = fs.statSync(fullPath);
-          if (now - st.mtimeMs < UPLOAD_GRACE_MS) {
-            isProtected = true;
-            protectionCode = 'grace_period';
-            protectionReason = '创建未满 30 分钟，自动瘦身暂保护';
-            canManualForceDelete = true;
-          }
+          childEntries = (await fs.promises.readdir(fullPath, { withFileTypes: true })).filter(
+            (c) => c.name !== MANAGED_CONTAINER_MARKER_FILE
+          );
         } catch {
-          // ignore
+          childEntries = [];
         }
-      }
-
-      // Protect ALL worktrees (including completed ones!) that have uncommitted changes,
-      // modified copied ignored files, resumable checkpoints, or missing/mismatched creation registry
-      if (!isProtected) {
-        const regEntry = getWorktreeRegistryEntry(fullPath);
-        if (!regEntry) {
-          isProtected = true;
-          protectionCode = 'legacy_unregistered';
-          const legacyDirty = await hasDirtyWorktree(fullPath);
-          protectionReason = legacyDirty
-            ? '旧版本创建（无登记册）且含未提交改动'
-            : '旧版本创建（无登记册记录，工作区干净）';
-          canManualForceDelete = true;
-        } else if (regEntry.runId && activeSet.has(regEntry.runId)) {
-          isProtected = true;
-          protectionCode = 'active';
-          protectionReason = '登记册关联的任务正在运行中，禁止清理';
-          canManualForceDelete = false;
-        } else if (matchedRun && regEntry.runId && regEntry.runId !== matchedRun.id) {
-          isProtected = true;
-          protectionCode = 'ownership_mismatch';
-          protectionReason = '目录归属与任务记录不一致，自动瘦身跳过';
-          canManualForceDelete = true;
-        } else if ((await hasDirtyWorktree(fullPath)) || (await hasLocalIgnoredChanges(fullPath))) {
-          isProtected = true;
-          protectionCode = 'dirty';
-          protectionReason = '含未提交改动或新增本地文件';
-          canManualForceDelete = true;
-        } else {
-          // Verify actual ownership by a registered main repo before marking cleanable
-          let verifiedOwner = false;
-          if (matchedRun) {
-            const ownerRepo = getRepoById(matchedRun.repo_id);
-            if (ownerRepo?.local_path) {
-              verifiedOwner = await isRegisteredWorktreeOfRepo(ownerRepo.local_path, fullPath);
-            }
-          } else {
-            for (const repo of listRepos()) {
-              if (repo.local_path && (await isRegisteredWorktreeOfRepo(repo.local_path, fullPath))) {
-                verifiedOwner = true;
-                break;
-              }
-            }
-          }
-          if (!verifiedOwner) {
+        if (childEntries.length === 0) {
+          let isProtected = false;
+          let protectionCode: StorageWorktreeProtectionCode = 'cleanable';
+          let protectionReason = '空多工作区容器，可安全自动清理';
+          let canManualForceDelete = true;
+          const matchesActiveSuffix = activeIds.some(
+            (aid) => ent.name.endsWith(`-${aid}`) || ent.name.endsWith(`-${aid.slice(0, 6)}`)
+          );
+          if (
+            (containerRun && (activeSet.has(containerRun.id) || containerRun.status === 'running')) ||
+            (!containerRun && matchesActiveSuffix)
+          ) {
             isProtected = true;
-            protectionCode = 'unverified_owner';
-            protectionReason = '未在已注册主仓库的 worktree 列表中找到归属';
-            canManualForceDelete = true;
+            protectionCode = 'active';
+            protectionReason = '任务正在运行中，禁止清理';
+            canManualForceDelete = false;
+          } else if (containerRun && containerRun.status === 'waiting_review') {
+            isProtected = true;
+            protectionCode = 'waiting_review';
+            protectionReason = '任务待验收中（如需放弃可手动清理）';
+          } else if (containerRun && hasProtectedCrossCheckpoint(containerRun)) {
+            isProtected = true;
+            protectionCode = 'resumable';
+            protectionReason = '含可恢复的交叉审查断点';
+          } else if (containerRun && hasStoredRunFollowups(containerRun.id)) {
+            isProtected = true;
+            protectionCode = 'queued';
+            protectionReason = '存在待执行追问队列，请先处理队列';
+            canManualForceDelete = false;
+          } else if (!containerRun) {
+            try {
+              const st = fs.statSync(fullPath);
+              if (now - st.mtimeMs < UPLOAD_GRACE_MS) {
+                isProtected = true;
+                protectionCode = 'grace_period';
+                protectionReason = '创建未满 30 分钟，自动瘦身暂保护';
+              }
+            } catch {
+              // ignore
+            }
           }
+          worktrees.push({
+            name: ent.name,
+            fullPath,
+            bytes: 0,
+            protected: isProtected,
+            protectionCode,
+            protectionReason,
+            canManualForceDelete,
+            run: containerRun,
+            containerName: ent.name,
+          });
+          continue;
         }
+        for (const childEnt of childEntries) {
+          const childFullPath = path.join(fullPath, childEnt.name);
+          await inspectWorktreeEntry(
+            childEnt,
+            childFullPath,
+            `${ent.name}/${childEnt.name}`,
+            ent.name,
+            containerRun
+          );
+        }
+        continue;
       }
 
-      const bytes = await calcEntryBytesSafe(fullPath);
-      worktrees.push({
-        name: ent.name,
-        fullPath,
-        bytes,
-        protected: isProtected,
-        protectionCode,
-        protectionReason,
-        canManualForceDelete,
-        run: matchedRun,
-      });
+      await inspectWorktreeEntry(ent, fullPath, ent.name);
     }
   }
 
@@ -947,12 +1212,20 @@ function buildOverviewFromScanned(
       protectionCode: item.protectionCode,
       protectionReason: item.protectionReason,
       canManualForceDelete: item.canManualForceDelete,
+      ...(item.containerName ? { containerName: item.containerName } : {}),
+      ...(item.workspace
+        ? {
+            workspaceId: item.workspace.id,
+            repoName: item.workspace.repo_name || undefined,
+            branchName: item.workspace.branch_name || item.run?.branch_name,
+          }
+        : {}),
       ...(item.run
         ? {
             runId: item.run.id,
             workitemSerial: item.run.workitem_serial,
             runStatus: item.run.status,
-            branchName: item.run.branch_name,
+            ...(!item.workspace ? { branchName: item.run.branch_name } : {}),
           }
         : {}),
     }))
@@ -1016,6 +1289,7 @@ export async function cleanupStorage(
       const res = await tryBatchCleanupWorktree({
         worktreePath: item.fullPath,
         runId: item.run?.id,
+        workspaceId: item.workspace?.id,
       });
       if (res.removed) {
         removedWorktrees++;
@@ -1135,16 +1409,24 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
       `当前数据目录（${DATA_DIR}）的归属与数据库（${getDbPath()}）不一致，已拒绝磁盘清理以防误删其他工作台实例的文件`
     );
   }
-  if (
-    typeof dirName !== 'string' ||
-    !dirName ||
-    dirName.trim() !== dirName ||
-    dirName === '.' ||
-    dirName === '..' ||
-    /[\\/\0:]/.test(dirName) ||
-    path.basename(dirName) !== dirName
-  ) {
+  if (typeof dirName !== 'string' || !dirName || dirName.trim() !== dirName || /[\\\0:]/.test(dirName)) {
     throw new StorageActionError(400, 'Worktree 目录名称无效');
+  }
+  const segments = dirName.split('/');
+  if (segments.length < 1 || segments.length > 2) {
+    throw new StorageActionError(400, 'Worktree 目录名称无效');
+  }
+  for (const seg of segments) {
+    if (!seg || seg.trim() !== seg || seg === '.' || seg === '..' || path.basename(seg) !== seg) {
+      throw new StorageActionError(400, 'Worktree 目录名称无效');
+    }
+  }
+  const isContainerChild = segments.length === 2;
+  if (isContainerChild && !segments[0].toLowerCase().startsWith('ws-')) {
+    throw new StorageActionError(
+      400,
+      'Worktree 目录名称无效：仅允许清理受管 .data/worktrees/ 直接子目录或 ws-* 容器内的子工作区'
+    );
   }
 
   const wtRootSafe = isWorktreesRootSafeDirectory();
@@ -1154,7 +1436,35 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
       `安全护栏拦截：受管 Worktree 根目录不可用或为符号链接/联接点（${wtRootSafe.reason}），已拒绝删除操作`
     );
   }
-  const fullPath = path.join(WORKTREES_DIR, dirName);
+  const parentContainerPath = isContainerChild ? path.join(WORKTREES_DIR, segments[0]) : '';
+  if (isContainerChild) {
+    try {
+      const parentSt = fs.lstatSync(parentContainerPath);
+      if (parentSt.isSymbolicLink() || !parentSt.isDirectory()) {
+        throw new StorageActionError(403, '安全护栏拦截：多工作区容器目录无效或为符号链接，禁止删除');
+      }
+    } catch (err) {
+      if (err instanceof StorageActionError) throw err;
+      throw new StorageActionError(404, `容器目录 ${segments[0]} 不存在或已被清理`);
+    }
+    // P0-03: Parent MUST NOT be a Git worktree/repo itself, and MUST have verified container ownership!
+    if (inspectWorktreeDotGit(parentContainerPath) !== 'missing') {
+      throw new StorageActionError(
+        403,
+        `安全护栏拦截：父目录 ${segments[0]} 本身是 Git 仓库或单仓 Worktree，禁止按多工作区容器路径删除其子目录`
+      );
+    }
+    if (!isVerifiedManagedContainerDir(parentContainerPath)) {
+      throw new StorageActionError(
+        403,
+        `安全护栏拦截：父目录 ${segments[0]} 未通过受管多工作区容器归属校验，禁止删除其子目录`
+      );
+    }
+  }
+
+  const fullPath = isContainerChild
+    ? path.join(parentContainerPath, segments[1])
+    : path.join(WORKTREES_DIR, segments[0]);
   try {
     if (fs.lstatSync(fullPath).isSymbolicLink()) {
       throw new StorageActionError(403, '安全护栏拦截：顶层符号链接禁止删除');
@@ -1162,11 +1472,12 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
   } catch (err) {
     if (err instanceof StorageActionError) throw err;
   }
+  const expectedParentNorm = isContainerChild ? normPath(parentContainerPath) : normPath(WORKTREES_DIR);
   if (
     !isManagedWorktreePath(fullPath) ||
-    normPath(path.dirname(path.resolve(fullPath))) !== normPath(WORKTREES_DIR)
+    normPath(path.dirname(path.resolve(fullPath))) !== expectedParentNorm
   ) {
-    throw new StorageActionError(400, '仅允许清理工作台受管 .data/worktrees/ 下的直接子目录');
+    throw new StorageActionError(400, '仅允许清理工作台受管 .data/worktrees/ 下的受管子目录');
   }
 
   let releaseLock: (() => void) | null = null;
@@ -1224,33 +1535,148 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
     const activeIds = getActiveRunIds();
     const activeSet = new Set(activeIds);
     const targetNorm = normPath(fullPath);
-    const matchedRuns = listAllRuns().filter(
-      (r) => r.workspace_mode !== 'direct' && r.worktree_path && normPath(r.worktree_path) === targetNorm
+
+    // Handle 1-segment managed multi-workspace container (`ws-*`) safely:
+    // NEVER recursively delete ANY non-empty `ws-*` directory lacking `.git` (even if marker/DB ownership was lost, P0-03)!
+    // Also acquire `runControlLock` on container owners BEFORE checking/removing (P1-08).
+    if (!isContainerChild && isManagedContainerPath(fullPath) && dotGitKind === 'missing') {
+      const children = fs
+        .readdirSync(fullPath)
+        .filter((name) => name !== MANAGED_CONTAINER_MARKER_FILE);
+      if (children.length > 0) {
+        throw new StorageActionError(
+          400,
+          `请分别清理多工作区容器 ${dirName} 内的各个子目录，不支持直接整包删除非空容器`
+        );
+      }
+      if (!isVerifiedManagedContainerDir(fullPath)) {
+        throw new StorageActionError(
+          409,
+          `安全护栏拦截：目录 ${dirName} 命中多工作区容器命名空间但缺少归属凭证，已拒绝自动删除`
+        );
+      }
+      const containerOwners = listAllRuns().filter(
+        (r) => r.workspace_root_path && normPath(r.workspace_root_path) === targetNorm
+      );
+      const releaseContainerControls: Array<() => void> = [];
+      try {
+        for (const ownerId of Array.from(new Set(containerOwners.map((o) => o.id))).sort()) {
+          try {
+            releaseContainerControls.push(acquireRunControlLock(ownerId, '手动清理空容器目录'));
+          } catch (err) {
+            throw new StorageActionError(
+              409,
+              err instanceof Error ? err.message : `任务 ${ownerId} 正在执行控制操作，请稍后再清理容器`
+            );
+          }
+        }
+        // Re-check emptiness and owner active status AFTER acquiring runControlLock (P1-08)
+        const recheckedChildren = fs
+          .readdirSync(fullPath)
+          .filter((name) => name !== MANAGED_CONTAINER_MARKER_FILE);
+        if (recheckedChildren.length > 0) {
+          throw new StorageActionError(
+            400,
+            `多工作区容器 ${dirName} 内已有新的子目录，不支持直接删除非空容器`
+          );
+        }
+        for (const owner of containerOwners) {
+          const liveOwner = getRunById(owner.id) || owner;
+          if (isRunActive(liveOwner.id) || activeSet.has(liveOwner.id) || liveOwner.status === 'running') {
+            throw new StorageActionError(
+              409,
+              `任务 ${liveOwner.workitem_serial || liveOwner.id} 正在运行中，禁止清理该容器目录`
+            );
+          }
+          if (hasStoredRunFollowups(liveOwner.id)) {
+            throw new StorageActionError(
+              409,
+              `任务 ${liveOwner.workitem_serial || liveOwner.id} 存在待执行追问队列，请先清空队列后再清理`
+            );
+          }
+        }
+        if (
+          containerOwners.length === 0 &&
+          activeIds.some((aid) => dirName.endsWith(`-${aid}`) || dirName.endsWith(`-${aid.slice(0, 6)}`))
+        ) {
+          throw new StorageActionError(409, '检测到运行中任务正在使用该目录，禁止清理');
+        }
+        if (!removeEmptyManagedContainerDir(fullPath)) {
+          throw new StorageActionError(409, `无法删除空容器目录 ${dirName}，请检查是否正被占用`);
+        }
+        for (const owner of containerOwners) {
+          updateAndBroadcastRun(owner.id, { workspace_root_path: '' }, { preserveUpdatedAt: true });
+        }
+      } finally {
+        for (let i = releaseContainerControls.length - 1; i >= 0; i--) {
+          releaseContainerControls[i]();
+        }
+      }
+      const overview = await getStorageOverview();
+      return {
+        removed: true,
+        name: dirName,
+        freedBytes: 0,
+        overview,
+      };
+    }
+
+    const matchedWorkspaces = listAllRunWorkspaces().filter(
+      (w) =>
+        w.workspace_mode !== 'direct' &&
+        w.access === 'write' &&
+        w.worktree_path &&
+        normPath(w.worktree_path) === targetNorm
+    );
+    const matchedRunIds = new Set<string>(matchedWorkspaces.map((w) => w.run_id));
+    const allRuns = listAllRuns();
+    const matchedRuns = allRuns.filter(
+      (r) =>
+        matchedRunIds.has(r.id) ||
+        (r.workspace_mode !== 'direct' && r.worktree_path && normPath(r.worktree_path) === targetNorm)
     );
 
-    for (const run of matchedRuns) {
-      if (isRunActive(run.id) || activeSet.has(run.id) || run.status === 'running') {
-        throw new StorageActionError(
-          409,
-          `任务 ${run.workitem_serial || run.id} 正在运行中，请先中止任务后再清理该目录`
-        );
+    const releaseRunControls: Array<() => void> = [];
+    const sortedControlRunIds = Array.from(new Set(matchedRuns.map((r) => r.id))).sort();
+    try {
+      for (const rid of sortedControlRunIds) {
+        try {
+          releaseRunControls.push(acquireRunControlLock(rid, '手动清理 Worktree 目录'));
+        } catch (err) {
+          throw new StorageActionError(
+            409,
+            err instanceof Error ? err.message : `任务 ${rid} 正在执行其他控制操作，请稍后再清理`
+          );
+        }
       }
-      if (hasStoredRunFollowups(run.id)) {
-        throw new StorageActionError(
-          409,
-          `任务 ${run.workitem_serial || run.id} 存在待执行追问队列，请先清空队列后再清理`
-        );
+
+      for (const run of matchedRuns) {
+        if (isRunActive(run.id) || activeSet.has(run.id) || run.status === 'running') {
+          throw new StorageActionError(
+            409,
+            `任务 ${run.workitem_serial || run.id} 正在运行中，请先中止任务后再清理该目录`
+          );
+        }
+        if (hasStoredRunFollowups(run.id)) {
+          throw new StorageActionError(
+            409,
+            `任务 ${run.workitem_serial || run.id} 存在待执行追问队列，请先清空队列后再清理`
+          );
+        }
       }
-    }
 
     const regEntry = getWorktreeRegistryEntry(fullPath);
     if (regEntry?.runId && (isRunActive(regEntry.runId) || activeSet.has(regEntry.runId))) {
       throw new StorageActionError(409, '该目录关联的任务正在运行中，禁止清理');
     }
 
+    const suffixTargetName = isContainerChild ? segments[0] : segments[0];
     if (
       matchedRuns.length === 0 &&
-      activeIds.some((aid) => dirName.endsWith(`-${aid}`) || dirName.endsWith(`-${aid.slice(0, 6)}`))
+      activeIds.some(
+        (aid) =>
+          suffixTargetName.endsWith(`-${aid}`) || suffixTargetName.endsWith(`-${aid.slice(0, 6)}`)
+      )
     ) {
       throw new StorageActionError(409, '检测到运行中任务正在使用该目录，禁止清理');
     }
@@ -1286,11 +1712,20 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
         return false;
       };
 
-      for (const run of matchedRuns) {
-        const repo = getRepoById(run.repo_id);
+      for (const ws of matchedWorkspaces) {
+        const repo = getRepoById(ws.repo_id);
         if (repo?.local_path && (await probeCandidateRepo(repo.local_path))) {
           ownerRepoPath = repo.local_path;
           break;
+        }
+      }
+      if (!ownerRepoPath) {
+        for (const run of matchedRuns) {
+          const repo = getRepoById(run.repo_id);
+          if (repo?.local_path && (await probeCandidateRepo(repo.local_path))) {
+            ownerRepoPath = repo.local_path;
+            break;
+          }
         }
       }
       if (!ownerRepoPath) {
@@ -1392,17 +1827,33 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
             `安全护栏拦截：无法确认目录 ${dirName} 的 .git 指向已失效（可能归属仓库暂时不可访问或未注册），已拒绝递归删除`
           );
         }
-        // Confirmed orphaned linked worktree: re-verify root safety, unlink nested junctions, then remove
-        if (!isWorktreesRootSafeDirectory().ok) {
-          throw new StorageActionError(403, '安全护栏拦截：Worktree 根目录已变为符号链接或不可用，已中止删除');
-        }
+        // Confirmed orphaned linked worktree: re-verify root, container (if any), target type & `.git` kind (P0-03)
+        const assertRmHierarchySafe = () => {
+          if (!isWorktreesRootSafeDirectory().ok) {
+            throw new StorageActionError(403, '安全护栏拦截：Worktree 根目录已变为符号链接或不可用，已中止删除');
+          }
+          if (isContainerChild) {
+            const pSt = fs.lstatSync(parentContainerPath);
+            if (
+              pSt.isSymbolicLink() ||
+              !pSt.isDirectory() ||
+              inspectWorktreeDotGit(parentContainerPath) !== 'missing' ||
+              !isManagedContainerPath(parentContainerPath)
+            ) {
+              throw new StorageActionError(403, '安全护栏拦截：多工作区容器目录已发生变更或为符号链接，已中止删除');
+            }
+          }
+          const tSt = fs.lstatSync(fullPath);
+          if (tSt.isSymbolicLink() || !tSt.isDirectory()) {
+            throw new StorageActionError(403, '安全护栏拦截：目标已变为符号链接或非目录，已中止删除');
+          }
+          if (inspectWorktreeDotGit(fullPath) !== 'linked') {
+            throw new StorageActionError(403, '安全护栏拦截：目标 .git 类型已发生变化，已中止删除');
+          }
+        };
+        assertRmHierarchySafe();
         await unlinkNestedSymlinksSafe(fullPath);
-        if (!isWorktreesRootSafeDirectory().ok || fs.lstatSync(fullPath).isSymbolicLink()) {
-          throw new StorageActionError(403, '安全护栏拦截：Worktree 根目录或目标已变为符号链接，已中止删除');
-        }
-        if (inspectWorktreeDotGit(fullPath) === 'standalone_dir') {
-          throw new StorageActionError(403, '安全护栏拦截：检测到独立 Git 仓库，已中止删除');
-        }
+        assertRmHierarchySafe();
         try {
           await fs.promises.rm(toWinExtendedPath(fullPath), {
             recursive: true,
@@ -1419,13 +1870,39 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
       }
     } else {
       // dotGitKind === 'missing' (broken / half-cleaned orphan directory)
-      if (!isWorktreesRootSafeDirectory().ok) {
-        throw new StorageActionError(403, '安全护栏拦截：Worktree 根目录已变为符号链接或不可用，已中止删除');
+      // P0-03: Inside a `ws-*` container, require explicit prior ownership evidence before recursive deletion!
+      if (isContainerChild && !regEntry && matchedWorkspaces.length === 0) {
+        throw new StorageActionError(
+          409,
+          `安全护栏拦截：容器子目录 ${dirName} 缺少 .git 指针且无历史受管 Worktree 归属记录，已拒绝自动递归删除`
+        );
       }
+      const assertOrphanHierarchySafe = () => {
+        if (!isWorktreesRootSafeDirectory().ok) {
+          throw new StorageActionError(403, '安全护栏拦截：Worktree 根目录已变为符号链接或不可用，已中止删除');
+        }
+        if (isContainerChild) {
+          const pSt = fs.lstatSync(parentContainerPath);
+          if (
+            pSt.isSymbolicLink() ||
+            !pSt.isDirectory() ||
+            inspectWorktreeDotGit(parentContainerPath) !== 'missing' ||
+            !isManagedContainerPath(parentContainerPath)
+          ) {
+            throw new StorageActionError(403, '安全护栏拦截：多工作区容器目录已发生变更或为符号链接，已中止删除');
+          }
+        }
+        const tSt = fs.lstatSync(fullPath);
+        if (tSt.isSymbolicLink() || !tSt.isDirectory()) {
+          throw new StorageActionError(403, '安全护栏拦截：目标已变为符号链接或非目录，已中止删除');
+        }
+        if (inspectWorktreeDotGit(fullPath) !== 'missing') {
+          throw new StorageActionError(403, '安全护栏拦截：目标目录 .git 状态已发生变化，已中止删除');
+        }
+      };
+      assertOrphanHierarchySafe();
       await unlinkNestedSymlinksSafe(fullPath);
-      if (!isWorktreesRootSafeDirectory().ok || fs.lstatSync(fullPath).isSymbolicLink()) {
-        throw new StorageActionError(403, '安全护栏拦截：Worktree 根目录或目标已变为符号链接，已中止删除');
-      }
+      assertOrphanHierarchySafe();
       try {
         await fs.promises.rm(toWinExtendedPath(fullPath), {
           recursive: true,
@@ -1461,8 +1938,45 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
     }
 
     deleteWorktreeRegistryEntry(fullPath);
+    const removedEmptyContainer =
+      isContainerChild && parentContainerPath && removeEmptyManagedContainerDir(parentContainerPath);
+
+    const updatedRunIds = new Set<string>();
+    for (const ws of matchedWorkspaces) {
+      clearRunWorkspaceWorktreePathIfMatches(ws.run_id, ws.id, fullPath, {
+        clearContainerPath: removedEmptyContainer ? parentContainerPath : undefined,
+      });
+      updatedRunIds.add(ws.run_id);
+    }
     for (const run of matchedRuns) {
-      updateAndBroadcastRun(run.id, { worktree_path: '' });
+      const clearRoot =
+        removedEmptyContainer &&
+        run.workspace_root_path &&
+        normPath(run.workspace_root_path) === normPath(parentContainerPath);
+      if (updatedRunIds.has(run.id)) {
+        updateAndBroadcastRun(
+          run.id,
+          clearRoot ? { workspace_root_path: '' } : {},
+          { preserveUpdatedAt: true }
+        );
+      } else if (run.worktree_path && normPath(run.worktree_path) === targetNorm) {
+        updateAndBroadcastRun(run.id, {
+          worktree_path: '',
+          ...(clearRoot ? { workspace_root_path: '' } : {}),
+        });
+      }
+    }
+    if (removedEmptyContainer) {
+      const parentNorm = normPath(parentContainerPath);
+      for (const r of allRuns) {
+        if (
+          !matchedRuns.some((m) => m.id === r.id) &&
+          r.workspace_root_path &&
+          normPath(r.workspace_root_path) === parentNorm
+        ) {
+          updateAndBroadcastRun(r.id, { workspace_root_path: '' }, { preserveUpdatedAt: true });
+        }
+      }
     }
 
     const overview = await getStorageOverview();
@@ -1472,6 +1986,11 @@ export async function removeStorageWorktree(dirName: string): Promise<RemoveStor
       freedBytes: beforeBytes,
       overview,
     };
+    } finally {
+      for (let i = releaseRunControls.length - 1; i >= 0; i--) {
+        releaseRunControls[i]();
+      }
+    }
   } finally {
     releaseLock();
   }

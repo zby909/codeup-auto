@@ -3,17 +3,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { RUN_ASSETS_DIR } from '../config.js';
 import {
+  commitRecreatedWorkspaces,
   countRunUserEvents,
   createRunRecord,
+  createRunWithWorkspaces,
   getRepoById,
   getRunById,
   getSettings,
   getTestEnvProfileById,
   getWorkitemPrefs,
+  listRunWorkspaces,
   recentRunMessages,
+  replaceRunWorkspaces,
   saveSettings,
+  updateRunRecord,
+  updateRunWorkspace,
   upsertWorkitemPrefs,
+  type RepoRecord,
   type RunRecord,
+  type RunWorkspaceRecord,
   type TestEnvProfileRecord,
 } from '../db/index.js';
 import {
@@ -25,12 +33,17 @@ import {
 } from '../testing/service.js';
 import {
   assertWorktreeBranchMatch,
+  cleanupWorktree,
+  createMultiTaskWorktrees,
   createTaskWorktree,
   deleteWorktreeRegistryEntry,
   getRepoIdentityFingerprint,
   getWorktreeDiff,
+  hasDirtyWorktree,
   inspectGitRepo,
+  isManagedContainerPath,
   prepareDirectWorkspace,
+  removeEmptyManagedContainerDir,
 } from '../git/service.js';
 import { hasPiSessionTranscriptFile } from './pi.js';
 import { isUpdateInProgress } from '../updater/service.js';
@@ -73,7 +86,7 @@ import {
   getRunnerModelsCatalog,
   resolveEffectiveEffort,
 } from './models.js';
-import { buildFollowupPrompt, buildInitialPrompt } from './prompt.js';
+import { buildFollowupPrompt, buildInitialPrompt, type PromptWorkspaceInfo } from './prompt.js';
 import {
   clearRunQueue,
   enqueueQueuedFollowup,
@@ -87,13 +100,14 @@ import {
 } from './queue-store.js';
 import {
   acquireRunControlLock,
-  acquireWorkspaceWriteLock,
+  acquireWorkspaceWriteLocks,
   activeHandles,
   createPendingHandle,
   getActiveRunIds,
   getWorkspaceWriteLockOwner,
   hasActiveDirectRunOnRepo,
   hasActiveRunForRepo,
+  isRepoCommonMergeActive,
   isRepoMergeActive,
   isRunActive,
   normalizePhysicalRepoKey,
@@ -114,12 +128,31 @@ import {
   updateAndBroadcastRun,
 } from './stream-hub.js';
 import type {
+  LinkedWorkspaceInput,
   PermissionMode,
   RunAbortReason,
   RunMode,
   RunnerType,
   WorkspaceMode,
 } from './types.js';
+import {
+  getEffectiveWorkspacePath,
+  getWritableGitRunWorkspaces,
+  getWritableRunWorkspaces,
+  invalidateModifiedWorkspaceDeliveries,
+  isWorkspaceGit,
+  precheckWritableRunWorkspaces,
+  resolveRunExecutionRoots,
+  resolveRunTargetWorkspace,
+  resolveRunWorkspaces,
+  sanitizeLinkedWorkspacePrefs,
+  snapshotReferenceRoots,
+  validateAndPlanRunWorkspaces,
+  validateExecutionRootIsolation,
+  verifyReferenceRootsUnchanged,
+  type PlannedWorkspaceSpec,
+  type ReferenceRootSnapshot,
+} from './workspaces.js';
 
 export type { QueuedFollowupItem };
 export {
@@ -313,13 +346,43 @@ export function isNonGitRun(
   return false;
 }
 
-async function resolveTaskWorkitemDetail(workitemId: string): Promise<YunxiaoWorkitemDetail> {
+function buildPromptWorkspacesForRun(run: RunRecord): PromptWorkspaceInfo[] {
+  const workspaces = resolveRunWorkspaces(run);
+  return workspaces.map((ws) => {
+    const repoRec = ws.repo_id ? getRepoById(ws.repo_id) : undefined;
+    return {
+      role: ws.role,
+      repoName: ws.repo_name || repoRec?.name || ws.repo_id,
+      path: getEffectiveWorkspacePath(ws),
+      isGit: ws.is_git,
+      access: ws.access,
+      workspaceMode: ws.workspace_mode,
+      branchName: ws.branch_name || undefined,
+      baseBranch: ws.base_branch || undefined,
+      extraRules: repoRec?.extra_rules || undefined,
+      checkCommand: repoRec?.check_command || undefined,
+    };
+  });
+}
+
+function getRunWritableLockPaths(run: RunRecord, fallbackPath?: string): string[] {
+  const writable = getWritableRunWorkspaces(run);
+  if (writable.length === 0) {
+    return fallbackPath ? [fallbackPath] : run.worktree_path ? [run.worktree_path] : [];
+  }
+  return writable.map((w) => getEffectiveWorkspacePath(w)).filter(Boolean);
+}
+
+async function resolveTaskWorkitemDetail(
+  workitemId: string,
+  opts?: { includeActivities?: boolean }
+): Promise<YunxiaoWorkitemDetail> {
   const tcRef = parseTestcaseWorkitemId(workitemId);
   if (tcRef) {
     const tc = await getTestcaseDetail(tcRef.testRepoId, tcRef.testcaseId);
     return testcaseDetailToWorkitemDetail(tc);
   }
-  return getWorkitemDetail(workitemId);
+  return getWorkitemDetail(workitemId, opts);
 }
 
 async function fetchLatestYunxiaoWorkitemQuiet(
@@ -332,7 +395,7 @@ async function fetchLatestYunxiaoWorkitemQuiet(
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
-      resolveTaskWorkitemDetail(workitemId).catch(() => null),
+      resolveTaskWorkitemDetail(workitemId, { includeActivities: false }).catch(() => null),
       new Promise<null>((resolve) => {
         timer = setTimeout(() => resolve(null), timeoutMs);
       }),
@@ -345,6 +408,7 @@ async function fetchLatestYunxiaoWorkitemQuiet(
 export async function startNewTaskRun(input: {
   workitemId: string;
   repoId?: string;
+  linkedWorkspaces?: LinkedWorkspaceInput[];
   testEnvId?: string;
   retestOfRunId?: string;
   runner: RunnerType;
@@ -373,20 +437,24 @@ export async function startNewTaskRun(input: {
   const rawRepoId = (input.repoId || '').trim();
   const isScratchRun = rawRepoId === SCRATCH_REPO_ID || (isTestcase && !rawRepoId);
   const rawTestEnvId = (input.testEnvId || '').trim();
+  const sanitizedLinkedInputs = isScratchRun
+    ? []
+    : sanitizeLinkedWorkspacePrefs(input.linkedWorkspaces);
   let testEnv: TestEnvProfileRecord | null = null;
   let workspaceMode: WorkspaceMode = input.workspaceMode === 'direct' ? 'direct' : 'worktree';
   let repo: NonNullable<ReturnType<typeof getRepoById>> | null = null;
   let isNonGit = isScratchRun;
-  let repoPhysKey = '';
-  let acquiredDirectLock = false;
+  let plannedWorkspaces: PlannedWorkspaceSpec[] = [];
+  const acquiredDirectLockKeys: string[] = [];
+  const initialDirectBranches = new Map<string, string>();
+  const initialFingerprints = new Map<string, string>();
   let initialRun!: RunRecord;
   let workitem!: YunxiaoWorkitemDetail;
-  let runId = '';
+  const runId = crypto.randomUUID().replace(/-/g, '').slice(0, 16);
   let model = '';
   let provider: string | undefined;
   let effort = '';
   let permissionMode: PermissionMode = 'workspace';
-  let initialDirectBranch = '';
   let repoCommonDir = '';
   let pending!: PendingRunGuard;
   let prevPrefsUpdatedAt = 0;
@@ -411,8 +479,20 @@ export async function startNewTaskRun(input: {
       if (isNonGit) {
         workspaceMode = 'direct';
       }
-      repoPhysKey = normalizePhysicalRepoKey(repo.local_path);
-      repoCommonDir = isNonGit ? '' : await getRepoIdentityFingerprint(repo.local_path);
+      plannedWorkspaces = await validateAndPlanRunWorkspaces({
+        runId,
+        primaryRepo: repo,
+        primaryWorkspaceMode: workspaceMode,
+        primaryBaseBranch: input.baseBranch,
+        linkedWorkspaces: input.linkedWorkspaces,
+      });
+      for (const spec of plannedWorkspaces) {
+        if (spec.isGit) {
+          const fp = await getRepoIdentityFingerprint(spec.repo.local_path);
+          initialFingerprints.set(spec.id, fp);
+        }
+      }
+      repoCommonDir = initialFingerprints.get(plannedWorkspaces[0].id) || '';
     } else {
       workspaceMode = 'direct';
     }
@@ -421,53 +501,78 @@ export async function startNewTaskRun(input: {
     permissionMode = input.permissionMode || settings.default_permission_mode || 'workspace';
     const requireWritable = input.mode === 'execute' && permissionMode !== 'readonly';
 
-    if (repo && workspaceMode === 'direct') {
-      if (isNonGit) {
-        if (!fs.existsSync(repo.local_path) || !fs.statSync(repo.local_path).isDirectory()) {
-          throw new Error(`本地目录不存在或无法访问：${repo.local_path}`);
+    // P0-01: Block 'full' sandbox-bypass permission mode whenever readonly reference directories are attached!
+    if (
+      input.mode === 'execute' &&
+      permissionMode === 'full' &&
+      plannedWorkspaces.some((s) => s.access === 'readonly')
+    ) {
+      throw Object.assign(
+        new Error(
+          '当前会话包含只读参考目录，为避免破坏只读隔离，禁止使用「完全放开 (Full)」权限模式；请改用「默认读写 (Workspace)」或移除只读参考目录'
+        ),
+        { status: 400 }
+      );
+    }
+
+    // Pre-check & reserve all direct writable workspaces upfront (sorted canonically)
+    const directWritableSpecs = plannedWorkspaces
+      .filter((s) => s.access === 'write' && s.workspaceMode === 'direct')
+      .sort((a, b) =>
+        normalizePhysicalRepoKey(a.repo.local_path).localeCompare(
+          normalizePhysicalRepoKey(b.repo.local_path)
+        )
+      );
+    for (const spec of directWritableSpecs) {
+      const specNonGit = !spec.isGit;
+      if (specNonGit) {
+        if (!fs.existsSync(spec.repo.local_path) || !fs.statSync(spec.repo.local_path).isDirectory()) {
+          throw new Error(`本地目录不存在或无法访问：${spec.repo.local_path}`);
         }
         if (requireWritable) {
-          const liveInsp = await inspectGitRepo(repo.local_path);
+          const liveInsp = await inspectGitRepo(spec.repo.local_path);
           if (!liveInsp.valid || liveInsp.isGitRepo) {
             throw new Error(
               liveInsp.isGitRepo
-                ? `检测到目录 "${repo.name}" 已初始化为 Git 仓库，为确保分支保护与 Worktree 隔离生效，请先在「设置 → 本地项目」中重新检测并保存该目录。`
-                : `目录 "${repo.name}" Git 状态异常（${liveInsp.error || '无法探测'}），已阻止可写执行，请先在「设置 → 本地项目」中重新检测。`
+                ? `检测到目录 "${spec.repo.name}" 已初始化为 Git 仓库，为确保分支保护与 Worktree 隔离生效，请先在「设置 → 本地项目」中重新检测并保存该目录。`
+                : `目录 "${spec.repo.name}" Git 状态异常（${liveInsp.error || '无法探测'}），已阻止可写执行，请先在「设置 → 本地项目」中重新检测。`
             );
           }
         }
       }
-      const busyDirect = hasActiveDirectRunOnRepo(repo.id);
+      const busyDirect = hasActiveDirectRunOnRepo(spec.repo.id);
       if (busyDirect) {
         throw new Error(
-          `项目 "${repo.name}" 当前已有直连任务 [${busyDirect.workitem_serial}] 正在运行，请等待其完成/中止${isNonGit ? '' : '，或切换为「隔离 Worktree」并行执行'}。`
+          `项目 "${spec.repo.name}" 当前已有直连任务 [${busyDirect.workitem_serial}] 正在运行，请等待其完成/中止${specNonGit ? '' : '，或切换为「隔离 Worktree」并行执行'}。`
         );
       }
-      const writeLockOwner = getWorkspaceWriteLockOwner(repo.local_path);
+      const writeLockOwner = getWorkspaceWriteLockOwner(spec.repo.local_path);
       if (writeLockOwner) {
         throw Object.assign(
           new Error(
-            `项目 "${repo.name}" 当前正在执行「${writeLockOwner}」，请等待完成后再启动直连任务。`
+            `项目 "${spec.repo.name}" 当前正在执行「${writeLockOwner}」，请等待完成后再启动直连任务。`
           ),
           { status: 409 }
         );
       }
-      // Synchronously reserve physical-path direct-repo lock before async awaits to prevent TOCTOU concurrency
-      pendingDirectRepos.set(repoPhysKey || repo.id, input.workitemId || '初始化中');
-      acquiredDirectLock = true;
-      if (!isNonGit) {
-        // Fail fast if user is on a protected branch or detached HEAD and requested writable execute mode,
-        // and capture the confirmed branch so a mid-init branch switch cannot silently rebind it.
-        const precheck = await prepareDirectWorkspace(repo, input.mode, input.baseBranch, requireWritable);
-        initialDirectBranch = precheck.branchName;
+      const physKey = normalizePhysicalRepoKey(spec.repo.local_path) || spec.repo.id;
+      pendingDirectRepos.set(physKey, input.workitemId || '初始化中');
+      acquiredDirectLockKeys.push(physKey);
+      if (!specNonGit) {
+        const precheck = await prepareDirectWorkspace(
+          spec.repo,
+          input.mode,
+          spec.baseBranch,
+          requireWritable
+        );
+        initialDirectBranches.set(spec.id, precheck.branchName);
       }
     }
 
-    workitem = await resolveTaskWorkitemDetail(input.workitemId);
-    if (acquiredDirectLock && repo) {
-      pendingDirectRepos.set(repoPhysKey || repo.id, workitem.serialNumber || workitem.id);
+    workitem = await resolveTaskWorkitemDetail(input.workitemId, { includeActivities: false });
+    for (const key of acquiredDirectLockKeys) {
+      pendingDirectRepos.set(key, workitem.serialNumber || workitem.id);
     }
-    runId = crypto.randomUUID().replace(/-/g, '').slice(0, 16);
     const resolvedModel = resolveModelAndProvider(input.runner, input.model);
     model = resolvedModel.model;
     provider = resolvedModel.provider;
@@ -485,6 +590,7 @@ export async function startNewTaskRun(input: {
         repo_id: effectiveRepoId,
         base_branch: baseBranch,
         workspace_mode: workspaceMode,
+        linked_workspaces_json: JSON.stringify(sanitizedLinkedInputs),
         test_env_id: testEnv?.id || '',
         runner: input.runner,
         model,
@@ -502,9 +608,12 @@ export async function startNewTaskRun(input: {
       });
     }
 
+    const primaryInitialBranch = plannedWorkspaces[0]
+      ? initialDirectBranches.get(plannedWorkspaces[0].id) || ''
+      : '';
     isInitialTestExec =
       input.mode === 'execute' && (isTestcase || isScratchRun || Boolean(testEnv));
-    initialRun = createRunRecord({
+    const initialRunData: RunRecord = {
       id: runId,
       workitem_id: workitem.id,
       workitem_serial: workitem.serialNumber,
@@ -519,11 +628,15 @@ export async function startNewTaskRun(input: {
       last_usage: '{}',
       permission_mode: permissionMode,
       workspace_mode: workspaceMode,
+      workspace_root_path: '',
       mode: input.mode,
       status: 'running',
-      branch_name: initialDirectBranch,
+      branch_name: primaryInitialBranch,
       base_branch: baseBranch,
-      worktree_path: '',
+      worktree_path:
+        plannedWorkspaces[0]?.workspaceMode === 'direct'
+          ? plannedWorkspaces[0].repo.local_path
+          : '',
       session_id: '',
       user_notes: input.userNotes || '',
       synced_user_notes: null,
@@ -545,14 +658,41 @@ export async function startNewTaskRun(input: {
       mr_url: '',
       created_at: now,
       updated_at: now,
-    });
+    };
+
+    if (plannedWorkspaces.length > 0) {
+      const initialWsRows: RunWorkspaceRecord[] = plannedWorkspaces.map((spec) => ({
+        id: spec.id,
+        run_id: runId,
+        repo_id: spec.repo.id,
+        repo_name: spec.repo.name,
+        source_path: spec.repo.local_path,
+        is_git: spec.isGit,
+        role: spec.role,
+        access: spec.access,
+        workspace_mode: spec.workspaceMode,
+        worktree_path:
+          spec.workspaceMode === 'direct' ? spec.repo.local_path : '',
+        branch_name: initialDirectBranches.get(spec.id) || '',
+        base_branch: spec.baseBranch,
+        repo_common_dir: initialFingerprints.get(spec.id) || '',
+        mr_url: '',
+        delivery_status: 'pending',
+        sort_order: spec.sortOrder,
+        created_at: now,
+      }));
+      // P1-05: Atomically insert `runs` and `run_workspaces` in one SQLite transaction
+      initialRun = createRunWithWorkspaces(initialRunData, initialWsRows);
+    } else {
+      initialRun = createRunRecord(initialRunData);
+    }
 
     pending = createPendingHandle(runId);
     broadcastToRun(runId, 'run_status', sanitizeRunForClient(initialRun));
   } finally {
     pendingRunStarts.delete(startToken);
-    if (acquiredDirectLock && repo) {
-      pendingDirectRepos.delete(repoPhysKey || repo.id);
+    for (const key of acquiredDirectLockKeys) {
+      pendingDirectRepos.delete(key);
     }
   }
 
@@ -576,6 +716,311 @@ export async function startNewTaskRun(input: {
           title: '独立测试沙盒已就绪',
           content: `工作目录: ${scratchDir}\n模式: 免绑代码仓库的独立测试沙盒，AI 可执行浏览器实测 / 接口校验 / 生成用例文档，并将截图与产物保存在此目录中。`,
         });
+      } else if (plannedWorkspaces.length > 1) {
+        const worktreeSpecs = plannedWorkspaces.filter(
+          (s) => s.access === 'write' && s.isGit && s.workspaceMode === 'worktree'
+        );
+        if (worktreeSpecs.length > 0) {
+          recordAndEmit(runId, {
+            kind: 'system',
+            title: '准备多工作区开发环境',
+            content: `共绑定 ${plannedWorkspaces.length} 个目录（${worktreeSpecs.length} 个隔离 Worktree）：${plannedWorkspaces
+              .map((s) => `${s.repo.name}${s.access === 'readonly' ? '(只读)' : ''}`)
+              .join(' + ')}`,
+          });
+        }
+
+        let containerDir = '';
+        const createdWorktreesForRollback: Array<{
+          repo: RepoRecord;
+          worktreePath: string;
+          branchName: string;
+        }> = [];
+        const rollbackCreatedMultiWorktrees = async (): Promise<string[]> => {
+          const rollbackFailures: string[] = [];
+          for (let i = createdWorktreesForRollback.length - 1; i >= 0; i--) {
+            const item = createdWorktreesForRollback[i];
+            try {
+              const res = await cleanupWorktree(
+                item.repo.local_path,
+                item.worktreePath,
+                item.branchName,
+                true,
+                {
+                  force: true,
+                  requireRegistry: false,
+                  branchRules: item.repo,
+                }
+              );
+              if (!res.removed) {
+                rollbackFailures.push(
+                  `${item.repo.name} (${item.worktreePath}): ${res.reason || '未能清理目录'}`
+                );
+              }
+            } catch (cleanErr) {
+              rollbackFailures.push(
+                `${item.repo.name} (${item.worktreePath}): ${
+                  cleanErr instanceof Error ? cleanErr.message : String(cleanErr)
+                }`
+              );
+            }
+          }
+          createdWorktreesForRollback.length = 0;
+          if (containerDir) {
+            removeEmptyManagedContainerDir(containerDir);
+            containerDir = '';
+          }
+          if (rollbackFailures.length > 0) {
+            console.warn(
+              `[codeup-auto] Multi-worktree rollback left residual directories: ${rollbackFailures.join('; ')}`
+            );
+            try {
+              recordAndEmit(runId, {
+                kind: 'error',
+                title: '多工作区初始化回滚残留提醒',
+                content: `部分临时 Worktree 未能自动清理，可在「设置 → 存储清理」中手动清理：\n${rollbackFailures.map((f) => `- ${f}`).join('\n')}`,
+              });
+            } catch {
+              // avoid masking primary error
+            }
+          }
+          return rollbackFailures;
+        };
+
+        const wtResultByWsId = new Map<
+          string,
+          { worktreePath: string; branchName: string; baseBranch: string; baseRef: string; fetchNote: string }
+        >();
+
+        let dbCommitted = false;
+        let committedRunAfterPrep: RunRecord = initialRun;
+        let committedExecRoots: ReturnType<typeof resolveRunExecutionRoots> | null = null;
+        let committedSummaryLines: string[] = [];
+
+        try {
+          if (worktreeSpecs.length >= 2) {
+            const multiRes = await createMultiTaskWorktrees(
+              worktreeSpecs.map((s) => ({
+                workspaceId: s.id,
+                repo: s.repo,
+                baseBranch: s.baseBranch,
+              })),
+              workitem.serialNumber,
+              runId,
+              {
+                signal: pending.signal,
+                onStatus: (msg) => {
+                  recordAndEmit(runId, {
+                    kind: 'system',
+                    title: '安装隔离 Worktree 依赖',
+                    content: msg,
+                  });
+                },
+              }
+            );
+            containerDir = multiRes.containerDir;
+            for (const item of multiRes.items) {
+              wtResultByWsId.set(item.workspaceId, item);
+              createdWorktreesForRollback.push({
+                repo: item.repo,
+                worktreePath: item.worktreePath,
+                branchName: item.branchName,
+              });
+            }
+          } else if (worktreeSpecs.length === 1) {
+            const singleWtSpec = worktreeSpecs[0];
+            const wt = await createTaskWorktree(
+              singleWtSpec.repo,
+              workitem.serialNumber,
+              runId,
+              singleWtSpec.baseBranch,
+              {
+                signal: pending.signal,
+                workspaceId: singleWtSpec.id,
+                onStatus: (msg) => {
+                  recordAndEmit(runId, {
+                    kind: 'system',
+                    title: '安装隔离 Worktree 依赖',
+                    content: `[${singleWtSpec.repo.name}] ${msg}`,
+                  });
+                },
+              }
+            );
+            wtResultByWsId.set(singleWtSpec.id, wt);
+            createdWorktreesForRollback.push({
+              repo: singleWtSpec.repo,
+              worktreePath: wt.worktreePath,
+              branchName: wt.branchName,
+            });
+          }
+
+          if (pending.isAborted()) {
+            await rollbackCreatedMultiWorktrees();
+            finalizePendingAbort(runId, pending, '任务初始化期间已中止');
+            return;
+          }
+
+          // P1-05: Prepare all workspace bindings in memory FIRST, validate root isolation BEFORE DB commit,
+          // and commit atomically so pre-commit failures roll back newly created worktrees while post-commit
+          // notifications NEVER desynchronize DB from disk!
+          const pendingWsCommits: Array<{
+            id: string;
+            worktree_path: string;
+            branch_name: string;
+            base_branch: string;
+            repo_common_dir: string;
+          }> = [];
+          const summaryLines: string[] = [];
+          for (const spec of plannedWorkspaces) {
+            const wtRes = wtResultByWsId.get(spec.id);
+            const initFp = initialFingerprints.get(spec.id) || '';
+            if (wtRes) {
+              pendingWsCommits.push({
+                id: spec.id,
+                worktree_path: wtRes.worktreePath,
+                branch_name: wtRes.branchName,
+                base_branch: wtRes.baseBranch,
+                repo_common_dir: initFp,
+              });
+              summaryLines.push(
+                `- [${spec.role === 'primary' ? '主' : '联动'}] ${spec.repo.name} (worktree): ${wtRes.branchName} ← ${wtRes.baseRef}`
+              );
+            } else if (spec.access === 'readonly') {
+              let roBranch = '';
+              if (spec.isGit) {
+                const insp = await inspectGitRepo(spec.repo.local_path);
+                roBranch = insp.valid ? insp.currentBranch || '' : '';
+              }
+              pendingWsCommits.push({
+                id: spec.id,
+                worktree_path: spec.repo.local_path,
+                branch_name: roBranch,
+                base_branch: '',
+                repo_common_dir: initFp,
+              });
+              summaryLines.push(
+                `- [只读参考] ${spec.repo.name}: ${spec.repo.local_path}${roBranch ? ` (${roBranch})` : ''}`
+              );
+            } else if (!spec.isGit) {
+              pendingWsCommits.push({
+                id: spec.id,
+                worktree_path: spec.repo.local_path,
+                branch_name: '',
+                base_branch: '',
+                repo_common_dir: '',
+              });
+              summaryLines.push(
+                `- [${spec.role === 'primary' ? '主' : '联动'}] ${spec.repo.name} (非 Git 目录): ${spec.repo.local_path}`
+              );
+            } else {
+              const direct = await prepareDirectWorkspace(
+                spec.repo,
+                input.mode,
+                spec.baseBranch,
+                requireWritable
+              );
+              const expectedInitBranch = initialDirectBranches.get(spec.id);
+              if (
+                requireWritable &&
+                expectedInitBranch &&
+                direct.branchName !== expectedInitBranch
+              ) {
+                throw new Error(
+                  `硬护栏拦截：初始化期间目录 "${spec.repo.name}" 已从 "${expectedInitBranch}" 切换到 "${direct.branchName}"，已中止直连启动，请切回原分支后重试。`
+                );
+              }
+              pendingWsCommits.push({
+                id: spec.id,
+                worktree_path: direct.worktreePath,
+                branch_name: direct.branchName,
+                base_branch: direct.baseBranch,
+                repo_common_dir: initFp,
+              });
+              summaryLines.push(
+                `- [${spec.role === 'primary' ? '主' : '联动'}] ${spec.repo.name} (直连): ${direct.branchName}${direct.isDirty ? ' (有未提交改动)' : ''}`
+              );
+            }
+          }
+
+          if (pending.isAborted()) {
+            await rollbackCreatedMultiWorktrees();
+            finalizePendingAbort(runId, pending, '任务初始化期间已中止');
+            return;
+          }
+
+          // Validate execution root isolation in memory BEFORE committing DB bindings (P1-05 A)
+          const previewWorkspaces: RunWorkspaceRecord[] = plannedWorkspaces.map((spec) => {
+            const commitRow = pendingWsCommits.find((c) => c.id === spec.id);
+            return {
+              id: spec.id,
+              run_id: runId,
+              repo_id: spec.repo.id,
+              repo_name: spec.repo.name,
+              source_path: spec.repo.local_path,
+              is_git: spec.isGit,
+              role: spec.role,
+              access: spec.access,
+              workspace_mode: spec.workspaceMode,
+              worktree_path: commitRow?.worktree_path || '',
+              branch_name: commitRow?.branch_name || '',
+              base_branch: commitRow?.base_branch || spec.baseBranch,
+              repo_common_dir: commitRow?.repo_common_dir || '',
+              mr_url: '',
+              delivery_status: 'pending',
+              delivered_head_oid: '',
+              sort_order: spec.sortOrder,
+              created_at: initialRun.created_at,
+            };
+          });
+          const previewPrimary = previewWorkspaces[0];
+          const previewRun: RunRecord = {
+            ...initialRun,
+            workspace_root_path: containerDir,
+            worktree_path: previewPrimary?.worktree_path || initialRun.worktree_path,
+            branch_name: previewPrimary?.branch_name || initialRun.branch_name,
+            base_branch: previewPrimary?.base_branch || initialRun.base_branch,
+          };
+          committedExecRoots = validateExecutionRootIsolation(previewRun, {
+            mode: input.mode,
+            permissionMode,
+            overrideWorkspaces: previewWorkspaces,
+          });
+
+          const committed = commitRecreatedWorkspaces(runId, pendingWsCommits, {
+            workspace_root_path: containerDir,
+          });
+          if (!committed) {
+            throw new Error(`提交工作区绑定失败：会话 ${runId} 不存在`);
+          }
+          dbCommitted = true;
+          committedRunAfterPrep = committed;
+          committedSummaryLines = summaryLines;
+        } catch (prepErr) {
+          if (!dbCommitted) {
+            await rollbackCreatedMultiWorktrees();
+          }
+          throw prepErr;
+        }
+
+        const refreshedPrimary = resolveRunWorkspaces(committedRunAfterPrep)[0];
+        targetDir = committedExecRoots?.cwd || refreshedPrimary?.worktree_path || '';
+        boundBranch = refreshedPrimary?.branch_name || '';
+        try {
+          broadcastToRun(runId, 'run_status', sanitizeRunForClient(committedRunAfterPrep));
+          recordAndEmit(runId, {
+            kind: 'system',
+            title: `多工作区已就绪（共 ${plannedWorkspaces.length} 个目录）`,
+            content: [
+              ...(containerDir ? [`统一工作区容器: ${containerDir}`] : []),
+              ...committedSummaryLines,
+            ].join('\n'),
+          });
+        } catch (notifyErr) {
+          console.warn(
+            '[codeup-auto] Post-commit multi-workspace notification failed (bindings preserved):',
+            notifyErr instanceof Error ? notifyErr.message : String(notifyErr)
+          );
+        }
       } else if (repo && isNonGit) {
         targetDir = repo.local_path;
         boundBranch = '';
@@ -596,13 +1041,16 @@ export async function startNewTaskRun(input: {
           initialRun.base_branch,
           requireWritable
         );
+        const primaryInitialBranchVal = plannedWorkspaces[0]
+          ? initialDirectBranches.get(plannedWorkspaces[0].id) || ''
+          : '';
         if (
           requireWritable &&
-          initialDirectBranch &&
-          direct.branchName !== initialDirectBranch
+          primaryInitialBranchVal &&
+          direct.branchName !== primaryInitialBranchVal
         ) {
           throw new Error(
-            `硬护栏拦截：初始化期间主目录已从 "${initialDirectBranch}" 切换到 "${direct.branchName}"，已中止直连启动，请切回原分支后重试。`
+            `硬护栏拦截：初始化期间主目录已从 "${primaryInitialBranchVal}" 切换到 "${direct.branchName}"，已中止直连启动，请切回原分支后重试。`
           );
         }
         if (pending.isAborted()) {
@@ -635,6 +1083,7 @@ export async function startNewTaskRun(input: {
           initialRun.base_branch,
           {
             signal: pending.signal,
+            workspaceId: plannedWorkspaces[0]?.id,
             onStatus: (msg) => {
               recordAndEmit(runId, {
                 kind: 'system',
@@ -746,9 +1195,13 @@ export async function startNewTaskRun(input: {
         });
       }
 
+      const liveRunForPrompt = getRunById(runId) || initialRun;
+      const promptWorkspaces = buildPromptWorkspacesForRun(liveRunForPrompt);
+      const execRoots = resolveRunExecutionRoots(liveRunForPrompt);
       const prompt = buildInitialPrompt({
         workitem,
         repo,
+        workspaces: promptWorkspaces,
         testEnv,
         mode: input.mode,
         workspaceMode,
@@ -804,7 +1257,9 @@ export async function startNewTaskRun(input: {
         provider,
         mode: input.mode,
         allowAutoVerdict: isInitialTestExec,
-        worktreePath: targetDir,
+        worktreePath: execRoots.cwd || targetDir,
+        writableRoots: execRoots.writableRoots,
+        referenceRoots: execRoots.referenceRoots,
         expectedBranch: boundBranch,
         prompt,
         imagePaths,
@@ -858,9 +1313,7 @@ async function validateContinuePreconditions(
       { status: 409 }
     );
   }
-  if (!existing.worktree_path || !fs.existsSync(existing.worktree_path)) {
-    throw new Error('该任务没有可用的工作目录（可能已被清理），请重新启动新任务');
-  }
+  const workspaces = resolveRunWorkspaces(existing);
   const nextMode = input.mode || existing.mode;
   const nextRunner = input.runner || existing.runner;
   const nextPerm: PermissionMode = input.permissionMode || existing.permission_mode || 'workspace';
@@ -873,57 +1326,91 @@ async function validateContinuePreconditions(
   resolveModelAndProvider(nextRunner, requestedModel);
 
   const excludeRunForLock = opts?.allowOwnWriteLock ? existing.id : undefined;
-  const writeLockOwner = getWorkspaceWriteLockOwner(existing.worktree_path, excludeRunForLock);
-  if (writeLockOwner) {
-    throw Object.assign(
-      new Error(`工作目录当前正在执行「${writeLockOwner}」，请等待完成后再继续任务。`),
-      { status: 409 }
-    );
-  }
-  const runRepo = existing.repo_id && existing.repo_id !== SCRATCH_REPO_ID ? getRepoById(existing.repo_id) : undefined;
-  const nonGit = isNonGitRun(existing, runRepo);
-  if (existing.workspace_mode === 'direct' && existing.repo_id !== SCRATCH_REPO_ID) {
-    const busyDirect = hasActiveDirectRunOnRepo(existing.repo_id, existing.id);
-    if (busyDirect) {
-      throw new Error(
-        `同一项目已有另一个直连任务 [${busyDirect.workitem_serial}] 正在运行，请等待其结束后再继续。`
-      );
-    }
-    if (!nonGit && isRepoMergeActive(existing.worktree_path, excludeRunForLock)) {
-      throw new Error('主仓库当前正在执行本地分支合并，请等待合并完成后再继续任务。');
-    }
-  }
 
-  if (nonGit) {
-    if (
-      requireWritable &&
-      existing.repo_id &&
-      existing.repo_id !== SCRATCH_REPO_ID &&
-      existing.worktree_path
-    ) {
-      const liveInsp = await inspectGitRepo(existing.worktree_path);
-      if (!liveInsp.valid || liveInsp.isGitRepo) {
-        throw new Error(
-          liveInsp.isGitRepo
-            ? `安全护栏拦截：检测到目录 "${runRepo?.name || existing.worktree_path}" 已变为 Git 仓库，为避免绕过分支保护与 Worktree 隔离，请先在「设置 → 本地项目」中重新检测该目录并开启新会话。`
-            : `安全护栏拦截：目录 "${runRepo?.name || existing.worktree_path}" Git 状态异常（${liveInsp.error || '无法探测'}），已阻止可写续跑，请先在「设置 → 本地项目」中重新检测。`
-        );
-      }
+  if (workspaces.length === 0) {
+    if (!existing.worktree_path || !fs.existsSync(existing.worktree_path)) {
+      throw new Error('该任务没有可用的工作目录（可能已被清理），请重新启动新任务');
+    }
+    const writeLockOwner = getWorkspaceWriteLockOwner(existing.worktree_path, excludeRunForLock);
+    if (writeLockOwner) {
+      throw Object.assign(
+        new Error(`工作目录当前正在执行「${writeLockOwner}」，请等待完成后再继续任务。`),
+        { status: 409 }
+      );
     }
     return {};
   }
 
-  const branchCheck = await assertWorktreeBranchMatch(
-    existing.worktree_path,
-    existing.branch_name,
-    {
+  if (existing.workspace_root_path && !fs.existsSync(existing.workspace_root_path)) {
+    throw new Error('该任务的多工作区容器目录已被清理，请重建 Worktree 或开启新会话');
+  }
+
+  // P0-01: Re-verify readonly/writable root non-overlap and disallow 'full' with readonly reference dirs
+  validateExecutionRootIsolation(existing, { mode: nextMode, permissionMode: nextPerm });
+
+  const branchWarnings: string[] = [];
+  for (const ws of workspaces) {
+    const wsPath = getEffectiveWorkspacePath(ws);
+    const label = ws.repo_name || ws.repo_id || ws.id;
+    if (ws.access === 'readonly') {
+      continue;
+    }
+    if (!wsPath || !fs.existsSync(wsPath)) {
+      throw new Error(`工作区「${label}」的目录不存在或已被清理，请重建 Worktree 或开启新会话`);
+    }
+    const writeLockOwner = getWorkspaceWriteLockOwner(wsPath, excludeRunForLock);
+    if (writeLockOwner) {
+      throw Object.assign(
+        new Error(`工作区「${label}」当前正在执行「${writeLockOwner}」，请等待完成后再继续任务。`),
+        { status: 409 }
+      );
+    }
+    const wsRepo = ws.repo_id && ws.repo_id !== SCRATCH_REPO_ID ? getRepoById(ws.repo_id) : undefined;
+    const wsIsGit = isWorkspaceGit(ws);
+    if (ws.workspace_mode === 'direct' && ws.repo_id !== SCRATCH_REPO_ID) {
+      const busyDirect = hasActiveDirectRunOnRepo(ws.repo_id, existing.id);
+      if (busyDirect) {
+        throw new Error(
+          `项目「${label}」已有另一个直连任务 [${busyDirect.workitem_serial}] 正在运行，请等待其结束后再继续。`
+        );
+      }
+      if (wsIsGit && isRepoMergeActive(wsPath, excludeRunForLock)) {
+        throw new Error(`主仓库「${label}」当前正在执行本地分支合并，请等待合并完成后再继续任务。`);
+      }
+    }
+
+    if (!wsIsGit) {
+      if (requireWritable && ws.repo_id && ws.repo_id !== SCRATCH_REPO_ID && wsPath) {
+        const liveInsp = await inspectGitRepo(wsPath);
+        if (!liveInsp.valid || liveInsp.isGitRepo) {
+          throw new Error(
+            liveInsp.isGitRepo
+              ? `安全护栏拦截：检测到目录 "${label}" 已变为 Git 仓库，为避免绕过分支保护与 Worktree 隔离，请先在「设置 → 本地项目」中重新检测该目录并开启新会话。`
+              : `安全护栏拦截：目录 "${label}" Git 状态异常（${liveInsp.error || '无法探测'}），已阻止可写续跑，请先在「设置 → 本地项目」中重新检测。`
+          );
+        }
+      }
+      continue;
+    }
+
+    const branchCheck = await assertWorktreeBranchMatch(wsPath, ws.branch_name, {
       requireWritable,
       actionLabel: nextMode === 'execute' ? '编码执行' : '写入操作',
-      branchRules: runRepo,
-      expectedRepoIdentity: existing.repo_common_dir || undefined,
+      branchRules: wsRepo,
+      expectedRepoIdentity: ws.repo_common_dir || undefined,
+    });
+    if (branchCheck.branchMismatchWarning) {
+      branchWarnings.push(
+        workspaces.length > 1
+          ? `[${label}] ${branchCheck.branchMismatchWarning}`
+          : branchCheck.branchMismatchWarning
+      );
     }
-  );
-  return { branchMismatchWarning: branchCheck.branchMismatchWarning };
+  }
+
+  return {
+    branchMismatchWarning: branchWarnings.length > 0 ? branchWarnings.join('\n') : undefined,
+  };
 }
 
 function getHandoffInstructions(runId: string): string[] {
@@ -1155,23 +1642,41 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       existing.repo_id && existing.repo_id !== SCRATCH_REPO_ID
         ? getRepoById(existing.repo_id)
         : undefined;
-    const isNonGitContinue = isNonGitRun(existing, existingRepoForContinue);
+    const writableGitForContinue = getWritableGitRunWorkspaces(existing);
+    const isNonGitContinue =
+      isNonGitRun(existing, existingRepoForContinue) && writableGitForContinue.length === 0;
+    const effectiveFollowupWorkspaceMode: WorkspaceMode = writableGitForContinue.some(
+      (w) => w.workspace_mode === 'direct'
+    )
+      ? 'direct'
+      : existing.workspace_mode;
     const isTestcaseContinue = isTestcaseWorkitemId(existing.workitem_id);
     if (needsHandoff) {
       const capturedExisting = existing;
       const capturedPending = pending;
       turn = (async () => {
         try {
-          const [workitem, diff] = await Promise.all([
+          const writableGitWorkspaces = getWritableGitRunWorkspaces(capturedExisting);
+          const [workitem, diffsByWs] = await Promise.all([
             capturedExisting.workitem_id.startsWith('local-') ||
             capturedExisting.workitem_id.startsWith('mock-')
               ? getWorkitemDetail(capturedExisting.workitem_id).catch(() => null)
               : fetchLatestYunxiaoWorkitemQuiet(capturedExisting.workitem_id),
-            isNonGitContinue
-              ? Promise.resolve(null)
-              : getWorktreeDiff(capturedExisting.worktree_path, capturedExisting.base_branch).catch(
-                  () => null
-                ),
+            writableGitWorkspaces.length > 0
+              ? Promise.all(
+                  writableGitWorkspaces.map(async (ws) => {
+                    const wtPath = getEffectiveWorkspacePath(ws);
+                    const d = wtPath
+                      ? await getWorktreeDiff(wtPath, ws.base_branch || 'develop').catch(() => null)
+                      : null;
+                    return { ws, diff: d };
+                  })
+                )
+              : isNonGitContinue
+                ? Promise.resolve([])
+                : getWorktreeDiff(capturedExisting.worktree_path, capturedExisting.base_branch)
+                    .then((d) => [{ ws: null as RunWorkspaceRecord | null, diff: d }])
+                    .catch(() => []),
           ]);
           if (capturedPending.isAborted()) {
             finalizePendingAbort(capturedExisting.id, capturedPending, '跨引擎交接期间已中止');
@@ -1213,13 +1718,21 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
           // only records files actually delivered to THIS new session (never merging stale sets).
           const nextSyncedImages = [...ctxImgCopy.copiedFilenames];
           const nextSyncedAttachments = [...ctxAttCopy.copiedFilenames];
-          const changedFilesSummary =
-            diff && diff.files.length > 0
-              ? diff.files
-                  .slice(0, 40)
-                  .map((f) => `- [${f.status}] \`${f.path}\` (+${f.additions}/-${f.deletions})`)
-                  .join('\n')
-              : '';
+          const multiDiffMode = diffsByWs.length > 1;
+          const changedLines: string[] = [];
+          let totalChangedFiles = 0;
+          for (const item of diffsByWs) {
+            if (!item.diff || item.diff.files.length === 0) continue;
+            totalChangedFiles += item.diff.files.length;
+            const prefix = multiDiffMode && item.ws ? `[${item.ws.repo_name}] ` : '';
+            for (const f of item.diff.files) {
+              if (changedLines.length >= 60) break;
+              changedLines.push(
+                `- ${prefix}[${f.status}] \`${f.path}\` (+${f.additions}/-${f.deletions})`
+              );
+            }
+          }
+          const changedFilesSummary = changedLines.join('\n');
           const handoffNonImageAtts = (workitem?.attachments || []).filter((att) => {
             const ext = (att.suffix || att.name.split('.').pop() || '').replace(/^\./, '').toLowerCase();
             return !['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'].includes(ext);
@@ -1234,7 +1747,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             ctxImagePaths.length > 0 ? `${ctxImagePaths.length} 张补充截图` : '',
             previousUserInstructions.length > 0 ? `${previousUserInstructions.length} 条历史追问` : '',
             capturedExisting.summary.trim() ? '上一轮进展摘要' : '',
-            diff && diff.files.length > 0 ? `${diff.files.length} 个已改动文件清单` : '',
+            totalChangedFiles > 0 ? `${totalChangedFiles} 个已改动文件清单` : '',
           ].filter(Boolean);
 
           recordAndEmit(capturedExisting.id, {
@@ -1262,8 +1775,10 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             }
           }
 
+          const handoffWorkspaces = buildPromptWorkspacesForRun(capturedExisting);
+          const handoffExecRoots = resolveRunExecutionRoots(capturedExisting);
           const prompt = buildFollowupPrompt(input.message, nextMode, allAttachments, {
-            workspaceMode: capturedExisting.workspace_mode,
+            workspaceMode: effectiveFollowupWorkspaceMode,
             isNonGit: isNonGitContinue,
             isTestcase: isTestcaseContinue,
             isScratchSandbox: isScratchContinue,
@@ -1283,6 +1798,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
                 name: a.name,
                 size: a.size,
               })),
+              workspaces: handoffWorkspaces,
               repoExtraRules: repo?.extra_rules || '',
               testEnv: handoffTestEnv,
               latestUserNotes: delta.latestNotes,
@@ -1305,7 +1821,9 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             provider,
             mode: nextMode,
             allowAutoVerdict: allowAutoVerdictContinue,
-            worktreePath: capturedExisting.worktree_path,
+            worktreePath: handoffExecRoots.cwd || capturedExisting.worktree_path,
+            writableRoots: handoffExecRoots.writableRoots,
+            referenceRoots: handoffExecRoots.referenceRoots,
             expectedBranch: capturedExisting.branch_name,
             prompt,
             imagePaths: allImagePaths,
@@ -1468,7 +1986,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
           const allImagePaths = [...yxDownloadedImgPaths, ...deltaImagePaths, ...composerImagePaths];
           const allAttachments = [...deltaAttachments, ...composerAttachments];
           const prompt = buildFollowupPrompt(input.message, nextMode, allAttachments, {
-            workspaceMode: capturedExisting.workspace_mode,
+            workspaceMode: effectiveFollowupWorkspaceMode,
             isNonGit: isNonGitContinue,
             isTestcase: isTestcaseContinue,
             isScratchSandbox: isScratchContinue,
@@ -1497,6 +2015,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
                 : null,
           });
 
+          const resumeExecRoots = resolveRunExecutionRoots(capturedExisting);
           await executeTurn({
             runId: capturedExisting.id,
             turnIndex,
@@ -1507,7 +2026,9 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             provider,
             mode: nextMode,
             allowAutoVerdict: allowAutoVerdictContinue,
-            worktreePath: capturedExisting.worktree_path,
+            worktreePath: resumeExecRoots.cwd || capturedExisting.worktree_path,
+            writableRoots: resumeExecRoots.writableRoots,
+            referenceRoots: resumeExecRoots.referenceRoots,
             expectedBranch: capturedExisting.branch_name,
             prompt,
             imagePaths: allImagePaths,
@@ -1601,6 +2122,8 @@ async function executeTurn(opts: {
   mode: RunMode;
   allowAutoVerdict?: boolean;
   worktreePath: string;
+  writableRoots?: string[];
+  referenceRoots?: string[];
   expectedBranch?: string;
   prompt: string;
   imagePaths: string[];
@@ -1633,130 +2156,251 @@ async function executeTurn(opts: {
     recordAndEmit(opts.runId, { kind: 'error', title: errorTitle, content: msg });
     updateAndBroadcastRun(opts.runId, { status: 'failed', error_message: msg });
   };
+  const runRecForGuard = getRunById(opts.runId);
+  const writableWorkspaces = runRecForGuard ? getWritableRunWorkspaces(runRecForGuard) : [];
+  if (runRecForGuard) {
+    try {
+      validateExecutionRootIsolation(runRecForGuard, {
+        mode: opts.mode,
+        permissionMode: opts.permissionMode,
+      });
+    } catch (err: unknown) {
+      finishEarlyFailure(err, '工作区只读隔离校验未通过');
+      return;
+    }
+  }
   if (requireWritable) {
     try {
-      releaseWriteLock = acquireWorkspaceWriteLock(opts.worktreePath, 'AI 编码执行', opts.runId);
+      const lockPaths =
+        writableWorkspaces.length > 0
+          ? writableWorkspaces.map((w) => getEffectiveWorkspacePath(w)).filter(Boolean)
+          : [opts.worktreePath].filter(Boolean);
+      releaseWriteLock = acquireWorkspaceWriteLocks(lockPaths, 'AI 编码执行', opts.runId);
     } catch (err: unknown) {
       finishEarlyFailure(err, '工作区写锁冲突');
       return;
     }
   }
-  if (requireWritable && opts.expectedBranch) {
-    try {
-      const runRecForGuard = getRunById(opts.runId);
-      await assertWorktreeBranchMatch(opts.worktreePath, opts.expectedBranch, {
-        requireWritable: true,
-        actionLabel: '启动编码 CLI',
-        branchRules: runRecForGuard ? getRepoById(runRecForGuard.repo_id) : undefined,
-        expectedRepoIdentity: runRecForGuard?.repo_common_dir || undefined,
-      });
-    } catch (err: unknown) {
-      finishEarlyFailure(err, '分支一致性校验未通过');
-      return;
-    }
-  } else if (requireWritable) {
-    // Final live check right before spawning writable CLI for non-scratch non-Git directories
-    try {
-      const runRecForGuard = getRunById(opts.runId);
-      if (runRecForGuard && runRecForGuard.repo_id && runRecForGuard.repo_id !== SCRATCH_REPO_ID) {
-        const liveInsp = await inspectGitRepo(opts.worktreePath);
-        if (!liveInsp.valid || liveInsp.isGitRepo) {
-          throw new Error(
-            liveInsp.isGitRepo
-              ? '安全护栏拦截：目录已变为 Git 仓库，已阻止可写 CLI 启动，请先在「设置 → 本地项目」重新检测。'
-              : `安全护栏拦截：工作目录 Git 状态异常（${liveInsp.error || '无法探测'}），已阻止可写 CLI 启动。`
+  // Section 5.4: Wrap ALL post-lock preparation AND runner execution in a single outer try/finally
+  // so no unexpected error between lock acquisition and CLI exit can EVER leak a workspace write lock!
+  let activeHandle: ReturnType<typeof launchRunnerProcess> | null = null;
+  try {
+    if (requireWritable && writableWorkspaces.length > 0) {
+      for (const ws of writableWorkspaces) {
+        const wsPath = getEffectiveWorkspacePath(ws);
+        if (!wsPath || !fs.existsSync(wsPath)) {
+          finishEarlyFailure(
+            new Error(`工作区「${ws.repo_name || ws.id}」目录不存在或已被清理，请重建 Worktree`),
+            '工作目录不可用'
           );
+          return;
+        }
+        const wsRepo = ws.repo_id && ws.repo_id !== SCRATCH_REPO_ID ? getRepoById(ws.repo_id) : undefined;
+        if (isWorkspaceGit(ws)) {
+          if (
+            isRepoCommonMergeActive(wsPath) ||
+            (wsRepo?.local_path && isRepoCommonMergeActive(wsRepo.local_path)) ||
+            isRepoMergeActive(wsPath, opts.runId)
+          ) {
+            finishEarlyFailure(
+              new Error(
+                `仓库「${ws.repo_name || ws.id}」当前正在执行本地分支合并，请等待合并完成后再启动编码 CLI`
+              ),
+              '仓库合并中'
+            );
+            return;
+          }
+          try {
+            await assertWorktreeBranchMatch(wsPath, ws.branch_name || '', {
+              requireWritable: true,
+              actionLabel: '启动编码 CLI',
+              branchRules: wsRepo,
+              expectedRepoIdentity: ws.repo_common_dir || undefined,
+            });
+          } catch (err: unknown) {
+            finishEarlyFailure(err, `分支一致性校验未通过（${ws.repo_name || ws.id}）`);
+            return;
+          }
+        } else if (!isWorkspaceGit(ws) && ws.repo_id && ws.repo_id !== SCRATCH_REPO_ID) {
+          try {
+            const liveInsp = await inspectGitRepo(wsPath);
+            if (!liveInsp.valid || liveInsp.isGitRepo) {
+              throw new Error(
+                liveInsp.isGitRepo
+                  ? `安全护栏拦截：目录 "${ws.repo_name || wsPath}" 已变为 Git 仓库，已阻止可写 CLI 启动，请先在「设置 → 本地项目」重新检测。`
+                  : `安全护栏拦截：工作目录 "${ws.repo_name || wsPath}" Git 状态异常（${liveInsp.error || '无法探测'}），已阻止可写 CLI 启动。`
+              );
+            }
+          } catch (err: unknown) {
+            finishEarlyFailure(err, '目录安全校验未通过');
+            return;
+          }
         }
       }
-    } catch (err: unknown) {
-      finishEarlyFailure(err, '目录安全校验未通过');
+    } else if (requireWritable && opts.expectedBranch) {
+      try {
+        await assertWorktreeBranchMatch(opts.worktreePath, opts.expectedBranch, {
+          requireWritable: true,
+          actionLabel: '启动编码 CLI',
+          branchRules: runRecForGuard ? getRepoById(runRecForGuard.repo_id) : undefined,
+          expectedRepoIdentity: runRecForGuard?.repo_common_dir || undefined,
+        });
+      } catch (err: unknown) {
+        finishEarlyFailure(err, '分支一致性校验未通过');
+        return;
+      }
+    } else if (requireWritable) {
+      try {
+        if (runRecForGuard && runRecForGuard.repo_id && runRecForGuard.repo_id !== SCRATCH_REPO_ID) {
+          const liveInsp = await inspectGitRepo(opts.worktreePath);
+          if (!liveInsp.valid || liveInsp.isGitRepo) {
+            throw new Error(
+              liveInsp.isGitRepo
+                ? '安全护栏拦截：目录已变为 Git 仓库，已阻止可写 CLI 启动，请先在「设置 → 本地项目」重新检测。'
+                : `安全护栏拦截：工作目录 Git 状态异常（${liveInsp.error || '无法探测'}），已阻止可写 CLI 启动。`
+            );
+          }
+        }
+      } catch (err: unknown) {
+        finishEarlyFailure(err, '目录安全校验未通过');
+        return;
+      }
+    }
+    // Re-check abort flag right AFTER final async precheck so mid-check abort never spawns CLI
+    if (opts.expectedPending?.isAborted()) {
+      finalizePendingAbort(opts.runId, opts.expectedPending, '用户中止');
       return;
     }
-  }
-  // Re-check abort flag right AFTER final async precheck so mid-check abort never spawns CLI
-  if (opts.expectedPending?.isAborted()) {
-    releaseWriteLock?.();
-    finalizePendingAbort(opts.runId, opts.expectedPending, '用户中止');
-    return;
-  }
-  const effectiveTurnModel =
-    opts.model || (opts.runner === 'pi' ? getPreferredPiDefaultModel() : '');
-  const resolvedEffort = resolveEffectiveEffort(opts.runner, effectiveTurnModel, opts.effort);
-  // Reset previous turn's usage snapshot so switching runners never leaks stale metrics
-  updateAndBroadcastRun(opts.runId, {
-    last_usage: '{}',
-    ...(resolvedEffort ? { actual_effort: resolvedEffort } : {}),
-  });
-
-  let handle: ReturnType<typeof launchRunnerProcess>;
-  try {
-    handle = launchRunnerProcess(opts.runner, {
-      runId: opts.runId,
-      turnIndex: opts.turnIndex,
-      worktreePath: opts.worktreePath,
-      mode: opts.mode,
-      prompt: opts.prompt,
-      imagePaths: opts.imagePaths,
-      attachmentPaths: opts.attachmentPaths,
-      model: effectiveTurnModel || undefined,
-      effort: resolvedEffort || undefined,
-      permissionMode: opts.permissionMode,
-      provider: opts.provider || undefined,
-      resumeSessionId: opts.resumeSessionId,
-      redactSecrets: opts.redactSecrets,
-      extraEnv: buildExtraEnv(opts.runner),
-      onSpawned: () => {
-        // Fires ONLY AFTER OS child process actually spawns without ENOENT/EACCES
-        try {
-          opts.onLaunched?.();
-        } catch {
-          // non-fatal
-        }
-      },
-      onSessionId: (sid) => {
-        updateAndBroadcastRun(opts.runId, { session_id: sid });
-      },
-      onEvent: (ev) => {
-        recordAndEmit(opts.runId, ev);
-      },
-      onSummary: (summary) => {
-        updateAndBroadcastRun(opts.runId, { summary });
-      },
-      onTelemetry: (telemetry) => {
-        const curr = getRunById(opts.runId);
-        if (!curr) return;
-        const patch: Partial<RunRecord> = {};
-        if (telemetry.actualModel) patch.actual_model = telemetry.actualModel;
-        if (telemetry.actualEffort) patch.actual_effort = telemetry.actualEffort;
-        if (telemetry.usage) {
-          let prevUsage: Record<string, unknown> = {};
-          try {
-            prevUsage = JSON.parse(curr.last_usage || '{}') as Record<string, unknown>;
-          } catch {
-            prevUsage = {};
-          }
-          patch.last_usage = JSON.stringify({ ...prevUsage, ...telemetry.usage });
-        }
-        if (Object.keys(patch).length > 0) {
-          updateAndBroadcastRun(opts.runId, patch);
-        }
-      },
-      onStreamDelta: (chunk) => {
-        broadcastToRun(opts.runId, 'stream_delta', chunk);
-      },
+    const effectiveTurnModel =
+      opts.model || (opts.runner === 'pi' ? getPreferredPiDefaultModel() : '');
+    const resolvedEffort = resolveEffectiveEffort(opts.runner, effectiveTurnModel, opts.effort);
+    // Reset previous turn's usage snapshot so switching runners never leaks stale metrics
+    updateAndBroadcastRun(opts.runId, {
+      last_usage: '{}',
+      ...(resolvedEffort ? { actual_effort: resolvedEffort } : {}),
     });
-  } catch (err: unknown) {
-    finishEarlyFailure(err, '启动 CLI 失败');
-    return;
-  }
 
-  activeHandles.set(opts.runId, handle);
-  opts.expectedPending?.finish();
-  try {
+    const refSnapshots: ReferenceRootSnapshot[] =
+      requireWritable && opts.referenceRoots && opts.referenceRoots.length > 0
+        ? await snapshotReferenceRoots(opts.referenceRoots)
+        : [];
+    // NEW-P1-01: Final zero-await abort check IMMEDIATELY before spawning OS CLI process
+    if (opts.expectedPending?.isAborted()) {
+      finalizePendingAbort(opts.runId, opts.expectedPending, '用户中止');
+      return;
+    }
+
+    let handle: ReturnType<typeof launchRunnerProcess>;
+    try {
+      handle = launchRunnerProcess(opts.runner, {
+        runId: opts.runId,
+        turnIndex: opts.turnIndex,
+        worktreePath: opts.worktreePath,
+        writableRoots: opts.writableRoots,
+        referenceRoots: opts.referenceRoots,
+        mode: opts.mode,
+        prompt: opts.prompt,
+        imagePaths: opts.imagePaths,
+        attachmentPaths: opts.attachmentPaths,
+        model: effectiveTurnModel || undefined,
+        effort: resolvedEffort || undefined,
+        permissionMode: opts.permissionMode,
+        provider: opts.provider || undefined,
+        resumeSessionId: opts.resumeSessionId,
+        redactSecrets: opts.redactSecrets,
+        extraEnv: buildExtraEnv(opts.runner),
+        onSpawned: () => {
+          // Fires ONLY AFTER OS child process actually spawns without ENOENT/EACCES
+          try {
+            opts.onLaunched?.();
+          } catch {
+            // non-fatal
+          }
+        },
+        onSessionId: (sid) => {
+          updateAndBroadcastRun(opts.runId, { session_id: sid });
+        },
+        onEvent: (ev) => {
+          recordAndEmit(opts.runId, ev);
+        },
+        onSummary: (summary) => {
+          updateAndBroadcastRun(opts.runId, { summary });
+        },
+        onTelemetry: (telemetry) => {
+          const curr = getRunById(opts.runId);
+          if (!curr) return;
+          const patch: Partial<RunRecord> = {};
+          if (telemetry.actualModel) patch.actual_model = telemetry.actualModel;
+          if (telemetry.actualEffort) patch.actual_effort = telemetry.actualEffort;
+          if (telemetry.usage) {
+            let prevUsage: Record<string, unknown> = {};
+            try {
+              prevUsage = JSON.parse(curr.last_usage || '{}') as Record<string, unknown>;
+            } catch {
+              prevUsage = {};
+            }
+            patch.last_usage = JSON.stringify({ ...prevUsage, ...telemetry.usage });
+          }
+          if (Object.keys(patch).length > 0) {
+            updateAndBroadcastRun(opts.runId, patch);
+          }
+        },
+        onStreamDelta: (chunk) => {
+          broadcastToRun(opts.runId, 'stream_delta', chunk);
+        },
+      });
+    } catch (err: unknown) {
+      finishEarlyFailure(err, '启动 CLI 失败');
+      return;
+    }
+
+    activeHandle = handle;
+    activeHandles.set(opts.runId, handle);
+    opts.expectedPending?.finish();
+
     const result = await handle.done;
     const wasSteeredAbort = steeredAbortHandles.has(handle);
     if (activeHandles.get(opts.runId) === handle) {
       activeHandles.delete(opts.runId);
+    }
+    // P0-01 C & P1-07: Always run post-write readonly verification AND delivery invalidation
+    // BEFORE `if (wasSteeredAbort) return;` so steered turns can never hide readonly mutations or new commits!
+    let readonlyViolationMsg = '';
+    if (refSnapshots.length > 0) {
+      try {
+        const refItems = await verifyReferenceRootsUnchanged(refSnapshots);
+        const violations = refItems.filter((x) => x.severity === 'violation');
+        const incomplete = refItems.filter((x) => x.severity === 'incomplete');
+        if (violations.length > 0) {
+          const detailText = violations.map((v) => `- ${v.dirPath}: ${v.detail}`).join('\n');
+          readonlyViolationMsg = `检测到只读参考目录在执行期间发生变更，已暂停自动续跑，请先核查受影响的参考目录后再决定是否继续：\n${detailText}`;
+          recordAndEmit(opts.runId, {
+            kind: 'error',
+            title: '安全拦截：检测到只读参考目录在执行期间发生变更',
+            content: detailText,
+            meta: { readonlyViolation: true },
+          });
+        }
+        if (incomplete.length > 0) {
+          recordAndEmit(opts.runId, {
+            kind: 'system',
+            title: '只读参考目录核验范围说明',
+            content: incomplete.map((v) => `- ${v.dirPath}: ${v.detail}`).join('\n'),
+            meta: { readonlyIncomplete: true },
+          });
+        }
+      } catch (verifyErr) {
+        console.warn(
+          '[codeup-auto] Readonly reference verification failed:',
+          verifyErr instanceof Error ? verifyErr.message : String(verifyErr)
+        );
+      }
+    }
+    if (requireWritable) {
+      const latestRunForDelivery = getRunById(opts.runId);
+      if (latestRunForDelivery) {
+        await invalidateModifiedWorkspaceDeliveries(latestRunForDelivery).catch(() => {});
+      }
     }
     if (wasSteeredAbort) {
       return;
@@ -1764,6 +2408,15 @@ async function executeTurn(opts: {
     if (result.exitCode === 130) {
       recordAndEmit(opts.runId, { kind: 'done', title: '已中止', content: result.error || '用户中止' });
       updateAndBroadcastRun(opts.runId, { status: 'aborted', error_message: result.error || '' });
+    } else if (readonlyViolationMsg) {
+      // P1-03: Halt automatic continuation (do NOT transition to waiting_review or drain queued follow-ups) on confirmed readonly violation
+      const turnSummary = (result.summary || '').trim();
+      const doneRun = getRunById(opts.runId);
+      updateAndBroadcastRun(opts.runId, {
+        status: 'failed',
+        ...(turnSummary ? { summary: turnSummary } : doneRun?.summary ? { summary: doneRun.summary } : {}),
+        error_message: readonlyViolationMsg,
+      });
     } else if (result.exitCode !== 0) {
       recordAndEmit(opts.runId, {
         kind: 'error',
@@ -1779,10 +2432,13 @@ async function executeTurn(opts: {
       const doneRepo = doneRun?.repo_id ? getRepoById(doneRun.repo_id) : undefined;
       const isDoneTestcase = Boolean(doneRun && isTestcaseWorkitemId(doneRun.workitem_id));
       const isDoneScratch = Boolean(doneRun && doneRun.repo_id === SCRATCH_REPO_ID);
-      const isDoneNonGit = Boolean(doneRun && isNonGitRun(doneRun, doneRepo));
+      const isDoneNonGit = Boolean(
+        doneRun &&
+          isNonGitRun(doneRun, doneRepo) &&
+          getWritableGitRunWorkspaces(doneRun).length === 0
+      );
       const turnSummary = (result.summary || '').trim();
       const finalSummary = turnSummary || doneRun?.summary || '';
-      // Never overwrite an explicit manual QA verdict, and only extract from THIS turn's real summary
       const canAutoVerdict =
         Boolean(opts.allowAutoVerdict) &&
         opts.mode === 'execute' &&
@@ -1820,16 +2476,17 @@ async function executeTurn(opts: {
       }
     }
   } catch (err: unknown) {
-    const wasSteeredAbort = steeredAbortHandles.has(handle);
-    if (activeHandles.get(opts.runId) === handle) {
-      activeHandles.delete(opts.runId);
+    if (activeHandle) {
+      const wasSteeredAbort = steeredAbortHandles.has(activeHandle);
+      if (activeHandles.get(opts.runId) === activeHandle) {
+        activeHandles.delete(opts.runId);
+      }
+      if (wasSteeredAbort) return;
     }
-    if (wasSteeredAbort) return;
-    const msg = err instanceof Error ? err.message : String(err);
-    recordAndEmit(opts.runId, { kind: 'error', title: '执行异常', content: msg });
-    updateAndBroadcastRun(opts.runId, { status: 'failed', error_message: msg });
+    finishEarlyFailure(err, '执行异常');
   } finally {
     releaseWriteLock?.();
+    releaseWriteLock = null;
   }
 }
 
@@ -1929,17 +2586,14 @@ export async function steerTaskRun(input: ContinueTaskInput): Promise<{
         steeredAbortHandles.add(handle);
         handle.abort('steer');
         await waitForExit(handle.done, 8_000);
-        for (
-          let i = 0;
-          i < 20 &&
-          (activeHandles.has(input.runId) ||
-            Boolean(getWorkspaceWriteLockOwner(existing.worktree_path)));
-          i++
-        ) {
+        const steerLockPaths = getRunWritableLockPaths(existing);
+        const hasAnySteerLock = () =>
+          steerLockPaths.some((p) => Boolean(getWorkspaceWriteLockOwner(p)));
+        for (let i = 0; i < 20 && (activeHandles.has(input.runId) || hasAnySteerLock()); i++) {
           await sleepMs(50);
         }
         // NEVER forcibly drop a still-running CLI handle or launch a second writer into the same worktree
-        if (activeHandles.has(input.runId) || Boolean(getWorkspaceWriteLockOwner(existing.worktree_path))) {
+        if (activeHandles.has(input.runId) || hasAnySteerLock()) {
           steeredAbortHandles.delete(handle);
           // Reverse-race closure: if the old handle already exited while `steeredAbortHandles`
           // suppressed its terminal DB update (e.g. a concurrent common-repo merge held the workspace
@@ -2024,7 +2678,10 @@ export function abortAllActiveRuns(reason: RunAbortReason = 'shutdown'): void {
   }
 }
 
-export async function recreateRunWorktree(runId: string): Promise<{
+export async function recreateRunWorktree(
+  runId: string,
+  workspaceId?: string
+): Promise<{
   run: RunRecord;
   worktree: {
     worktreePath: string;
@@ -2054,6 +2711,267 @@ export async function recreateRunWorktree(runId: string): Promise<{
     ) {
       throw Object.assign(new Error('任务仍在运行中，无法重建 Worktree'), { status: 409 });
     }
+
+    const allWorkspaces = resolveRunWorkspaces(existing);
+    const managedWorktreeWs = allWorkspaces.filter(
+      (w) => w.access === 'write' && isWorkspaceGit(w) && w.workspace_mode === 'worktree'
+    );
+
+    // P1-01: Validate explicit `workspaceId` strictly even for single-workspace runs!
+    if (workspaceId) {
+      const explicitTarget = resolveRunTargetWorkspace(existing, workspaceId);
+      if (explicitTarget.access === 'readonly') {
+        throw Object.assign(
+          new Error(`工作区「${explicitTarget.repo_name || explicitTarget.id}」为只读参考目录，不支持重建隔离 Worktree`),
+          { status: 400 }
+        );
+      }
+      if (!isWorkspaceGit(explicitTarget) || explicitTarget.workspace_mode !== 'worktree') {
+        throw Object.assign(
+          new Error(`工作区「${explicitTarget.repo_name || explicitTarget.id}」为直连或非 Git 模式，无需重建隔离 Worktree`),
+          { status: 400 }
+        );
+      }
+    }
+
+    if (allWorkspaces.length > 1) {
+      const targetList = workspaceId
+        ? managedWorktreeWs.filter((w) => w.id === workspaceId)
+        : managedWorktreeWs.filter((w) => !w.worktree_path || !fs.existsSync(w.worktree_path));
+
+      if (workspaceId && targetList.length === 0) {
+        throw Object.assign(new Error('指定工作区不支持重建隔离 Worktree 或不存在'), { status: 400 });
+      }
+      if (targetList.length === 0) {
+        throw Object.assign(new Error('该多工作区会话的所有隔离 Worktree 仍然存在，可直接继续追问'), {
+          status: 409,
+        });
+      }
+
+      // P1-06: Pre-validate ALL target repos upfront before creating ANY worktree!
+      const validatedTargets: Array<{ ws: RunWorkspaceRecord; repo: RepoRecord }> = [];
+      for (const ws of targetList) {
+        if (ws.worktree_path && fs.existsSync(ws.worktree_path)) {
+          throw Object.assign(new Error(`工作区「${ws.repo_name}」的隔离 Worktree 仍然存在`), { status: 409 });
+        }
+        const repoRec = getRepoById(ws.repo_id);
+        if (!repoRec || !repoRec.is_git || !fs.existsSync(repoRec.local_path)) {
+          throw Object.assign(new Error(`关联本地仓库「${ws.repo_name}」不存在或已移除`), { status: 400 });
+        }
+        const insp = await inspectGitRepo(repoRec.local_path);
+        if (!insp.valid || !insp.isGitRepo) {
+          throw Object.assign(
+            new Error(
+              `关联本地仓库「${ws.repo_name}」不可用：${insp.error || (insp.isGitRepo === false ? '目录已不再是 Git 仓库' : 'Git 检测失败')}`
+            ),
+            { status: 400 }
+          );
+        }
+        validatedTargets.push({ ws, repo: repoRec });
+      }
+
+      const useContainer = managedWorktreeWs.length >= 2;
+      const existingContainerDir =
+        existing.workspace_root_path &&
+        isManagedContainerPath(existing.workspace_root_path) &&
+        fs.existsSync(existing.workspace_root_path)
+          ? existing.workspace_root_path
+          : '';
+
+      // Clear stale missing registry entries before creating
+      for (const { ws } of validatedTargets) {
+        if (ws.worktree_path) {
+          deleteWorktreeRegistryEntry(ws.worktree_path);
+        }
+      }
+
+      // P1-06: Use atomic `createMultiTaskWorktrees` (supporting existing containerDir!) so any partial failure
+      // rolls back ALL newly created worktrees cleanly AND commits all DB updates + session/cross reset atomically!
+      if (useContainer) {
+        const multiRes = await createMultiTaskWorktrees(
+          validatedTargets.map(({ ws, repo: repoRec }) => ({
+            workspaceId: ws.id,
+            repo: repoRec,
+            baseBranch: ws.base_branch,
+          })),
+          existing.workitem_serial,
+          existing.id,
+          { existingContainerDir: existingContainerDir || undefined }
+        );
+        let dbCommitted = false;
+        let committed: RunRecord = existing;
+        try {
+          const patches = await Promise.all(
+            multiRes.items.map(async (item) => ({
+              id: item.workspaceId,
+              worktree_path: item.worktreePath,
+              branch_name: item.branchName,
+              base_branch: item.baseBranch,
+              repo_common_dir: await getRepoIdentityFingerprint(item.repo.local_path),
+              mr_url: '',
+              delivery_status: 'pending' as const,
+            }))
+          );
+          const nextCommitted = commitRecreatedWorkspaces(existing.id, patches, {
+            workspace_root_path: multiRes.containerDir,
+            session_id: '',
+            cross_state: '',
+            status: 'waiting_review',
+            error_message: '',
+          });
+          if (!nextCommitted) {
+            throw Object.assign(new Error('重建提交失败：执行记录已不存在'), { status: 404 });
+          }
+          committed = nextCommitted;
+          dbCommitted = true;
+        } catch (dbErr) {
+          if (!dbCommitted) {
+            const rollbackFailures: string[] = [];
+            for (let i = multiRes.items.length - 1; i >= 0; i--) {
+              const it = multiRes.items[i];
+              try {
+                const res = await cleanupWorktree(
+                  it.repo.local_path,
+                  it.worktreePath,
+                  it.branchName,
+                  true,
+                  {
+                    force: true,
+                    requireRegistry: false,
+                    branchRules: it.repo,
+                  }
+                );
+                if (!res.removed) {
+                  rollbackFailures.push(`${it.repo.name}: ${res.reason || '未能清理'}`);
+                }
+              } catch (cleanErr) {
+                rollbackFailures.push(
+                  `${it.repo.name}: ${cleanErr instanceof Error ? cleanErr.message : String(cleanErr)}`
+                );
+              }
+            }
+            if (!existingContainerDir) {
+              removeEmptyManagedContainerDir(multiRes.containerDir);
+            }
+            if (rollbackFailures.length > 0) {
+              console.warn(
+                `[codeup-auto] Recreate container rollback left residuals: ${rollbackFailures.join('; ')}`
+              );
+            }
+          }
+          throw dbErr;
+        }
+
+        try {
+          broadcastToRun(existing.id, 'run_status', sanitizeRunForClient(committed));
+          recordAndEmit(existing.id, {
+            kind: 'system',
+            title: `已重建 ${multiRes.items.length} 个隔离 Worktree`,
+            content: multiRes.items
+              .map((it) => `- ${it.repo.name}: ${it.branchName} (${it.worktreePath})`)
+              .join('\n'),
+          });
+        } catch (notifyErr) {
+          console.warn(
+            '[codeup-auto] Post-recreate notification failed (DB bindings preserved):',
+            notifyErr instanceof Error ? notifyErr.message : String(notifyErr)
+          );
+        }
+        const first = multiRes.items[0];
+        return {
+          run: committed,
+          worktree: {
+            worktreePath: first.worktreePath,
+            branchName: first.branchName,
+            baseBranch: first.baseBranch,
+            baseRef: first.baseRef,
+            fetchNote: first.fetchNote,
+          },
+        };
+      }
+
+      // Single worktree inside a mixed multi-workspace run (e.g. primary direct + 1 linked worktree)
+      const { ws: singleWs, repo: singleRepo } = validatedTargets[0];
+      const wt = await createTaskWorktree(
+        singleRepo,
+        existing.workitem_serial,
+        existing.id,
+        singleWs.base_branch,
+        { workspaceId: singleWs.id }
+      );
+      let dbCommittedSingle = false;
+      let committedSingle: RunRecord = existing;
+      try {
+        const fp = await getRepoIdentityFingerprint(singleRepo.local_path);
+        const nextCommitted = commitRecreatedWorkspaces(
+          existing.id,
+          [
+            {
+              id: singleWs.id,
+              worktree_path: wt.worktreePath,
+              branch_name: wt.branchName,
+              base_branch: wt.baseBranch,
+              repo_common_dir: fp || singleWs.repo_common_dir,
+              mr_url: '',
+              delivery_status: 'pending',
+            },
+          ],
+          {
+            session_id: '',
+            cross_state: '',
+            status: 'waiting_review',
+            error_message: '',
+          }
+        );
+        if (!nextCommitted) {
+          throw Object.assign(new Error('重建提交失败：执行记录已不存在'), { status: 404 });
+        }
+        committedSingle = nextCommitted;
+        dbCommittedSingle = true;
+      } catch (dbErr) {
+        if (!dbCommittedSingle) {
+          try {
+            const res = await cleanupWorktree(
+              singleRepo.local_path,
+              wt.worktreePath,
+              wt.branchName,
+              true,
+              {
+                force: true,
+                requireRegistry: false,
+                branchRules: singleRepo,
+              }
+            );
+            if (!res.removed) {
+              console.warn(
+                `[codeup-auto] Recreate single-linked rollback residual (${singleRepo.name}): ${res.reason || '未能清理'}`
+              );
+            }
+          } catch (cleanErr) {
+            console.warn(
+              `[codeup-auto] Recreate single-linked rollback failed (${singleRepo.name}):`,
+              cleanErr instanceof Error ? cleanErr.message : String(cleanErr)
+            );
+          }
+        }
+        throw dbErr;
+      }
+      try {
+        broadcastToRun(existing.id, 'run_status', sanitizeRunForClient(committedSingle));
+        recordAndEmit(existing.id, {
+          kind: 'system',
+          title: `已重建隔离 Worktree（${singleRepo.name}）`,
+          content: `- ${singleRepo.name}: ${wt.branchName}（${wt.worktreePath}）`,
+        });
+      } catch (notifyErr) {
+        console.warn(
+          '[codeup-auto] Post-recreate single-linked notification failed:',
+          notifyErr instanceof Error ? notifyErr.message : String(notifyErr)
+        );
+      }
+      return { run: committedSingle, worktree: wt };
+    }
+
     if (existing.workspace_mode === 'direct') {
       throw Object.assign(new Error('主目录直连模式无需重建隔离 Worktree'), { status: 400 });
     }
@@ -2081,34 +2999,97 @@ export async function recreateRunWorktree(runId: string): Promise<{
       repo,
       existing.workitem_serial,
       existing.id,
-      existing.base_branch
+      existing.base_branch,
+      { workspaceId: allWorkspaces[0]?.id }
     );
-    const repoFingerprint = await getRepoIdentityFingerprint(repo.local_path);
-    const updated =
-      updateAndBroadcastRun(existing.id, {
-        worktree_path: wt.worktreePath,
-        branch_name: wt.branchName,
-        base_branch: wt.baseBranch,
-        repo_common_dir: repoFingerprint || existing.repo_common_dir,
-        session_id: '',
-        cross_state: '',
-        mr_url: '',
-        status: 'waiting_review',
-        error_message: '',
-      }) || existing;
+    let dbCommittedSolo = false;
+    let updated: RunRecord = existing;
+    try {
+      const repoFingerprint = await getRepoIdentityFingerprint(repo.local_path);
+      const persistedWsRows = listRunWorkspaces(existing.id);
+      const nextUpdated =
+        persistedWsRows[0] &&
+        commitRecreatedWorkspaces(
+          existing.id,
+          [
+            {
+              id: persistedWsRows[0].id,
+              worktree_path: wt.worktreePath,
+              branch_name: wt.branchName,
+              base_branch: wt.baseBranch,
+              repo_common_dir: repoFingerprint || existing.repo_common_dir || '',
+              mr_url: '',
+              delivery_status: 'pending',
+            },
+          ],
+          {
+            session_id: '',
+            cross_state: '',
+            status: 'waiting_review',
+            error_message: '',
+          }
+        );
+      const finalUpdated =
+        nextUpdated ||
+        updateRunRecord(existing.id, {
+          worktree_path: wt.worktreePath,
+          branch_name: wt.branchName,
+          base_branch: wt.baseBranch,
+          repo_common_dir: repoFingerprint || existing.repo_common_dir,
+          session_id: '',
+          cross_state: '',
+          mr_url: '',
+          status: 'waiting_review',
+          error_message: '',
+        });
+      if (!finalUpdated) {
+        throw Object.assign(new Error('重建提交失败：执行记录已不存在'), { status: 404 });
+      }
+      updated = finalUpdated;
+      dbCommittedSolo = true;
+    } catch (dbErr) {
+      if (!dbCommittedSolo) {
+        try {
+          const res = await cleanupWorktree(repo.local_path, wt.worktreePath, wt.branchName, true, {
+            force: true,
+            requireRegistry: false,
+            branchRules: repo,
+          });
+          if (!res.removed) {
+            console.warn(
+              `[codeup-auto] Recreate single-repo rollback residual: ${res.reason || '未能清理'}`
+            );
+          }
+        } catch (cleanErr) {
+          console.warn(
+            '[codeup-auto] Recreate single-repo rollback failed:',
+            cleanErr instanceof Error ? cleanErr.message : String(cleanErr)
+          );
+        }
+      }
+      throw dbErr;
+    }
 
-    recordAndEmit(existing.id, {
-      kind: 'system',
-      title: '已重建隔离 Worktree，可继续此会话',
-      content: [
-        `新分支：${wt.branchName}（基于 ${wt.baseRef}）`,
-        `新目录：${wt.worktreePath}`,
-        wt.fetchNote,
-        '下一条追问将自动携带本会话历史追问、上轮进展总结与最新需求接力执行。',
-      ]
-        .filter(Boolean)
-        .join('\n'),
-    });
+    try {
+      broadcastToRun(existing.id, 'run_status', sanitizeRunForClient(updated));
+      recordAndEmit(existing.id, {
+        kind: 'system',
+        title: '已重建隔离 Worktree，可继续此会话',
+        content: [
+          `新分支：${wt.branchName}（基于 ${wt.baseRef}）`,
+          `新目录：${wt.worktreePath}`,
+          wt.fetchNote,
+          '下一条追问将自动携带本会话历史追问、上轮进展总结与最新需求接力执行。',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      });
+    } catch (notifyErr) {
+      console.warn(
+        '[codeup-auto] Post-recreate single-repo notification failed:',
+        notifyErr instanceof Error ? notifyErr.message : String(notifyErr)
+      );
+    }
 
     return { run: updated, worktree: wt };
   } finally {

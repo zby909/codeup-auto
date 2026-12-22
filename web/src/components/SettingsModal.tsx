@@ -656,6 +656,27 @@ export function SettingsModal({
       : presetGroup === 'testcase'
         ? DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS
         : DEFAULT_QUICK_PROMPT_PRESETS;
+  const builtInPresetBank =
+    presetGroup === 'review'
+      ? REVIEW_PROMPT_PRESETS
+      : presetGroup === 'testcase'
+        ? DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS
+        : [...DEFAULT_QUICK_PROMPT_PRESETS, ...QA_WORKITEM_QUICK_PROMPT_PRESETS];
+  const resolvePresetOrigin = (
+    item: QuickPromptPreset
+  ): 'system' | 'system_edited' | 'custom' => {
+    if (item.source === 'custom') return 'custom';
+    const exactBuiltIn = builtInPresetBank.some(
+      (b) => b.label === item.label && b.text === item.text
+    );
+    if (exactBuiltIn) return 'system';
+    if (item.source === 'system') return 'system_edited';
+    return 'custom';
+  };
+  const systemPresetCount = activePresets.filter(
+    (item) => resolvePresetOrigin(item) !== 'custom'
+  ).length;
+  const customPresetCount = activePresets.length - systemPresetCount;
   const setActivePresets = (next: QuickPromptPreset[]) => {
     if (presetGroup === 'review') setReviewPresets(next);
     else if (presetGroup === 'testcase') setTestcasePresets(next);
@@ -674,7 +695,7 @@ export function SettingsModal({
       return;
     }
     const prev = quickPresets.map((item) => ({ ...item }));
-    const next = [...prev, ...toAdd.map((item) => ({ ...item }))];
+    const next = [...prev, ...toAdd.map((item) => ({ ...item, source: 'system' as const }))];
     setQuickPresets(next);
     const ok = await persistPresets(next, `已追加 ${toAdd.length} 条测试常用需求/验收指令`);
     if (!ok) setQuickPresets(prev);
@@ -726,13 +747,17 @@ export function SettingsModal({
     const next = activePresets.map((item) => ({ ...item }));
     const isEdit = editingPresetIdx !== null && editingPresetIdx >= 0 && editingPresetIdx < next.length;
     if (isEdit && editingPresetIdx !== null) {
-      next[editingPresetIdx] = { label, text };
+      const existingItem = next[editingPresetIdx];
+      const existingOrigin = resolvePresetOrigin(existingItem);
+      const preservedSource: QuickPromptPreset['source'] =
+        existingItem.source ?? (existingOrigin === 'custom' ? 'custom' : 'system');
+      next[editingPresetIdx] = { label, text, source: preservedSource };
     } else {
       if (next.length >= 20) {
         setMsg({ type: 'err', text: '最多支持配置 20 条快捷指令' });
         return;
       }
-      next.push({ label, text });
+      next.push({ label, text, source: 'custom' });
     }
     setActivePresets(next);
     const ok = await persistPresets(
@@ -1994,13 +2019,25 @@ export function SettingsModal({
                   </div>
                 </div>
 
-                <p className="text-[11px] text-[#71717A] -mt-1">
-                  {presetGroup === 'review'
-                    ? '在「03 审阅与交付」的双 AI 互审 / 修复补充 Prompt 中一键注入（最高优先级），支持自由增删、修改与上下调整顺序（即时保存，上限 20 条）。'
-                    : presetGroup === 'testcase'
-                      ? '在云效「测试用例库 → 01 用例与补充」中一键注入测试常用要求，支持自由增删、修改与排序（即时保存，上限 20 条）。'
-                      : '在「01 需求与补充」的人工补充要求中一键注入，支持自由增删、修改与上下调整顺序（即时保存，上限 20 条）。'}
-                </p>
+                <div className="flex items-center justify-between gap-2 flex-wrap -mt-1">
+                  <p className="text-[11px] text-[#71717A]">
+                    {presetGroup === 'review'
+                      ? '在「03 审阅与交付」的双 AI 互审 / 修复补充 Prompt 中一键注入（最高优先级），支持自由增删、修改与上下调整顺序（即时保存，上限 20 条）。'
+                      : presetGroup === 'testcase'
+                        ? '在云效「测试用例库 → 01 用例与补充」中一键注入测试常用要求，支持自由增删、修改与排序（即时保存，上限 20 条）。'
+                        : '在「01 需求与补充」的人工补充要求中一键注入，支持自由增删、修改与上下调整顺序（即时保存，上限 20 条）。'}
+                  </p>
+                  {activePresets.length > 0 && (
+                    <div className="flex items-center gap-1.5 text-[10.5px] shrink-0">
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F4F4F5] border border-[#E4E4E7] text-[#52525B]">
+                        系统自带 {systemPresetCount}
+                      </span>
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[#2563EB]">
+                        自定义 {customPresetCount}
+                      </span>
+                    </div>
+                  )}
+                </div>
 
                 {presetFormOpen && (
                   <div className="rounded-lg border border-[#D4D4D8] bg-white p-3 space-y-2.5">
@@ -2067,22 +2104,52 @@ export function SettingsModal({
                   </div>
                 ) : (
                   <div className="space-y-1.5">
-                    {activePresets.map((item, idx) => (
-                      <div
-                        key={`${presetGroup}-${item.label}-${idx}`}
-                        className="rounded-lg border border-[#E4E4E7] bg-white px-3 py-2 flex items-center gap-2.5"
-                      >
-                        <span className="text-[10.5px] font-mono text-[#A1A1AA] w-4 text-right shrink-0">
-                          {idx + 1}.
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-medium text-[#111113] truncate">
-                            {item.label}
+                    {activePresets.map((item, idx) => {
+                      const origin = resolvePresetOrigin(item);
+                      return (
+                        <div
+                          key={`${presetGroup}-${item.label}-${idx}`}
+                          data-testid={`quick-preset-row-${idx}`}
+                          className="rounded-lg border border-[#E4E4E7] bg-white px-3 py-2 flex items-center gap-2.5"
+                        >
+                          <span className="text-[10.5px] font-mono text-[#A1A1AA] w-4 text-right shrink-0">
+                            {idx + 1}.
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-xs font-medium text-[#111113] truncate">
+                                {item.label}
+                              </span>
+                              {origin === 'system' ? (
+                                <span
+                                  data-testid={`preset-origin-badge-${idx}`}
+                                  className="px-1.5 py-0.25 rounded bg-[#F4F4F5] border border-[#E4E4E7] text-[10px] font-medium text-[#52525B] shrink-0"
+                                  title="平台内置默认指令"
+                                >
+                                  系统自带
+                                </span>
+                              ) : origin === 'system_edited' ? (
+                                <span
+                                  data-testid={`preset-origin-badge-${idx}`}
+                                  className="px-1.5 py-0.25 rounded bg-amber-50 border border-amber-200 text-[10px] font-medium text-amber-700 shrink-0"
+                                  title="基于平台内置指令修改过内容"
+                                >
+                                  系统自带 · 已改
+                                </span>
+                              ) : (
+                                <span
+                                  data-testid={`preset-origin-badge-${idx}`}
+                                  className="px-1.5 py-0.25 rounded bg-[#EFF6FF] border border-[#BFDBFE] text-[10px] font-medium text-[#2563EB] shrink-0"
+                                  title="用户手动添加的自定义指令"
+                                >
+                                  自定义
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-[#71717A] truncate mt-0.5" title={item.text}>
+                              {item.text}
+                            </div>
                           </div>
-                          <div className="text-[11px] text-[#71717A] truncate" title={item.text}>
-                            {item.text}
-                          </div>
-                        </div>
                         <div className="flex items-center gap-0.5 shrink-0">
                           <button
                             type="button"
@@ -2122,7 +2189,8 @@ export function SettingsModal({
                           </button>
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

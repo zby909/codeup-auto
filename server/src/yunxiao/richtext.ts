@@ -321,18 +321,124 @@ export function parseYunxiaoRichText(
     };
   }
 
-  // Plain text / Markdown
-  const mdImgRegex = /!\[([^\]]*)\]\(([^)]+)\)/g;
-  let match: RegExpExecArray | null;
-  while ((match = mdImgRegex.exec(plainFallback)) !== null) {
-    const fid = extractFileIdFromSrc(match[2]);
-    if (fid) {
-      registerImage(fid, match[1]);
+  // Plain text / Markdown: scan outside fenced code blocks & inline code so code examples are never rewritten
+  // or misregistered, and rewrite Yunxiao `fileIdentifier=` image URLs to local authenticated proxy URLs.
+  const rewrittenLines: string[] = [];
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  for (const line of plainFallback.split('\n')) {
+    const trimmed = line.trimStart();
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      rewrittenLines.push(line);
+      continue;
     }
+    if (inFence) {
+      rewrittenLines.push(line);
+      continue;
+    }
+
+    const parts = line.split(/(`+[^`]*`+)/g);
+    for (let pIdx = 0; pIdx < parts.length; pIdx += 2) {
+      const seg = parts[pIdx];
+      let out = '';
+      let pos = 0;
+      while (pos < seg.length) {
+        const bangIdx = seg.indexOf('![', pos);
+        if (bangIdx < 0) {
+          out += seg.slice(pos);
+          break;
+        }
+        // Parse balanced [...] alt text (supports filenames like `[测试]报错.png`)
+        let bDepth = 1;
+        let closeBracket = -1;
+        for (let k = bangIdx + 2; k < seg.length; k++) {
+          if (seg[k] === '\\' && k + 1 < seg.length) {
+            k++;
+            continue;
+          }
+          if (seg[k] === '[') bDepth++;
+          else if (seg[k] === ']') {
+            bDepth--;
+            if (bDepth === 0) {
+              closeBracket = k;
+              break;
+            }
+          }
+        }
+        if (closeBracket < 0 || seg[closeBracket + 1] !== '(') {
+          out += seg.slice(pos, bangIdx + 2);
+          pos = bangIdx + 2;
+          continue;
+        }
+        const alt = seg.slice(bangIdx + 2, closeBracket);
+        let j = closeBracket + 2;
+        let rawDest = '';
+        let endPos = -1;
+        let suffixTitle = '';
+        if (seg[j] === '<') {
+          const gt = seg.indexOf('>', j + 1);
+          const closeP = gt >= 0 ? seg.indexOf(')', gt + 1) : -1;
+          if (gt > j && closeP > gt) {
+            rawDest = seg.slice(j + 1, gt).trim();
+            suffixTitle = seg.slice(gt + 1, closeP);
+            endPos = closeP + 1;
+          }
+        } else {
+          let depth = 1;
+          let inner = '';
+          while (j < seg.length && depth > 0) {
+            if (seg[j] === '(') depth++;
+            else if (seg[j] === ')') depth--;
+            if (depth > 0) inner += seg[j];
+            j++;
+          }
+          if (depth === 0) {
+            endPos = j;
+            const titleMatch = inner.match(/^([\s\S]*?)(\s+(?:"[^"]*"|'[^']*'))\s*$/);
+            if (titleMatch) {
+              rawDest = titleMatch[1].trim();
+              suffixTitle = titleMatch[2];
+            } else {
+              rawDest = inner.trim();
+            }
+          }
+        }
+        if (endPos < 0 || !rawDest) {
+          out += seg.slice(pos, closeBracket + 2);
+          pos = closeBracket + 2;
+          continue;
+        }
+        const fid = extractFileIdFromSrc(rawDest);
+        if (fid) {
+          registerImage(fid, alt);
+          const ref = imagesMap.get(fid)!;
+          out += seg.slice(pos, bangIdx);
+          out += `![${alt || ref.name}](${ref.proxyUrl}${suffixTitle})`;
+        } else {
+          out += seg.slice(pos, endPos);
+        }
+        pos = endPos;
+      }
+      parts[pIdx] = out;
+    }
+    rewrittenLines.push(parts.join(''));
   }
 
   return {
-    markdown: plainFallback.trim(),
+    markdown: rewrittenLines.join('\n').trim(),
     html: '',
     images: Array.from(imagesMap.values()),
   };

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { normalizePathForCompare, RUN_ASSETS_DIR } from '../config.js';
-import { getRepoById, getRunById, type RunRecord } from '../db/index.js';
+import { getRepoById, getRunById, listRunWorkspaces, type RunRecord } from '../db/index.js';
 import type { RunAbortReason, RunningHandle } from './types.js';
 
 export const SCRATCH_REPO_ID = '__testcase_scratch__';
@@ -178,6 +178,42 @@ export function acquireWorkspaceWriteLock(
   };
 }
 
+export function acquireWorkspaceWriteLocks(
+  localPaths: string[],
+  ownerLabel: string,
+  runId?: string
+): () => void {
+  const normalizedPairs = new Map<string, string>();
+  for (const p of localPaths) {
+    if (!p) continue;
+    const key = normalizePhysicalRepoKey(p);
+    if (key && !normalizedPairs.has(key)) {
+      normalizedPairs.set(key, p);
+    }
+  }
+  const sortedKeys = Array.from(normalizedPairs.keys()).sort();
+  const releasers: Array<() => void> = [];
+  try {
+    for (const key of sortedKeys) {
+      const p = normalizedPairs.get(key)!;
+      releasers.push(acquireWorkspaceWriteLock(p, ownerLabel, runId));
+    }
+  } catch (err) {
+    for (let i = releasers.length - 1; i >= 0; i--) {
+      releasers[i]();
+    }
+    throw err;
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    for (let i = releasers.length - 1; i >= 0; i--) {
+      releasers[i]();
+    }
+  };
+}
+
 export function acquireRunControlLock(runId: string, actionLabel: string): () => void {
   if (runControlLocks.has(runId)) {
     const err = new Error(`该运行任务正在执行另一项控制操作，请稍后再试（${actionLabel}）`) as Error & {
@@ -281,6 +317,37 @@ export function resolveGitCommonDirSync(localPath: string): string {
   return '';
 }
 
+function getActiveRunWorkspaceCandidates(r: RunRecord): Array<{
+  repoId: string;
+  workspaceMode: 'worktree' | 'direct';
+  access: 'write' | 'readonly';
+  effectivePath: string;
+}> {
+  const rows = listRunWorkspaces(r.id);
+  if (rows.length > 0) {
+    return rows.map((w) => ({
+      repoId: w.repo_id,
+      workspaceMode: w.workspace_mode,
+      access: w.access,
+      // P0-02: NEVER fall back to source_path/main repo when workspace_mode is 'worktree'
+      effectivePath:
+        w.workspace_mode === 'worktree'
+          ? (w.worktree_path || '').trim()
+          : (w.worktree_path || w.source_path || getRepoById(w.repo_id)?.local_path || '').trim(),
+    }));
+  }
+  const fallbackPath =
+    r.worktree_path || (r.workspace_mode === 'direct' ? getRepoById(r.repo_id)?.local_path || '' : '');
+  return [
+    {
+      repoId: r.repo_id,
+      workspaceMode: r.workspace_mode === 'direct' ? 'direct' : 'worktree',
+      access: 'write',
+      effectivePath: fallbackPath,
+    },
+  ];
+}
+
 export function hasActiveRunForRepo(repoId: string): boolean {
   const repo = getRepoById(repoId);
   const physKey = repo?.local_path ? normalizePhysicalRepoKey(repo.local_path) : '';
@@ -298,11 +365,14 @@ export function hasActiveRunForRepo(repoId: string): boolean {
   for (const activeId of activeHandles.keys()) {
     const r = getRunById(activeId);
     if (!r) continue;
-    if (r.repo_id === repoId) return true;
-    if (physKey) {
-      const otherRepo = getRepoById(r.repo_id);
-      const otherKey = otherRepo?.local_path ? normalizePhysicalRepoKey(otherRepo.local_path) : '';
-      if (otherKey && otherKey === physKey) return true;
+    for (const ws of getActiveRunWorkspaceCandidates(r)) {
+      if (ws.repoId === repoId) return true;
+      if (physKey) {
+        const otherRepo = ws.repoId ? getRepoById(ws.repoId) : undefined;
+        const otherPath = otherRepo?.local_path || ws.effectivePath;
+        const otherKey = otherPath ? normalizePhysicalRepoKey(otherPath) : '';
+        if (otherKey && otherKey === physKey) return true;
+      }
     }
   }
   return false;
@@ -326,10 +396,12 @@ export function hasActiveDirectRunOnPath(
   for (const activeId of activeHandles.keys()) {
     if (excludeRunId && activeId === excludeRunId) continue;
     const r = getRunById(activeId);
-    if (!r || r.workspace_mode !== 'direct') continue;
-    const runPath = r.worktree_path || getRepoById(r.repo_id)?.local_path || '';
-    if (runPath && normalizePhysicalRepoKey(runPath) === physKey) {
-      return r;
+    if (!r) continue;
+    for (const ws of getActiveRunWorkspaceCandidates(r)) {
+      if (ws.workspaceMode !== 'direct' || ws.access === 'readonly') continue;
+      if (ws.effectivePath && normalizePhysicalRepoKey(ws.effectivePath) === physKey) {
+        return r;
+      }
     }
   }
   return undefined;
@@ -354,11 +426,11 @@ export function hasActiveDirectRunOnRepo(
   for (const activeId of activeHandles.keys()) {
     if (excludeRunId && activeId === excludeRunId) continue;
     const r = getRunById(activeId);
-    if (!r || r.workspace_mode !== 'direct') continue;
-    if (r.repo_id === repoId) return r;
-    if (physKey) {
-      const otherPath = r.worktree_path || getRepoById(r.repo_id)?.local_path || '';
-      if (otherPath && normalizePhysicalRepoKey(otherPath) === physKey) {
+    if (!r) continue;
+    for (const ws of getActiveRunWorkspaceCandidates(r)) {
+      if (ws.workspaceMode !== 'direct' || ws.access === 'readonly') continue;
+      if (ws.repoId === repoId) return r;
+      if (physKey && ws.effectivePath && normalizePhysicalRepoKey(ws.effectivePath) === physKey) {
         return r;
       }
     }
@@ -390,10 +462,12 @@ export function hasActiveDirectRunInCommonRepo(
   for (const activeId of activeHandles.keys()) {
     if (excludeRunId && activeId === excludeRunId) continue;
     const r = getRunById(activeId);
-    if (!r || r.workspace_mode !== 'direct') continue;
-    const runPath = r.worktree_path || getRepoById(r.repo_id)?.local_path || '';
-    if (runPath && resolveGitCommonDirSync(runPath) === commonKey) {
-      return r;
+    if (!r) continue;
+    for (const ws of getActiveRunWorkspaceCandidates(r)) {
+      if (ws.workspaceMode !== 'direct' || ws.access === 'readonly') continue;
+      if (ws.effectivePath && resolveGitCommonDirSync(ws.effectivePath) === commonKey) {
+        return r;
+      }
     }
   }
   return undefined;
@@ -418,9 +492,11 @@ export function hasActiveRunOnPath(
     if (excludeRunId && activeId === excludeRunId) continue;
     const r = getRunById(activeId);
     if (!r) continue;
-    const runPath = r.worktree_path || (r.workspace_mode === 'direct' ? getRepoById(r.repo_id)?.local_path || '' : '');
-    if (runPath && normalizePhysicalRepoKey(runPath) === physKey) {
-      return r;
+    for (const ws of getActiveRunWorkspaceCandidates(r)) {
+      if (ws.access === 'readonly') continue;
+      if (ws.effectivePath && normalizePhysicalRepoKey(ws.effectivePath) === physKey) {
+        return r;
+      }
     }
   }
   return undefined;

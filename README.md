@@ -61,8 +61,8 @@
       <sub>纯 <code>127.0.0.1</code> 运行，Token 与代码永不外传</sub>
     </td>
     <td align="center" width="25%">
-      <strong>120+ 项自动化单测</strong><br />
-      <sub>覆盖真实 Git Worktree、合并护栏、安全代理与多引擎</sub>
+      <strong>150+ 项自动化单测</strong><br />
+      <sub>覆盖多目录隔离、真实 Git 合并护栏、安全代理与多引擎</sub>
     </td>
   </tr>
 </table>
@@ -77,8 +77,8 @@
 
 | 研发环节 | 传统手工切 CLI 终端 | 使用 Codeup Auto 工作台 |
 | :--- | :--- | :--- |
-| **需求上下文** | 手动复制云效标题、评论、截图与原型文档；中途改需求 AI 不知道 | 直连云效多主体/迭代，自动代理图片、视频暂停截帧、清洗 HTML/MHTML，**中途改动自动增量 Diff 同步** |
-| **多任务并行** | 主目录频繁 `git stash` / 切分支；手工建 Worktree 易撞 Vite 依赖或钩子坑 | **一键隔离 Worktree**，自动识别 Vite / Monorepo 独立装依赖，交付清理后遇返工可**一键重建续聊** |
+| **需求上下文** | 手动复制云效标题、评论、截图与原型文档；中途改需求 AI 不知道 | 直连云效多主体/迭代，完整展示**动态与评论时间线**、自动代理图片（智能去重）、视频暂停截帧、清洗 HTML/MHTML，**中途改动自动增量 Diff 同步** |
+| **多任务 & 多仓库并行** | 主目录频繁 `git stash` / 切分支；前后端分仓需求需人工来回切换 | **一键隔离 Worktree & 多工作目录联动**（1 主仓 + 最多 4 联动仓 / 非 Git / 只读参考目录），自动识别 Vite / Monorepo 独立装依赖，交付清理后遇返工可**一键重建续聊** |
 | **质量把关** | 单模型易遗漏或过度防御；手动复制 Diff 去另一个模型 Review 再搬回修改 | **双 AI 实时交叉验证**（Reviewer ⇄ Coder 自动闭环至 `PASS`），中途随时人工插话裁决、断线续跑 |
 | **核验与交付** | 截图放临时目录打不开；主仓库一改代码就合不了 `develop`、易出多余 `merge commit` | 回复内**本地截图灯箱左右切换预览**、一键提云效缺陷（自动带图与关联 Bug）；**Worktree 路由无扰合并（不碰主仓库脏文件）** + 自动 Rebase → FF + 云效防重回写 |
 | **QA 自动化实测** | 测试手动翻用例、贴 Token 登录、逐条截图再整理缺陷单 | 原生集成 **Testhub 用例库** + **独立测试沙盒（免绑 Git 仓）** + 测试环境预设（Token/Cookie/CDP 复用与秒登）+ 自动识别实测结论与一键提 Bug |
@@ -111,9 +111,9 @@
   <img src="./docs/assets/preview-03-delivery.png" alt="03 审阅与交付：语法高亮 Diff、分支护栏与双 AI 实时交叉验证" width="100%" />
 </p>
 
-### `04` 深色模式 & 多引擎控制中心 — 4 CLI 自动探测、模型下拉与双套快捷指令
+### `04` 深色模式 & 多引擎控制中心 — 4 CLI 自动探测、模型下拉与三套快捷指令
 
-> 内置浅色 / 深色 / 跟随系统三态主题；自动扫描本机 4 大 CLI 版本、全局 Skills / Plugins / MCP 与可用模型目录（仅作用于工作台默认启动项，绝不改动本机 CLI 配置），并统一管理「01 需求补充」与「03 互审 / 修复」两套快捷指令。
+> 内置浅色 / 深色 / 跟随系统三态主题；自动扫描本机 4 大 CLI 版本、全局 Skills / Plugins / MCP 与可用模型目录（仅作用于工作台默认启动项，绝不改动本机 CLI 配置），并统一管理「01 需求补充」「01 用例测试」与「03 互审 / 修复」三套快捷指令（区分系统自带 / 自定义来源标记）。
 
 <p align="center">
   <img src="./docs/assets/preview-04-settings-dark.png" alt="04 深色模式与设置中心：4 大 CLI 自动检测、默认模型下拉与快捷指令管理" width="100%" />
@@ -166,9 +166,9 @@ flowchart LR
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h3>🌿 Git Worktree 隔离 & 返工续聊</h3>
+      <h3>🌿 Git Worktree 隔离、多仓库联动 & 返工续聊</h3>
       <ul>
-        <li>支持<strong>隔离 Worktree</strong> 与<strong>主目录直连</strong>双模式，多需求并行互不污染主仓库。</li>
+        <li>支持<strong>隔离 Worktree</strong>、<strong>主目录直连</strong>与<strong>多工作目录联动</strong>（1 主目录 + 0~4 联动目录，支持可写仓库、非 Git 目录与只读参考目录），按工作项自动记忆目录组合，多需求并行互不污染主仓库。</li>
         <li>自动识别 Vite / Module Federation / pnpm monorepo，支持离线优先独立装依赖，规避目录联接越界与缓存冲突。</li>
         <li>交付后清理 Worktree 释放磁盘，遇测试返工支持<strong>「一键重建 Worktree 继续此会话」</strong>，保留全部历史对话与追问上下文。</li>
       </ul>
@@ -196,7 +196,7 @@ flowchart LR
     <td width="50%" valign="top">
       <h3>📋 云效全流程协同 & QA 自动化实测</h3>
       <ul>
-        <li>支持多公司主体 Token 切换、环境变量 <code>YUNXIAO_TOKEN</code> 注入、<strong>Testhub 测试用例库只读集成</strong>、按负责人/验证人/参与者检索与切回窗口自动静默刷新。</li>
+        <li>支持多公司主体 Token 切换、环境变量 <code>YUNXIAO_TOKEN</code> 注入、<strong>工作项动态与评论时间线</strong>、<strong>Testhub 测试用例库只读集成</strong>、按负责人/验证人/参与者检索与切回窗口自动静默刷新。</li>
         <li>内置<strong>测试环境预设</strong>（独立浏览器 / 复用 CDP 调试端口 / Token 秒登与过期提醒）、支持<strong>非 Git 目录与免绑仓库独立测试沙盒</strong>。</li>
         <li>AI 实测截图支持<strong>灯箱左右切换预览</strong>，并可<strong>一键提云效缺陷（Bug）</strong>（自动带入报告、Markdown 分栏预览、截图内嵌、参与者多选与关联已有 Bug/需求）。</li>
       </ul>
@@ -206,7 +206,7 @@ flowchart LR
       <ul>
         <li>GitHub Actions 自动产出 <strong>Windows / macOS (Apple Silicon & Intel) 免装 Node 便携包</strong>，解压双击即用。</li>
         <li>内置版本检测与<strong>一键在线更新并重启</strong>，自动拉取轻量预编译包原地更新，严格保留 <code>.data/</code>、<code>.local/</code> 与 <code>.runtime/</code>。</li>
-        <li>内置存储清理与合并临时工作区诊断面板、手机/FRP 响应式适配、Windows 孙进程防黑框闪窗与 120+ 项自动化回归测试。</li>
+        <li>内置存储清理与合并临时工作区诊断面板、手机/FRP 响应式适配、Windows 孙进程防黑框闪窗与 150+ 项自动化回归测试。</li>
       </ul>
     </td>
   </tr>
@@ -235,7 +235,7 @@ flowchart LR
 
 1. **连接云效（或直接体验本地任务）**：前往 [云效个人访问令牌](https://account-devops.aliyun.com/settings/personalAccessToken) 生成 Token，在 **「设置 → 云效连接」** 添加公司主体并点击「测试连接」（也支持环境变量 `YUNXIAO_TOKEN`）。
 2. **绑定本地仓库**：在 **「设置 → 本地代码仓库」** 选取本地 Git 目录，按需调整基准分支、分支护栏规则、依赖隔离模式与验收命令（如 `pnpm typecheck && pnpm build`）。
-3. **确认 AI 引擎与快捷指令**：在 **「设置 → AI 引擎」** 核对已探测到的 CLI 与模型列表，按习惯调整「01 需求补充」与「03 互审 / 修复」快捷指令即可开工。
+3. **确认 AI 引擎与快捷指令**：在 **「设置 → AI 引擎」** 核对已探测到的 CLI 与模型列表，按习惯调整「01 需求补充」「01 用例测试」与「03 互审 / 修复」三套快捷指令（清晰标注系统自带与自定义来源）即可开工。
 
 <details>
 <summary><strong>点击展开：方式二 · 源码启动与本地开发（需 Node.js &gt;= 22.13.0）</strong></summary>

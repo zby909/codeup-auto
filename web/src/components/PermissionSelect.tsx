@@ -119,6 +119,8 @@ interface PermissionSelectProps {
   onChange: (next: PermissionMode) => void;
   disabled?: boolean;
   forcedReadonly?: boolean;
+  disableFull?: boolean;
+  disableFullReason?: string;
   size?: 'sm' | 'xs';
   popoverDirection?: 'down' | 'up';
   popoverAlign?: 'left' | 'right';
@@ -131,6 +133,8 @@ export function PermissionSelect({
   onChange,
   disabled = false,
   forcedReadonly = false,
+  disableFull = false,
+  disableFullReason = '当前会话挂载了只读参考目录，为保障只读隔离已禁用「完全放开 (Full)」权限。',
   size = 'sm',
   popoverDirection = 'down',
   popoverAlign,
@@ -139,7 +143,9 @@ export function PermissionSelect({
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
   const options = getPermissionMeta(runner);
-  const effectiveValue = normalizePermissionForRunner(runner, value);
+  const rawEffective = normalizePermissionForRunner(runner, value);
+  const effectiveValue: PermissionMode =
+    disableFull && rawEffective === 'full' ? 'workspace' : rawEffective;
   const activeOption = options.find((o) => o.mode === effectiveValue) || options[0];
 
   useEffect(() => {
@@ -189,7 +195,11 @@ export function PermissionSelect({
         <select
           value={effectiveValue}
           disabled={disabled}
-          onChange={(e) => onChange(e.target.value as PermissionMode)}
+          onChange={(e) => {
+            const nextVal = e.target.value as PermissionMode;
+            if (disableFull && nextVal === 'full') return;
+            onChange(nextVal);
+          }}
           className={`rounded-lg text-[#52525B] hover:text-[#171717] focus:outline-none disabled:opacity-50 transition cursor-pointer ${
             variant === 'ghost'
               ? 'bg-transparent hover:bg-white focus:bg-white'
@@ -197,11 +207,15 @@ export function PermissionSelect({
           } ${size === 'xs' ? 'px-1.5 py-1 text-[11px]' : 'px-2 py-1 text-xs'}`}
           title={`${activeOption.clientEquivalent} — ${activeOption.summary}`}
         >
-          {options.map((opt) => (
-            <option key={opt.mode} value={opt.mode}>
-              {opt.optionLabel}
-            </option>
-          ))}
+          {options.map((opt) => {
+            const optDisabled = disableFull && opt.mode === 'full';
+            return (
+              <option key={opt.mode} value={opt.mode} disabled={optDisabled}>
+                {opt.optionLabel}
+                {optDisabled ? '（只读目录禁用）' : ''}
+              </option>
+            );
+          })}
         </select>
       )}
 
@@ -249,33 +263,47 @@ export function PermissionSelect({
             </div>
           )}
 
+          {!forcedReadonly && disableFull && options.some((o) => o.mode === 'full') && (
+            <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[10.5px] text-amber-800 leading-relaxed">
+              {disableFullReason}
+            </div>
+          )}
+
           <div className="space-y-2">
             {options.map((opt) => {
               const selected = forcedReadonly ? opt.mode === 'readonly' : opt.mode === effectiveValue;
+              const optDisabled = disableFull && opt.mode === 'full';
               return (
                 <button
                   key={opt.mode}
                   type="button"
-                  disabled={disabled || forcedReadonly}
+                  disabled={disabled || forcedReadonly || optDisabled}
                   onClick={() => {
+                    if (optDisabled) return;
                     onChange(opt.mode);
                     setOpen(false);
                   }}
-                  className={`w-full text-left rounded-lg border p-2.5 space-y-1 transition cursor-pointer disabled:cursor-default ${
-                    selected
-                      ? 'border-[#BFDBFE] bg-[#EFF6FF]'
-                      : 'border-[#E4E4E7] bg-[#FAFAFA] hover:bg-white hover:border-[#D4D4D8]'
+                  className={`w-full text-left rounded-lg border p-2.5 space-y-1 transition ${
+                    optDisabled
+                      ? 'border-[#E4E4E7] bg-[#F4F4F5] opacity-55 cursor-not-allowed'
+                      : selected
+                        ? 'border-[#BFDBFE] bg-[#EFF6FF] cursor-pointer disabled:cursor-default'
+                        : 'border-[#E4E4E7] bg-[#FAFAFA] hover:bg-white hover:border-[#D4D4D8] cursor-pointer disabled:cursor-default'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11.5px] font-semibold text-[#111113]">
                       {opt.optionLabel.replace(/^权限:\s*/, '')}
                     </span>
-                    {selected && (
+                    {optDisabled ? (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[9.5px] font-medium">
+                        含只读目录已禁用
+                      </span>
+                    ) : selected ? (
                       <span className="px-1.5 py-0.5 rounded bg-[var(--accent)] text-[var(--accent-on)] text-[9.5px] font-medium">
                         当前选中
                       </span>
-                    )}
+                    ) : null}
                   </div>
                   <div className="text-[10.5px] font-medium text-[#2563EB]">
                     {opt.clientEquivalent}
