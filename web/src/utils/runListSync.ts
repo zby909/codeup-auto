@@ -1,4 +1,5 @@
 import type { RunRecord, RunScreenshotItem, SafeTestEnvProfile, WorkitemPrefs } from '../types';
+import { hasRunSupplementsClient, mergeConfirmedRunSnapshot } from './runContext';
 
 export const MAX_BUG_EMBED_IMAGES = 4;
 export const MAX_BUG_TOTAL_EMBED_BYTES = 3 * 1024 * 1024;
@@ -7,6 +8,19 @@ function compareRunRecency(a: RunRecord, b: RunRecord): number {
   if (a.updated_at !== b.updated_at) return a.updated_at - b.updated_at;
   if (a.created_at !== b.created_at) return a.created_at - b.created_at;
   return a.id.localeCompare(b.id);
+}
+
+/**
+ * 3-axis monotonic merge of two confirmed snapshots for the SAME run ID:
+ * - Runtime fields advance strictly by `(runtime_revision, updated_at)` so equal-timestamp snapshots NEVER roll back runtime state.
+ * - Supplement draft fields (`user_notes`, `user_images`, `user_attachments`, `context_revision`) advance strictly by `context_revision`.
+ * - Test verdict fields (`test_verdict`, `test_verdict_source`, `verdict_revision`) advance strictly by `verdict_revision`.
+ */
+export function mergeSameIdRunSnapshots(
+  existing: RunRecord,
+  candidate: RunRecord
+): RunRecord {
+  return mergeConfirmedRunSnapshot(existing, candidate);
 }
 
 function compareTestRunRecency(a: RunRecord, b: RunRecord): number {
@@ -23,7 +37,7 @@ export function pickNextLatestRun(
 ): RunRecord {
   if (!existing) return candidate;
   if (existing.id === candidate.id) {
-    return candidate.updated_at >= existing.updated_at ? candidate : existing;
+    return mergeSameIdRunSnapshots(existing, candidate);
   }
   return compareRunRecency(candidate, existing) >= 0 ? candidate : existing;
 }
@@ -67,23 +81,35 @@ export function pickNextLatestTestRun(
   }
   if (!existing) return candidate;
   if (existing.id === candidate.id) {
-    return candidate.updated_at >= existing.updated_at ? candidate : existing;
+    return mergeSameIdRunSnapshots(existing, candidate);
   }
   return compareTestRunRecency(candidate, existing) >= 0 ? candidate : existing;
 }
 
 export function applyRunUpdateToListItem<
-  T extends { latestRun?: RunRecord | null; latestTestRun?: RunRecord | null }
+  T extends {
+    latestRun?: RunRecord | null;
+    latestTestRun?: RunRecord | null;
+    hasCachedContext?: boolean;
+  }
 >(item: T, updated: RunRecord, knownRuns?: RunRecord[]): T {
   const nextLatestRun = pickNextLatestRun(item.latestRun, updated);
   const nextLatestTestRun = pickNextLatestTestRun(item.latestTestRun, updated, knownRuns);
-  if (nextLatestRun === item.latestRun && nextLatestTestRun === item.latestTestRun) {
+  const nextHasCachedContext = nextLatestRun
+    ? hasRunSupplementsClient(nextLatestRun)
+    : item.hasCachedContext;
+  if (
+    nextLatestRun === item.latestRun &&
+    nextLatestTestRun === item.latestTestRun &&
+    nextHasCachedContext === item.hasCachedContext
+  ) {
     return item;
   }
   return {
     ...item,
     latestRun: nextLatestRun,
     latestTestRun: nextLatestTestRun,
+    ...(nextHasCachedContext !== undefined ? { hasCachedContext: nextHasCachedContext } : {}),
   };
 }
 
@@ -92,8 +118,18 @@ export function applyRunUpdateToListItem<
  * remaining `latestRun` and `latestTestRun` from the remaining runs list.
  */
 export function evictDeletedRunFromListItem<
-  T extends { latestRun?: RunRecord | null; latestTestRun?: RunRecord | null }
->(item: T, workitemId: string, deletedRunId: string, remainingRuns: RunRecord[]): T {
+  T extends {
+    latestRun?: RunRecord | null;
+    latestTestRun?: RunRecord | null;
+    hasCachedContext?: boolean;
+  }
+>(
+  item: T,
+  workitemId: string,
+  deletedRunId: string,
+  remainingRuns: RunRecord[],
+  fallbackHasPrefsSupplements?: boolean
+): T {
   const hitLatest = item.latestRun?.id === deletedRunId;
   const hitTest = item.latestTestRun?.id === deletedRunId;
   if (!hitLatest && !hitTest) return item;
@@ -124,52 +160,96 @@ export function evictDeletedRunFromListItem<
     nextLatestTest = bestTest;
   }
 
+  const nextHasCachedContext =
+    item.hasCachedContext !== undefined
+      ? nextLatest
+        ? hasRunSupplementsClient(nextLatest)
+        : Boolean(fallbackHasPrefsSupplements)
+      : undefined;
   return {
     ...item,
     latestRun: nextLatest,
     latestTestRun: nextLatestTest,
+    ...(nextHasCachedContext !== undefined ? { hasCachedContext: nextHasCachedContext } : {}),
   };
 }
 
 /**
- * Merge a background `listWorkitems()` refresh without resurrecting locally deleted runs
- * or dropping newer SSE-observed `latestRun` / `latestTestRun` snapshots.
+ * Merge a background `listWorkitems()` refresh without resurrecting locally deleted runs,
+ * dropping newer SSE-observed `latestRun` / `latestTestRun` snapshots, or reverting higher
+ * `context_revision` supplement drafts when `updated_at` is equal.
  */
 export function mergeWorkitemRefreshItem<
-  T extends { latestRun?: RunRecord | null; latestTestRun?: RunRecord | null }
->(fresh: T, old: T | undefined, recentlyDeletedRunIds?: Set<string>): T {
-  if (!old) return fresh;
-  let nextLatest = fresh.latestRun ?? null;
-  if (
-    old.latestRun &&
-    !recentlyDeletedRunIds?.has(old.latestRun.id) &&
-    fresh.latestRun &&
-    old.latestRun.updated_at > fresh.latestRun.updated_at
-  ) {
-    nextLatest = old.latestRun;
+  T extends {
+    latestRun?: RunRecord | null;
+    latestTestRun?: RunRecord | null;
+    hasCachedContext?: boolean;
   }
-  let nextLatestTest = fresh.latestTestRun ?? null;
-  if (
-    old.latestTestRun &&
-    !recentlyDeletedRunIds?.has(old.latestTestRun.id) &&
-    (!fresh.latestTestRun ||
-      (fresh.latestTestRun.id === old.latestTestRun.id &&
-        old.latestTestRun.updated_at > fresh.latestTestRun.updated_at) ||
-      compareTestRunRecency(old.latestTestRun, fresh.latestTestRun) > 0)
-  ) {
-    // Only carry over old.latestTestRun when server still has at least one run for this workitem
-    // (if server returned no runs at all, avoid resurrecting a deleted test run).
-    if (fresh.latestRun || fresh.latestTestRun) {
+>(
+  fresh: T,
+  old: T | undefined,
+  recentlyDeletedRunIds?: Set<string>,
+  fallbackHasPrefsSupplements?: boolean
+): T {
+  const freshLatestWasDeleted = Boolean(
+    fresh.latestRun && recentlyDeletedRunIds?.has(fresh.latestRun.id)
+  );
+  const freshLatest = fresh.latestRun && !freshLatestWasDeleted ? fresh.latestRun : null;
+  const freshLatestTestWasDeleted = Boolean(
+    fresh.latestTestRun && recentlyDeletedRunIds?.has(fresh.latestTestRun.id)
+  );
+  const freshLatestTest =
+    fresh.latestTestRun && !freshLatestTestWasDeleted ? fresh.latestTestRun : null;
+
+  let nextLatest = freshLatest;
+  if (old?.latestRun && !recentlyDeletedRunIds?.has(old.latestRun.id)) {
+    if (freshLatest) {
+      if (old.latestRun.id === freshLatest.id) {
+        nextLatest = mergeSameIdRunSnapshots(old.latestRun, freshLatest);
+      } else if (compareRunRecency(old.latestRun, freshLatest) > 0) {
+        nextLatest = old.latestRun;
+      }
+    } else if (freshLatestWasDeleted) {
+      // Stale server refresh still referenced the deleted run; preserve our locally restored history run!
+      nextLatest = old.latestRun;
+    }
+  }
+
+  let nextLatestTest = freshLatestTest;
+  if (old?.latestTestRun && !recentlyDeletedRunIds?.has(old.latestTestRun.id)) {
+    if (freshLatestTest && old.latestTestRun.id === freshLatestTest.id) {
+      nextLatestTest = mergeSameIdRunSnapshots(old.latestTestRun, freshLatestTest);
+    } else if (
+      (!freshLatestTest || compareTestRunRecency(old.latestTestRun, freshLatestTest) > 0) &&
+      (freshLatest || freshLatestTest || freshLatestWasDeleted || freshLatestTestWasDeleted)
+    ) {
       nextLatestTest = old.latestTestRun;
     }
   }
-  if (nextLatest === fresh.latestRun && nextLatestTest === fresh.latestTestRun) {
+
+  const nextHasCachedContext =
+    fresh.hasCachedContext !== undefined || old?.hasCachedContext !== undefined
+      ? nextLatest
+        ? hasRunSupplementsClient(nextLatest)
+        : freshLatestWasDeleted
+          ? Boolean(fallbackHasPrefsSupplements)
+          : fresh.hasCachedContext !== undefined
+            ? fresh.hasCachedContext
+            : Boolean(fallbackHasPrefsSupplements)
+      : undefined;
+
+  if (
+    nextLatest === fresh.latestRun &&
+    nextLatestTest === fresh.latestTestRun &&
+    nextHasCachedContext === fresh.hasCachedContext
+  ) {
     return fresh;
   }
   return {
     ...fresh,
     latestRun: nextLatest,
     latestTestRun: nextLatestTest,
+    ...(nextHasCachedContext !== undefined ? { hasCachedContext: nextHasCachedContext } : {}),
   };
 }
 

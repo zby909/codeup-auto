@@ -388,6 +388,8 @@ function collectReferencedUploadFilenames(runs: RunRecord[]): Set<string> {
     extractFilenamesFromJson(pref.user_attachments, referenced);
   }
   for (const run of runs) {
+    extractFilenamesFromJson(run.user_images, referenced);
+    extractFilenamesFromJson(run.user_attachments, referenced);
     extractFilenamesFromJson(run.synced_user_images, referenced);
     extractFilenamesFromJson(run.synced_user_attachments, referenced);
   }

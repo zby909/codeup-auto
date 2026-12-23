@@ -23,7 +23,8 @@ import {
   type WorktreeDiffResult,
 } from '../git/service.js';
 import { isUpdateInProgress } from '../updater/service.js';
-import { getWorkitemDetail, saveWorkitemImagesWithTracking } from '../yunxiao/client.js';
+import { saveWorkitemImagesWithTracking } from '../yunxiao/client.js';
+import { resolveRunSupplements } from '../uploads/supplements.js';
 import {
   buildExtraEnv,
   computeWorkitemContextDelta,
@@ -36,6 +37,7 @@ import {
   launchRunnerProcess,
   parseUploadFilenames,
   resolveModelAndProvider,
+  resolveTaskWorkitemDetail,
   resolveValidUploadImageFilenames,
 } from './context-sync.js';
 import {
@@ -1164,7 +1166,9 @@ async function launchCrossReviewLoop(
       const [workitem, repo] = await Promise.all([
         isUncommittedScope
           ? Promise.resolve(null)
-          : getWorkitemDetail(existing.workitem_id, { includeActivities: false }).catch(() => null),
+          : resolveTaskWorkitemDetail(existing.workitem_id, { includeActivities: false }).catch(
+              () => null
+            ),
         Promise.resolve(getRepoById(existing.repo_id) || null),
       ]);
       if (aborted) {
@@ -1183,16 +1187,17 @@ async function launchCrossReviewLoop(
         resolveLoopDone({ exitCode: 130, summary: lastSummary });
         return;
       }
-      const reviewPrefs = isUncommittedScope ? undefined : getWorkitemPrefs(existing.workitem_id);
-      const reviewUserNotes = isUncommittedScope
-        ? ''
-        : (reviewPrefs?.user_notes ?? existing.user_notes ?? '').trim();
-      const reviewImageFilenames = isUncommittedScope
-        ? []
-        : parseUploadFilenames(reviewPrefs?.user_images);
-      const reviewAttachmentFilenames = isUncommittedScope
-        ? []
-        : parseUploadFilenames(reviewPrefs?.user_attachments);
+      const latestRunForReview = isUncommittedScope
+        ? null
+        : getRunById(existing.id) || existing;
+      const reviewSupplements = latestRunForReview
+        ? resolveRunSupplements(latestRunForReview)
+        : null;
+      const reviewUserNotes = reviewSupplements ? reviewSupplements.userNotes.trim() : '';
+      const reviewImageFilenames = reviewSupplements ? reviewSupplements.imageFilenames : [];
+      const reviewAttachmentFilenames = reviewSupplements
+        ? reviewSupplements.attachmentFilenames
+        : [];
       const yunxiaoReviewImagePaths =
         !isUncommittedScope && workitem
           ? (
@@ -1927,32 +1932,45 @@ async function launchCrossReviewLoop(
           });
 
           const latestRunForCoder = getRunById(existing.id) || existing;
-          const latestPrefsForCoder = getWorkitemPrefs(existing.workitem_id);
-          const coderDelta = computeWorkitemContextDelta(latestRunForCoder, latestPrefsForCoder);
+          const coderDelta = computeWorkitemContextDelta(latestRunForCoder);
+          const coderIsFreshSession = !coderSessionId;
           const coderPrevImages = parseUploadFilenames(latestRunForCoder.synced_user_images);
           const coderPrevAttachments = parseUploadFilenames(latestRunForCoder.synced_user_attachments);
           const coderImgCopy = copyUserImagesWithTracking(
-            coderDelta.newImageFilenames,
+            coderIsFreshSession ? coderDelta.allImageFilenames : coderDelta.newImageFilenames,
             existing.id,
             `xr-coder-img-${crossSessionId.slice(-4)}-r${pass}a${coderAttempt}`
           );
           const coderAttCopy = copyUserAttachmentsWithTracking(
-            coderDelta.newAttachmentFilenames,
+            coderIsFreshSession
+              ? coderDelta.allAttachmentFilenames
+              : coderDelta.newAttachmentFilenames,
             existing.id,
             `xr-coder-doc-${crossSessionId.slice(-4)}-r${pass}a${coderAttempt}`
           );
           const coderDeltaImages = coderImgCopy.paths;
           const coderDeltaAttachments = coderAttCopy.attachments;
+          const coderNotesForPrompt = coderIsFreshSession
+            ? coderDelta.latestNotes.trim()
+              ? coderDelta.latestNotes
+              : undefined
+            : coderDelta.notesChanged
+              ? coderDelta.latestNotes
+              : undefined;
           const coderHasDelta =
-            coderDelta.notesChanged || coderDeltaImages.length > 0 || coderDeltaAttachments.length > 0;
+            coderNotesForPrompt !== undefined ||
+            coderDeltaImages.length > 0 ||
+            coderDeltaAttachments.length > 0;
           if (coderHasDelta) {
             recordAndEmit(existing.id, {
               kind: 'system',
-              title: '已同步最新「需求与补充」变更给 Coder',
+              title: coderIsFreshSession
+                ? '已同步当前会话「给 AI 的补充」给 Coder'
+                : '已同步最新「需求与补充」变更给 Coder',
               content: [
-                coderDelta.notesChanged ? '人工补充要求已更新' : '',
-                coderDeltaImages.length > 0 ? `新增 ${coderDeltaImages.length} 张截图` : '',
-                coderDeltaAttachments.length > 0 ? `新增 ${coderDeltaAttachments.length} 份附件` : '',
+                coderNotesForPrompt !== undefined ? '人工补充要求已同步' : '',
+                coderDeltaImages.length > 0 ? `附带 ${coderDeltaImages.length} 张截图` : '',
+                coderDeltaAttachments.length > 0 ? `附带 ${coderDeltaAttachments.length} 份附件` : '',
               ]
                 .filter(Boolean)
                 .join(' · '),
@@ -1980,7 +1998,7 @@ async function launchCrossReviewLoop(
                   reviewScope,
                   workspacesBlock: freshCoderWorkspacesBlock,
                   repoExtraRules: freshCoderRepoRules,
-                  updatedUserNotes: coderDelta.notesChanged ? coderDelta.latestNotes : undefined,
+                  updatedUserNotes: coderNotesForPrompt,
                   newAttachments: coderDeltaAttachments,
                   newImagesCount: coderDeltaImages.length,
                   userInterjections,
@@ -1997,7 +2015,7 @@ async function launchCrossReviewLoop(
                   reviewScope,
                   workspacesBlock: freshCoderWorkspacesBlock,
                   repoExtraRules: freshCoderRepoRules,
-                  updatedUserNotes: coderDelta.notesChanged ? coderDelta.latestNotes : undefined,
+                  updatedUserNotes: coderNotesForPrompt,
                   newAttachments: coderDeltaAttachments,
                   newImagesCount: coderDeltaImages.length,
                   userInterjections,
@@ -2007,6 +2025,7 @@ async function launchCrossReviewLoop(
                 });
 
           // Commit synced_* strictly inside onLaunched right AFTER Coder CLI actually spawns
+          // (never overwrite `user_notes` so concurrent user draft edits are preserved).
           coderRes = await runActorTurn({
             actor: 'coder',
             round: pass,
@@ -2030,9 +2049,14 @@ async function launchCrossReviewLoop(
             persistCoderSession: true,
             onLaunched: () => {
               markInterjectionsDelivered(freshForCoder, 'coder');
-              if (coderHasDelta) {
+              if (coderIsFreshSession) {
                 updateAndBroadcastRun(existing.id, {
-                  user_notes: coderDelta.latestNotes,
+                  synced_user_notes: coderDelta.latestNotes,
+                  synced_user_images: JSON.stringify(coderImgCopy.copiedFilenames),
+                  synced_user_attachments: JSON.stringify(coderAttCopy.copiedFilenames),
+                });
+              } else if (coderHasDelta) {
+                updateAndBroadcastRun(existing.id, {
                   synced_user_notes: coderDelta.latestNotes,
                   synced_user_images: JSON.stringify(
                     Array.from(new Set([...coderPrevImages, ...coderImgCopy.copiedFilenames]))

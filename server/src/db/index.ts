@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { DB_PATH, ensureDataDirOwner, ensureDataDirs, normalizePathForCompare } from '../config.js';
+import { extractFilenamesFromUploadJson } from '../uploads/supplements.js';
 
 ensureDataDirs();
 
@@ -250,6 +251,55 @@ for (const [col, def] of [
 ] as const) {
   if (!runCols.has(col)) {
     db.exec(`ALTER TABLE runs ADD COLUMN ${col} ${def};`);
+  }
+}
+
+// Atomic schema migration + one-time backfill for per-run isolated supplements & 3-axis revisions (`v0.6.3`)
+if (
+  !runCols.has('user_images') ||
+  !runCols.has('user_attachments') ||
+  !runCols.has('runtime_revision') ||
+  !runCols.has('context_revision') ||
+  !runCols.has('verdict_revision')
+) {
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const migratingLegacySupplements = !runCols.has('user_images');
+    if (!runCols.has('user_images')) {
+      db.exec(`ALTER TABLE runs ADD COLUMN user_images TEXT;`);
+    }
+    if (!runCols.has('user_attachments')) {
+      db.exec(`ALTER TABLE runs ADD COLUMN user_attachments TEXT;`);
+    }
+    if (!runCols.has('runtime_revision')) {
+      db.exec(`ALTER TABLE runs ADD COLUMN runtime_revision INTEGER NOT NULL DEFAULT 0;`);
+    }
+    if (!runCols.has('context_revision')) {
+      db.exec(`ALTER TABLE runs ADD COLUMN context_revision INTEGER NOT NULL DEFAULT 0;`);
+    }
+    if (!runCols.has('verdict_revision')) {
+      db.exec(`ALTER TABLE runs ADD COLUMN verdict_revision INTEGER NOT NULL DEFAULT 0;`);
+    }
+    // Pin historical runs' own supplements so future handoffs / synced_* updates never drop legacy attachments
+    db.exec(`
+      UPDATE runs
+      SET
+        user_images = COALESCE(user_images, synced_user_images, '[]'),
+        user_attachments = COALESCE(user_attachments, synced_user_attachments, '[]')
+      WHERE user_images IS NULL OR user_attachments IS NULL;
+    `);
+    // Pin text sync baseline ONLY during one-time legacy upgrade for runs that already established a CLI session
+    if (migratingLegacySupplements) {
+      db.exec(`
+        UPDATE runs
+        SET synced_user_notes = user_notes
+        WHERE synced_user_notes IS NULL AND session_id <> '';
+      `);
+    }
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
   }
 }
 
@@ -853,6 +903,11 @@ export interface RunRecord {
   worktree_path: string;
   session_id: string;
   user_notes: string;
+  user_images?: string | null;
+  user_attachments?: string | null;
+  runtime_revision?: number;
+  context_revision?: number;
+  verdict_revision?: number;
   synced_user_notes?: string | null;
   synced_user_images?: string | null;
   synced_user_attachments?: string | null;
@@ -894,11 +949,12 @@ function insertRunRecordStatement(run: RunRecord): RunRecord {
       id, workitem_id, workitem_serial, workitem_subject, workitem_type,
       repo_id, runner, model, effort, actual_model, actual_effort, last_usage, permission_mode,
       workspace_mode, workspace_root_path, mode, status, branch_name, base_branch, worktree_path, session_id,
-      user_notes, synced_user_notes, synced_user_images, synced_user_attachments, synced_yunxiao_state, cross_state,
+      user_notes, user_images, user_attachments, runtime_revision, context_revision, verdict_revision,
+      synced_user_notes, synced_user_images, synced_user_attachments, synced_yunxiao_state, cross_state,
       repo_common_dir, test_env_id, test_env_name, test_verdict, test_verdict_source,
       test_executed_at, test_env_snapshot, test_env_updated_at, retest_of_run_id,
       summary, error_message, mr_url, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     run.id,
     run.workitem_id,
@@ -922,6 +978,11 @@ function insertRunRecordStatement(run: RunRecord): RunRecord {
     run.worktree_path,
     run.session_id,
     run.user_notes,
+    run.user_images ?? '[]',
+    run.user_attachments ?? '[]',
+    run.runtime_revision ?? 0,
+    run.context_revision ?? 0,
+    run.verdict_revision ?? 0,
     run.synced_user_notes ?? null,
     run.synced_user_images ?? null,
     run.synced_user_attachments ?? null,
@@ -1130,10 +1191,17 @@ export function updateRunWorkspace(
         mirrorVals.push(next.mr_url);
       }
       if (mirrorFields.length > 0) {
+        mirrorFields.push('runtime_revision = runtime_revision + 1');
         mirrorFields.push('updated_at = ?');
         mirrorVals.push(Date.now(), runId);
         db.prepare(`UPDATE runs SET ${mirrorFields.join(', ')} WHERE id = ?`).run(...mirrorVals);
+      } else {
+        db.prepare('UPDATE runs SET runtime_revision = runtime_revision + 1 WHERE id = ?').run(
+          runId
+        );
       }
+    } else {
+      db.prepare('UPDATE runs SET runtime_revision = runtime_revision + 1 WHERE id = ?').run(runId);
     }
     db.exec('COMMIT;');
   } catch (err) {
@@ -1211,10 +1279,33 @@ export function commitRecreatedWorkspaces(
         };
       }
     }
+    const existingRuntimeRev = Number(existing.runtime_revision) || 0;
+    const existingCtxRev = Number(existing.context_revision) || 0;
+    const existingVerdictRev = Number(existing.verdict_revision) || 0;
+    const reqRuntimeRev =
+      runPatch.runtime_revision !== undefined && Number.isFinite(Number(runPatch.runtime_revision))
+        ? Math.floor(Number(runPatch.runtime_revision))
+        : 0;
+    const reqCtxRev =
+      runPatch.context_revision !== undefined && Number.isFinite(Number(runPatch.context_revision))
+        ? Math.floor(Number(runPatch.context_revision))
+        : 0;
+    const reqVerdictRev =
+      runPatch.verdict_revision !== undefined && Number.isFinite(Number(runPatch.verdict_revision))
+        ? Math.floor(Number(runPatch.verdict_revision))
+        : 0;
+    const verdictChanged =
+      (runPatch.test_verdict !== undefined && runPatch.test_verdict !== existing.test_verdict) ||
+      (runPatch.test_verdict_source !== undefined &&
+        runPatch.test_verdict_source !== existing.test_verdict_source);
+    const minVerdictRev = existingVerdictRev + (verdictChanged ? 1 : 0);
     const nextRun: RunRecord = {
       ...existing,
       ...primaryMirror,
       ...runPatch,
+      runtime_revision: Math.max(existingRuntimeRev + 1, reqRuntimeRev),
+      context_revision: Math.max(existingCtxRev, reqCtxRev),
+      verdict_revision: Math.max(minVerdictRev, reqVerdictRev),
       updated_at: Date.now(),
     };
     writeRunUpdateStatement(runId, nextRun);
@@ -1264,10 +1355,9 @@ export function clearRunWorkspaceWorktreePathIfMatches(
       ) {
         updates.push("workspace_root_path = ''");
       }
-      if (updates.length > 0) {
-        vals.push(runId);
-        db.prepare(`UPDATE runs SET ${updates.join(', ')} WHERE id = ?`).run(...vals);
-      }
+      updates.push('runtime_revision = runtime_revision + 1');
+      vals.push(runId);
+      db.prepare(`UPDATE runs SET ${updates.join(', ')} WHERE id = ?`).run(...vals);
     }
     db.exec('COMMIT;');
     return true;
@@ -1282,7 +1372,8 @@ function writeRunUpdateStatement(id: string, next: RunRecord): void {
     UPDATE runs SET
       workitem_subject = ?, mode = ?, status = ?, branch_name = ?, base_branch = ?, worktree_path = ?,
       workspace_root_path = ?,
-      session_id = ?, user_notes = ?, synced_user_notes = ?, synced_user_images = ?, synced_user_attachments = ?,
+      session_id = ?, user_notes = ?, user_images = ?, user_attachments = ?, runtime_revision = ?, context_revision = ?, verdict_revision = ?,
+      synced_user_notes = ?, synced_user_images = ?, synced_user_attachments = ?,
       synced_yunxiao_state = ?, cross_state = ?, repo_common_dir = ?, test_env_id = ?, test_env_name = ?,
       test_verdict = ?, test_verdict_source = ?, test_executed_at = ?, test_env_snapshot = ?,
       test_env_updated_at = ?, retest_of_run_id = ?,
@@ -1300,6 +1391,11 @@ function writeRunUpdateStatement(id: string, next: RunRecord): void {
     next.workspace_root_path ?? '',
     next.session_id,
     next.user_notes,
+    next.user_images ?? '[]',
+    next.user_attachments ?? '[]',
+    next.runtime_revision ?? 0,
+    next.context_revision ?? 0,
+    next.verdict_revision ?? 0,
     next.synced_user_notes ?? null,
     next.synced_user_images ?? null,
     next.synced_user_attachments ?? null,
@@ -1329,10 +1425,17 @@ function writeRunUpdateStatement(id: string, next: RunRecord): void {
   );
 }
 
-export function updateRunRecord(
+/**
+ * Atomically updates a run's isolated supplement draft (`user_notes`, `user_images`, `user_attachments`)
+ * while incrementing `context_revision` and preserving `updated_at` so list sorting stays stable.
+ */
+export function updateRunContextRecord(
   id: string,
-  patch: Partial<RunRecord>,
-  opts?: { preserveUpdatedAt?: boolean }
+  patch: {
+    user_notes?: string;
+    user_images?: string;
+    user_attachments?: string;
+  }
 ): RunRecord | undefined {
   db.exec('BEGIN IMMEDIATE;');
   try {
@@ -1341,9 +1444,83 @@ export function updateRunRecord(
       db.exec('ROLLBACK;');
       return undefined;
     }
+    const nextRevision = (Number(existing.context_revision) || 0) + 1;
+    const next: RunRecord = {
+      ...existing,
+      ...(patch.user_notes !== undefined ? { user_notes: patch.user_notes } : {}),
+      ...(patch.user_images !== undefined ? { user_images: patch.user_images } : {}),
+      ...(patch.user_attachments !== undefined ? { user_attachments: patch.user_attachments } : {}),
+      context_revision: nextRevision,
+      updated_at: existing.updated_at,
+    };
+    writeRunUpdateStatement(id, next);
+    db.exec('COMMIT;');
+    return next;
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+}
+
+export function updateRunRecord(
+  id: string,
+  patch: Partial<RunRecord>,
+  opts?: { preserveUpdatedAt?: boolean; bumpVerdictRevision?: boolean }
+): RunRecord | undefined {
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const existing = getRunById(id);
+    if (!existing) {
+      db.exec('ROLLBACK;');
+      return undefined;
+    }
+    const existingRuntimeRev = Number(existing.runtime_revision) || 0;
+    const existingCtxRev = Number(existing.context_revision) || 0;
+    const existingVerdictRev = Number(existing.verdict_revision) || 0;
+    const verdictChanged =
+      Boolean(opts?.bumpVerdictRevision) ||
+      (patch.test_verdict !== undefined && patch.test_verdict !== existing.test_verdict) ||
+      (patch.test_verdict_source !== undefined &&
+        patch.test_verdict_source !== existing.test_verdict_source);
+    const minVerdictRev = existingVerdictRev + (verdictChanged ? 1 : 0);
+    const reqVerdictRev =
+      patch.verdict_revision !== undefined && Number.isFinite(Number(patch.verdict_revision))
+        ? Math.floor(Number(patch.verdict_revision))
+        : 0;
+    const nextVerdictRev = Math.max(minVerdictRev, reqVerdictRev);
+
+    const contextChanged =
+      (patch.user_notes !== undefined && patch.user_notes !== existing.user_notes) ||
+      (patch.user_images !== undefined && patch.user_images !== existing.user_images) ||
+      (patch.user_attachments !== undefined && patch.user_attachments !== existing.user_attachments);
+    const minCtxRev = existingCtxRev + (contextChanged ? 1 : 0);
+    const reqCtxRev =
+      patch.context_revision !== undefined && Number.isFinite(Number(patch.context_revision))
+        ? Math.floor(Number(patch.context_revision))
+        : 0;
+    const nextCtxRev = Math.max(minCtxRev, reqCtxRev);
+
+    const definedKeys = Object.keys(patch).filter(
+      (k) => patch[k as keyof RunRecord] !== undefined
+    );
+    const isVerdictOnlyPatch =
+      definedKeys.length > 0 &&
+      definedKeys.every(
+        (k) => k === 'test_verdict' || k === 'test_verdict_source' || k === 'verdict_revision'
+      );
+    const minRuntimeRev = existingRuntimeRev + (isVerdictOnlyPatch ? 0 : 1);
+    const reqRuntimeRev =
+      patch.runtime_revision !== undefined && Number.isFinite(Number(patch.runtime_revision))
+        ? Math.floor(Number(patch.runtime_revision))
+        : 0;
+    const nextRuntimeRev = Math.max(minRuntimeRev, reqRuntimeRev);
+
     const next: RunRecord = {
       ...existing,
       ...patch,
+      runtime_revision: nextRuntimeRev,
+      context_revision: nextCtxRev,
+      verdict_revision: nextVerdictRev,
       updated_at: opts?.preserveUpdatedAt ? existing.updated_at : Date.now(),
     };
     writeRunUpdateStatement(id, next);
@@ -1529,7 +1706,7 @@ export function recoverStaleRunningRuns(): number {
   if (stale.length === 0) return 0;
   const now = Date.now();
   const stmt = db.prepare(
-    "UPDATE runs SET status = 'aborted', error_message = ?, cross_state = ?, updated_at = ? WHERE id = ?"
+    "UPDATE runs SET status = 'aborted', error_message = ?, cross_state = ?, runtime_revision = runtime_revision + 1, updated_at = ? WHERE id = ?"
   );
   const lastEventStmt = db.prepare(
     'SELECT meta FROM run_events WHERE run_id = ? ORDER BY seq DESC LIMIT 1'
@@ -1634,8 +1811,8 @@ export function countRunUserEvents(runId: string): number {
 export function recentRunMessages(runId: string, usersOnly = false) {
   const kinds = usersOnly ? "kind = 'user'" : "kind IN ('user', 'message')";
   return db
-    .prepare(`SELECT kind, content, meta FROM run_events WHERE run_id = ? AND ${kinds} ORDER BY seq DESC`)
-    .iterate(runId) as unknown as Iterable<Pick<RunEventRecord, 'kind' | 'content' | 'meta'>>;
+    .prepare(`SELECT kind, title, content, meta FROM run_events WHERE run_id = ? AND ${kinds} ORDER BY seq DESC`)
+    .iterate(runId) as unknown as Iterable<Pick<RunEventRecord, 'kind' | 'title' | 'content' | 'meta'>>;
 }
 
 export interface RunEventsWindowMeta {
@@ -2040,39 +2217,31 @@ export function isUploadFilenameReferenced(filename: string): boolean {
     .all(pattern, pattern) as Array<{ user_images: string; user_attachments: string }>;
   for (const r of prefRows) {
     for (const raw of [r.user_images, r.user_attachments]) {
-      try {
-        const arr = JSON.parse(raw || '[]') as unknown;
-        if (Array.isArray(arr)) {
-          for (const item of arr) {
-            const fn =
-              typeof item === 'string'
-                ? item
-                : item && typeof item === 'object' && typeof (item as { filename?: unknown }).filename === 'string'
-                  ? (item as { filename: string }).filename
-                  : '';
-            if (fn && normalizeUploadNameForCompare(fn) === targetNorm) return true;
-          }
-        }
-      } catch {
-        // ignore
+      for (const fn of extractFilenamesFromUploadJson(raw)) {
+        if (normalizeUploadNameForCompare(fn) === targetNorm) return true;
       }
     }
   }
 
   const runRows = db
-    .prepare('SELECT synced_user_images, synced_user_attachments FROM runs WHERE synced_user_images LIKE ? OR synced_user_attachments LIKE ?')
-    .all(pattern, pattern) as Array<{ synced_user_images: string; synced_user_attachments: string }>;
+    .prepare(
+      'SELECT user_images, user_attachments, synced_user_images, synced_user_attachments FROM runs WHERE user_images LIKE ? OR user_attachments LIKE ? OR synced_user_images LIKE ? OR synced_user_attachments LIKE ?'
+    )
+    .all(pattern, pattern, pattern, pattern) as Array<{
+    user_images: string | null;
+    user_attachments: string | null;
+    synced_user_images: string | null;
+    synced_user_attachments: string | null;
+  }>;
   for (const r of runRows) {
-    for (const raw of [r.synced_user_images, r.synced_user_attachments]) {
-      try {
-        const arr = JSON.parse(raw || '[]') as unknown;
-        if (Array.isArray(arr)) {
-          for (const item of arr) {
-            if (typeof item === 'string' && normalizeUploadNameForCompare(item) === targetNorm) return true;
-          }
-        }
-      } catch {
-        // ignore
+    for (const raw of [
+      r.user_images,
+      r.user_attachments,
+      r.synced_user_images,
+      r.synced_user_attachments,
+    ]) {
+      for (const fn of extractFilenamesFromUploadJson(raw)) {
+        if (normalizeUploadNameForCompare(fn) === targetNorm) return true;
       }
     }
   }

@@ -405,12 +405,16 @@ test('isUploadFilenameReferenced tracks references across prefs, runs, followup 
   assert.equal(db.isUploadFilenameReferenced('pref-doc.pdf'), true);
   assert.equal(db.isUploadFilenameReferenced('pref-img.png.extra'), false);
 
-  // 2. Referenced via runs.synced_user_images / synced_user_attachments
+  // 2. Referenced via runs.user_images / user_attachments (unsynced draft) AND synced_user_*
   makeRun('refrun1');
   db.updateRunRecord('refrun1', {
+    user_images: JSON.stringify([{ filename: 'run-draft.png', name: 'draft.png', size: 10, url: '/api/uploads/run-draft.png' }]),
+    user_attachments: JSON.stringify([{ filename: 'run-draft.md', name: 'draft.md', ext: 'md', size: 10, charCount: 5 }]),
     synced_user_images: JSON.stringify(['run-synced.png']),
     synced_user_attachments: JSON.stringify(['run-synced.md']),
   });
+  assert.equal(db.isUploadFilenameReferenced('run-draft.png'), true);
+  assert.equal(db.isUploadFilenameReferenced('run-draft.md'), true);
   assert.equal(db.isUploadFilenameReferenced('run-synced.png'), true);
   assert.equal(db.isUploadFilenameReferenced('run-synced.md'), true);
 
@@ -438,6 +442,8 @@ test('isUploadFilenameReferenced tracks references across prefs, runs, followup 
 
   // Cleanup run releases run/queue/event refs while pref refs stay until task deleted
   db.deleteRunRecord('refrun1');
+  assert.equal(db.isUploadFilenameReferenced('run-draft.png'), false);
+  assert.equal(db.isUploadFilenameReferenced('run-draft.md'), false);
   assert.equal(db.isUploadFilenameReferenced('run-synced.png'), false);
   assert.equal(db.isUploadFilenameReferenced('queued-img.jpg'), false);
   assert.equal(db.isUploadFilenameReferenced('event-img.webp'), false);

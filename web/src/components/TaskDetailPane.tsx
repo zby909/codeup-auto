@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -42,17 +42,22 @@ import { hasPresetInText, togglePresetInText } from '../utils/quickPrompts';
 interface TaskDetailPaneProps {
   detail: WorkitemDetail;
   visible?: boolean;
+  contextScopeKey: string;
+  contextScopeKind: 'run' | 'workitem' | 'loading';
+  contextScopeHint?: string;
   userNotes: string;
   userImages: UploadedImage[];
   userAttachments: UploadedAttachment[];
   hasPendingContextSync?: boolean;
   quickPromptPresets?: QuickPromptPreset[];
+  flushPendingNotesRef?: MutableRefObject<(() => void) | null>;
+  onTrackScopeUpload?: (scopeKey: string, promise: Promise<void>) => void;
   onManageQuickPrompts?: () => void;
-  onUserNotesChange: (workitemId: string, v: string) => void;
-  onAddUserImages: (workitemId: string, imgs: UploadedImage[]) => void;
-  onRemoveUserImage: (workitemId: string, filename: string) => void;
-  onAddUserAttachments: (workitemId: string, files: UploadedAttachment[]) => void;
-  onRemoveUserAttachment: (workitemId: string, filename: string) => void;
+  onUserNotesChange: (scopeKey: string, v: string) => void;
+  onAddUserImages: (scopeKey: string, imgs: UploadedImage[]) => void;
+  onRemoveUserImage: (scopeKey: string, filename: string) => void;
+  onAddUserAttachments: (scopeKey: string, files: UploadedAttachment[]) => void;
+  onRemoveUserAttachment: (scopeKey: string, filename: string) => void;
   onPostComment: (workitemId: string, content: string) => Promise<void>;
   onUploadingChange?: (uploading: boolean) => void;
   commandDeckBody?: ReactNode;
@@ -192,12 +197,14 @@ const VideoAttachmentCard = memo(function VideoAttachmentCard({
   workitemId,
   att,
   visible = true,
+  captureDisabled = false,
   onCaptureFrame,
 }: {
   workitemId: string;
   att: YunxiaoAttachmentItem;
   visible?: boolean;
-  onCaptureFrame: (img: UploadedImage) => void;
+  captureDisabled?: boolean;
+  onCaptureFrame: (dataUrl: string, frameName: string) => Promise<void>;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [playErr, setPlayErr] = useState(false);
@@ -244,9 +251,8 @@ const VideoAttachmentCard = memo(function VideoAttachmentCard({
       const ss = String(sec % 60).padStart(2, '0');
       const baseName = att.name.replace(/\.[^.]+$/, '').slice(0, 40) || 'video';
       const frameName = `${baseName}-${mm}m${ss}s.${dataUrl.startsWith('data:image/jpeg') ? 'jpg' : 'png'}`;
-      const res = await api.uploadImage(dataUrl, frameName);
-      onCaptureFrame(res.image);
-      setCaptureMsg(`已截取 ${mm}:${ss} 画面并添加到上方补充截图`);
+      await onCaptureFrame(dataUrl, frameName);
+      setCaptureMsg(`已截取 ${mm}:${ss} 画面并添加到右侧补充截图`);
       setTimeout(() => setCaptureMsg(''), 3500);
     } catch (e) {
       setCaptureErr(e instanceof Error ? e.message : '截取视频帧失败');
@@ -278,7 +284,7 @@ const VideoAttachmentCard = memo(function VideoAttachmentCard({
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
-            disabled={capturing || playErr}
+            disabled={capturing || playErr || captureDisabled}
             onClick={() => void handleCaptureCurrentFrame()}
             className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11px] font-medium text-[#111113] disabled:opacity-45 cursor-pointer transition"
             title="将视频当前暂停画面截成图片，自动添加到上方「人工补充要求」截图给 AI 查看"
@@ -343,14 +349,16 @@ const YunxiaoAttachmentsSection = memo(function YunxiaoAttachmentsSection({
   workitemId,
   attachments,
   visible = true,
+  captureDisabled = false,
   onPreviewImg,
   onCaptureVideoFrame,
 }: {
   workitemId: string;
   attachments: YunxiaoAttachmentItem[];
   visible?: boolean;
+  captureDisabled?: boolean;
   onPreviewImg: (url: string) => void;
-  onCaptureVideoFrame: (img: UploadedImage) => void;
+  onCaptureVideoFrame: (dataUrl: string, frameName: string) => Promise<void>;
 }) {
   if (!attachments || attachments.length === 0) return null;
 
@@ -389,6 +397,7 @@ const YunxiaoAttachmentsSection = memo(function YunxiaoAttachmentsSection({
               workitemId={workitemId}
               att={att}
               visible={visible}
+              captureDisabled={captureDisabled}
               onCaptureFrame={onCaptureVideoFrame}
             />
           ))}
@@ -990,11 +999,16 @@ const CommentsSection = memo(function CommentsSection({
 export const TaskDetailPane = memo(function TaskDetailPane({
   detail,
   visible = true,
+  contextScopeKey,
+  contextScopeKind,
+  contextScopeHint,
   userNotes,
   userImages,
   userAttachments,
   hasPendingContextSync = false,
   quickPromptPresets,
+  flushPendingNotesRef,
+  onTrackScopeUpload,
   onManageQuickPrompts,
   onUserNotesChange,
   onAddUserImages,
@@ -1014,14 +1028,21 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   const commentAnchorRef = useRef<HTMLDivElement>(null);
   const [notesDraft, setNotesDraft] = useState(userNotes);
   const notesSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingNotesRef = useRef<{ wid: string; val: string } | null>(null);
-  const activeWorkitemIdRef = useRef(detail.id);
-  activeWorkitemIdRef.current = detail.id;
+  const pendingNotesRef = useRef<{ scopeKey: string; val: string } | null>(null);
+  const activeScopeKeyRef = useRef(contextScopeKey);
+  activeScopeKeyRef.current = contextScopeKey;
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   const previewDocSeqRef = useRef(0);
   const onUserNotesChangeRef = useRef(onUserNotesChange);
   onUserNotesChangeRef.current = onUserNotesChange;
+  const onAddUserImagesRef = useRef(onAddUserImages);
+  onAddUserImagesRef.current = onAddUserImages;
+  const onAddUserAttachmentsRef = useRef(onAddUserAttachments);
+  onAddUserAttachmentsRef.current = onAddUserAttachments;
+  const onTrackScopeUploadRef = useRef(onTrackScopeUpload);
+  onTrackScopeUploadRef.current = onTrackScopeUpload;
+  const isScopeLoading = contextScopeKind === 'loading';
 
   const [previewImg, setPreviewImg] = useState<string | null>(null);
   const lightboxItems = useMemo<LightboxImageItem[]>(() => {
@@ -1082,38 +1103,61 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const savedScrollTopRef = useRef(0);
 
-  // Sync draft when switching workitem or when parent hydrates notes (without overwriting active pending edits for the same item)
-  useEffect(() => {
-    if (pendingNotesRef.current?.wid === detail.id) return;
-    setNotesDraft(userNotes);
-  }, [detail.id, userNotes]);
+  const commitPendingNotesSync = useCallback(() => {
+    if (notesSyncTimerRef.current) {
+      clearTimeout(notesSyncTimerRef.current);
+      notesSyncTimerRef.current = null;
+    }
+    if (pendingNotesRef.current) {
+      const { scopeKey, val } = pendingNotesRef.current;
+      pendingNotesRef.current = null;
+      if (scopeKey && !scopeKey.startsWith('loading:')) {
+        onUserNotesChangeRef.current(scopeKey, val);
+      }
+    }
+  }, []);
 
-  // Reset transient UI state on workitem switch and flush any pending draft strictly to its ORIGINAL workitemId
   useEffect(() => {
-    setUploadErr('');
-    setDragOver(false);
+    if (!flushPendingNotesRef) return;
+    flushPendingNotesRef.current = commitPendingNotesSync;
+    return () => {
+      if (flushPendingNotesRef.current === commitPendingNotesSync) {
+        flushPendingNotesRef.current = null;
+      }
+    };
+  }, [flushPendingNotesRef, commitPendingNotesSync]);
+
+  // Sync draft when switching scope or when parent hydrates notes (without overwriting active pending edits for the same scope)
+  useEffect(() => {
+    if (pendingNotesRef.current?.scopeKey === contextScopeKey) return;
+    setNotesDraft(userNotes);
+  }, [contextScopeKey, userNotes]);
+
+  // Reset left-side reading scroll and image lightbox ONLY when switching workitems (keep reading position when switching AI sessions)
+  useEffect(() => {
     setPreviewImg(null);
-    setPreviewDoc(null);
     savedScrollTopRef.current = 0;
     if (scrollContainerRef.current) {
       scrollContainerRef.current.scrollTop = 0;
     }
-    return () => {
-      if (notesSyncTimerRef.current) {
-        clearTimeout(notesSyncTimerRef.current);
-        notesSyncTimerRef.current = null;
-      }
-      if (pendingNotesRef.current) {
-        const { wid, val } = pendingNotesRef.current;
-        pendingNotesRef.current = null;
-        onUserNotesChangeRef.current(wid, val);
-      }
-    };
   }, [detail.id]);
 
-  // Close portaled overlays when tab is hidden & restore scroll position when returning to Tab 01
+  // Reset supplement transient UI state on scope switch and flush any pending draft strictly to its ORIGINAL scopeKey
+  useEffect(() => {
+    previewDocSeqRef.current += 1;
+    setUploadErr('');
+    setDragOver(false);
+    setPreviewDoc(null);
+    setLoadingDocPreview(false);
+    return () => {
+      commitPendingNotesSync();
+    };
+  }, [contextScopeKey, commitPendingNotesSync]);
+
+  // Flush pending notes & close portaled overlays when tab is hidden; restore scroll position when returning to Tab 01
   useEffect(() => {
     if (!visible) {
+      commitPendingNotesSync();
       previewDocSeqRef.current += 1;
       setPreviewImg(null);
       setPreviewDoc(null);
@@ -1126,7 +1170,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
         el.scrollTop = savedScrollTopRef.current;
       }
     });
-  }, [visible]);
+  }, [visible, commitPendingNotesSync]);
 
   // Close document preview modal on Escape (ImageLightbox handles its own Escape)
   useEffect(() => {
@@ -1141,56 +1185,84 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   }, [previewDoc]);
 
   const flushNotes = (val: string, immediate = false) => {
-    const wid = detail.id;
+    const scopeKey = contextScopeKey;
+    if (!scopeKey || scopeKey.startsWith('loading:')) return;
     if (notesSyncTimerRef.current) {
       clearTimeout(notesSyncTimerRef.current);
       notesSyncTimerRef.current = null;
     }
     if (immediate) {
       pendingNotesRef.current = null;
-      onUserNotesChange(wid, val);
+      onUserNotesChange(scopeKey, val);
     } else {
-      pendingNotesRef.current = { wid, val };
+      pendingNotesRef.current = { scopeKey, val };
       notesSyncTimerRef.current = setTimeout(() => {
         notesSyncTimerRef.current = null;
-        if (pendingNotesRef.current?.wid === wid) {
+        if (pendingNotesRef.current?.scopeKey === scopeKey) {
           pendingNotesRef.current = null;
         }
-        onUserNotesChangeRef.current(wid, val);
+        onUserNotesChangeRef.current(scopeKey, val);
       }, 400);
     }
   };
 
-  const handleMixedFiles = async (files: File[]) => {
-    if (files.length === 0) return;
-    const targetWid = detail.id;
+  const handleMixedFiles = (files: File[]) => {
+    const targetScopeKey = activeScopeKeyRef.current;
+    if (files.length === 0 || !targetScopeKey || targetScopeKey.startsWith('loading:')) return;
     setUploadingCount((c) => c + 1);
     setUploadErr('');
-    const uploadedImgs: UploadedImage[] = [];
-    const uploadedDocs: UploadedAttachment[] = [];
-    try {
-      for (const file of files) {
-        const dataUrl = await readFileAsDataUrl(file);
-        if (file.type.startsWith('image/')) {
-          const res = await api.uploadImage(dataUrl, file.name);
-          uploadedImgs.push(res.image);
-        } else {
-          const res = await api.uploadFile(file.name, dataUrl);
-          uploadedDocs.push(res.file);
+    const uploadTask = (async () => {
+      const uploadedImgs: UploadedImage[] = [];
+      const uploadedDocs: UploadedAttachment[] = [];
+      try {
+        for (const file of files) {
+          const dataUrl = await readFileAsDataUrl(file);
+          if (file.type.startsWith('image/')) {
+            const res = await api.uploadImage(dataUrl, file.name);
+            uploadedImgs.push(res.image);
+          } else {
+            const res = await api.uploadFile(file.name, dataUrl);
+            uploadedDocs.push(res.file);
+          }
         }
+      } catch (e) {
+        if (activeScopeKeyRef.current === targetScopeKey) {
+          setUploadErr(e instanceof Error ? e.message : String(e));
+        }
+      } finally {
+        if (uploadedImgs.length > 0) onAddUserImagesRef.current(targetScopeKey, uploadedImgs);
+        if (uploadedDocs.length > 0) onAddUserAttachmentsRef.current(targetScopeKey, uploadedDocs);
+        setUploadingCount((c) => Math.max(0, c - 1));
       }
-    } catch (e) {
-      if (activeWorkitemIdRef.current === targetWid) {
-        setUploadErr(e instanceof Error ? e.message : String(e));
-      }
-    } finally {
-      if (uploadedImgs.length > 0) onAddUserImages(targetWid, uploadedImgs);
-      if (uploadedDocs.length > 0) onAddUserAttachments(targetWid, uploadedDocs);
-      setUploadingCount((c) => Math.max(0, c - 1));
-    }
+    })();
+    onTrackScopeUploadRef.current?.(targetScopeKey, uploadTask);
+    return uploadTask;
   };
 
+  const handleCaptureVideoFrame = useCallback(async (dataUrl: string, frameName: string) => {
+    const targetScopeKey = activeScopeKeyRef.current;
+    if (!targetScopeKey || targetScopeKey.startsWith('loading:')) {
+      throw new Error('正在加载会话上下文，请稍后再试');
+    }
+    setUploadingCount((c) => c + 1);
+    let uploadErrCaught: unknown = null;
+    const uploadTask = (async () => {
+      try {
+        const res = await api.uploadImage(dataUrl, frameName);
+        onAddUserImagesRef.current(targetScopeKey, [res.image]);
+      } catch (err) {
+        uploadErrCaught = err;
+      } finally {
+        setUploadingCount((c) => Math.max(0, c - 1));
+      }
+    })();
+    onTrackScopeUploadRef.current?.(targetScopeKey, uploadTask);
+    await uploadTask;
+    if (uploadErrCaught) throw uploadErrCaught;
+  }, []);
+
   const handlePaste = (e: React.ClipboardEvent) => {
+    if (isScopeLoading) return;
     const items = Array.from(e.clipboardData?.items || []);
     const files: File[] = [];
     for (const item of items) {
@@ -1208,6 +1280,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragOver(false);
+    if (isScopeLoading) return;
     const files = Array.from(e.dataTransfer?.files || []);
     if (files.length > 0) {
       void handleMixedFiles(files);
@@ -1216,14 +1289,14 @@ export const TaskDetailPane = memo(function TaskDetailPane({
 
   const handlePreviewDoc = async (filename: string) => {
     const seq = ++previewDocSeqRef.current;
-    const targetWid = detail.id;
+    const targetScopeKey = contextScopeKey;
     setLoadingDocPreview(true);
     setUploadErr('');
     try {
       const res = await api.previewUploadedFile(filename);
       if (
         seq !== previewDocSeqRef.current ||
-        activeWorkitemIdRef.current !== targetWid ||
+        activeScopeKeyRef.current !== targetScopeKey ||
         !visibleRef.current
       ) {
         return;
@@ -1235,7 +1308,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
         truncated: res.truncated,
       });
     } catch (e) {
-      if (seq === previewDocSeqRef.current && activeWorkitemIdRef.current === targetWid) {
+      if (seq === previewDocSeqRef.current && activeScopeKeyRef.current === targetScopeKey) {
         setUploadErr(e instanceof Error ? e.message : String(e));
       }
     } finally {
@@ -1340,8 +1413,9 @@ export const TaskDetailPane = memo(function TaskDetailPane({
               workitemId={detail.id}
               attachments={detail.attachments}
               visible={visible}
+              captureDisabled={isScopeLoading}
               onPreviewImg={setPreviewImg}
-              onCaptureVideoFrame={(img) => onAddUserImages(detail.id, [img])}
+              onCaptureVideoFrame={handleCaptureVideoFrame}
             />
           </div>
 
@@ -1395,7 +1469,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
       >
         {/* Scrollable Deck Body: AI Supplements + Launch / Active Session Config */}
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
-          {/* Section 1: AI Supplements (always visible even when a session already exists) */}
+          {/* Section 1: AI Supplements (scoped per-session when a run is selected; task draft before first run) */}
           <section className="space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0">
@@ -1403,7 +1477,13 @@ export const TaskDetailPane = memo(function TaskDetailPane({
                   className="text-[12.5px] font-semibold tracking-tight truncate"
                   style={{ color: 'var(--ink-primary)' }}
                 >
-                  {detail.isTestcase ? '给 AI 的测试补充' : '给 AI 的补充'}
+                  {contextScopeKind === 'run'
+                    ? detail.isTestcase
+                      ? '本会话测试补充'
+                      : '本会话补充'
+                    : detail.isTestcase
+                      ? '给 AI 的测试补充'
+                      : '给 AI 的补充'}
                 </h3>
                 <span
                   className="px-1.5 py-0.25 rounded text-[10px] font-medium shrink-0"
@@ -1411,20 +1491,29 @@ export const TaskDetailPane = memo(function TaskDetailPane({
                     backgroundColor: 'var(--accent-soft)',
                     color: 'var(--accent)',
                   }}
+                  title={
+                    contextScopeKind === 'run'
+                      ? `仅作用于当前选中的会话${contextScopeHint ? `（${contextScopeHint}）` : ''}，不会影响其他会话`
+                      : '最高优先级补充说明，启动首次会话时自动带入'
+                  }
                 >
-                  最高优先级
+                  {contextScopeKind === 'run' ? '仅当前会话' : '最高优先级'}
                 </span>
               </div>
 
               <div className="flex items-center gap-1 shrink-0">
-                {hasPendingContextSync ? (
+                {isScopeLoading ? (
+                  <span className="text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                    切换中...
+                  </span>
+                ) : hasPendingContextSync ? (
                   <span
                     className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium"
                     style={{
                       backgroundColor: 'var(--warning-soft)',
                       color: 'var(--warning)',
                     }}
-                    title="当前运行会在下次追问或互审时自动同步你的最新补充"
+                    title="当前会话会在下次追问或互审时自动同步你的最新补充"
                   >
                     <span
                       className="w-1.5 h-1.5 rounded-full"
@@ -1452,21 +1541,26 @@ export const TaskDetailPane = memo(function TaskDetailPane({
 
             <textarea
               value={notesDraft}
+              disabled={isScopeLoading}
               onChange={(e) => {
                 const val = e.target.value;
                 setNotesDraft(val);
                 flushNotes(val, false);
               }}
               onBlur={() => {
-                if (pendingNotesRef.current?.wid === detail.id) flushNotes(notesDraft, true);
+                if (pendingNotesRef.current?.scopeKey === contextScopeKey) {
+                  flushNotes(notesDraft, true);
+                }
               }}
               rows={4}
               placeholder={
-                detail.isTestcase
-                  ? '补充测试环境 URL、测试账号、前置数据或注意事项；支持 Ctrl+V 贴图、拖拽文档...'
-                  : '补充修改约束、边界条件或需求重点；支持 Ctrl+V 贴图、拖拽 HTML/MD 文档...'
+                isScopeLoading
+                  ? '正在加载当前会话补充...'
+                  : detail.isTestcase
+                    ? '补充测试环境 URL、测试账号、前置数据或注意事项；支持 Ctrl+V 贴图、拖拽文档...'
+                    : '补充修改约束、边界条件或需求重点；支持 Ctrl+V 贴图、拖拽 HTML/MD 文档...'
               }
-              className="w-full min-h-[96px] rounded-lg px-3 py-2 text-[12.5px] resize-y leading-relaxed wb-input"
+              className="w-full min-h-[96px] rounded-lg px-3 py-2 text-[12.5px] resize-y leading-relaxed wb-input disabled:opacity-60"
             />
 
             {/* Compact Attachment / Paste / Clear Toolbar */}
@@ -1486,7 +1580,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
                 />
                 <button
                   type="button"
-                  disabled={uploading}
+                  disabled={uploading || isScopeLoading}
                   onClick={() => docInputRef.current?.click()}
                   className="btn-secondary h-7 px-2 text-[11.5px]"
                   title={
@@ -1517,7 +1611,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
                 />
                 <button
                   type="button"
-                  disabled={uploading}
+                  disabled={uploading || isScopeLoading}
                   onClick={() => imgInputRef.current?.click()}
                   className="btn-secondary h-7 px-2 text-[11.5px]"
                 >
@@ -1539,7 +1633,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
                     <span>指令管理</span>
                   </button>
                 )}
-                {notesDraft.trim() && (
+                {notesDraft.trim() && !isScopeLoading && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1565,7 +1659,9 @@ export const TaskDetailPane = memo(function TaskDetailPane({
                   <button
                     key={`${preset.label}-${idx}`}
                     type="button"
+                    disabled={isScopeLoading}
                     onClick={() => {
+                      if (isScopeLoading) return;
                       const { next } = togglePresetInText(notesDraft, preset.text);
                       setNotesDraft(next);
                       flushNotes(next, true);
@@ -1654,8 +1750,9 @@ export const TaskDetailPane = memo(function TaskDetailPane({
                         </button>
                         <button
                           type="button"
-                          onClick={() => onRemoveUserAttachment(detail.id, att.filename)}
-                          className="p-1 rounded hover:bg-[var(--danger-soft)] cursor-pointer transition"
+                          disabled={isScopeLoading}
+                          onClick={() => onRemoveUserAttachment(contextScopeKey, att.filename)}
+                          className="p-1 rounded hover:bg-[var(--danger-soft)] cursor-pointer transition disabled:opacity-40"
                           style={{ color: 'var(--ink-muted)' }}
                           title="移除此附件"
                         >
@@ -1700,9 +1797,10 @@ export const TaskDetailPane = memo(function TaskDetailPane({
                     />
                     <button
                       type="button"
-                      onClick={() => onRemoveUserImage(detail.id, img.filename)}
+                      disabled={isScopeLoading}
+                      onClick={() => onRemoveUserImage(contextScopeKey, img.filename)}
                       title="移除此图片"
-                      className="absolute -top-1.5 -right-1.5 w-4.5 h-4.5 rounded-full bg-[#18181B] text-white hover:bg-rose-600 flex items-center justify-center shadow cursor-pointer opacity-90 group-hover:opacity-100 transition"
+                      className="absolute -top-1.5 -right-1.5 w-4.5 h-4.5 rounded-full bg-[#18181B] text-white hover:bg-rose-600 flex items-center justify-center shadow cursor-pointer opacity-90 group-hover:opacity-100 transition disabled:opacity-40"
                     >
                       <X className="w-2.5 h-2.5" />
                     </button>

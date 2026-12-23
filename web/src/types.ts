@@ -445,6 +445,11 @@ export interface RunRecord {
   workspaces?: RunWorkspaceRecord[];
   session_id: string;
   user_notes: string;
+  user_images?: UploadedImage[];
+  user_attachments?: UploadedAttachment[];
+  runtime_revision?: number;
+  context_revision?: number;
+  verdict_revision?: number;
   synced_user_notes?: string | null;
   synced_user_images?: string | null;
   synced_user_attachments?: string | null;
@@ -905,7 +910,7 @@ export interface UploadedAttachment {
   ext: string;
   size: number;
   charCount: number;
-  preview: string;
+  preview?: string;
   warning?: string;
 }
 

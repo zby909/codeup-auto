@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { tsImport } from 'tsx/esm/api';
 
-const { createPrefsWriter, mergePrefs } = await tsImport('../../web/src/utils/workitemPrefs.ts', import.meta.url);
+const { createPatchWriter, createPrefsWriter, mergePrefs } = await tsImport('../../web/src/utils/workitemPrefs.ts', import.meta.url);
 
 test('reconnect skips folded history, catches real gaps and merges out-of-order SSE events', async () => {
   const { contiguousWindowEnd, mergeEventsBySeq } = await tsImport(
@@ -560,8 +560,8 @@ test('applyRunUpdateToListItem preserves previous latestTestRun during running r
   assert.equal(item.latestRun?.id, 'run-b');
   assert.equal(item.latestTestRun?.id, 'run-b');
 
-  // Manually clearing verdict on winning run B MUST take effect immediately
-  const runBCleared = { ...runBPass, test_verdict: '', updated_at: 2500 };
+  // Manually clearing verdict on winning run B (server bumps verdict_revision) MUST take effect immediately
+  const runBCleared = { ...runBPass, test_verdict: '', verdict_revision: 1, updated_at: 2500 };
   item = applyRunUpdateToListItem(item, runBCleared, [runA, runBCleared]);
   assert.equal(item.latestTestRun?.id, 'run-b');
   assert.equal(item.latestTestRun?.test_verdict, '');
@@ -787,4 +787,595 @@ test('buildCopyableBugMarkdown groups mixed-directory screenshots cleanly and pr
     worktreePath: '/tmp/wt',
   });
   assert.ok(legacy.includes('### 本地截图清单（目录：`/tmp/wt`）\n- legacy.png'));
+});
+
+test('createPatchWriter.discard drops pending retries and ignores late 404s after run deletion', async () => {
+  const first = Promise.withResolvers();
+  const calls = [];
+  const writer = createPatchWriter(async (id, patch) => {
+    calls.push({ id, patch });
+    if (calls.length === 1) await first.promise;
+  }, '会话补充保存失败');
+
+  const p1 = writer.write('run-del', { user_notes: 'will be deleted' });
+  await Promise.resolve();
+  const p2 = writer.write('run-del', { user_notes: 'queued second edit' });
+  writer.discard('run-del');
+  assert.deepEqual(writer.unsaved('run-del'), {});
+
+  // Late 404 from in-flight PATCH must NOT re-queue pending fields or trigger a second request
+  first.reject(new Error('404 Not Found'));
+  await Promise.all([p1, p2]);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(writer.unsaved('run-del'), {});
+  await writer.flush('run-del');
+  assert.equal(calls.length, 1);
+});
+
+test('resolveDetailContextScope enforces double-identity and never falls back to shared workitem draft during loading gaps', async () => {
+  const { resolveDetailContextScope } = await tsImport(
+    '../../web/src/utils/runContext.ts',
+    import.meta.url
+  );
+  const detail = { id: 'wi-1' };
+  const runA = { id: 'run-a', workitem_id: 'wi-1', user_notes: 'A' };
+  const runB = { id: 'run-b', workitem_id: 'wi-1', user_notes: 'B' };
+  const runOtherWi = { id: 'run-x', workitem_id: 'wi-other', user_notes: 'X' };
+
+  // 1. Switching activeRunId from A to B while activeRun still transiently holds A resolves B from taskRuns
+  const switched = resolveDetailContextScope(detail, 'run-b', runA, [runB, runA]);
+  assert.equal(switched.kind, 'run');
+  assert.equal(switched.runId, 'run-b');
+  assert.equal(switched.key, 'run:run-b');
+
+  // 2. activeRun belongs to another workitem -> must NOT match even if ID somehow collided
+  const mismatchedWi = resolveDetailContextScope(detail, 'run-x', runOtherWi, []);
+  assert.equal(mismatchedWi.kind, 'loading');
+
+  // 3. activeRunId set but record not loaded yet -> loading (NEVER falls back to shared workitem)
+  const loadingMissing = resolveDetailContextScope(detail, 'run-c', null, [runA]);
+  assert.equal(loadingMissing.kind, 'loading');
+
+  // 4. activeRunId momentarily null while taskRuns already contains runs for this workitem -> loading
+  const loadingHasRuns = resolveDetailContextScope(detail, null, null, [runA]);
+  assert.equal(loadingHasRuns.kind, 'loading');
+
+  // 5. Confirmed 0 runs for detail -> workitem draft scope
+  const zeroRuns = resolveDetailContextScope(detail, null, null, []);
+  assert.equal(zeroRuns.kind, 'workitem');
+  assert.equal(zeroRuns.key, 'wi:wi-1');
+});
+
+test('mergeIncomingRunWithLocalContext blocks out-of-order GET/SSE rollback via context_revision and overlays unsaved edits', async () => {
+  const { mergeIncomingRunWithLocalContext, hasPendingRunContextSync } = await tsImport(
+    '../../web/src/utils/runContext.ts',
+    import.meta.url
+  );
+  const { applyRunUpdateToListItem } = await tsImport(
+    '../../web/src/utils/runListSync.ts',
+    import.meta.url
+  );
+
+  // PATCH succeeded -> local cache is at context_revision 2, writer.unsaved() is now empty
+  const prevCache = {
+    user_notes: 'new notes v2',
+    user_images: [{ filename: 'new.png', name: 'new.png', size: 10, url: '/api/uploads/new.png' }],
+    user_attachments: [],
+    context_revision: 2,
+  };
+  // Stale GET/SSE from earlier arrives with context_revision 1 and old notes, but newer status='waiting_review'
+  const staleIncoming = {
+    id: 'run-1',
+    workitem_id: 'wi-1',
+    status: 'waiting_review',
+    user_notes: 'old notes v1',
+    user_images: [],
+    user_attachments: [],
+    context_revision: 1,
+    synced_user_notes: 'old notes v1',
+    synced_user_images: '[]',
+    synced_user_attachments: '[]',
+    updated_at: 2000,
+    created_at: 1000,
+  };
+
+  const mergedStale = mergeIncomingRunWithLocalContext(prevCache, staleIncoming, {});
+  assert.equal(mergedStale.status, 'waiting_review', 'runtime status still updates from incoming snapshot');
+  assert.equal(mergedStale.user_notes, 'new notes v2', 'stale revision must NOT revert saved notes');
+  assert.equal(mergedStale.user_images.length, 1, 'stale revision must NOT revert saved images');
+  assert.equal(mergedStale.context_revision, 2);
+  assert.equal(hasPendingRunContextSync(mergedStale), true);
+
+  // Newer revision 3 arrives while user is still typing unsaved v4 -> adopts rev 3 images + overlays unsaved v4 notes
+  const newerIncoming = {
+    ...staleIncoming,
+    user_notes: 'v3',
+    user_images: [{ filename: 'img3.png', name: 'img3.png', size: 5, url: '/api/uploads/img3.png' }],
+    context_revision: 3,
+    synced_user_notes: 'v3',
+    synced_user_images: '["img3.png"]',
+  };
+  const mergedWithUnsaved = mergeIncomingRunWithLocalContext(prevCache, newerIncoming, {
+    user_notes: 'v4 typing',
+  });
+  assert.equal(mergedWithUnsaved.user_notes, 'v4 typing');
+  assert.equal(mergedWithUnsaved.user_images[0].filename, 'img3.png');
+  assert.equal(mergedWithUnsaved.context_revision, 3);
+  assert.equal(hasPendingRunContextSync(mergedWithUnsaved), true);
+
+  // Synced run with matching notes/images/attachments has NO pending sync
+  assert.equal(hasPendingRunContextSync(newerIncoming), false);
+
+  // Sidebar list item dynamically reflects latestRun's hasCachedContext over SSE
+  const item = { id: 'wi-1', latestRun: null, latestTestRun: null, hasCachedContext: false };
+  const updatedItem = applyRunUpdateToListItem(item, newerIncoming);
+  assert.equal(updatedItem.hasCachedContext, true);
+  const clearedRun = {
+    ...newerIncoming,
+    user_notes: '',
+    user_images: [],
+    user_attachments: [],
+    context_revision: 4,
+  };
+  const clearedItem = applyRunUpdateToListItem(updatedItem, clearedRun);
+  assert.equal(clearedItem.hasCachedContext, false);
+});
+
+test('mergeSameIdRunSnapshots, mergeWorkitemRefreshItem, and evictDeletedRunFromListItem enforce context_revision monotonicity and accurate hasCachedContext', async () => {
+  const {
+    mergeSameIdRunSnapshots,
+    mergeWorkitemRefreshItem,
+    evictDeletedRunFromListItem,
+  } = await tsImport('../../web/src/utils/runListSync.ts', import.meta.url);
+
+  // 1. Equal updated_at (PATCH /context preserves updated_at): stale rev 1 MUST NOT overwrite saved rev 2
+  const runRev2 = {
+    id: 'run-ctx',
+    workitem_id: 'wi-1',
+    status: 'waiting_review',
+    user_notes: 'rev 2 notes',
+    user_images: [{ filename: 'a.png', name: 'a.png', size: 10, url: '/api/uploads/a.png' }],
+    user_attachments: [],
+    runtime_revision: 0,
+    context_revision: 2,
+    verdict_revision: 0,
+    test_verdict: '',
+    updated_at: 5000,
+    created_at: 1000,
+  };
+  const staleRev1 = {
+    ...runRev2,
+    user_notes: 'rev 1 old notes',
+    user_images: [],
+    context_revision: 1,
+    updated_at: 5000,
+  };
+  const kept = mergeSameIdRunSnapshots(runRev2, staleRev1);
+  assert.equal(kept, runRev2);
+  assert.equal(kept.user_notes, 'rev 2 notes');
+  assert.equal(kept.context_revision, 2);
+
+  // 2. Higher updated_at + lower context_revision: adopts newer runtime status while keeping rev 2 context
+  const newerStatusOlderCtx = {
+    ...staleRev1,
+    status: 'completed',
+    updated_at: 6000,
+  };
+  const combined = mergeSameIdRunSnapshots(runRev2, newerStatusOlderCtx);
+  assert.equal(combined.status, 'completed');
+  assert.equal(combined.updated_at, 6000);
+  assert.equal(combined.user_notes, 'rev 2 notes');
+  assert.equal(combined.context_revision, 2);
+
+  // 3. Equal updated_at + equal context_revision + higher verdict_revision (PATCH /verdict): adopts newer verdict
+  const verdictUpdated = { ...runRev2, test_verdict: 'pass', verdict_revision: 1 };
+  const mergedVerdict = mergeSameIdRunSnapshots(runRev2, verdictUpdated);
+  assert.equal(mergedVerdict.test_verdict, 'pass');
+  assert.equal(mergedVerdict.user_notes, 'rev 2 notes');
+
+  // 4. mergeWorkitemRefreshItem with equal updated_at stale refresh preserves rev 2 and recalculates hasCachedContext
+  const oldCard = {
+    id: 'wi-1',
+    latestRun: runRev2,
+    latestTestRun: null,
+    hasCachedContext: true,
+  };
+  const staleFreshCard = {
+    id: 'wi-1',
+    latestRun: { ...staleRev1, user_notes: '', user_images: [] },
+    latestTestRun: null,
+    hasCachedContext: false,
+  };
+  const refreshedCard = mergeWorkitemRefreshItem(staleFreshCard, oldCard, new Set(), false);
+  assert.equal(refreshedCard.latestRun?.context_revision, 2);
+  assert.equal(refreshedCard.latestRun?.user_notes, 'rev 2 notes');
+  assert.equal(refreshedCard.hasCachedContext, true);
+
+  // 5. evictDeletedRunFromListItem clears hasCachedContext when deleting the last run with empty prefs,
+  //    and retains true only when workitem_prefs actually has supplements
+  const evictedNoPrefs = evictDeletedRunFromListItem(oldCard, 'wi-1', 'run-ctx', [], false);
+  assert.equal(evictedNoPrefs.latestRun, null);
+  assert.equal(evictedNoPrefs.hasCachedContext, false);
+
+  const evictedWithPrefs = evictDeletedRunFromListItem(oldCard, 'wi-1', 'run-ctx', [], true);
+  assert.equal(evictedWithPrefs.latestRun, null);
+  assert.equal(evictedWithPrefs.hasCachedContext, true);
+
+  // 6. mergeWorkitemRefreshItem when fresh.latestRun hits recentlyDeletedRunIds honors fallbackHasPrefsSupplements
+  const deletedFreshCard = {
+    id: 'wi-1',
+    latestRun: runRev2,
+    latestTestRun: null,
+    hasCachedContext: true,
+  };
+  const delNoPrefs = mergeWorkitemRefreshItem(
+    deletedFreshCard,
+    oldCard,
+    new Set(['run-ctx']),
+    false
+  );
+  assert.equal(delNoPrefs.latestRun, null);
+  assert.equal(delNoPrefs.hasCachedContext, false);
+
+  const delWithPrefs = mergeWorkitemRefreshItem(
+    deletedFreshCard,
+    oldCard,
+    new Set(['run-ctx']),
+    true
+  );
+  assert.equal(delWithPrefs.latestRun, null);
+  assert.equal(delWithPrefs.hasCachedContext, true);
+
+  // 7. Older updated_at + higher context_revision preserves newer runtime status while adopting newer draft
+  const newerRuntimeOlderCtx = {
+    ...runRev2,
+    status: 'completed',
+    updated_at: 8000,
+    user_notes: 'rev 1 notes',
+    context_revision: 1,
+  };
+  const olderRuntimeNewerCtx = {
+    ...runRev2,
+    status: 'running',
+    updated_at: 5000,
+    user_notes: 'rev 3 notes',
+    context_revision: 3,
+  };
+  const mergedCrossOrder = mergeSameIdRunSnapshots(newerRuntimeOlderCtx, olderRuntimeNewerCtx);
+  assert.equal(mergedCrossOrder.status, 'completed');
+  assert.equal(mergedCrossOrder.updated_at, 8000);
+  assert.equal(mergedCrossOrder.user_notes, 'rev 3 notes');
+  assert.equal(mergedCrossOrder.context_revision, 3);
+
+  // 8. Deleting latest run when older run A is outside bounded global allRuns but inside taskRuns restores A + hasCachedContext
+  const olderRunOutsideTop100 = {
+    ...runRev2,
+    id: 'run-old-a',
+    updated_at: 1000,
+    created_at: 500,
+    user_notes: 'historical note on A',
+  };
+  const remainingAllRuns = []; // A fell outside global top-100
+  const remainingTaskRuns = [olderRunOutsideTop100];
+  const remainingKnownRuns = [...remainingAllRuns, ...remainingTaskRuns];
+  const restoredOlder = evictDeletedRunFromListItem(
+    oldCard,
+    'wi-1',
+    'run-ctx',
+    remainingKnownRuns,
+    false
+  );
+  assert.equal(restoredOlder.latestRun?.id, 'run-old-a');
+  assert.equal(restoredOlder.hasCachedContext, true);
+
+  // 9. P2-03: After deleting B and restoring A, a stale listWorkitems() refresh still carrying deleted B MUST keep restored A
+  const staleRefreshCarryingDeletedB = {
+    id: 'wi-1',
+    latestRun: runRev2, // run-ctx (deleted B)
+    latestTestRun: null,
+    hasCachedContext: true,
+  };
+  const keptRestoredA = mergeWorkitemRefreshItem(
+    staleRefreshCarryingDeletedB,
+    restoredOlder,
+    new Set(['run-ctx']),
+    false
+  );
+  assert.equal(keptRestoredA.latestRun?.id, 'run-old-a');
+  assert.equal(keptRestoredA.hasCachedContext, true);
+});
+
+test('multi-tab PATCH/SSE race, server verdict_revision 3-axis join, cross-tab first run upsert, and stale listRuns notification safety', async () => {
+  const {
+    applyUnsavedRunContext,
+    extractRunSupplementsDraft,
+    mergeConfirmedRunSnapshot,
+    reconcileActiveRunIds,
+    reconcileAllRunsSnapshot,
+    reconcileTaskDetailRuns,
+    reconcileTaskRunsFromList,
+    resolveDetailContextScope,
+    upsertTaskRunList,
+  } = await tsImport('../../web/src/utils/runContext.ts', import.meta.url);
+  const { observeRunStatusTransition } = await tsImport(
+    '../../web/src/utils/runNotification.ts',
+    import.meta.url
+  );
+
+  const confirmedCache = new Map();
+  let displayedRun = null;
+
+  const baseRun = {
+    id: 'run-mt',
+    workitem_id: 'wi-1',
+    workitem_serial: 'MT-1',
+    workitem_subject: 'Multi-tab sync',
+    runner: 'codex',
+    mode: 'execute',
+    status: 'waiting_review',
+    branch_name: 'ai/mt-1',
+    error_message: '',
+    user_notes: 'initial',
+    user_images: [],
+    user_attachments: [],
+    context_revision: 1,
+    verdict_revision: 1,
+    test_verdict: 'fail',
+    test_verdict_source: 'auto',
+    updated_at: 5000,
+    created_at: 1000,
+  };
+  confirmedCache.set('run-mt', baseRun);
+
+  // 1. P1-01 multi-tab race: Tab A PATCH rev2 ('A') in flight -> Tab B SSE rev3 ('B') arrives -> Tab A rev2 ACK arrives
+  const patchDeferred = Promise.withResolvers();
+  const writer = createPatchWriter(
+    async (_id, _patch) => patchDeferred.promise,
+    {
+      errorLabel: '会话补充保存失败',
+      onSaved: (id, res) => {
+        const nextConfirmed = mergeConfirmedRunSnapshot(confirmedCache.get(id), res.run);
+        confirmedCache.set(id, nextConfirmed);
+        displayedRun = applyUnsavedRunContext(nextConfirmed, writer.unsaved(id));
+      },
+    }
+  );
+
+  const savePromise = writer.write('run-mt', { user_notes: 'A' });
+  await Promise.resolve(); // PATCH rev2 now active
+
+  // T3: Tab B's rev3/'B' arrives over SSE while Tab A's PATCH is still active
+  const sseRev3 = { ...baseRun, user_notes: 'B', context_revision: 3 };
+  const confirmedAfterSse = mergeConfirmedRunSnapshot(confirmedCache.get('run-mt'), sseRev3);
+  confirmedCache.set('run-mt', confirmedAfterSse);
+  displayedRun = applyUnsavedRunContext(confirmedAfterSse, writer.unsaved('run-mt'));
+  // Confirmed cache MUST stay pure 'B'/rev3 (NOT poisoned with 'A'), while display still shows in-flight 'A'
+  assert.equal(confirmedCache.get('run-mt').user_notes, 'B');
+  assert.equal(confirmedCache.get('run-mt').context_revision, 3);
+  assert.equal(displayedRun.user_notes, 'A');
+
+  // T4: Tab A's rev2/'A' ACK returns -> onSaved fires AFTER entry.active is cleared -> converges cleanly to 'B'/rev3
+  patchDeferred.resolve({ run: { ...baseRun, user_notes: 'A', context_revision: 2 } });
+  await savePromise;
+  assert.deepEqual(writer.unsaved('run-mt'), {});
+  assert.equal(confirmedCache.get('run-mt').user_notes, 'B');
+  assert.equal(confirmedCache.get('run-mt').context_revision, 3);
+  assert.equal(displayedRun.user_notes, 'B');
+  assert.equal(displayedRun.context_revision, 3);
+
+  // 2. P2-02 (true positive with EQUAL context_revision=3 & EQUAL updated_at=5000):
+  //    Manual PATCH /verdict bumps verdict_revision 1 -> 2 ('pass').
+  //    Delayed context PATCH ACK and stale pre-verdict GET BOTH have ctxRev=3, verdictRev=1, updated_at=5000!
+  const manualVerdictAck = {
+    ...confirmedCache.get('run-mt'),
+    test_verdict: 'pass',
+    test_verdict_source: 'manual',
+    verdict_revision: 2,
+  };
+  confirmedCache.set(
+    'run-mt',
+    mergeConfirmedRunSnapshot(confirmedCache.get('run-mt'), manualVerdictAck)
+  );
+  const delayedContextAck = {
+    ...confirmedCache.get('run-mt'),
+    test_verdict: 'fail',
+    test_verdict_source: 'auto',
+    verdict_revision: 1, // older verdict_revision, EQUAL context_revision=3, EQUAL updated_at=5000
+  };
+  const afterDelayedCtxAck = mergeConfirmedRunSnapshot(
+    confirmedCache.get('run-mt'),
+    delayedContextAck
+  );
+  assert.equal(afterDelayedCtxAck, confirmedCache.get('run-mt'));
+  assert.equal(afterDelayedCtxAck.test_verdict, 'pass');
+  assert.equal(afterDelayedCtxAck.verdict_revision, 2);
+
+  // Concurrent context PATCH (ctxRev=4, verdictRev=1, OLDER runtime status='running' at SAME updated_at=5000!)
+  // + confirmed completed run (runtimeRev=5, ctxRev=3, verdictRev=2, updated_at=5000) merges ALL 3 AXES without runtime rollback!
+  const completedBase = {
+    ...afterDelayedCtxAck,
+    status: 'completed',
+    summary: 'done summary',
+    runtime_revision: 5,
+    updated_at: 5000,
+    context_revision: 3,
+    verdict_revision: 2,
+  };
+  const concurrentCtxWithStaleRuntime = {
+    ...delayedContextAck,
+    status: 'running',
+    summary: 'stale running summary',
+    runtime_revision: 4,
+    updated_at: 5000,
+    user_notes: 'C from ctx4',
+    context_revision: 4,
+    verdict_revision: 1,
+  };
+  const joinedAll3 = mergeConfirmedRunSnapshot(completedBase, concurrentCtxWithStaleRuntime);
+  assert.equal(joinedAll3.status, 'completed', 'older runtime_revision at same updated_at must NOT roll back status');
+  assert.equal(joinedAll3.summary, 'done summary');
+  assert.equal(joinedAll3.runtime_revision, 5);
+  assert.equal(joinedAll3.user_notes, 'C from ctx4');
+  assert.equal(joinedAll3.context_revision, 4);
+  assert.equal(joinedAll3.test_verdict, 'pass');
+  assert.equal(joinedAll3.verdict_revision, 2);
+
+  // Even when both snapshots lack runtime_revision (0 vs 0) at EQUAL updated_at=5000, a context-leading snapshot
+  // with conflicting runtime status MUST NOT roll back prev's runtime fields!
+  const sameTsZeroRevPrev = {
+    ...completedBase,
+    runtime_revision: 0,
+    status: 'completed',
+    updated_at: 5000,
+    context_revision: 3,
+    verdict_revision: 2,
+  };
+  const sameTsZeroRevIncoming = {
+    ...concurrentCtxWithStaleRuntime,
+    runtime_revision: 0,
+    status: 'running',
+    updated_at: 5000,
+    context_revision: 4,
+    verdict_revision: 1,
+  };
+  const joinedZeroRev = mergeConfirmedRunSnapshot(sameTsZeroRevPrev, sameTsZeroRevIncoming);
+  assert.equal(joinedZeroRev.status, 'completed', 'equal updated_at & equal runtime_revision must preserve prev runtime');
+  assert.equal(joinedZeroRev.context_revision, 4);
+  assert.equal(joinedZeroRev.verdict_revision, 2);
+
+  // Genuine same-updated_at runtime advance (e.g. preserveUpdatedAt: true worktree cleanup / delivery status)
+  // advances runtime_revision 5 -> 6 while preserving higher context_revision & verdict_revision!
+  const preserveTsRuntimeAdvance = {
+    ...completedBase,
+    worktree_path: '',
+    runtime_revision: 6,
+    updated_at: 5000,
+    context_revision: 3,
+    verdict_revision: 1,
+  };
+  const afterRuntimeAdvance = mergeConfirmedRunSnapshot(joinedAll3, preserveTsRuntimeAdvance);
+  assert.equal(afterRuntimeAdvance.worktree_path, '');
+  assert.equal(afterRuntimeAdvance.runtime_revision, 6);
+  assert.equal(afterRuntimeAdvance.user_notes, 'C from ctx4');
+  assert.equal(afterRuntimeAdvance.context_revision, 4);
+  assert.equal(afterRuntimeAdvance.test_verdict, 'pass');
+  assert.equal(afterRuntimeAdvance.verdict_revision, 2);
+
+  // Subsequent manual verdict clear (verdict_revision=3) and update (verdict_revision=4) advance cleanly
+  const clearedVerdict = { ...afterRuntimeAdvance, test_verdict: '', verdict_revision: 3 };
+  const afterClear = mergeConfirmedRunSnapshot(afterRuntimeAdvance, clearedVerdict);
+  assert.equal(afterClear.test_verdict, '');
+  assert.equal(afterClear.verdict_revision, 3);
+  const nextVerdict = { ...afterClear, test_verdict: 'blocked', verdict_revision: 4 };
+  assert.equal(mergeConfirmedRunSnapshot(afterClear, nextVerdict).test_verdict, 'blocked');
+
+  // 3. P2-01: Stale listRuns missing newly started run preserves allRuns, globalRunningIds, AND completion notification
+  const sseDone = { ...baseRun, id: 'run-fin', status: 'waiting_review', updated_at: 200 };
+  const newlyStarted = { ...baseRun, id: 'run-brand-new', status: 'running', updated_at: 300 };
+  confirmedCache.set('run-fin', sseDone);
+  confirmedCache.set('run-brand-new', newlyStarted);
+
+  const statusMap = {};
+  const notified = new Set();
+  observeRunStatusTransition(statusMap, notified, newlyStarted);
+  assert.equal(statusMap['run-brand-new'], 'running');
+
+  const staleRunningFromList = { ...baseRun, id: 'run-fin', status: 'running', updated_at: 100 };
+  const mergedStaleRun = mergeConfirmedRunSnapshot(
+    confirmedCache.get('run-fin'),
+    staleRunningFromList
+  );
+  assert.equal(mergedStaleRun.status, 'waiting_review');
+
+  const reconciledAll = reconcileAllRunsSnapshot({
+    prevAllRuns: [newlyStarted, sseDone],
+    mergedIncomingRuns: [mergedStaleRun],
+    rawIncomingIds: new Set(['run-fin']),
+    confirmedCache,
+    deletedIds: new Set(['run-deleted']),
+    observedAfterStartIds: new Set(['run-brand-new']),
+  });
+  assert.deepEqual(
+    reconciledAll.map((r) => r.id),
+    ['run-brand-new', 'run-fin'],
+    'stale listRuns must NOT drop newly observed run from allRuns'
+  );
+  const activeIds = reconcileActiveRunIds({
+    incomingActiveIds: ['run-fin', 'run-deleted'],
+    mergedRuns: reconciledAll,
+    rawRunIds: new Set(['run-fin']),
+    prevActiveIds: ['run-fin', 'run-brand-new'],
+    confirmedCache,
+    deletedIds: new Set(['run-deleted']),
+  });
+  assert.deepEqual(activeIds, ['run-brand-new']);
+  // Pruning statusMap against reconciledAll + activeIds keeps run-brand-new so completion notification fires!
+  const seenIds = new Set([...activeIds, ...reconciledAll.map((r) => r.id)]);
+  for (const id of Object.keys(statusMap)) {
+    if (!seenIds.has(id)) delete statusMap[id];
+  }
+  const notif = observeRunStatusTransition(statusMap, notified, {
+    ...newlyStarted,
+    status: 'waiting_review',
+    updated_at: 400,
+  });
+  assert.ok(notif, 'completion notification must still fire after stale listRuns');
+
+  // 4. P1-01: Cross-tab first session created on 0-run task upserts taskRuns, survives stale getWorkitemDetail([]),
+  //    and keeps Tab 01 bound to run scope instead of dropping back to shared workitem draft!
+  const detail = { id: 'wi-zero' };
+  assert.equal(resolveDetailContextScope(detail, null, null, []).kind, 'workitem');
+  const crossTabFirstRun = { ...baseRun, id: 'run-first', workitem_id: 'wi-zero', user_notes: 'from tab B' };
+  confirmedCache.set(crossTabFirstRun.id, crossTabFirstRun);
+  const nextTaskRuns = upsertTaskRunList([], crossTabFirstRun, 'wi-zero');
+  assert.equal(nextTaskRuns.length, 1);
+  const scopeAfterFirst = resolveDetailContextScope(detail, crossTabFirstRun.id, crossTabFirstRun, nextTaskRuns);
+  assert.equal(scopeAfterFirst.kind, 'run');
+  assert.equal(scopeAfterFirst.runId, 'run-first');
+
+  // Stale getWorkitemDetail('wi-zero') started BEFORE SSE delivered run-first returns runs: []!
+  // Also include an externally deleted old run (observed BEFORE detailStartSeq) that MUST be dropped.
+  const externallyDeletedOldRun = { ...baseRun, id: 'run-old-ext-deleted', workitem_id: 'wi-zero', updated_at: 10 };
+  const afterStaleDetail = reconcileTaskDetailRuns({
+    workitemId: 'wi-zero',
+    prevTaskRuns: [crossTabFirstRun, externallyDeletedOldRun],
+    mergedIncomingRuns: [],
+    rawIncomingIds: new Set(),
+    confirmedCache,
+    deletedIds: new Set(),
+    observedAfterStartIds: new Set(['run-first']),
+    overlayUnsaved: (confirmed) => applyUnsavedRunContext(confirmed, { user_notes: 'unsaved local edit' }),
+  });
+  assert.deepEqual(
+    afterStaleDetail.map((r) => r.id),
+    ['run-first'],
+    'stale getWorkitemDetail([]) must preserve SSE-observed first session and drop externally deleted pre-start runs'
+  );
+  assert.equal(afterStaleDetail[0].user_notes, 'unsaved local edit');
+  const scopeAfterStaleDetail = resolveDetailContextScope(
+    detail,
+    afterStaleDetail[0].id,
+    afterStaleDetail[0],
+    afterStaleDetail
+  );
+  assert.equal(scopeAfterStaleDetail.kind, 'run');
+  assert.equal(scopeAfterStaleDetail.runId, 'run-first');
+
+  // reconcileTaskRunsFromList also upserts new runs while preserving older history outside global top-100
+  const oldHistRun = { ...baseRun, id: 'run-hist-0', workitem_id: 'wi-zero', updated_at: 50, created_at: 10 };
+  const mergedTaskHistory = reconcileTaskRunsFromList(
+    [oldHistRun],
+    [crossTabFirstRun],
+    'wi-zero',
+    new Set()
+  );
+  assert.deepEqual(mergedTaskHistory.map((r) => r.id), ['run-first', 'run-hist-0']);
+
+  // 5. P2-04: Reloading detail on same activeRunId refreshes activeRun to rev2 for both display and modal import
+  const rev1Active = { ...crossTabFirstRun, user_notes: 'v1', context_revision: 1 };
+  const rev2Reloaded = { ...crossTabFirstRun, user_notes: 'v2 reloaded', context_revision: 2 };
+  const scopeReloaded = resolveDetailContextScope(detail, rev2Reloaded.id, rev2Reloaded, [rev2Reloaded]);
+  assert.equal(scopeReloaded.kind, 'run');
+  assert.equal(extractRunSupplementsDraft(scopeReloaded.run).userNotes, 'v2 reloaded');
+  assert.notEqual(rev1Active.user_notes, extractRunSupplementsDraft(scopeReloaded.run).userNotes);
 });

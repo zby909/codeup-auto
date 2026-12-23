@@ -32,6 +32,7 @@ import {
 } from './TaskDetailPane';
 import { DOC_ACCEPT, readFileAsDataUrl } from '../utils/format';
 import { hasPresetInText, togglePresetInText } from '../utils/quickPrompts';
+import { countSupplementsDraft, type RunSupplementsDraft } from '../utils/runContext';
 import {
   SCRATCH_REPO_ID,
   type CdpStatusResult,
@@ -86,7 +87,10 @@ export interface LaunchConfigProps {
   onChangePermission: (perm: PermissionMode) => void;
   onOpenRepoSettings: () => void;
   onOpenTestEnvSettings: () => void;
-  onLaunch: (mode: RunMode) => void;
+  onLaunch: (
+    mode: RunMode,
+    supplementsOverride?: RunSupplementsDraft
+  ) => Promise<boolean> | boolean | void;
 }
 
 export interface StepOneLaunchBarProps extends LaunchConfigProps {
@@ -1335,18 +1339,13 @@ const MODAL_DOC_ACCEPT = DOC_ACCEPT;
 const readModalFileAsDataUrl = readFileAsDataUrl;
 
 interface NewRunModalProps extends LaunchConfigProps {
-  open: boolean;
-  workitemId?: string;
   taskLabel: string;
-  userNotes?: string;
-  userImages?: UploadedImage[];
-  userAttachments?: UploadedAttachment[];
+  hasExistingRuns?: boolean;
+  initialSupplements: RunSupplementsDraft;
+  importableSessionSupplements?: RunSupplementsDraft | null;
+  importableLegacyPrefsSupplements?: RunSupplementsDraft | null;
+  launchError?: string;
   quickPromptPresets?: QuickPromptPreset[];
-  onUserNotesChange?: (workitemId: string, val: string) => void;
-  onAddUserImages?: (workitemId: string, imgs: UploadedImage[]) => void;
-  onRemoveUserImage?: (workitemId: string, filename: string) => void;
-  onAddUserAttachments?: (workitemId: string, files: UploadedAttachment[]) => void;
-  onRemoveUserAttachment?: (workitemId: string, filename: string) => void;
   onManageQuickPrompts?: () => void;
   onClose: () => void;
 }
@@ -1354,18 +1353,13 @@ interface NewRunModalProps extends LaunchConfigProps {
 export function NewRunModal(props: NewRunModalProps) {
   const {
     isTestcase = false,
-    open,
-    workitemId = '',
     taskLabel,
-    userNotes = '',
-    userImages = [],
-    userAttachments = [],
+    hasExistingRuns = false,
+    initialSupplements,
+    importableSessionSupplements = null,
+    importableLegacyPrefsSupplements = null,
+    launchError = '',
     quickPromptPresets,
-    onUserNotesChange,
-    onAddUserImages,
-    onRemoveUserImage,
-    onAddUserAttachments,
-    onRemoveUserAttachment,
     onManageQuickPrompts,
     onClose,
     repos,
@@ -1403,93 +1397,47 @@ export function NewRunModal(props: NewRunModalProps) {
     onLaunch,
   } = props;
 
-  const [notesDraft, setNotesDraft] = useState(userNotes);
+  // Strictly isolated local draft state for this modal instance — never mutates existing runs or shared prefs
+  const [draftNotes, setDraftNotes] = useState(initialSupplements.userNotes);
+  const [draftImages, setDraftImages] = useState<UploadedImage[]>(() => [
+    ...initialSupplements.userImages,
+  ]);
+  const [draftAttachments, setDraftAttachments] = useState<UploadedAttachment[]>(() => [
+    ...initialSupplements.userAttachments,
+  ]);
   const [showAllPresets, setShowAllPresets] = useState(false);
   const [uploadingCount, setUploadingCount] = useState(0);
   const [uploadErr, setUploadErr] = useState('');
+  const [importedNotice, setImportedNotice] = useState('');
   const uploadingFiles = uploadingCount > 0;
   const imgInputRef = useRef<HTMLInputElement>(null);
   const docInputRef = useRef<HTMLInputElement>(null);
-  const notesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingNotesRef = useRef<{ wid: string; val: string } | null>(null);
-  const onUserNotesChangeRef = useRef(onUserNotesChange);
-  onUserNotesChangeRef.current = onUserNotesChange;
-  const workitemIdRef = useRef(workitemId);
-  workitemIdRef.current = workitemId;
-
-  const flushNotesNow = (overrideVal?: string) => {
-    if (notesTimerRef.current) {
-      clearTimeout(notesTimerRef.current);
-      notesTimerRef.current = null;
-    }
-    const wid = workitemIdRef.current;
-    if (overrideVal !== undefined) {
-      pendingNotesRef.current = null;
-      if (wid) onUserNotesChangeRef.current?.(wid, overrideVal);
-      return;
-    }
-    if (pendingNotesRef.current) {
-      const { wid: pendingWid, val } = pendingNotesRef.current;
-      pendingNotesRef.current = null;
-      if (pendingWid) onUserNotesChangeRef.current?.(pendingWid, val);
-    }
-  };
-
-  const scheduleNotesSync = (val: string) => {
-    const wid = workitemIdRef.current;
-    if (!wid || !onUserNotesChangeRef.current) return;
-    if (notesTimerRef.current) {
-      clearTimeout(notesTimerRef.current);
-      notesTimerRef.current = null;
-    }
-    pendingNotesRef.current = { wid, val };
-    notesTimerRef.current = setTimeout(() => {
-      notesTimerRef.current = null;
-      if (pendingNotesRef.current?.wid === wid) {
-        pendingNotesRef.current = null;
-      }
-      onUserNotesChangeRef.current?.(wid, val);
-    }, 220);
-  };
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    if (!open) {
-      flushNotesNow();
-      setUploadErr('');
-      setShowAllPresets(false);
-      return;
-    }
-    if (pendingNotesRef.current?.wid !== workitemId) {
-      setNotesDraft(userNotes);
-    }
-  }, [open, workitemId, userNotes]);
-
-  useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      flushNotesNow();
+      mountedRef.current = false;
     };
   }, []);
 
   const handleClose = () => {
-    flushNotesNow();
+    if (launching) return;
     onClose();
   };
 
   useEffect(() => {
-    if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        flushNotesNow();
+      if (e.key === 'Escape' && !launching) {
         onClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [launching, onClose]);
 
   const handleMixedUpload = async (files: File[]) => {
-    const targetWid = workitemIdRef.current;
-    if (!targetWid || files.length === 0) return;
+    if (files.length === 0) return;
     setUploadingCount((c) => c + 1);
     setUploadErr('');
     const uploadedImgs: UploadedImage[] = [];
@@ -1506,13 +1454,19 @@ export function NewRunModal(props: NewRunModalProps) {
         }
       }
     } catch (e) {
-      if (workitemIdRef.current === targetWid) {
+      if (mountedRef.current) {
         setUploadErr(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (uploadedImgs.length > 0) onAddUserImages?.(targetWid, uploadedImgs);
-      if (uploadedDocs.length > 0) onAddUserAttachments?.(targetWid, uploadedDocs);
-      setUploadingCount((c) => Math.max(0, c - 1));
+      if (mountedRef.current) {
+        if (uploadedImgs.length > 0) {
+          setDraftImages((prev) => [...prev, ...uploadedImgs]);
+        }
+        if (uploadedDocs.length > 0) {
+          setDraftAttachments((prev) => [...prev, ...uploadedDocs]);
+        }
+        setUploadingCount((c) => Math.max(0, c - 1));
+      }
     }
   };
 
@@ -1531,7 +1485,23 @@ export function NewRunModal(props: NewRunModalProps) {
     }
   };
 
-  if (!open) return null;
+  const handleApplyImportedDraft = (source: RunSupplementsDraft, label: string) => {
+    setDraftNotes(source.userNotes);
+    setDraftImages([...source.userImages]);
+    setDraftAttachments([...source.userAttachments]);
+    setImportedNotice(`已带入${label}（仅作用于新会话）`);
+  };
+
+  const handleLaunchClick = async (mode: RunMode) => {
+    const ok = await onLaunch(mode, {
+      userNotes: draftNotes,
+      userImages: draftImages,
+      userAttachments: draftAttachments,
+    });
+    if (ok !== false && mountedRef.current) {
+      onClose();
+    }
+  };
 
   const isScratch =
     selectedRepoId === SCRATCH_REPO_ID ||
@@ -1548,8 +1518,16 @@ export function NewRunModal(props: NewRunModalProps) {
       ? DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS
       : DEFAULT_QUICK_PROMPT_PRESETS);
   const visiblePresets = showAllPresets ? allPresets : allPresets.slice(0, 5);
-  const hasSupplements =
-    Boolean(notesDraft.trim()) || userImages.length > 0 || userAttachments.length > 0;
+  const canImportSession = Boolean(
+    hasExistingRuns &&
+      importableSessionSupplements &&
+      countSupplementsDraft(importableSessionSupplements) > 0
+  );
+  const canImportLegacyPrefs = Boolean(
+    hasExistingRuns &&
+      importableLegacyPrefsSupplements &&
+      countSupplementsDraft(importableLegacyPrefsSupplements) > 0
+  );
 
   const content = (
     <div
@@ -1713,250 +1691,274 @@ export function NewRunModal(props: NewRunModalProps) {
             )}
           </div>
 
-          {/* Synced AI Supplements (shared in real time with Tab 01 TaskDetailPane) */}
-          {workitemId && onUserNotesChange && (
-            <div
-              onPaste={handleSupplementsPaste}
-              className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-3 space-y-2"
-            >
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <label
-                    htmlFor="new-run-supplements-input"
-                    className="text-[11.5px] font-semibold text-[#111113]"
-                  >
-                    {isTestcase || isScratch ? '给 AI 的测试补充' : '给 AI 的补充'}
-                  </label>
-                  <span
-                    className="px-1.5 py-0.25 rounded text-[10px] font-medium shrink-0"
-                    style={{
-                      backgroundColor: 'var(--accent-soft)',
-                      color: 'var(--accent)',
-                    }}
-                  >
-                    最高优先级
-                  </span>
-                </div>
-                <span className="text-[10.5px] text-[#71717A]">
-                  {hasSupplements ? '与「简报」实时同步，启动自动带入' : '可选 · 与「简报」实时同步'}
+          {/* Isolated AI Supplements for this new session (never mutates existing sessions or shared prefs) */}
+          <div
+            onPaste={handleSupplementsPaste}
+            className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-3 space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <label
+                  htmlFor="new-run-supplements-input"
+                  className="text-[11.5px] font-semibold text-[#111113]"
+                >
+                  {isTestcase || isScratch ? '给 AI 的测试补充' : '给 AI 的补充'}
+                </label>
+                <span
+                  className="px-1.5 py-0.25 rounded text-[10px] font-medium shrink-0"
+                  style={{
+                    backgroundColor: 'var(--accent-soft)',
+                    color: 'var(--accent)',
+                  }}
+                >
+                  仅本新会话
                 </span>
               </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                {canImportSession && (
+                  <button
+                    type="button"
+                    data-testid="new-run-import-session-btn"
+                    onClick={() =>
+                      handleApplyImportedDraft(importableSessionSupplements!, '当前会话补充')
+                    }
+                    className="text-[11px] font-medium text-[#2563EB] hover:text-[#1D4ED8] hover:underline cursor-pointer"
+                  >
+                    带入当前会话补充
+                  </button>
+                )}
+                {canImportLegacyPrefs && (
+                  <button
+                    type="button"
+                    data-testid="new-run-import-prefs-btn"
+                    onClick={() =>
+                      handleApplyImportedDraft(importableLegacyPrefsSupplements!, '历史任务草稿')
+                    }
+                    className="text-[11px] text-[#52525B] hover:text-[#111113] hover:underline cursor-pointer"
+                  >
+                    带入历史任务草稿
+                  </button>
+                )}
+                {!canImportSession && !canImportLegacyPrefs && (
+                  <span className="text-[10.5px] text-[#71717A]">
+                    {hasExistingRuns ? '仅用于新会话，不影响已有记录' : '可选 · 启动时自动带入'}
+                  </span>
+                )}
+              </div>
+            </div>
 
-              <textarea
-                id="new-run-supplements-input"
-                data-testid="new-run-supplements-input"
-                value={notesDraft}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setNotesDraft(val);
-                  scheduleNotesSync(val);
-                }}
-                onBlur={() => flushNotesNow()}
-                rows={3}
-                placeholder={
-                  isTestcase || isScratch
-                    ? '补充测试入口、测试账号、重点验证路径或注意事项（支持 Ctrl+V 贴图）...'
-                    : '补充修改约束、边界条件或需求重点（支持 Ctrl+V 贴图）...'
-                }
-                className={`${MODAL_FIELD_CLS} min-h-[76px] resize-y leading-relaxed`}
-              />
+            {importedNotice && (
+              <div className="text-[10.5px] text-[#2563EB]">{importedNotice}</div>
+            )}
 
-              {/* Compact toolbar: upload doc / image + manage presets / clear */}
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-1.5">
-                  {onAddUserAttachments && (
-                    <>
-                      <input
-                        ref={docInputRef}
-                        type="file"
-                        accept={MODAL_DOC_ACCEPT}
-                        multiple
-                        className="hidden"
-                        onChange={(e) => {
-                          const files = Array.from(e.target.files || []);
-                          if (files.length > 0) void handleMixedUpload(files);
-                          e.target.value = '';
-                        }}
-                      />
-                      <button
-                        type="button"
-                        disabled={uploadingFiles}
-                        onClick={() => docInputRef.current?.click()}
-                        className="btn-secondary h-7 px-2 text-[11px]"
-                        title="上传 .html / .md / .txt / .json 等文档作为 AI 参考上下文"
-                      >
-                        {uploadingFiles ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : (
-                          <Paperclip className="w-3 h-3 text-[#71717A]" />
-                        )}
-                        <span>文档</span>
-                      </button>
-                    </>
-                  )}
-                  {onAddUserImages && (
-                    <>
-                      <input
-                        ref={imgInputRef}
-                        type="file"
-                        accept="image/*"
-                        multiple
-                        className="hidden"
-                        onChange={(e) => {
-                          const files = Array.from(e.target.files || []);
-                          if (files.length > 0) void handleMixedUpload(files);
-                          e.target.value = '';
-                        }}
-                      />
-                      <button
-                        type="button"
-                        disabled={uploadingFiles}
-                        onClick={() => imgInputRef.current?.click()}
-                        className="btn-secondary h-7 px-2 text-[11px]"
-                        title="上传参考截图（也可在输入框内直接 Ctrl+V 粘贴）"
-                      >
-                        <ImagePlus className="w-3 h-3 text-[#71717A]" />
-                        <span>贴图</span>
-                      </button>
-                    </>
-                  )}
-                </div>
+            <textarea
+              id="new-run-supplements-input"
+              data-testid="new-run-supplements-input"
+              value={draftNotes}
+              onChange={(e) => {
+                setDraftNotes(e.target.value);
+                if (importedNotice) setImportedNotice('');
+              }}
+              rows={3}
+              placeholder={
+                isTestcase || isScratch
+                  ? '补充测试入口、测试账号、重点验证路径或注意事项（支持 Ctrl+V 贴图）...'
+                  : '补充修改约束、边界条件或需求重点（支持 Ctrl+V 贴图）...'
+              }
+              className={`${MODAL_FIELD_CLS} min-h-[76px] resize-y leading-relaxed`}
+            />
 
-                <div className="flex items-center gap-2.5">
-                  {onManageQuickPrompts && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleClose();
-                        onManageQuickPrompts();
-                      }}
-                      className="inline-flex items-center gap-1 text-[11px] text-[#71717A] hover:text-[#111113] hover:underline cursor-pointer"
-                    >
-                      <SlidersHorizontal className="w-3 h-3" />
-                      <span>指令管理</span>
-                    </button>
+            {/* Compact toolbar: upload doc / image + manage presets / clear */}
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5">
+                <input
+                  ref={docInputRef}
+                  type="file"
+                  accept={MODAL_DOC_ACCEPT}
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files || []);
+                    if (files.length > 0) void handleMixedUpload(files);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={uploadingFiles}
+                  onClick={() => docInputRef.current?.click()}
+                  className="btn-secondary h-7 px-2 text-[11px]"
+                  title="上传 .html / .md / .txt / .json 等文档作为 AI 参考上下文"
+                >
+                  {uploadingFiles ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Paperclip className="w-3 h-3 text-[#71717A]" />
                   )}
-                  {notesDraft.trim() && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setNotesDraft('');
-                        flushNotesNow('');
-                      }}
-                      className="inline-flex items-center gap-1 text-[11px] text-[#71717A] hover:text-[#111113] hover:underline cursor-pointer"
-                    >
-                      <Eraser className="w-3 h-3" />
-                      <span>清空</span>
-                    </button>
-                  )}
-                </div>
+                  <span>文档</span>
+                </button>
+
+                <input
+                  ref={imgInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files || []);
+                    if (files.length > 0) void handleMixedUpload(files);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={uploadingFiles}
+                  onClick={() => imgInputRef.current?.click()}
+                  className="btn-secondary h-7 px-2 text-[11px]"
+                  title="上传参考截图（也可在输入框内直接 Ctrl+V 粘贴）"
+                >
+                  <ImagePlus className="w-3 h-3 text-[#71717A]" />
+                  <span>贴图</span>
+                </button>
               </div>
 
-              {/* Quick Prompt Presets */}
-              {allPresets.length > 0 && (
-                <div className="flex items-center gap-1 flex-wrap">
-                  {visiblePresets.map((preset, idx) => {
-                    const alreadyAdded = hasPresetInText(notesDraft, preset.text);
-                    return (
-                      <button
-                        key={`${preset.label}-${idx}`}
-                        type="button"
-                        onClick={() => {
-                          const { next } = togglePresetInText(notesDraft, preset.text);
-                          setNotesDraft(next);
-                          flushNotesNow(next);
-                        }}
-                        className="px-2 py-0.5 rounded-md text-[11px] transition cursor-pointer"
-                        style={
-                          alreadyAdded
-                            ? {
-                                backgroundColor: 'var(--accent-soft)',
-                                border: '1px solid var(--accent-border)',
-                                color: 'var(--accent)',
-                                fontWeight: 500,
-                              }
-                            : {
-                                backgroundColor: 'var(--surface-editor)',
-                                border: '1px solid var(--line)',
-                                color: 'var(--ink-secondary)',
-                              }
-                        }
-                        title={alreadyAdded ? `再次点击移除：${preset.text}` : preset.text}
-                      >
-                        {alreadyAdded ? `✓ ${preset.label}` : `+ ${preset.label}`}
-                      </button>
-                    );
-                  })}
-                  {allPresets.length > 5 && (
+              <div className="flex items-center gap-2.5">
+                {onManageQuickPrompts && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleClose();
+                      onManageQuickPrompts();
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] text-[#71717A] hover:text-[#111113] hover:underline cursor-pointer"
+                  >
+                    <SlidersHorizontal className="w-3 h-3" />
+                    <span>指令管理</span>
+                  </button>
+                )}
+                {(draftNotes.trim() || draftImages.length > 0 || draftAttachments.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraftNotes('');
+                      setDraftImages([]);
+                      setDraftAttachments([]);
+                      setImportedNotice('');
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] text-[#71717A] hover:text-[#111113] hover:underline cursor-pointer"
+                  >
+                    <Eraser className="w-3 h-3" />
+                    <span>清空</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Quick Prompt Presets */}
+            {allPresets.length > 0 && (
+              <div className="flex items-center gap-1 flex-wrap">
+                {visiblePresets.map((preset, idx) => {
+                  const alreadyAdded = hasPresetInText(draftNotes, preset.text);
+                  return (
+                    <button
+                      key={`${preset.label}-${idx}`}
+                      type="button"
+                      onClick={() => {
+                        const { next } = togglePresetInText(draftNotes, preset.text);
+                        setDraftNotes(next);
+                      }}
+                      className="px-2 py-0.5 rounded-md text-[11px] transition cursor-pointer"
+                      style={
+                        alreadyAdded
+                          ? {
+                              backgroundColor: 'var(--accent-soft)',
+                              border: '1px solid var(--accent-border)',
+                              color: 'var(--accent)',
+                              fontWeight: 500,
+                            }
+                          : {
+                              backgroundColor: 'var(--surface-editor)',
+                              border: '1px solid var(--line)',
+                              color: 'var(--ink-secondary)',
+                            }
+                      }
+                      title={alreadyAdded ? `再次点击移除：${preset.text}` : preset.text}
+                    >
+                      {alreadyAdded ? `✓ ${preset.label}` : `+ ${preset.label}`}
+                    </button>
+                  );
+                })}
+                {allPresets.length > 5 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllPresets((v) => !v)}
+                    className="px-1.5 py-0.5 text-[11px] hover:underline cursor-pointer"
+                    style={{ color: 'var(--accent)' }}
+                  >
+                    {showAllPresets ? '收起' : `+${allPresets.length - 5} 更多`}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {uploadErr && <div className="text-[11px] text-rose-600">{uploadErr}</div>}
+
+            {/* Local Doc Attachments & Images */}
+            {draftAttachments.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {draftAttachments.map((att) => (
+                  <span
+                    key={att.filename}
+                    className="inline-flex items-center gap-1.5 max-w-full px-2 py-1 rounded-md bg-white border border-[#E4E4E7] text-[11px] text-[#27272A]"
+                  >
+                    <FileCode2 className="w-3 h-3 text-[#71717A] shrink-0" />
+                    <span className="truncate max-w-[180px]" title={att.name}>
+                      {att.name}
+                    </span>
                     <button
                       type="button"
-                      onClick={() => setShowAllPresets((v) => !v)}
-                      className="px-1.5 py-0.5 text-[11px] hover:underline cursor-pointer"
-                      style={{ color: 'var(--accent)' }}
+                      onClick={() =>
+                        setDraftAttachments((prev) =>
+                          prev.filter((x) => x.filename !== att.filename)
+                        )
+                      }
+                      className="text-[#71717A] hover:text-rose-600 cursor-pointer shrink-0"
+                      title="仅从本次新会话中移除此文档"
                     >
-                      {showAllPresets ? '收起' : `+${allPresets.length - 5} 更多`}
+                      <X className="w-3 h-3" />
                     </button>
-                  )}
-                </div>
-              )}
+                  </span>
+                ))}
+              </div>
+            )}
 
-              {uploadErr && <div className="text-[11px] text-rose-600">{uploadErr}</div>}
-
-              {/* Synced Doc Attachments & Images */}
-              {userAttachments.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {userAttachments.map((att) => (
-                    <span
-                      key={att.filename}
-                      className="inline-flex items-center gap-1.5 max-w-full px-2 py-1 rounded-md bg-white border border-[#E4E4E7] text-[11px] text-[#27272A]"
+            {draftImages.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {draftImages.map((img) => (
+                  <div
+                    key={img.filename}
+                    className="group relative rounded-md p-0.5 bg-white border border-[#E4E4E7]"
+                  >
+                    <img
+                      src={img.url}
+                      alt={img.name}
+                      className="h-12 w-16 object-cover rounded"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraftImages((prev) => prev.filter((x) => x.filename !== img.filename))
+                      }
+                      title="仅从本次新会话中移除此截图"
+                      className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-[#18181B] text-white hover:bg-rose-600 flex items-center justify-center shadow cursor-pointer"
                     >
-                      <FileCode2 className="w-3 h-3 text-[#71717A] shrink-0" />
-                      <span className="truncate max-w-[180px]" title={att.name}>
-                        {att.name}
-                      </span>
-                      {onRemoveUserAttachment && (
-                        <button
-                          type="button"
-                          onClick={() => onRemoveUserAttachment(workitemId, att.filename)}
-                          className="text-[#71717A] hover:text-rose-600 cursor-pointer shrink-0"
-                          title="移除此文档"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      )}
-                    </span>
-                  ))}
-                </div>
-              )}
-
-              {userImages.length > 0 && (
-                <div className="flex flex-wrap gap-2">
-                  {userImages.map((img) => (
-                    <div
-                      key={img.filename}
-                      className="group relative rounded-md p-0.5 bg-white border border-[#E4E4E7]"
-                    >
-                      <img
-                        src={img.url}
-                        alt={img.name}
-                        className="h-12 w-16 object-cover rounded"
-                      />
-                      {onRemoveUserImage && (
-                        <button
-                          type="button"
-                          onClick={() => onRemoveUserImage(workitemId, img.filename)}
-                          title="移除此截图"
-                          className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-[#18181B] text-white hover:bg-rose-600 flex items-center justify-center shadow cursor-pointer"
-                        >
-                          <X className="w-2.5 h-2.5" />
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
 
           {/* AI Engine & Model */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -2048,6 +2050,12 @@ export function NewRunModal(props: NewRunModalProps) {
               </span>
             </div>
           )}
+          {launchError && (
+            <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-[11.5px] text-rose-700 flex items-start gap-1.5 leading-snug">
+              <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+              <span>{launchError}</span>
+            </div>
+          )}
         </div>
 
         {/* Footer */}
@@ -2058,19 +2066,16 @@ export function NewRunModal(props: NewRunModalProps) {
           <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto sm:ml-auto">
             <button
               type="button"
+              disabled={launching}
               onClick={handleClose}
-              className="hidden sm:inline-flex items-center justify-center h-8 px-3 rounded-md text-xs text-[#52525B] hover:text-[#111113] hover:bg-[#EAECEF] transition cursor-pointer"
+              className="hidden sm:inline-flex items-center justify-center h-8 px-3 rounded-md text-xs text-[#52525B] hover:text-[#111113] hover:bg-[#EAECEF] transition cursor-pointer disabled:opacity-50"
             >
               取消
             </button>
             <button
               type="button"
               disabled={effectiveLaunchDisabled}
-              onClick={() => {
-                flushNotesNow(notesDraft);
-                onClose();
-                onLaunch('plan');
-              }}
+              onClick={() => void handleLaunchClick('plan')}
               className="btn-secondary flex-1 sm:flex-none h-9 sm:h-8 px-3 text-xs"
             >
               <Compass className="w-3.5 h-3.5 text-[#71717A]" />
@@ -2087,11 +2092,7 @@ export function NewRunModal(props: NewRunModalProps) {
             <button
               type="button"
               disabled={effectiveLaunchDisabled}
-              onClick={() => {
-                flushNotesNow(notesDraft);
-                onClose();
-                onLaunch('execute');
-              }}
+              onClick={() => void handleLaunchClick('execute')}
               className="btn-primary flex-1 sm:flex-none h-9 sm:h-8 px-3.5 text-xs"
             >
               <Play className="w-3 h-3 fill-current" />

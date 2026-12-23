@@ -53,11 +53,12 @@ import {
   saveWorkitemImagesWithTracking,
 } from '../yunxiao/client.js';
 import {
-  getTestcaseDetail,
   isTestcaseWorkitemId,
-  parseTestcaseWorkitemId,
-  testcaseDetailToWorkitemDetail,
 } from '../yunxiao/testhub.js';
+import {
+  normalizeUploadAttachmentsInput,
+  normalizeUploadImagesInput,
+} from '../uploads/supplements.js';
 import type { YunxiaoWorkitemDetail } from '../yunxiao/types.js';
 import {
   buildExtraEnv,
@@ -74,6 +75,7 @@ import {
   launchRunnerProcess,
   parseUploadFilenames,
   resolveModelAndProvider,
+  resolveTaskWorkitemDetail,
   resolveValidUploadImageFilenames,
 } from './context-sync.js';
 import {
@@ -375,18 +377,6 @@ function getRunWritableLockPaths(run: RunRecord, fallbackPath?: string): string[
   return writable.map((w) => getEffectiveWorkspacePath(w)).filter(Boolean);
 }
 
-async function resolveTaskWorkitemDetail(
-  workitemId: string,
-  opts?: { includeActivities?: boolean }
-): Promise<YunxiaoWorkitemDetail> {
-  const tcRef = parseTestcaseWorkitemId(workitemId);
-  if (tcRef) {
-    const tc = await getTestcaseDetail(tcRef.testRepoId, tcRef.testcaseId);
-    return testcaseDetailToWorkitemDetail(tc);
-  }
-  return getWorkitemDetail(workitemId, opts);
-}
-
 async function fetchLatestYunxiaoWorkitemQuiet(
   workitemId: string,
   timeoutMs = 6_000
@@ -423,6 +413,8 @@ export async function startNewTaskRun(input: {
   userNotes?: string;
   userImageFiles?: string[];
   userAttachmentFiles?: string[];
+  userImages?: unknown[];
+  userAttachments?: unknown[];
 }): Promise<RunRecord> {
   if (isUpdateInProgress()) {
     throw Object.assign(
@@ -462,7 +454,29 @@ export async function startNewTaskRun(input: {
   let prevPrefsUpdatedAt = 0;
   let isInitialTestExec = false;
 
+  const initialUserNotes = typeof input.userNotes === 'string' ? input.userNotes : '';
+  const rawImagesInput =
+    input.userImages !== undefined ? input.userImages : (input.userImageFiles ?? []);
+  const rawAttachmentsInput =
+    input.userAttachments !== undefined
+      ? input.userAttachments
+      : (input.userAttachmentFiles ?? []);
+  let initialUserImages = [] as ReturnType<typeof normalizeUploadImagesInput>;
+  let initialUserAttachments = [] as ReturnType<typeof normalizeUploadAttachmentsInput>;
+  let initialImageFilenames: string[] = [];
+  let initialAttachmentFilenames: string[] = [];
+
   try {
+    initialUserImages = normalizeUploadImagesInput(rawImagesInput, {
+      strict: true,
+      rejectMissing: true,
+    });
+    initialUserAttachments = normalizeUploadAttachmentsInput(rawAttachmentsInput, {
+      strict: true,
+      rejectMissing: true,
+    });
+    initialImageFilenames = initialUserImages.map((img) => img.filename);
+    initialAttachmentFilenames = initialUserAttachments.map((att) => att.filename);
     prevPrefsUpdatedAt = getWorkitemPrefs(input.workitemId)?.updated_at || 0;
     if (rawTestEnvId) {
       const foundEnv = getTestEnvProfileById(rawTestEnvId);
@@ -598,7 +612,6 @@ export async function startNewTaskRun(input: {
         model,
         effort,
         permission_mode: permissionMode,
-        user_notes: input.userNotes ?? '',
       });
       saveSettings({
         ...(repo ? { last_used_repo_id: repo.id } : {}),
@@ -640,7 +653,10 @@ export async function startNewTaskRun(input: {
           ? plannedWorkspaces[0].repo.local_path
           : '',
       session_id: '',
-      user_notes: input.userNotes || '',
+      user_notes: initialUserNotes,
+      user_images: JSON.stringify(initialUserImages),
+      user_attachments: JSON.stringify(initialUserAttachments),
+      context_revision: 0,
       synced_user_notes: null,
       // Populated strictly after OS CLI process spawns (so spawn failures or >8 overflow stay unsynced)
       synced_user_images: '[]',
@@ -1122,11 +1138,15 @@ export async function startNewTaskRun(input: {
         finalizePendingAbort(runId, pending, '任务初始化期间已中止');
         return;
       }
-      const validUserImageFiles = resolveValidUploadImageFilenames(input.userImageFiles);
-      const userImgCopy = copyUserImagesWithTracking(input.userImageFiles, runId, 'user-t1');
+      const validUserImageFiles = resolveValidUploadImageFilenames(initialImageFilenames);
+      const userImgCopy = copyUserImagesWithTracking(initialImageFilenames, runId, 'user-t1');
       const userImagePaths = userImgCopy.paths;
       const imagePaths = [...yunxiaoImagePaths, ...userImagePaths];
-      const userAttCopy = copyUserAttachmentsWithTracking(input.userAttachmentFiles, runId, 'doc-t1');
+      const userAttCopy = copyUserAttachmentsWithTracking(
+        initialAttachmentFilenames,
+        runId,
+        'doc-t1'
+      );
       const attachments = userAttCopy.attachments;
 
       if (imagePaths.length > 0) {
@@ -1210,7 +1230,7 @@ export async function startNewTaskRun(input: {
         workspaceMode,
         isNonGit,
         baseBranch: initialRun.base_branch,
-        userNotes: input.userNotes || '',
+        userNotes: initialUserNotes,
         imagePaths,
         userImageCount: userImagePaths.length,
         attachments,
@@ -1222,8 +1242,8 @@ export async function startNewTaskRun(input: {
         const safeUrl = sanitizeUrlForDisplay(testEnv.base_url);
         userSummaryLines.push(`\n测试环境：${testEnv.name}${safeUrl ? ` (${safeUrl})` : ''}`);
       }
-      if (input.userNotes?.trim()) {
-        userSummaryLines.push(`\n人工补充说明：${input.userNotes.trim()}`);
+      if (initialUserNotes.trim()) {
+        userSummaryLines.push(`\n人工补充说明：${initialUserNotes.trim()}`);
       }
       if (userImagePaths.length > 0) {
         userSummaryLines.push(`\n[附带 ${userImagePaths.length} 张人工粘贴截图]`);
@@ -1281,7 +1301,7 @@ export async function startNewTaskRun(input: {
                 )
               : null;
           updateAndBroadcastRun(runId, {
-            synced_user_notes: input.userNotes || '',
+            synced_user_notes: initialUserNotes,
             synced_user_images: JSON.stringify(userImgCopy.copiedFilenames),
             synced_user_attachments: JSON.stringify(userAttCopy.copiedFilenames),
             ...(input.mode === 'execute' && testEnv
@@ -1422,6 +1442,8 @@ function getHandoffInstructions(runId: string): string[] {
   for (const ev of recentRunMessages(runId, true)) {
     const text = ev.content.trim();
     if (!text) continue;
+    // Exclude turn-1 initial dispatch summary (its supplements are injected fresh via latestUserNotes)
+    if (ev.title.startsWith('下发')) continue;
     try {
       if (ev.meta && JSON.parse(ev.meta)?.isCrossDialogue === true) continue;
     } catch {
@@ -1489,16 +1511,17 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       nextEffort !== (existing.effort || '') ||
       effectiveNextPerm !== prevPermLabel;
 
-    const latestPrefs = getWorkitemPrefs(existing.workitem_id);
-    const delta = computeWorkitemContextDelta(existing, latestPrefs);
+    // Re-read the latest run row right before computing supplement delta so edits saved during precheck are captured.
+    const contextRun = getRunById(existing.id) || existing;
+    const delta = computeWorkitemContextDelta(contextRun);
     const piSessionMissing =
       !switchingRunner &&
       nextRunner === 'pi' &&
       Boolean(existing.session_id) &&
       !hasPiSessionTranscriptFile(existing.session_id);
     const needsHandoff = switchingRunner || !existing.session_id || piSessionMissing;
-    const prevSyncedImages = parseUploadFilenames(existing.synced_user_images);
-    const prevSyncedAttachments = parseUploadFilenames(existing.synced_user_attachments);
+    const prevSyncedImages = parseUploadFilenames(contextRun.synced_user_images);
+    const prevSyncedAttachments = parseUploadFilenames(contextRun.synced_user_attachments);
 
     const isScratchContinue = existing.repo_id === SCRATCH_REPO_ID;
     const isTestRunContinue =
@@ -1520,7 +1543,8 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       isTestRunContinue &&
       (isPlanToExecuteTest || !existing.test_verdict);
 
-    // NEVER overwrite `branch_name` on continue; defer `synced_user_notes` until CLI actually spawns!
+    // NEVER overwrite `branch_name` or the run's live `user_notes` draft on continue;
+    // defer `synced_user_*` until CLI actually spawns!
     const updated = updateAndBroadcastRun(existing.id, {
       mode: nextMode,
       runner: nextRunner,
@@ -1543,7 +1567,6 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
               : {}),
           }
         : {}),
-      user_notes: delta.latestNotes,
       cross_state: '',
       status: 'running',
       error_message: '',

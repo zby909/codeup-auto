@@ -45,7 +45,11 @@ import {
 import { generateDeliveryDraft } from '../llm/openai.js';
 import { validateOptionalCliArg } from '../runners/context-sync.js';
 import { broadcastRunQueue, hasQueuedFollowups } from '../runners/queue-store.js';
-import { sanitizeRunForClient } from '../runners/stream-hub.js';
+import { sanitizeRunForClient, updateAndBroadcastRunContext } from '../runners/stream-hub.js';
+import {
+  normalizeUploadAttachmentsInput,
+  normalizeUploadImagesInput,
+} from '../uploads/supplements.js';
 import {
   acquirePendingRepoMerge,
   acquireRepoSharedMetaOp,
@@ -159,9 +163,7 @@ runsRouter.get('/stream', (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
-  res.write('retry: 2000\n\n');
-  res.write(`event: hello\ndata: ${JSON.stringify({ activeRunIds: getActiveRunIds() })}\n\n`);
-
+  // Subscribe BEFORE writing `hello` so no global `run_status` event can be missed between hello and subscription.
   const unsub = subscribeGlobalStream(res);
   let cleaned = false;
   const cleanup = () => {
@@ -180,6 +182,13 @@ runsRouter.get('/stream', (req, res) => {
 
   req.on('close', cleanup);
   res.on('error', cleanup);
+
+  try {
+    res.write('retry: 2000\n\n');
+    res.write(`event: hello\ndata: ${JSON.stringify({ activeRunIds: getActiveRunIds() })}\n\n`);
+  } catch {
+    cleanup();
+  }
 });
 
 runsRouter.post('/', async (req, res, next) => {
@@ -215,6 +224,16 @@ runsRouter.post('/', async (req, res, next) => {
     const userAttachmentFiles = Array.isArray(body.userAttachmentFiles)
       ? body.userAttachmentFiles.filter((x): x is string => typeof x === 'string')
       : [];
+    if (body.userImages !== undefined && !Array.isArray(body.userImages)) {
+      res.status(400).json({ error: 'userImages 必须是数组' });
+      return;
+    }
+    if (body.userAttachments !== undefined && !Array.isArray(body.userAttachments)) {
+      res.status(400).json({ error: 'userAttachments 必须是数组' });
+      return;
+    }
+    const userImages = Array.isArray(body.userImages) ? body.userImages : undefined;
+    const userAttachments = Array.isArray(body.userAttachments) ? body.userAttachments : undefined;
     const linkedWorkspaces: LinkedWorkspaceInput[] | undefined =
       body.linkedWorkspaces !== undefined
         ? parseStrictLinkedWorkspacesInput(body.linkedWorkspaces)
@@ -245,6 +264,8 @@ runsRouter.post('/', async (req, res, next) => {
       userNotes,
       userImageFiles,
       userAttachmentFiles,
+      userImages,
+      userAttachments,
     });
 
     res.json({ run: sanitizeRunForClient(run) });
@@ -337,12 +358,7 @@ runsRouter.get('/:id/stream', (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
-  res.write('retry: 2000\n\n');
-  res.write(`event: run_status\ndata: ${JSON.stringify(sanitizeRunForClient(run))}\n\n`);
-  res.write(
-    `event: queue_update\ndata: ${JSON.stringify({ runId: run.id, queue: getRunQueue(run.id) })}\n\n`
-  );
-
+  // Subscribe BEFORE writing initial run snapshot so no event can drop between snapshot write and subscription.
   const unsub = subscribeRunStream(run.id, res);
   let cleaned = false;
   const cleanup = () => {
@@ -361,6 +377,16 @@ runsRouter.get('/:id/stream', (req, res) => {
 
   req.on('close', cleanup);
   res.on('error', cleanup);
+
+  try {
+    res.write('retry: 2000\n\n');
+    res.write(`event: run_status\ndata: ${JSON.stringify(sanitizeRunForClient(run))}\n\n`);
+    res.write(
+      `event: queue_update\ndata: ${JSON.stringify({ runId: run.id, queue: getRunQueue(run.id) })}\n\n`
+    );
+  } catch {
+    cleanup();
+  }
 });
 
 function parseFollowupBody(body: Record<string, unknown> | undefined) {
@@ -2142,6 +2168,65 @@ runsRouter.delete('/:id', async (req, res, next) => {
   }
 });
 
+runsRouter.patch('/:id/context', (req, res) => {
+  const run = getRunById(req.params.id);
+  if (!run) {
+    res.status(404).json({ error: '未找到执行记录' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const patch: {
+    user_notes?: string;
+    user_images?: string;
+    user_attachments?: string;
+  } = {};
+
+  if (Object.prototype.hasOwnProperty.call(body, 'user_notes')) {
+    if (typeof body.user_notes !== 'string') {
+      res.status(400).json({ error: 'user_notes 必须是字符串' });
+      return;
+    }
+    patch.user_notes = body.user_notes;
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'user_images')) {
+    try {
+      const normalized = normalizeUploadImagesInput(body.user_images, { strict: true });
+      patch.user_images = JSON.stringify(normalized);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'user_attachments')) {
+    try {
+      const normalized = normalizeUploadAttachmentsInput(body.user_attachments, { strict: true });
+      patch.user_attachments = JSON.stringify(normalized);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+  }
+
+  if (
+    patch.user_notes === undefined &&
+    patch.user_images === undefined &&
+    patch.user_attachments === undefined
+  ) {
+    res.status(400).json({ error: '请至少提供 user_notes、user_images 或 user_attachments 中的一项' });
+    return;
+  }
+
+  const updated = updateAndBroadcastRunContext(run.id, patch);
+  if (!updated) {
+    res.status(404).json({ error: '未找到执行记录' });
+    return;
+  }
+  res.json({
+    ok: true,
+    run: sanitizeRunForClient(updated),
+  });
+});
+
 runsRouter.patch('/:id/verdict', (req, res) => {
   const run = getRunById(req.params.id);
   if (!run) {
@@ -2163,7 +2248,7 @@ runsRouter.patch('/:id/verdict', (req, res) => {
   const updated = updateAndBroadcastRun(
     run.id,
     { test_verdict: verdict, test_verdict_source: 'manual' },
-    { preserveUpdatedAt: true }
+    { preserveUpdatedAt: true, bumpVerdictRevision: true }
   );
   res.json({
     ok: true,

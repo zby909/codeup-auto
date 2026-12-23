@@ -6,16 +6,24 @@ import {
   getSettings,
   getTestEnvProfileById,
   type RunRecord,
-  type WorkitemPrefsRecord,
 } from '../db/index.js';
 import { resolveAttachmentMeta, resolveSafeUploadPath } from '../routes/uploads.js';
+import {
+  resolveRunSupplements,
+  resolveSafeImageUploadPath,
+} from '../uploads/supplements.js';
 import {
   collectTestEnvSecrets,
   createRunSecretRedactor,
   ensureRunScreenshotsDir,
   getVerifiedRunScreenshotsDir,
 } from '../testing/service.js';
-import { collectWorkitemImageRefs } from '../yunxiao/client.js';
+import { collectWorkitemImageRefs, getWorkitemDetail } from '../yunxiao/client.js';
+import {
+  getTestcaseDetail,
+  parseTestcaseWorkitemId,
+  testcaseDetailToWorkitemDetail,
+} from '../yunxiao/testhub.js';
 import type {
   YunxiaoAttachment,
   YunxiaoComment,
@@ -36,6 +44,18 @@ import {
 } from './types.js';
 
 export { SAFE_CLI_OPTION_RE, validateOptionalCliArg };
+
+export async function resolveTaskWorkitemDetail(
+  workitemId: string,
+  opts?: { includeActivities?: boolean }
+): Promise<YunxiaoWorkitemDetail> {
+  const tcRef = parseTestcaseWorkitemId(workitemId);
+  if (tcRef) {
+    const tc = await getTestcaseDetail(tcRef.testRepoId, tcRef.testcaseId);
+    return testcaseDetailToWorkitemDetail(tc);
+  }
+  return getWorkitemDetail(workitemId, opts);
+}
 
 export function buildExtraEnv(_runner: RunnerType): Record<string, string> {
   return {
@@ -150,7 +170,7 @@ export function resolveValidUploadImageFilenames(
   const valid: string[] = [];
   for (const filename of userImageFiles) {
     if (valid.length >= 8) break;
-    const src = resolveSafeUploadPath(String(filename || ''));
+    const src = resolveSafeImageUploadPath(String(filename || ''));
     if (!src) continue;
     valid.push(path.basename(src));
   }
@@ -172,7 +192,7 @@ export function copyUserImagesWithTracking(
   let idx = 0;
   let skippedOverflow = 0;
   for (const filename of userImageFiles) {
-    const src = resolveSafeUploadPath(String(filename || ''));
+    const src = resolveSafeImageUploadPath(String(filename || ''));
     if (!src) continue;
     if (idx >= 8) {
       skippedOverflow++;
@@ -272,16 +292,6 @@ export function parseUploadFilenames(rawJson: string | null | undefined): string
   }
 }
 
-function listLegacyCopiedBasenames(runId: string, subdir: 'images' | 'attachments'): string[] {
-  try {
-    const dir = path.join(RUN_ASSETS_DIR, runId, subdir);
-    if (!fs.existsSync(dir)) return [];
-    return fs.readdirSync(dir);
-  } catch {
-    return [];
-  }
-}
-
 export interface WorkitemContextDelta {
   latestNotes: string;
   notesChanged: boolean;
@@ -291,44 +301,20 @@ export interface WorkitemContextDelta {
   newAttachmentFilenames: string[];
 }
 
-export function computeWorkitemContextDelta(
-  run: RunRecord,
-  prefs?: WorkitemPrefsRecord
-): WorkitemContextDelta {
-  const latestNotes = prefs ? prefs.user_notes || '' : run.user_notes || '';
-  const allImageFilenames = parseUploadFilenames(prefs?.user_images);
-  const allAttachmentFilenames = parseUploadFilenames(prefs?.user_attachments);
+export function computeWorkitemContextDelta(run: RunRecord): WorkitemContextDelta {
+  const supplements = resolveRunSupplements(run);
+  const latestNotes = supplements.userNotes;
+  const allImageFilenames = supplements.imageFilenames;
+  const allAttachmentFilenames = supplements.attachmentFilenames;
 
-  const prevNotes =
-    run.synced_user_notes !== undefined && run.synced_user_notes !== null
-      ? run.synced_user_notes
-      : run.user_notes || '';
+  const prevNotes = run.synced_user_notes ?? '';
   const notesChanged = latestNotes.trim() !== prevNotes.trim();
 
-  let newImageFilenames: string[];
-  if (run.synced_user_images !== undefined && run.synced_user_images !== null) {
-    const prevSet = new Set(parseUploadFilenames(run.synced_user_images));
-    newImageFilenames = allImageFilenames.filter((fn) => !prevSet.has(fn));
-  } else {
-    const legacyFiles = listLegacyCopiedBasenames(run.id, 'images');
-    newImageFilenames = allImageFilenames.filter(
-      (fn) => !legacyFiles.some((copied) => copied.endsWith(`-${path.basename(fn)}`))
-    );
-  }
+  const prevImgSet = new Set(parseUploadFilenames(run.synced_user_images));
+  const newImageFilenames = allImageFilenames.filter((fn) => !prevImgSet.has(fn));
 
-  let newAttachmentFilenames: string[];
-  if (run.synced_user_attachments !== undefined && run.synced_user_attachments !== null) {
-    const prevSet = new Set(parseUploadFilenames(run.synced_user_attachments));
-    newAttachmentFilenames = allAttachmentFilenames.filter((fn) => !prevSet.has(fn));
-  } else {
-    const legacyFiles = listLegacyCopiedBasenames(run.id, 'attachments');
-    newAttachmentFilenames = allAttachmentFilenames.filter((fn) => {
-      const meta = resolveAttachmentMeta(fn);
-      if (!meta) return false;
-      const safeBase = meta.originalName.replace(/[^a-zA-Z0-9._-]+/g, '_');
-      return !legacyFiles.some((copied) => copied.endsWith(`-${safeBase}.md`));
-    });
-  }
+  const prevAttSet = new Set(parseUploadFilenames(run.synced_user_attachments));
+  const newAttachmentFilenames = allAttachmentFilenames.filter((fn) => !prevAttSet.has(fn));
 
   return {
     latestNotes,

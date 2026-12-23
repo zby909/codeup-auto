@@ -33,6 +33,7 @@ import { contiguousWindowEnd, mergeEventsBySeq } from './utils/runEvents';
 import {
   applyRunUpdateToListItem,
   evictDeletedRunFromListItem,
+  mergeSameIdRunSnapshots,
   mergeWorkitemRefreshItem,
   pickNextLatestRun,
   pickNextLatestTestRun,
@@ -42,7 +43,28 @@ import {
   observeRunStatusTransition,
   type RunNotificationPayload,
 } from './utils/runNotification';
-import { createPrefsWriter, mergePrefs, type PrefsPatch } from './utils/workitemPrefs';
+import {
+  applyUnsavedRunContext,
+  countSupplementsDraft,
+  extractRunSupplementsDraft,
+  hasPendingRunContextSync,
+  hasRunSupplementsClient,
+  mergeConfirmedRunSnapshot,
+  reconcileActiveRunIds,
+  reconcileAllRunsSnapshot,
+  reconcileTaskDetailRuns,
+  reconcileTaskRunsFromList,
+  resolveDetailContextScope,
+  upsertTaskRunList,
+  type RunContextPatch,
+  type RunSupplementsDraft,
+} from './utils/runContext';
+import {
+  createPatchWriter,
+  createPrefsWriter,
+  mergePrefs,
+  type PrefsPatch,
+} from './utils/workitemPrefs';
 import { inspectPendingYunxiaoSync } from './utils/yunxiaoSync';
 import {
   SCRATCH_REPO_ID,
@@ -174,6 +196,19 @@ export default function App() {
   const testhubReposSeqRef = useRef(0);
   const testhubDirSeqRef = useRef(0);
   const testhubSearchSeqRef = useRef(0);
+  const mergeIncomingListItemRunsRef = useRef<
+    <
+      T extends {
+        latestRun?: RunRecord | null;
+        latestTestRun?: RunRecord | null;
+        hasCachedContext?: boolean;
+      }
+    >(
+      item: T,
+      wid: string,
+      opts?: { preserveDeletedMarkers?: boolean }
+    ) => T
+  >((item) => item);
   const selectedTestRepoIdRef = useRef(selectedTestRepoId);
   selectedTestRepoIdRef.current = selectedTestRepoId;
   const TESTHUB_PER_PAGE = 50;
@@ -277,7 +312,10 @@ export default function App() {
       })
       .then((res) => {
         if (seq !== testhubSearchSeqRef.current) return;
-        setTestcases(res.items || []);
+        const items = (res.items || []).map((item) =>
+          mergeIncomingListItemRunsRef.current(item, item.workitemId)
+        );
+        setTestcases(items);
         setTestcasesTotal(res.total || 0);
       })
       .catch((e) => {
@@ -622,6 +660,7 @@ export default function App() {
   const [launching, setLaunching] = useState(false);
   const [workspaceTab, setWorkspaceTab] = useState<'context' | 'stream' | 'diff'>('context');
   const [newRunModalOpen, setNewRunModalOpen] = useState(false);
+  const [newRunModalError, setNewRunModalError] = useState('');
   const [bugModalState, setBugModalState] = useState<{
     open: boolean;
     reportMarkdown?: string;
@@ -632,6 +671,7 @@ export default function App() {
 
   useEffect(() => {
     setNewRunModalOpen(false);
+    setNewRunModalError('');
     setBugModalState({ open: false });
     setActiveRunBugs([]);
   }, [selectedWorkitemId]);
@@ -706,6 +746,26 @@ export default function App() {
   const selectedWorkitemIdRef = useRef<string | null>(selectedWorkitemId);
   selectedWorkitemIdRef.current = selectedWorkitemId;
   const [prefsWriter] = useState(() => createPrefsWriter(api.saveWorkitemPrefs));
+  // Stores ONLY pure server-confirmed RunRecord snapshots (NEVER overlays optimistic unsaved edits)
+  const confirmedRunCacheRef = useRef<Map<string, RunRecord>>(new Map());
+  // Tracks monotonic observation seq for runs seen via SSE/mutations so stale listRuns() never drops them
+  const runLifecycleSeqRef = useRef(0);
+  const runObservedSeqRef = useRef<Map<string, number>>(new Map());
+  const scopeUploadPromisesRef = useRef<Map<string, Set<Promise<void>>>>(new Map());
+  const detailNotesFlushRef = useRef<(() => void) | null>(null);
+  const applyMergedRunRef = useRef<(run: RunRecord) => RunRecord | null>(() => null);
+  const [runContextWriter] = useState(() =>
+    createPatchWriter<RunContextPatch, { ok: boolean; run: RunRecord }>(
+      (runId, patch) => api.updateRunContext(runId, patch),
+      {
+        errorLabel: '会话补充保存失败',
+        // Fires strictly AFTER entry.active is cleared so multi-tab higher revisions converge cleanly
+        onSaved: (_runId, res) => {
+          applyMergedRunRef.current(res.run);
+        },
+      }
+    )
+  );
   const editsDuringLoadRef = useRef<{ id: string; patch: PrefsPatch } | null>(null);
   const notificationsEnabledRef = useRef(notificationsEnabled);
   const runStatusMapRef = useRef<Record<string, RunStatus>>({});
@@ -813,15 +873,117 @@ export default function App() {
     [fireDesktopNotification]
   );
 
+  const mergeIncomingRun = useCallback(
+    (incoming: RunRecord, opts?: { recordObserved?: boolean }): RunRecord | null => {
+      if (recentlyDeletedRunIdsRef.current.has(incoming.id)) return null;
+      const prevConfirmed = confirmedRunCacheRef.current.get(incoming.id);
+      const confirmed = mergeConfirmedRunSnapshot(prevConfirmed, incoming);
+      // Persist ONLY the pure server-confirmed snapshot (never pollute with optimistic unsaved fields)
+      confirmedRunCacheRef.current.set(confirmed.id, confirmed);
+      if (opts?.recordObserved) {
+        runObservedSeqRef.current.set(confirmed.id, ++runLifecycleSeqRef.current);
+      }
+      return applyUnsavedRunContext(confirmed, runContextWriter.unsaved(confirmed.id));
+    },
+    [runContextWriter]
+  );
+
+  const collectRunsObservedAfter = useCallback((startSeq: number): Set<string> => {
+    const ids = new Set<string>();
+    for (const [id, seq] of runObservedSeqRef.current.entries()) {
+      if (seq > startSeq) ids.add(id);
+    }
+    return ids;
+  }, []);
+
+  const hasWorkitemPrefsSupplements = useCallback((wid: string): boolean => {
+    return Boolean(
+      (userNotesMapRef.current[wid] || '').trim() ||
+        (userImagesMapRef.current[wid]?.length || 0) > 0 ||
+        (userAttachmentsMapRef.current[wid]?.length || 0) > 0
+    );
+  }, []);
+
+  const mergeIncomingListItemRuns = useCallback(
+    <
+      T extends {
+        latestRun?: RunRecord | null;
+        latestTestRun?: RunRecord | null;
+        hasCachedContext?: boolean;
+      }
+    >(
+      item: T,
+      wid: string,
+      opts?: { preserveDeletedMarkers?: boolean }
+    ): T => {
+      const nextLatest = item.latestRun
+        ? mergeIncomingRun(item.latestRun) ??
+          (opts?.preserveDeletedMarkers ? item.latestRun : null)
+        : item.latestRun ?? null;
+      const nextLatestTest = item.latestTestRun
+        ? mergeIncomingRun(item.latestTestRun) ??
+          (opts?.preserveDeletedMarkers ? item.latestTestRun : null)
+        : item.latestTestRun ?? null;
+      const nextHasCachedContext =
+        item.hasCachedContext !== undefined
+          ? nextLatest && !recentlyDeletedRunIdsRef.current.has(nextLatest.id)
+            ? hasRunSupplementsClient(nextLatest)
+            : item.latestRun && (!nextLatest || recentlyDeletedRunIdsRef.current.has(nextLatest.id))
+              ? hasWorkitemPrefsSupplements(wid)
+              : item.hasCachedContext
+          : undefined;
+      if (
+        nextLatest === item.latestRun &&
+        nextLatestTest === item.latestTestRun &&
+        nextHasCachedContext === item.hasCachedContext
+      ) {
+        return item;
+      }
+      return {
+        ...item,
+        latestRun: nextLatest,
+        latestTestRun: nextLatestTest,
+        ...(nextHasCachedContext !== undefined ? { hasCachedContext: nextHasCachedContext } : {}),
+      };
+    },
+    [hasWorkitemPrefsSupplements, mergeIncomingRun]
+  );
+  mergeIncomingListItemRunsRef.current = mergeIncomingListItemRuns;
+
   const refreshAllRuns = useCallback(async () => {
     try {
+      const listStartSeq = runLifecycleSeqRef.current;
       const runsRes = await api.listRuns();
-      setAllRuns(runsRes.runs);
-      setGlobalRunningIds(runsRes.activeRunIds);
-      const seenIds = new Set<string>();
+      const rawRunIds = new Set(runsRes.runs.map((r) => r.id));
+      const mergedIncomingRuns = runsRes.runs
+        .map((r) => mergeIncomingRun(r))
+        .filter((r): r is RunRecord => Boolean(r));
+      const observedAfterStartIds = collectRunsObservedAfter(listStartSeq);
+      const reconciledRuns = reconcileAllRunsSnapshot({
+        prevAllRuns: allRunsRef.current,
+        mergedIncomingRuns,
+        rawIncomingIds: rawRunIds,
+        confirmedCache: confirmedRunCacheRef.current,
+        deletedIds: recentlyDeletedRunIdsRef.current,
+        observedAfterStartIds,
+        overlayUnsaved: (confirmed) =>
+          applyUnsavedRunContext(confirmed, runContextWriter.unsaved(confirmed.id)),
+      });
+      setAllRuns(reconciledRuns);
+      const nextActiveIds = reconcileActiveRunIds({
+        incomingActiveIds: runsRes.activeRunIds,
+        mergedRuns: reconciledRuns,
+        rawRunIds,
+        prevActiveIds: globalRunningIdsRef.current,
+        confirmedCache: confirmedRunCacheRef.current,
+        deletedIds: recentlyDeletedRunIdsRef.current,
+      });
+      setGlobalRunningIds(nextActiveIds);
+      const activeIdSet = new Set(nextActiveIds);
+      const seenIds = new Set<string>(activeIdSet);
       const latestByWorkitem = new Map<string, RunRecord>();
       const latestTestByWorkitem = new Map<string, RunRecord>();
-      for (const r of runsRes.runs) {
+      for (const r of reconciledRuns) {
         seenIds.add(r.id);
         observeRunStatus(r);
         latestByWorkitem.set(r.workitem_id, pickNextLatestRun(latestByWorkitem.get(r.workitem_id), r));
@@ -843,22 +1005,25 @@ export default function App() {
           void api
             .listRuns(wid)
             .then((fullRes) => {
+              const mergedFull = fullRes.runs
+                .map((r) => mergeIncomingRun(r))
+                .filter((r): r is RunRecord => Boolean(r));
               let bestTest: RunRecord | null = null;
-              for (const r of fullRes.runs) {
-                const next = pickNextLatestTestRun(bestTest, r, fullRes.runs);
+              for (const r of mergedFull) {
+                const next = pickNextLatestTestRun(bestTest, r, mergedFull);
                 if (next) bestTest = next;
               }
               if (!bestTest) return;
               const resolvedBest = bestTest;
               setWorkitems((prev) =>
                 prev.map((it) =>
-                  it.id === wid ? applyRunUpdateToListItem(it, resolvedBest, fullRes.runs) : it
+                  it.id === wid ? applyRunUpdateToListItem(it, resolvedBest, mergedFull) : it
                 )
               );
               setTestcases((prev) =>
                 prev.map((it) =>
                   it.workitemId === wid
-                    ? applyRunUpdateToListItem(it, resolvedBest, fullRes.runs)
+                    ? applyRunUpdateToListItem(it, resolvedBest, mergedFull)
                     : it
                 )
               );
@@ -867,21 +1032,25 @@ export default function App() {
         });
       };
       const mergeRefreshItem = <
-        T extends { latestRun?: RunRecord | null; latestTestRun?: RunRecord | null }
+        T extends {
+          latestRun?: RunRecord | null;
+          latestTestRun?: RunRecord | null;
+          hasCachedContext?: boolean;
+        }
       >(
         item: T,
         wid: string
       ): T => {
         let nextItem = item;
         const latest = latestByWorkitem.get(wid);
-        if (latest) nextItem = applyRunUpdateToListItem(nextItem, latest, runsRes.runs);
+        if (latest) nextItem = applyRunUpdateToListItem(nextItem, latest, reconciledRuns);
         const latestTest = latestTestByWorkitem.get(wid);
         if (latestTest && latestTest !== latest) {
-          nextItem = applyRunUpdateToListItem(nextItem, latestTest, runsRes.runs);
+          nextItem = applyRunUpdateToListItem(nextItem, latestTest, reconciledRuns);
         }
         // If a different older latestTestRun wasn't invalidated by latest, preserve it across bounded fetches.
         // If the same latestTestRun became ineligible (e.g. resumed running with empty verdict) and bounded
-        // runsRes.runs lacked an older replacement, DO NOT restore the ineligible run — query full history.
+        // reconciledRuns lacked an older replacement, DO NOT restore the ineligible run — query full history.
         if (item.latestTestRun && !nextItem.latestTestRun) {
           if (item.latestTestRun.id !== latest?.id) {
             return { ...nextItem, latestTestRun: item.latestTestRun };
@@ -892,19 +1061,27 @@ export default function App() {
       };
       setWorkitems((prev) => prev.map((item) => mergeRefreshItem(item, item.id)));
       setTestcases((prev) => prev.map((item) => mergeRefreshItem(item, item.workitemId)));
-      if (selectedWorkitemIdRef.current) {
-        const byId = new Map(runsRes.runs.map((r) => [r.id, r]));
-        setTaskRuns((prev) =>
-          prev.map((r) => {
-            const fresh = byId.get(r.id);
-            return fresh && fresh.updated_at >= r.updated_at ? fresh : r;
-          })
+      const curWid = selectedWorkitemIdRef.current;
+      if (curWid) {
+        const nextTaskRuns = reconcileTaskRunsFromList(
+          taskRunsRef.current,
+          reconciledRuns,
+          curWid,
+          recentlyDeletedRunIdsRef.current
         );
+        setTaskRuns(nextTaskRuns);
+        const byId = new Map(nextTaskRuns.map((r) => [r.id, r]));
+        if (!activeRunIdRef.current && nextTaskRuns.length > 0) {
+          setActiveRunId(nextTaskRuns[0].id);
+          setActiveRun(nextTaskRuns[0]);
+        } else {
+          setActiveRun((prev) => (prev ? byId.get(prev.id) ?? prev : prev));
+        }
       }
     } catch {
       // ignore
     }
-  }, [observeRunStatus]);
+  }, [collectRunsObservedAfter, mergeIncomingRun, observeRunStatus, runContextWriter]);
 
   const sendTestDesktopNotification = useCallback(() => {
     try {
@@ -1075,6 +1252,7 @@ export default function App() {
   const bootstrapSeqRef = useRef(0);
   const loadBootstrap = useCallback(async () => {
     const bootSeq = ++bootstrapSeqRef.current;
+    const bootStartSeq = runLifecycleSeqRef.current;
     setLoadingList(true);
     setListError('');
     try {
@@ -1089,10 +1267,37 @@ export default function App() {
       setTestEnvProfiles(settingsRes.testEnvProfiles || []);
       setClis(settingsRes.clis);
       setRepos(reposRes.repos);
-      setAllRuns(runsRes.runs);
-      setGlobalRunningIds(runsRes.activeRunIds);
+      const rawBootRunIds = new Set(runsRes.runs.map((r) => r.id));
+      const mergedIncomingBootRuns = runsRes.runs
+        .map((r) => mergeIncomingRun(r))
+        .filter((r): r is RunRecord => Boolean(r));
+      const mergedBootRuns = reconcileAllRunsSnapshot({
+        prevAllRuns: allRunsRef.current,
+        mergedIncomingRuns: mergedIncomingBootRuns,
+        rawIncomingIds: rawBootRunIds,
+        confirmedCache: confirmedRunCacheRef.current,
+        deletedIds: recentlyDeletedRunIdsRef.current,
+        observedAfterStartIds: collectRunsObservedAfter(bootStartSeq),
+        overlayUnsaved: (confirmed) =>
+          applyUnsavedRunContext(confirmed, runContextWriter.unsaved(confirmed.id)),
+      });
+      setAllRuns(mergedBootRuns);
+      const nextBootActiveIds = reconcileActiveRunIds({
+        incomingActiveIds: runsRes.activeRunIds,
+        mergedRuns: mergedBootRuns,
+        rawRunIds: rawBootRunIds,
+        prevActiveIds: globalRunningIdsRef.current,
+        confirmedCache: confirmedRunCacheRef.current,
+        deletedIds: recentlyDeletedRunIdsRef.current,
+      });
+      setGlobalRunningIds(nextBootActiveIds);
       const statusMap: Record<string, RunStatus> = {};
-      for (const r of runsRes.runs) statusMap[r.id] = r.status;
+      for (const r of mergedBootRuns) statusMap[r.id] = r.status;
+      for (const id of nextBootActiveIds) {
+        if (!statusMap[id]) {
+          statusMap[id] = confirmedRunCacheRef.current.get(id)?.status || 'running';
+        }
+      }
       runStatusMapRef.current = statusMap;
 
       const preferredRunner =
@@ -1199,13 +1404,14 @@ export default function App() {
         const wiRes = await api.listWorkitems(targetProj, targetSprint);
         if (bootSeq !== bootstrapSeqRef.current || seq !== listReqSeqRef.current) return;
         lastWorkitemsSyncAtRef.current = Date.now();
-        setWorkitems(wiRes.items);
+        const mergedWi = wiRes.items.map((item) => mergeIncomingListItemRuns(item, item.id));
+        setWorkitems(mergedWi);
         if (wiRes.yunxiaoError) setListError(wiRes.yunxiaoError);
         if (sidebarModeRef.current === 'projex') {
           setSelectedWorkitemId((prev) => {
-            if (prev && wiRes.items.some((i) => i.id === prev)) return prev;
-            const firstMine = wiRes.items.find((i) => i.isMine && !i.statusName.includes('关闭'));
-            return firstMine?.id || wiRes.items[0]?.id || null;
+            if (prev && mergedWi.some((i) => i.id === prev)) return prev;
+            const firstMine = mergedWi.find((i) => i.isMine && !i.statusName.includes('关闭'));
+            return firstMine?.id || mergedWi[0]?.id || null;
           });
         } else {
           setSelectedWorkitemId((prev) => (prev && prev.startsWith('tc:') ? prev : null));
@@ -1217,13 +1423,14 @@ export default function App() {
           const wiRes = await api.listWorkitems('', '');
           if (bootSeq !== bootstrapSeqRef.current || seq !== listReqSeqRef.current) return;
           lastWorkitemsSyncAtRef.current = Date.now();
-          setWorkitems(wiRes.items);
+          const mergedWi = wiRes.items.map((item) => mergeIncomingListItemRuns(item, item.id));
+          setWorkitems(mergedWi);
           if (yunxiaoBootError || wiRes.yunxiaoError) {
             setListError(yunxiaoBootError || wiRes.yunxiaoError || '');
           }
           if (sidebarModeRef.current === 'projex') {
             setSelectedWorkitemId((prev) =>
-              prev && wiRes.items.some((i) => i.id === prev) ? prev : wiRes.items[0]?.id || null
+              prev && mergedWi.some((i) => i.id === prev) ? prev : mergedWi[0]?.id || null
             );
           } else {
             setSelectedWorkitemId((prev) => (prev && prev.startsWith('tc:') ? prev : null));
@@ -1244,7 +1451,7 @@ export default function App() {
         setLoadingList(false);
       }
     }
-  }, []);
+  }, [collectRunsObservedAfter, mergeIncomingListItemRuns, mergeIncomingRun, runContextWriter]);
 
   useEffect(() => {
     void loadBootstrap();
@@ -1257,15 +1464,19 @@ export default function App() {
     es.addEventListener('hello', (e) => {
       try {
         const data = JSON.parse((e as MessageEvent).data) as { activeRunIds?: string[] };
+        let hasUnknownActive = false;
         if (Array.isArray(data.activeRunIds)) {
           setGlobalRunningIds(data.activeRunIds);
           for (const activeId of data.activeRunIds) {
             if (!runStatusMapRef.current[activeId]) {
               runStatusMapRef.current[activeId] = 'running';
             }
+            if (!confirmedRunCacheRef.current.has(activeId)) {
+              hasUnknownActive = true;
+            }
           }
         }
-        if (hasConnectedOnce) {
+        if (hasConnectedOnce || hasUnknownActive) {
           void refreshAllRuns();
         }
         hasConnectedOnce = true;
@@ -1275,7 +1486,9 @@ export default function App() {
     });
     es.addEventListener('run_status', (e) => {
       try {
-        const updated = JSON.parse((e as MessageEvent).data) as RunRecord;
+        const rawUpdated = JSON.parse((e as MessageEvent).data) as RunRecord;
+        const updated = mergeIncomingRun(rawUpdated, { recordObserved: true });
+        if (!updated) return;
         observeRunStatus(updated);
 
         setAllRuns((prev) => {
@@ -1299,13 +1512,18 @@ export default function App() {
               : item
           )
         );
-        setTaskRuns((prev) =>
-          prev.map((r) => (r.id === updated.id ? updated : r))
-        );
-        setActiveRun((prev) => (prev?.id === updated.id ? updated : prev));
+        const curWid = selectedWorkitemIdRef.current;
+        setTaskRuns((prev) => upsertTaskRunList(prev, updated, curWid));
+        if (curWid === updated.workitem_id && !activeRunIdRef.current) {
+          // Cross-tab first session created for this 0-run task -> bind immediately so Tab 01 switches to run scope
+          setActiveRunId(updated.id);
+          setActiveRun(updated);
+        } else {
+          setActiveRun((prev) => (prev?.id === updated.id ? updated : prev));
+        }
         setGlobalRunningIds((prev) => {
           const set = new Set(prev);
-          if (updated.status === 'running') set.add(updated.id);
+          if (updated.status === 'running' || updated.status === 'queued') set.add(updated.id);
           else set.delete(updated.id);
           return Array.from(set);
         });
@@ -1314,7 +1532,7 @@ export default function App() {
       }
     });
     return () => es.close();
-  }, [observeRunStatus, refreshAllRuns]);
+  }, [mergeIncomingRun, observeRunStatus, refreshAllRuns]);
 
   // Safety net for throttled/slept tabs: re-check background runs & notification permission on tab wake-up
   useEffect(() => {
@@ -1338,6 +1556,7 @@ export default function App() {
   const loadWorkitemDetail = useCallback(async (workitemId: string) => {
     if (!workitemId || selectedWorkitemIdRef.current !== workitemId) return;
     const seq = ++detailReqSeqRef.current;
+    const detailStartSeq = runLifecycleSeqRef.current;
     const edits = { id: workitemId, patch: prefsWriter.unsaved(workitemId) };
     editsDuringLoadRef.current = edits;
     setLoadingDetail(true);
@@ -1353,34 +1572,80 @@ export default function App() {
       workitemPrefsRef.current = prefs;
       workitemPrefsOwnerIdRef.current = workitemId;
       setWorkitemPrefs(prefs);
-      setTaskRuns(res.runs);
-      setWorkitems((prev) =>
-        prev.map((item) =>
-          item.id === workitemId
-            ? {
-                ...item,
-                subject: res.workitem.subject,
-                statusId: res.workitem.statusId,
-                statusName: res.workitem.statusName,
-                assignedToId: res.workitem.assignedToId,
-                assignedToName: res.workitem.assignedToName,
-                verifierIds: res.workitem.verifierIds,
-                verifierNames: res.workitem.verifierNames,
-                verifierName: res.workitem.verifierName,
-                participantIds: res.workitem.participantIds,
-                participantNames: res.workitem.participantNames,
-                isMine: res.workitem.isMine,
-                priority: res.workitem.priority,
-                seriousLevel: res.workitem.seriousLevel,
-                updatedAt: res.workitem.updatedAt,
-              }
-            : item
-        )
+      const rawDetailRunIds = new Set(res.runs.map((r) => r.id));
+      const mergedDetailRuns = res.runs
+        .map((r) => mergeIncomingRun(r))
+        .filter((r): r is RunRecord => Boolean(r));
+      const observedAfterStartIds = collectRunsObservedAfter(detailStartSeq);
+      const mergedTaskRuns = reconcileTaskDetailRuns({
+        workitemId,
+        prevTaskRuns: taskRunsRef.current,
+        mergedIncomingRuns: mergedDetailRuns,
+        rawIncomingIds: rawDetailRunIds,
+        confirmedCache: confirmedRunCacheRef.current,
+        deletedIds: recentlyDeletedRunIdsRef.current,
+        observedAfterStartIds,
+        overlayUnsaved: (confirmed) =>
+          applyUnsavedRunContext(confirmed, runContextWriter.unsaved(confirmed.id)),
+      });
+      setTaskRuns(mergedTaskRuns);
+      const detailLatestRun = mergedTaskRuns[0] ?? null;
+      const detailHasPrefsSupplements = Boolean(
+        prefs &&
+          (prefs.user_notes.trim() ||
+            (prefs.user_images?.length || 0) > 0 ||
+            (prefs.user_attachments?.length || 0) > 0)
       );
+      setWorkitems((prev) =>
+        prev.map((item) => {
+          if (item.id !== workitemId) return item;
+          const nextLatest = detailLatestRun
+            ? pickNextLatestRun(item.latestRun, detailLatestRun)
+            : null;
+          return {
+            ...item,
+            subject: res.workitem.subject,
+            statusId: res.workitem.statusId,
+            statusName: res.workitem.statusName,
+            assignedToId: res.workitem.assignedToId,
+            assignedToName: res.workitem.assignedToName,
+            verifierIds: res.workitem.verifierIds,
+            verifierNames: res.workitem.verifierNames,
+            verifierName: res.workitem.verifierName,
+            participantIds: res.workitem.participantIds,
+            participantNames: res.workitem.participantNames,
+            isMine: res.workitem.isMine,
+            priority: res.workitem.priority,
+            seriousLevel: res.workitem.seriousLevel,
+            updatedAt: res.workitem.updatedAt,
+            latestRun: nextLatest,
+            hasCachedContext: nextLatest
+              ? hasRunSupplementsClient(nextLatest)
+              : detailHasPrefsSupplements,
+          };
+        })
+      );
+      if (workitemId.startsWith('tc:')) {
+        setTestcases((prev) =>
+          prev.map((item) => {
+            if (item.workitemId !== workitemId) return item;
+            const nextLatest = detailLatestRun
+              ? pickNextLatestRun(item.latestRun, detailLatestRun)
+              : null;
+            return {
+              ...item,
+              latestRun: nextLatest,
+              hasCachedContext: nextLatest
+                ? hasRunSupplementsClient(nextLatest)
+                : detailHasPrefsSupplements,
+            };
+          })
+        );
+      }
 
       // Hydrate persisted workitem bugs + per-task cached preferences
       setWorkitemBugs(Array.isArray(res.runBugs) ? res.runBugs : []);
-      const latestRun = res.runs[0];
+      const latestRun = mergedTaskRuns[0];
       const curSettings = settingsRef.current;
       const curRepos = reposRef.current;
       const isTestcase = Boolean(res.workitem.isTestcase);
@@ -1508,11 +1773,10 @@ export default function App() {
         setUserNotesMap((prev) => ({ ...prev, [workitemId]: prefs.user_notes || '' }));
         setUserImagesMap((prev) => ({ ...prev, [workitemId]: prefs.user_images || [] }));
         setUserAttachmentsMap((prev) => ({ ...prev, [workitemId]: prefs.user_attachments || [] }));
-      } else if (latestRun?.user_notes) {
-        setUserNotesMap((prev) => ({
-          ...prev,
-          [workitemId]: prev[workitemId] ?? latestRun.user_notes,
-        }));
+      } else {
+        setUserNotesMap((prev) => ({ ...prev, [workitemId]: prev[workitemId] ?? '' }));
+        setUserImagesMap((prev) => ({ ...prev, [workitemId]: prev[workitemId] ?? [] }));
+        setUserAttachmentsMap((prev) => ({ ...prev, [workitemId]: prev[workitemId] ?? [] }));
       }
 
       const pendingSelect =
@@ -1521,14 +1785,21 @@ export default function App() {
         pendingRunSelectRef.current = null;
       }
 
-      if (res.runs.length > 0) {
-        if (pendingSelect && res.runs.some((r) => r.id === pendingSelect.runId)) {
-          setActiveRunId(pendingSelect.runId);
+      if (mergedTaskRuns.length > 0) {
+        if (pendingSelect && mergedTaskRuns.some((r) => r.id === pendingSelect.runId)) {
+          const picked = mergedTaskRuns.find((r) => r.id === pendingSelect.runId)!;
+          setActiveRunId(picked.id);
+          setActiveRun(picked);
           setWorkspaceTab(pendingSelect.tab);
         } else {
-          setActiveRunId((prev) =>
-            prev && res.runs.some((r) => r.id === prev) ? prev : res.runs[0].id
-          );
+          const curActiveId = activeRunIdRef.current;
+          const refreshedCur = curActiveId
+            ? mergedTaskRuns.find((r) => r.id === curActiveId)
+            : undefined;
+          const targetRun = refreshedCur ?? mergedTaskRuns[0];
+          setActiveRunId(targetRun.id);
+          // Immediately sync activeRun even when activeRunId stays unchanged (prevents stale rev after detail reload)
+          setActiveRun(targetRun);
         }
       } else {
         setActiveRunId(null);
@@ -1550,7 +1821,7 @@ export default function App() {
         setLoadingDetail(false);
       }
     }
-  }, [prefsWriter]);
+  }, [collectRunsObservedAfter, mergeIncomingRun, prefsWriter, runContextWriter]);
 
   useEffect(() => {
     if (selectedWorkitemId) {
@@ -1598,14 +1869,17 @@ export default function App() {
   const prevStreamingRunIdRef = useRef<string | null>(null);
 
   const syncRunSnapshotToLists = useCallback(
-    (updated: RunRecord) => {
+    (incoming: RunRecord): RunRecord | null => {
+      const updated = mergeIncomingRun(incoming, { recordObserved: true });
+      if (!updated) return null;
       observeRunStatus(updated);
       setAllRuns((prev) =>
         prev.some((r) => r.id === updated.id)
           ? prev.map((r) => (r.id === updated.id ? updated : r))
           : [updated, ...prev]
       );
-      setTaskRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      setTaskRuns((prev) => upsertTaskRunList(prev, updated, selectedWorkitemIdRef.current));
+      setActiveRun((prev) => (prev?.id === updated.id ? updated : prev));
       setWorkitems((prev) =>
         prev.map((item) =>
           item.id === updated.workitem_id
@@ -1622,13 +1896,15 @@ export default function App() {
       );
       setGlobalRunningIds((prev) => {
         const set = new Set(prev);
-        if (updated.status === 'running') set.add(updated.id);
+        if (updated.status === 'running' || updated.status === 'queued') set.add(updated.id);
         else set.delete(updated.id);
         return Array.from(set);
       });
+      return updated;
     },
-    [observeRunStatus]
+    [mergeIncomingRun, observeRunStatus]
   );
+  applyMergedRunRef.current = syncRunSnapshotToLists;
 
   const resyncActiveRun = useCallback(
     async (reqRunId: string, opts?: ResyncActiveRunOpts) => {
@@ -1659,11 +1935,13 @@ export default function App() {
         const queueBeforeFetch = latestQueueSnapshotRef.current;
         const res = await api.getRun(reqRunId);
         if (activeRunIdRef.current !== reqRunId) return;
-        opts?.onSnapshot?.(res.run);
+        const mergedRun = syncRunSnapshotToLists(res.run);
+        if (!mergedRun) return;
+        opts?.onSnapshot?.(mergedRun);
         if (opts?.seenSeqs) {
           for (const ev of res.events) opts.seenSeqs.add(ev.seq);
         }
-        setActiveRun(res.run);
+        setActiveRun(mergedRun);
         setActiveRunWorktreeExists(res.worktreeExists !== false);
         setActiveRunMissingWorkspaceIds(
           Array.isArray(res.missingWorkspaceIds) ? res.missingWorkspaceIds : []
@@ -1674,13 +1952,12 @@ export default function App() {
         }
         setRunLoadError('');
         setLoadingActiveRun(false);
-        setServerCrossCheckpoint({ runId: res.run.id, cp: res.crossCheckpoint ?? null });
+        setServerCrossCheckpoint({ runId: mergedRun.id, cp: res.crossCheckpoint ?? null });
         // A slow detail request may predate a queue update or a completed run-now request.
         if (latestQueueSnapshotRef.current === queueBeforeFetch) {
           applyServerQueue(reqRunId, Array.isArray(res.queue) ? res.queue : []);
         }
-        syncRunSnapshotToLists(res.run);
-        if (res.run.status !== 'running') {
+        if (mergedRun.status !== 'running') {
           setStreamingDelta(null);
         }
         const prevContiguousEnd = contiguousWindowEnd(
@@ -2017,7 +2294,9 @@ export default function App() {
     es.addEventListener('run_status', (e) => {
       try {
         lastActivityAt = Date.now();
-        const updated = JSON.parse((e as MessageEvent).data) as RunRecord;
+        const rawUpdated = JSON.parse((e as MessageEvent).data) as RunRecord;
+        const updated = mergeIncomingRun(rawUpdated, { recordObserved: true });
+        if (!updated) return;
         currentRunStatus = updated.status;
         observeRunStatus(updated);
         const prevWsPaths = (activeRunRef.current?.workspaces || [])
@@ -2048,6 +2327,7 @@ export default function App() {
           setActiveRunWorktreeExists(false);
         }
         setActiveRun(updated);
+        setTaskRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
         if (updated.status !== 'running') {
           if (deltaFlushTimer) {
             clearTimeout(deltaFlushTimer);
@@ -2160,10 +2440,11 @@ export default function App() {
       const wiRes = await api.listWorkitems(nextProjId, nextSprint);
       if (seq !== listReqSeqRef.current) return;
       lastWorkitemsSyncAtRef.current = Date.now();
-      setWorkitems(wiRes.items);
+      const mergedWi = wiRes.items.map((item) => mergeIncomingListItemRuns(item, item.id));
+      setWorkitems(mergedWi);
       if (wiRes.yunxiaoError) setListError(wiRes.yunxiaoError);
       if (sidebarModeRef.current === 'projex') {
-        setSelectedWorkitemId(wiRes.items[0]?.id || null);
+        setSelectedWorkitemId(mergedWi[0]?.id || null);
       }
     } catch (e) {
       if (seq !== listReqSeqRef.current) return;
@@ -2188,10 +2469,11 @@ export default function App() {
       const wiRes = await api.listWorkitems(projectId, nextSprintId);
       if (seq !== listReqSeqRef.current) return;
       lastWorkitemsSyncAtRef.current = Date.now();
-      setWorkitems(wiRes.items);
+      const mergedWi = wiRes.items.map((item) => mergeIncomingListItemRuns(item, item.id));
+      setWorkitems(mergedWi);
       if (wiRes.yunxiaoError) setListError(wiRes.yunxiaoError);
       if (sidebarModeRef.current === 'projex') {
-        setSelectedWorkitemId(wiRes.items[0]?.id || null);
+        setSelectedWorkitemId(mergedWi[0]?.id || null);
       }
     } catch (e) {
       if (seq !== listReqSeqRef.current) return;
@@ -2250,13 +2532,14 @@ export default function App() {
       const wiRes = await api.listWorkitems(nextProj, resolvedSprint);
       if (seq !== listReqSeqRef.current) return;
       lastWorkitemsSyncAtRef.current = Date.now();
-      setWorkitems(wiRes.items);
+      const mergedWi = wiRes.items.map((item) => mergeIncomingListItemRuns(item, item.id));
+      setWorkitems(mergedWi);
       if (wiRes.yunxiaoError) setListError(wiRes.yunxiaoError);
       if (parsed.workitemId) {
         setSelectedWorkitemId(parsed.workitemId);
         setMobilePane('workspace');
       } else {
-        setSelectedWorkitemId(wiRes.items[0]?.id || null);
+        setSelectedWorkitemId(mergedWi[0]?.id || null);
       }
     } finally {
       if (seq === listReqSeqRef.current) setLoadingList(false);
@@ -2283,7 +2566,20 @@ export default function App() {
         const wiRes = await api.listWorkitems(projectIdRef.current, sprintIdRef.current);
         if (seq !== listReqSeqRef.current) return;
         lastWorkitemsSyncAtRef.current = Date.now();
-        setWorkitems(wiRes.items);
+        setWorkitems((prev) => {
+          const prevById = new Map(prev.map((item) => [item.id, item]));
+          return wiRes.items.map((raw) => {
+            const fresh = mergeIncomingListItemRuns(raw, raw.id, {
+              preserveDeletedMarkers: true,
+            });
+            return mergeWorkitemRefreshItem(
+              fresh,
+              prevById.get(fresh.id),
+              recentlyDeletedRunIdsRef.current,
+              hasWorkitemPrefsSupplements(fresh.id)
+            );
+          });
+        });
         if (wiRes.yunxiaoError) setListError(wiRes.yunxiaoError);
         if (reloadDetail && selectedWorkitemIdRef.current) {
           await loadWorkitemDetail(selectedWorkitemIdRef.current);
@@ -2295,7 +2591,7 @@ export default function App() {
         if (seq === listReqSeqRef.current) setLoadingList(false);
       }
     },
-    [loadWorkitemDetail]
+    [hasWorkitemPrefsSupplements, loadWorkitemDetail, mergeIncomingListItemRuns]
   );
 
   // Quietly refresh sidebar Yunxiao statuses when returning from an external tab/window (e.g. Yunxiao web UI)
@@ -2325,9 +2621,17 @@ export default function App() {
           lastWorkitemsSyncAtRef.current = Date.now();
           setWorkitems((prev) => {
             const prevById = new Map(prev.map((item) => [item.id, item]));
-            return wiRes.items.map((fresh) =>
-              mergeWorkitemRefreshItem(fresh, prevById.get(fresh.id), recentlyDeletedRunIdsRef.current)
-            );
+            return wiRes.items.map((raw) => {
+              const fresh = mergeIncomingListItemRuns(raw, raw.id, {
+                preserveDeletedMarkers: true,
+              });
+              return mergeWorkitemRefreshItem(
+                fresh,
+                prevById.get(fresh.id),
+                recentlyDeletedRunIdsRef.current,
+                hasWorkitemPrefsSupplements(fresh.id)
+              );
+            });
           });
           const curDetail = detailRef.current;
           if (curDetail && !curDetail.isLocal) {
@@ -2369,7 +2673,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('focus', onWindowFocus);
     };
-  }, []);
+  }, [hasWorkitemPrefsSupplements, mergeIncomingListItemRuns]);
 
   const handleCloseRunsDrawer = useCallback(() => setRunsDrawerOpen(false), []);
   const handleCloseSettings = useCallback(() => {
@@ -2404,14 +2708,65 @@ export default function App() {
     ]);
   }, [refreshAllRuns, handleRefreshWorkitems, resyncActiveRun]);
 
-  const flushWorkitemPrefs = useCallback(() => {
-    const id = selectedWorkitemIdRef.current;
-    return id ? prefsWriter.flush(id) : Promise.resolve();
-  }, [prefsWriter]);
+  const handleTrackScopeUpload = useCallback((scopeKey: string, promise: Promise<void>) => {
+    if (!scopeKey || scopeKey.startsWith('loading:')) return;
+    let set = scopeUploadPromisesRef.current.get(scopeKey);
+    if (!set) {
+      set = new Set<Promise<void>>();
+      scopeUploadPromisesRef.current.set(scopeKey, set);
+    }
+    set.add(promise);
+    void promise.finally(() => {
+      const current = scopeUploadPromisesRef.current.get(scopeKey);
+      current?.delete(promise);
+      if (current && current.size === 0) {
+        scopeUploadPromisesRef.current.delete(scopeKey);
+      }
+    });
+  }, []);
 
-  const handleLaunchRun = async (mode: RunMode) => {
-    if (!detail || launching) return;
-    if (selectedWorkitemId && detail.id !== selectedWorkitemId) return;
+  const flushActiveContext = useCallback(
+    async (targetWid?: string | null, targetRunId?: string | null) => {
+      // 1. Synchronously commit any pending 400ms debounced textarea notes into their original scope writer
+      detailNotesFlushRef.current?.();
+      const wid = targetWid !== undefined ? targetWid : selectedWorkitemIdRef.current;
+      const runId = targetRunId !== undefined ? targetRunId : activeRunIdRef.current;
+
+      // 2. Wait for any in-flight file uploads belonging strictly to this target scope
+      const uploadWaits: Promise<void>[] = [];
+      if (wid) {
+        const wiUploads = scopeUploadPromisesRef.current.get(`wi:${wid}`);
+        if (wiUploads) uploadWaits.push(...Array.from(wiUploads));
+      }
+      if (runId) {
+        const runUploads = scopeUploadPromisesRef.current.get(`run:${runId}`);
+        if (runUploads) uploadWaits.push(...Array.from(runUploads));
+      }
+      if (uploadWaits.length > 0) {
+        await Promise.allSettled(uploadWaits);
+        detailNotesFlushRef.current?.();
+      }
+
+      // 3. Flush serialized PATCH/PUT writers for the captured target workitem and/or run
+      await Promise.all([
+        wid ? prefsWriter.flush(wid) : Promise.resolve(),
+        runId ? runContextWriter.flush(runId) : Promise.resolve(),
+      ]);
+    },
+    [prefsWriter, runContextWriter]
+  );
+
+  const handleBeforeCrossReview = useCallback(
+    () => flushActiveContext(selectedWorkitemIdRef.current, activeRunIdRef.current),
+    [flushActiveContext]
+  );
+
+  const handleLaunchRun = async (
+    mode: RunMode,
+    supplementsOverride?: RunSupplementsDraft
+  ): Promise<boolean> => {
+    if (!detail || launching) return false;
+    if (selectedWorkitemId && detail.id !== selectedWorkitemId) return false;
     const launchWid = detail.id;
     const launchDetailSeq = detailReqSeqRef.current;
     const isTestcaseLaunch = Boolean(detail.isTestcase);
@@ -2424,18 +2779,27 @@ export default function App() {
     if (!preIsScratch && !preCfg.repoId) {
       setSettingsTab('repos');
       setSettingsOpen(true);
-      return;
+      return false;
     }
     setLaunching(true);
     setBannerError('');
+    if (supplementsOverride) {
+      setNewRunModalError('');
+    }
     try {
-      await flushWorkitemPrefs();
+      // Only flush workitem_prefs draft when launching directly from Tab 01 (0-run task draft);
+      // NewRunModal supplies its own isolated local draft.
+      if (!supplementsOverride) {
+        await flushActiveContext(launchWid, null);
+      } else {
+        await prefsWriter.flush(launchWid);
+      }
       // Cancel launch if user switched tasks or detail reloaded while waiting for prefs flush
       if (
         selectedWorkitemIdRef.current !== launchWid ||
         detailReqSeqRef.current !== launchDetailSeq
       ) {
-        return;
+        return false;
       }
       const cfg = latestLaunchCfgRef.current;
       const isScratch = Boolean(
@@ -2455,7 +2819,16 @@ export default function App() {
         cfg.linkedWorkspaces.some((w) => w.access === 'readonly')
           ? 'workspace'
           : cfg.permissionMode;
-      const { run } = await api.startRun({
+      const launchNotes = supplementsOverride
+        ? supplementsOverride.userNotes
+        : userNotesMapRef.current[launchWid] || '';
+      const launchImages = supplementsOverride
+        ? supplementsOverride.userImages
+        : userImagesMapRef.current[launchWid] || [];
+      const launchAttachments = supplementsOverride
+        ? supplementsOverride.userAttachments
+        : userAttachmentsMapRef.current[launchWid] || [];
+      const { run: rawRun } = await api.startRun({
         workitemId: launchWid,
         repoId: isScratch ? SCRATCH_REPO_ID : cfg.repoId,
         testEnvId: validTestEnvId || undefined,
@@ -2468,11 +2841,17 @@ export default function App() {
           !isScratch && cfg.linkedWorkspaces.length > 0 ? cfg.linkedWorkspaces : undefined,
         mode,
         baseBranch: isNonGit ? '' : cfg.baseBranch,
-        userNotes: userNotesMapRef.current[launchWid] || '',
-        userImageFiles: (userImagesMapRef.current[launchWid] || []).map((i) => i.filename),
-        userAttachmentFiles: (userAttachmentsMapRef.current[launchWid] || []).map((a) => a.filename),
+        userNotes: launchNotes,
+        userImages: launchImages,
+        userAttachments: launchAttachments,
+        userImageFiles: launchImages.map((i) => i.filename),
+        userAttachmentFiles: launchAttachments.map((a) => a.filename),
       });
-      syncRunSnapshotToLists(run);
+      const run = syncRunSnapshotToLists(rawRun);
+      if (!run) {
+        setNewRunModalError('');
+        return true;
+      }
       if (selectedWorkitemIdRef.current === launchWid) {
         setTaskRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
         setActiveRunId(run.id);
@@ -2483,10 +2862,18 @@ export default function App() {
         setStreamingDelta(null);
         setWorkspaceTab('stream');
       }
+      setNewRunModalError('');
+      return true;
     } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
       if (selectedWorkitemIdRef.current === launchWid) {
-        setBannerError(e instanceof Error ? e.message : String(e));
+        if (supplementsOverride) {
+          setNewRunModalError(msg);
+        } else {
+          setBannerError(msg);
+        }
       }
+      return false;
     } finally {
       setLaunching(false);
     }
@@ -2536,16 +2923,17 @@ export default function App() {
       userImageFiles?: string[];
     }) => {
       const reqRunId = activeRunIdRef.current;
+      const reqWid = selectedWorkitemIdRef.current;
       if (!reqRunId) return;
-      await flushWorkitemPrefs();
+      await flushActiveContext(reqWid, reqRunId);
       const res = await api.continueRun(reqRunId, payload);
-      syncRunSnapshotToLists(res.run);
+      const merged = syncRunSnapshotToLists(res.run);
       if (activeRunIdRef.current === reqRunId) {
-        setActiveRun(res.run);
+        if (merged) setActiveRun(merged);
         if (Array.isArray(res.queue)) applyServerQueue(reqRunId, res.queue);
       }
     },
-    [flushWorkitemPrefs, syncRunSnapshotToLists]
+    [applyServerQueue, flushActiveContext, syncRunSnapshotToLists]
   );
 
   const handleEnqueueFollowup = useCallback(
@@ -2559,16 +2947,17 @@ export default function App() {
       userImageFiles?: string[];
     }) => {
       const reqRunId = activeRunIdRef.current;
+      const reqWid = selectedWorkitemIdRef.current;
       if (!reqRunId) return;
-      await flushWorkitemPrefs();
+      await flushActiveContext(reqWid, reqRunId);
       const res = await api.enqueueRunFollowup(reqRunId, payload);
-      if (res.run) syncRunSnapshotToLists(res.run);
+      const merged = res.run ? syncRunSnapshotToLists(res.run) : null;
       if (activeRunIdRef.current === reqRunId) {
         applyServerQueue(reqRunId, res.queue);
-        if (res.run) setActiveRun(res.run);
+        if (merged) setActiveRun(merged);
       }
     },
-    [applyServerQueue, flushWorkitemPrefs, syncRunSnapshotToLists]
+    [applyServerQueue, flushActiveContext, syncRunSnapshotToLists]
   );
 
   const handleSteerRun = useCallback(
@@ -2582,21 +2971,23 @@ export default function App() {
       userImageFiles?: string[];
     }) => {
       const reqRunId = activeRunIdRef.current;
+      const reqWid = selectedWorkitemIdRef.current;
       if (!reqRunId) return;
-      await flushWorkitemPrefs();
+      await flushActiveContext(reqWid, reqRunId);
       const res = await api.steerRun(reqRunId, payload);
-      syncRunSnapshotToLists(res.run);
+      const merged = syncRunSnapshotToLists(res.run);
       if (activeRunIdRef.current === reqRunId) {
-        setActiveRun(res.run);
+        if (merged) setActiveRun(merged);
         applyServerQueue(reqRunId, res.queue);
       }
     },
-    [applyServerQueue, flushWorkitemPrefs, syncRunSnapshotToLists]
+    [applyServerQueue, flushActiveContext, syncRunSnapshotToLists]
   );
 
   const handleRunQueuedNow = useCallback(
     async (itemId: string) => {
       const reqRunId = activeRunIdRef.current;
+      const reqWid = selectedWorkitemIdRef.current;
       if (!reqRunId) return;
       const prevQueue = runQueueRef.current;
       const queueBeforeDispatch = latestQueueSnapshotRef.current;
@@ -2610,13 +3001,13 @@ export default function App() {
       setRunQueue((prev) => prev.filter((it) => it.id !== itemId));
 
       try {
-        await flushWorkitemPrefs();
+        await flushActiveContext(reqWid, reqRunId);
         const res = await api.runQueuedFollowupNow(reqRunId, itemId);
         hidden.delete(itemId);
         if (hidden.size === 0) optimisticHiddenQueueIdsRef.current.delete(reqRunId);
-        syncRunSnapshotToLists(res.run);
+        const merged = syncRunSnapshotToLists(res.run);
         if (activeRunIdRef.current === reqRunId) {
-          setActiveRun(res.run);
+          if (merged) setActiveRun(merged);
           const latest = latestQueueSnapshotRef.current;
           if (latest?.runId === reqRunId && latest !== queueBeforeDispatch) {
             // A queue push can report a launch failure or concurrent edit before the HTTP response arrives.
@@ -2646,7 +3037,7 @@ export default function App() {
         throw err;
       }
     },
-    [applyServerQueue, flushWorkitemPrefs, resyncActiveRun, syncRunSnapshotToLists]
+    [applyServerQueue, flushActiveContext, resyncActiveRun, syncRunSnapshotToLists]
   );
 
   const handleRemoveQueuedItem = useCallback(
@@ -2726,9 +3117,9 @@ export default function App() {
     async (runId: string, verdict: TestVerdict) => {
       try {
         const res = await api.updateRunVerdict(runId, verdict);
-        syncRunSnapshotToLists(res.run);
-        if (activeRunIdRef.current === runId) {
-          setActiveRun(res.run);
+        const merged = syncRunSnapshotToLists(res.run);
+        if (merged && activeRunIdRef.current === runId) {
+          setActiveRun(merged);
         }
       } catch (e) {
         setBannerError(e instanceof Error ? e.message : String(e));
@@ -2766,7 +3157,7 @@ export default function App() {
       }
 
       try {
-        await flushWorkitemPrefs();
+        await flushActiveContext(targetWid, sourceRun.id);
         if (isStaleRetest()) return;
 
         const targetPrefs =
@@ -2805,7 +3196,26 @@ export default function App() {
           effectivePerm = 'workspace';
         }
 
-        const { run } = await api.startRun({
+        // Read the FRESH post-flush confirmed supplements of sourceRun (never stale pre-flush sourceRun or shared workitem prefs)
+        const latestSourceRun =
+          confirmedRunCacheRef.current.get(sourceRun.id) ||
+          (activeRunRef.current?.id === sourceRun.id ? activeRunRef.current : null) ||
+          taskRunsRef.current.find((r) => r.id === sourceRun.id) ||
+          allRunsRef.current.find((r) => r.id === sourceRun.id) ||
+          sourceRun;
+        const effectiveSource = applyUnsavedRunContext(
+          latestSourceRun,
+          runContextWriter.unsaved(sourceRun.id)
+        );
+        const retestNotes = effectiveSource.user_notes || '';
+        const retestImages = Array.isArray(effectiveSource.user_images)
+          ? effectiveSource.user_images
+          : [];
+        const retestAttachments = Array.isArray(effectiveSource.user_attachments)
+          ? effectiveSource.user_attachments
+          : [];
+
+        const { run: rawRun } = await api.startRun({
           workitemId: targetWid,
           repoId: sourceRun.repo_id || SCRATCH_REPO_ID,
           testEnvId: envChoice.envId || undefined,
@@ -2821,18 +3231,21 @@ export default function App() {
               : undefined,
           mode: 'execute',
           baseBranch: isNonGit ? '' : sourceRun.base_branch || undefined,
-          userNotes: userNotesMapRef.current[targetWid] ?? sourceRun.user_notes ?? '',
-          userImageFiles: (userImagesMapRef.current[targetWid] || []).map((i) => i.filename),
-          userAttachmentFiles: (userAttachmentsMapRef.current[targetWid] || []).map((a) => a.filename),
+          userNotes: retestNotes,
+          userImages: retestImages,
+          userAttachments: retestAttachments,
+          userImageFiles: retestImages.map((i) => i.filename),
+          userAttachmentFiles: retestAttachments.map((a) => a.filename),
         });
-        syncRunSnapshotToLists(run);
+        const run = syncRunSnapshotToLists(rawRun);
+        if (!run) return;
         if (
           selectedWorkitemIdRef.current === targetWid &&
           detailReqSeqRef.current === launchDetailSeq &&
           activeRunIdRef.current === sourceRunId &&
           retestSeq === retestReqSeqRef.current
         ) {
-          setTaskRuns((prev) => [run, ...prev]);
+          setTaskRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
           setActiveRunId(run.id);
           setActiveRun(run);
           setActiveRunBugs([]);
@@ -2846,7 +3259,7 @@ export default function App() {
         setBannerError(e instanceof Error ? e.message : String(e));
       }
     },
-    [flushWorkitemPrefs, syncRunSnapshotToLists]
+    [flushActiveContext, runContextWriter, syncRunSnapshotToLists]
   );
 
   const handleOpenCreateBug = useCallback((reportMarkdown?: string, reportEventSeq?: number) => {
@@ -2859,15 +3272,16 @@ export default function App() {
 
   const handleResumeCrossReview = useCallback(async () => {
     const reqRunId = activeRunIdRef.current;
+    const reqWid = selectedWorkitemIdRef.current;
     if (!reqRunId) return;
-    await flushWorkitemPrefs();
+    await flushActiveContext(reqWid, reqRunId);
     const res = await api.resumeCrossReview(reqRunId);
-    syncRunSnapshotToLists(res.run);
+    const merged = syncRunSnapshotToLists(res.run);
     if (activeRunIdRef.current === reqRunId) {
-      setActiveRun(res.run);
+      if (merged) setActiveRun(merged);
       setServerCrossCheckpoint(null);
     }
-  }, [flushWorkitemPrefs, syncRunSnapshotToLists]);
+  }, [flushActiveContext, syncRunSnapshotToLists]);
 
   const handleInterjectCrossReview = useCallback(
     async (payload: {
@@ -2876,15 +3290,17 @@ export default function App() {
       interruptCurrent?: boolean;
     }) => {
       const reqRunId = activeRunIdRef.current;
+      const reqWid = selectedWorkitemIdRef.current;
       if (!reqRunId) throw new Error('当前没有选中的运行记录');
+      await flushActiveContext(reqWid, reqRunId);
       const res = await api.interjectCrossReview(reqRunId, payload);
-      syncRunSnapshotToLists(res.run);
-      if (activeRunIdRef.current === reqRunId) {
-        setActiveRun(res.run);
+      const merged = syncRunSnapshotToLists(res.run);
+      if (activeRunIdRef.current === reqRunId && merged) {
+        setActiveRun(merged);
       }
       return { mode: res.mode };
     },
-    [syncRunSnapshotToLists]
+    [flushActiveContext, syncRunSnapshotToLists]
   );
 
   const handleGoToDiff = useCallback(() => {
@@ -2895,55 +3311,184 @@ export default function App() {
     setWorkspaceTab('stream');
   }, []);
 
+  const getBaseRunContext = useCallback(
+    (runId: string) => {
+      const confirmed =
+        confirmedRunCacheRef.current.get(runId) ||
+        (activeRunRef.current?.id === runId ? activeRunRef.current : null) ||
+        taskRunsRef.current.find((r) => r.id === runId) ||
+        allRunsRef.current.find((r) => r.id === runId);
+      const unsaved = runContextWriter.unsaved(runId);
+      return {
+        user_notes:
+          unsaved.user_notes !== undefined ? unsaved.user_notes : confirmed?.user_notes || '',
+        user_images:
+          unsaved.user_images !== undefined
+            ? unsaved.user_images
+            : Array.isArray(confirmed?.user_images)
+              ? confirmed.user_images
+              : [],
+        user_attachments:
+          unsaved.user_attachments !== undefined
+            ? unsaved.user_attachments
+            : Array.isArray(confirmed?.user_attachments)
+              ? confirmed.user_attachments
+              : [],
+      };
+    },
+    [runContextWriter]
+  );
+
+  const applyOptimisticRunContextPatch = useCallback(
+    (runId: string, patch: RunContextPatch) => {
+      if (!runId || recentlyDeletedRunIdsRef.current.has(runId)) return;
+      // Enqueue into writer FIRST so `runContextWriter.unsaved(runId)` includes `patch` synchronously,
+      // while NEVER mutating `confirmedRunCacheRef` with unconfirmed optimistic fields!
+      void runContextWriter
+        .write(runId, patch)
+        .catch((error) => {
+          if (!recentlyDeletedRunIdsRef.current.has(runId)) {
+            setBannerError(error.message);
+          }
+        });
+      const nextCtx = getBaseRunContext(runId);
+      const patchRun = (r: RunRecord): RunRecord =>
+        r.id === runId
+          ? {
+              ...r,
+              user_notes: nextCtx.user_notes,
+              user_images: nextCtx.user_images,
+              user_attachments: nextCtx.user_attachments,
+            }
+          : r;
+      setActiveRun((prev) => (prev ? patchRun(prev) : prev));
+      setTaskRuns((prev) => prev.map(patchRun));
+      setAllRuns((prev) => prev.map(patchRun));
+      const patchedForSidebar = (item: {
+        latestRun?: RunRecord | null;
+        latestTestRun?: RunRecord | null;
+        hasCachedContext?: boolean;
+      }) => {
+        if (item.latestRun?.id !== runId && item.latestTestRun?.id !== runId) return item;
+        const nextLatest = item.latestRun ? patchRun(item.latestRun) : item.latestRun;
+        const nextLatestTest = item.latestTestRun ? patchRun(item.latestTestRun) : item.latestTestRun;
+        return {
+          ...item,
+          latestRun: nextLatest,
+          latestTestRun: nextLatestTest,
+          ...(item.hasCachedContext !== undefined && nextLatest
+            ? { hasCachedContext: hasRunSupplementsClient(nextLatest) }
+            : {}),
+        };
+      };
+      setWorkitems((prev) => prev.map((item) => patchedForSidebar(item) as WorkitemSummary));
+      setTestcases((prev) => prev.map((item) => patchedForSidebar(item) as YunxiaoTestcaseSummary));
+    },
+    [getBaseRunContext, runContextWriter]
+  );
+
   const handleUserNotesChange = useCallback(
-    (wid: string, val: string) => {
+    (scopeKey: string, val: string) => {
+      if (scopeKey.startsWith('run:')) {
+        applyOptimisticRunContextPatch(scopeKey.slice(4), { user_notes: val });
+        return;
+      }
+      if (!scopeKey.startsWith('wi:')) return;
+      const wid = scopeKey.slice(3);
       userNotesMapRef.current = { ...userNotesMapRef.current, [wid]: val };
       setUserNotesMap((prev) => ({ ...prev, [wid]: val }));
       persistPrefs(wid, { user_notes: val });
     },
-    [persistPrefs]
+    [applyOptimisticRunContextPatch, persistPrefs]
   );
 
   const handleAddUserImages = useCallback(
-    (wid: string, imgs: UploadedImage[]) => {
+    (scopeKey: string, imgs: UploadedImage[]) => {
+      if (scopeKey.startsWith('run:')) {
+        const runId = scopeKey.slice(4);
+        if (recentlyDeletedRunIdsRef.current.has(runId)) return;
+        const base = getBaseRunContext(runId);
+        const existingSet = new Set(base.user_images.map((x) => x.filename));
+        const next = [...base.user_images, ...imgs.filter((img) => !existingSet.has(img.filename))];
+        applyOptimisticRunContextPatch(runId, { user_images: next });
+        return;
+      }
+      if (!scopeKey.startsWith('wi:')) return;
+      const wid = scopeKey.slice(3);
       const next = [...(userImagesMapRef.current[wid] || []), ...imgs];
       userImagesMapRef.current = { ...userImagesMapRef.current, [wid]: next };
       setUserImagesMap((prev) => ({ ...prev, [wid]: next }));
       persistPrefs(wid, { user_images: next });
     },
-    [persistPrefs]
+    [applyOptimisticRunContextPatch, getBaseRunContext, persistPrefs]
   );
 
   const handleRemoveUserImage = useCallback(
-    (wid: string, filename: string) => {
+    (scopeKey: string, filename: string) => {
+      if (scopeKey.startsWith('run:')) {
+        const runId = scopeKey.slice(4);
+        if (recentlyDeletedRunIdsRef.current.has(runId)) return;
+        const base = getBaseRunContext(runId);
+        const next = base.user_images.filter((x) => x.filename !== filename);
+        // Unbind from this run only; physical cleanup is reference-checked via storage GC
+        applyOptimisticRunContextPatch(runId, { user_images: next });
+        return;
+      }
+      if (!scopeKey.startsWith('wi:')) return;
+      const wid = scopeKey.slice(3);
       const next = (userImagesMapRef.current[wid] || []).filter((x) => x.filename !== filename);
       userImagesMapRef.current = { ...userImagesMapRef.current, [wid]: next };
       setUserImagesMap((prev) => ({ ...prev, [wid]: next }));
       // Unbind from workitem_prefs only; physical cleanup is reference-checked via storage GC so historical timeline thumbnails stay intact
       persistPrefs(wid, { user_images: next });
     },
-    [persistPrefs]
+    [applyOptimisticRunContextPatch, getBaseRunContext, persistPrefs]
   );
 
   const handleAddUserAttachments = useCallback(
-    (wid: string, files: UploadedAttachment[]) => {
+    (scopeKey: string, files: UploadedAttachment[]) => {
+      if (scopeKey.startsWith('run:')) {
+        const runId = scopeKey.slice(4);
+        if (recentlyDeletedRunIdsRef.current.has(runId)) return;
+        const base = getBaseRunContext(runId);
+        const existingSet = new Set(base.user_attachments.map((x) => x.filename));
+        const next = [
+          ...base.user_attachments,
+          ...files.filter((f) => !existingSet.has(f.filename)),
+        ];
+        applyOptimisticRunContextPatch(runId, { user_attachments: next });
+        return;
+      }
+      if (!scopeKey.startsWith('wi:')) return;
+      const wid = scopeKey.slice(3);
       const next = [...(userAttachmentsMapRef.current[wid] || []), ...files];
       userAttachmentsMapRef.current = { ...userAttachmentsMapRef.current, [wid]: next };
       setUserAttachmentsMap((prev) => ({ ...prev, [wid]: next }));
       persistPrefs(wid, { user_attachments: next });
     },
-    [persistPrefs]
+    [applyOptimisticRunContextPatch, getBaseRunContext, persistPrefs]
   );
 
   const handleRemoveUserAttachment = useCallback(
-    (wid: string, filename: string) => {
+    (scopeKey: string, filename: string) => {
+      if (scopeKey.startsWith('run:')) {
+        const runId = scopeKey.slice(4);
+        if (recentlyDeletedRunIdsRef.current.has(runId)) return;
+        const base = getBaseRunContext(runId);
+        const next = base.user_attachments.filter((x) => x.filename !== filename);
+        // Unbind from this run only; physical file & extracted markdown are reclaimed safely via reference-checked storage GC
+        applyOptimisticRunContextPatch(runId, { user_attachments: next });
+        return;
+      }
+      if (!scopeKey.startsWith('wi:')) return;
+      const wid = scopeKey.slice(3);
       const next = (userAttachmentsMapRef.current[wid] || []).filter((x) => x.filename !== filename);
       userAttachmentsMapRef.current = { ...userAttachmentsMapRef.current, [wid]: next };
       setUserAttachmentsMap((prev) => ({ ...prev, [wid]: next }));
       // Unbind from workitem_prefs only; physical file & extracted markdown are reclaimed safely via reference-checked storage GC
       persistPrefs(wid, { user_attachments: next });
     },
-    [persistPrefs]
+    [applyOptimisticRunContextPatch, getBaseRunContext, persistPrefs]
   );
 
   const handleCreateLocalTask = async (
@@ -3034,9 +3579,9 @@ export default function App() {
     const reqRunId = activeRunIdRef.current;
     if (!reqRunId) return;
     const res = await api.recreateRunWorktree(reqRunId);
-    syncRunSnapshotToLists(res.run);
+    const merged = syncRunSnapshotToLists(res.run);
     if (activeRunIdRef.current === reqRunId) {
-      setActiveRun(res.run);
+      if (merged) setActiveRun(merged);
       setDiffRefreshSeq((n) => n + 1);
       void resyncActiveRun(reqRunId);
     }
@@ -3072,8 +3617,9 @@ export default function App() {
   const handleSendReviewToFix = useCallback(
     async (reviewMarkdown: string, customPrompt?: string) => {
       const curRunId = activeRunIdRef.current;
+      const curWid = selectedWorkitemIdRef.current;
       if (!curRunId) return;
-      await flushWorkitemPrefs();
+      await flushActiveContext(curWid, curRunId);
       const trimmedCustom = (customPrompt || '').trim();
       const prompt = trimmedCustom
         ? [
@@ -3090,17 +3636,17 @@ export default function App() {
             '',
             reviewMarkdown,
           ].join('\n');
-      const { run } = await api.continueRun(curRunId, {
+      const { run: rawRun } = await api.continueRun(curRunId, {
         message: prompt,
         mode: 'execute',
       });
-      syncRunSnapshotToLists(run);
+      const merged = syncRunSnapshotToLists(rawRun);
       if (activeRunIdRef.current === curRunId) {
-        setActiveRun(run);
+        if (merged) setActiveRun(merged);
         setWorkspaceTab('stream');
       }
     },
-    [flushWorkitemPrefs, syncRunSnapshotToLists]
+    [flushActiveContext, syncRunSnapshotToLists]
   );
 
   const handleDeleteRun = async (runId: string) => {
@@ -3147,22 +3693,49 @@ export default function App() {
     const afterDeleted = async (worktreeWarning?: string) => {
       clearRunComposerDraft(runId);
       clearRunDeliveryDraft(runId);
+      runContextWriter.discard(runId);
+      confirmedRunCacheRef.current.delete(runId);
+      runObservedSeqRef.current.delete(runId);
+      scopeUploadPromisesRef.current.delete(`run:${runId}`);
       recentlyDeletedRunIdsRef.current.add(runId);
       if (recentlyDeletedRunIdsRef.current.size > 100) {
         const oldest = recentlyDeletedRunIdsRef.current.values().next().value;
         if (oldest) recentlyDeletedRunIdsRef.current.delete(oldest);
       }
-      // Immediately evict deleted run from local React state so UI stays accurate even if remote Yunxiao refresh fails
+      // Immediately evict deleted run from local React state so UI stays accurate even if remote Yunxiao refresh fails.
+      // Combine full task history (`remainingTaskRuns`) with bounded global runs (`remainingAllRuns`) so older
+      // runs outside the global top-100 window are never misclassified as zero-run tasks.
       const remainingTaskRuns = taskRunsRef.current.filter((r) => r.id !== runId);
       const remainingAllRuns = allRunsRef.current.filter((r) => r.id !== runId);
+      const remainingById = new Map<string, RunRecord>();
+      for (const r of remainingAllRuns) remainingById.set(r.id, r);
+      for (const r of remainingTaskRuns) {
+        const prev = remainingById.get(r.id);
+        remainingById.set(r.id, prev ? mergeSameIdRunSnapshots(prev, r) : r);
+      }
+      const remainingKnownRuns = Array.from(remainingById.values());
       setAllRuns(remainingAllRuns);
       setTaskRuns(remainingTaskRuns);
       setWorkitems((prev) =>
-        prev.map((item) => evictDeletedRunFromListItem(item, item.id, runId, remainingAllRuns))
+        prev.map((item) =>
+          evictDeletedRunFromListItem(
+            item,
+            item.id,
+            runId,
+            remainingKnownRuns,
+            hasWorkitemPrefsSupplements(item.id)
+          )
+        )
       );
       setTestcases((prev) =>
         prev.map((item) =>
-          evictDeletedRunFromListItem(item, item.workitemId, runId, remainingAllRuns)
+          evictDeletedRunFromListItem(
+            item,
+            item.workitemId,
+            runId,
+            remainingKnownRuns,
+            hasWorkitemPrefsSupplements(item.workitemId)
+          )
         )
       );
       if (activeRunIdRef.current === runId) {
@@ -3302,46 +3875,40 @@ export default function App() {
     selectedModelOption?.defaultEffort ||
     (selectedRunnerEfforts.length > 0 ? selectedRunnerEfforts[selectedRunnerEfforts.length - 1] : '');
 
-  const currentSupplementsCount = detail
-    ? (userNotesMap[detail.id]?.trim() ? 1 : 0) +
-      (userImagesMap[detail.id]?.length || 0) +
-      (userAttachmentsMap[detail.id]?.length || 0)
-    : 0;
+  const detailContextScope = useMemo(
+    () => resolveDetailContextScope(detail, activeRunId, activeRun, taskRuns),
+    [detail, activeRunId, activeRun, taskRuns]
+  );
 
-  // Detect whether Tab 01 supplementary notes/images/attachments changed since activeRun last synced
-  const hasPendingContextSync = useMemo(() => {
-    if (!detail || !activeRun || activeRun.workitem_id !== detail.id) return false;
-    const latestNotes = (userNotesMap[detail.id] || '').trim();
-    const syncedNotes = (activeRun.synced_user_notes ?? activeRun.user_notes ?? '').trim();
-    if (latestNotes !== syncedNotes) return true;
+  const selectedRunForDetail =
+    detailContextScope.kind === 'run' ? detailContextScope.run : null;
 
-    if (activeRun.synced_user_images !== undefined && activeRun.synced_user_images !== null) {
-      try {
-        const syncedImgs = new Set(JSON.parse(activeRun.synced_user_images || '[]') as string[]);
-        if ((userImagesMap[detail.id] || []).some((img) => !syncedImgs.has(img.filename))) {
-          return true;
-        }
-      } catch {
-        // ignore parse error
-      }
+  const activeSupplementDraft = useMemo<RunSupplementsDraft>(() => {
+    if (detailContextScope.kind === 'run') {
+      return extractRunSupplementsDraft(detailContextScope.run);
     }
-
-    if (activeRun.synced_user_attachments !== undefined && activeRun.synced_user_attachments !== null) {
-      try {
-        const syncedAtts = new Set(JSON.parse(activeRun.synced_user_attachments || '[]') as string[]);
-        if ((userAttachmentsMap[detail.id] || []).some((att) => !syncedAtts.has(att.filename))) {
-          return true;
-        }
-      } catch {
-        // ignore parse error
-      }
+    if (detailContextScope.kind === 'workitem') {
+      const wid = detailContextScope.workitemId;
+      return {
+        userNotes: userNotesMap[wid] || '',
+        userImages: userImagesMap[wid] || [],
+        userAttachments: userAttachmentsMap[wid] || [],
+      };
     }
-    return false;
-  }, [detail, activeRun, userNotesMap, userImagesMap, userAttachmentsMap]);
+    return { userNotes: '', userImages: [], userAttachments: [] };
+  }, [detailContextScope, userNotesMap, userImagesMap, userAttachmentsMap]);
+
+  const currentSupplementsCount = countSupplementsDraft(activeSupplementDraft);
+
+  // Detect whether THIS selected session's supplementary notes/images/attachments changed since last sync
+  const hasPendingContextSync = useMemo(
+    () => hasPendingRunContextSync(selectedRunForDetail),
+    [selectedRunForDetail]
+  );
 
   const yunxiaoSyncInfo = useMemo(
-    () => inspectPendingYunxiaoSync(detail, activeRun),
-    [detail, activeRun]
+    () => inspectPendingYunxiaoSync(detail, selectedRunForDetail),
+    [detail, selectedRunForDetail]
   );
 
   // If the backend live-fetched a newer Yunxiao workitem during a follow-up while Tab 01 still holds an older snapshot,
@@ -3437,10 +4004,14 @@ export default function App() {
   }, []);
 
   const handleOpenNewRunModal = useCallback(() => {
+    // Synchronously flush any debounced textarea edits so "带入当前会话补充" sees the latest draft
+    detailNotesFlushRef.current?.();
+    setNewRunModalError('');
     setNewRunModalOpen(true);
   }, []);
 
   const handleCloseNewRunModal = useCallback(() => {
+    setNewRunModalError('');
     setNewRunModalOpen(false);
   }, []);
 
@@ -4016,10 +4587,41 @@ export default function App() {
                     setSettingsTab('test-envs');
                     setSettingsOpen(true);
                   },
-                  onLaunch: (mode) => {
-                    void handleLaunchRun(mode);
-                  },
+                  onLaunch: (mode, supplementsOverride) =>
+                    handleLaunchRun(mode, supplementsOverride),
                 };
+
+                const workitemDraftSupplements: RunSupplementsDraft = {
+                  userNotes: userNotesMap[detail.id] || '',
+                  userImages: userImagesMap[detail.id] || [],
+                  userAttachments: userAttachmentsMap[detail.id] || [],
+                };
+                const hasExistingRunsForTask = taskRuns.some((r) => r.workitem_id === detail.id);
+                const importableSessionSupplements =
+                  hasExistingRunsForTask && selectedRunForDetail
+                    ? extractRunSupplementsDraft(selectedRunForDetail)
+                    : null;
+                const importableLegacyPrefsSupplements = (() => {
+                  if (!hasExistingRunsForTask) return null;
+                  if (countSupplementsDraft(workitemDraftSupplements) === 0) return null;
+                  if (importableSessionSupplements) {
+                    const sameNotes =
+                      workitemDraftSupplements.userNotes.trim() ===
+                      importableSessionSupplements.userNotes.trim();
+                    const sameImgs =
+                      workitemDraftSupplements.userImages.map((i) => i.filename).join(',') ===
+                      importableSessionSupplements.userImages.map((i) => i.filename).join(',');
+                    const sameAtts =
+                      workitemDraftSupplements.userAttachments.map((a) => a.filename).join(',') ===
+                      importableSessionSupplements.userAttachments.map((a) => a.filename).join(',');
+                    if (sameNotes && sameImgs && sameAtts) return null;
+                  }
+                  return workitemDraftSupplements;
+                })();
+                const modalLaunchDisabled =
+                  launching ||
+                  loadingDetail ||
+                  Boolean(selectedWorkitemId && detail.id !== selectedWorkitemId);
 
                 return (
                   <>
@@ -4033,15 +4635,28 @@ export default function App() {
                       <TaskDetailPane
                         detail={detail}
                         visible={workspaceTab === 'context'}
-                        userNotes={userNotesMap[detail.id] || ''}
-                        userImages={userImagesMap[detail.id] || []}
-                        userAttachments={userAttachmentsMap[detail.id] || []}
+                        contextScopeKey={detailContextScope.key}
+                        contextScopeKind={detailContextScope.kind}
+                        contextScopeHint={
+                          selectedRunForDetail
+                            ? `${selectedRunForDetail.runner.toUpperCase()}${
+                                selectedRunForDetail.branch_name
+                                  ? ` · ${selectedRunForDetail.branch_name}`
+                                  : ''
+                              }`
+                            : undefined
+                        }
+                        userNotes={activeSupplementDraft.userNotes}
+                        userImages={activeSupplementDraft.userImages}
+                        userAttachments={activeSupplementDraft.userAttachments}
                         hasPendingContextSync={hasPendingContextSync}
                         quickPromptPresets={
                           detail.isTestcase || selectedRepoId === SCRATCH_REPO_ID
                             ? settings?.testcase_quick_prompt_presets
                             : settings?.quick_prompt_presets
                         }
+                        flushPendingNotesRef={detailNotesFlushRef}
+                        onTrackScopeUpload={handleTrackScopeUpload}
                         onManageQuickPrompts={handleManageQuickPrompts}
                         onUserNotesChange={handleUserNotesChange}
                         onAddUserImages={handleAddUserImages}
@@ -4051,10 +4666,12 @@ export default function App() {
                         onPostComment={handlePostComment}
                         onUploadingChange={setUploadingDetailFiles}
                         narrowSummaryLabel={
-                          activeRun
-                            ? `${activeRun.runner.toUpperCase()} · ${
-                                activeRun.branch_name ||
-                                (activeRun.repo_id === SCRATCH_REPO_ID ? '独立沙盒' : '普通目录')
+                          selectedRunForDetail
+                            ? `${selectedRunForDetail.runner.toUpperCase()} · ${
+                                selectedRunForDetail.branch_name ||
+                                (selectedRunForDetail.repo_id === SCRATCH_REPO_ID
+                                  ? '独立沙盒'
+                                  : '普通目录')
                               }`
                             : `${selectedRunner.toUpperCase()} · ${
                                 selectedRepoObj?.name ||
@@ -4068,7 +4685,7 @@ export default function App() {
                         commandDeckBody={
                           <StepOneCommandBody
                             {...launchConfig}
-                            activeRun={activeRun}
+                            activeRun={selectedRunForDetail}
                             hasPendingContextSync={hasPendingContextSync}
                             hasPendingYunxiaoSync={yunxiaoSyncInfo.hasPending}
                             pendingYunxiaoSyncSummary={yunxiaoSyncInfo.summary}
@@ -4079,7 +4696,7 @@ export default function App() {
                         commandDeckFooter={
                           <StepOneCommandFooter
                             {...launchConfig}
-                            activeRun={activeRun}
+                            activeRun={selectedRunForDetail}
                             hasPendingContextSync={hasPendingContextSync}
                             hasPendingYunxiaoSync={yunxiaoSyncInfo.hasPending}
                             pendingYunxiaoSyncSummary={yunxiaoSyncInfo.summary}
@@ -4185,7 +4802,7 @@ export default function App() {
                         reviewPromptPresets={settings?.review_prompt_presets}
                         onManageReviewPrompts={handleManageReviewPrompts}
                         onSaveReviewPrefs={persistPrefs}
-                        onBeforeCrossReview={flushWorkitemPrefs}
+                        onBeforeCrossReview={handleBeforeCrossReview}
                         onResumeCrossReview={handleResumeCrossReview}
                         onRunUpdated={handleDiffRunUpdated}
                         onWorkitemUpdated={handleDiffWorkitemUpdated}
@@ -4195,27 +4812,30 @@ export default function App() {
                       />
                     </div>
 
-                    <NewRunModal
-                      {...launchConfig}
-                      open={newRunModalOpen}
-                      workitemId={detail.id}
-                      taskLabel={`${detail.serialNumber} · ${detail.subject}`}
-                      userNotes={userNotesMap[detail.id] || ''}
-                      userImages={userImagesMap[detail.id] || []}
-                      userAttachments={userAttachmentsMap[detail.id] || []}
-                      quickPromptPresets={
-                        detail.isTestcase || selectedRepoId === SCRATCH_REPO_ID
-                          ? settings?.testcase_quick_prompt_presets
-                          : settings?.quick_prompt_presets
-                      }
-                      onUserNotesChange={handleUserNotesChange}
-                      onAddUserImages={handleAddUserImages}
-                      onRemoveUserImage={handleRemoveUserImage}
-                      onAddUserAttachments={handleAddUserAttachments}
-                      onRemoveUserAttachment={handleRemoveUserAttachment}
-                      onManageQuickPrompts={handleManageQuickPrompts}
-                      onClose={handleCloseNewRunModal}
-                    />
+                    {newRunModalOpen && (
+                      <NewRunModal
+                        key={detail.id}
+                        {...launchConfig}
+                        launchDisabled={modalLaunchDisabled}
+                        taskLabel={`${detail.serialNumber} · ${detail.subject}`}
+                        hasExistingRuns={hasExistingRunsForTask}
+                        initialSupplements={
+                          hasExistingRunsForTask
+                            ? { userNotes: '', userImages: [], userAttachments: [] }
+                            : workitemDraftSupplements
+                        }
+                        importableSessionSupplements={importableSessionSupplements}
+                        importableLegacyPrefsSupplements={importableLegacyPrefsSupplements}
+                        launchError={newRunModalError}
+                        quickPromptPresets={
+                          detail.isTestcase || selectedRepoId === SCRATCH_REPO_ID
+                            ? settings?.testcase_quick_prompt_presets
+                            : settings?.quick_prompt_presets
+                        }
+                        onManageQuickPrompts={handleManageQuickPrompts}
+                        onClose={handleCloseNewRunModal}
+                      />
+                    )}
                   </>
                 );
               })()}

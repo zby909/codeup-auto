@@ -3,12 +3,18 @@ import {
   appendRunEvent,
   getRunById,
   listRunWorkspaces,
+  updateRunContextRecord,
   updateRunRecord,
   type ClientRunWorkspace,
   type RunEventRecord,
   type RunRecord,
   type RunWorkspaceRecord,
 } from '../db/index.js';
+import {
+  resolveRunSupplements,
+  type UploadedAttachmentMeta,
+  type UploadedImageMeta,
+} from '../uploads/supplements.js';
 
 export const DEFAULT_MAX_SSE_QUEUE_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_MAX_SSE_STALL_MS = 15_000;
@@ -273,33 +279,67 @@ export function sanitizeRunWorkspaceForClient(ws: RunWorkspaceRecord): ClientRun
   return safe;
 }
 
-export type ClientRunRecord = Omit<RunRecord, 'repo_common_dir'> & {
+export type ClientRunRecord = Omit<
+  RunRecord,
+  'repo_common_dir' | 'user_images' | 'user_attachments'
+> & {
+  user_images: UploadedImageMeta[];
+  user_attachments: UploadedAttachmentMeta[];
+  runtime_revision: number;
+  context_revision: number;
+  verdict_revision: number;
   workspaces?: ClientRunWorkspace[];
 };
 
 /**
  * Strip internal repository fingerprint metadata (`repo_common_dir`) before exposing RunRecord
  * over HTTP REST or SSE so legacy pre-upgrade rows containing raw remote URLs can never leak.
- * Hydrates sanitized `workspaces` when `run_workspaces` rows exist for this run.
+ * Hydrates normalized per-run supplements (`user_images`, `user_attachments`) and sanitized `workspaces`.
  */
 export function sanitizeRunForClient(run: RunRecord): ClientRunRecord {
-  const { repo_common_dir: _omit, ...safe } = run;
+  const {
+    repo_common_dir: _omit,
+    user_images: _rawImgs,
+    user_attachments: _rawAtts,
+    ...safe
+  } = run;
+  const supplements = resolveRunSupplements(run);
   const rows = listRunWorkspaces(run.id);
+  const clientRun: ClientRunRecord = {
+    ...safe,
+    user_images: supplements.userImages,
+    user_attachments: supplements.userAttachments,
+    runtime_revision: Number(run.runtime_revision) || 0,
+    context_revision: Number(run.context_revision) || 0,
+    verdict_revision: Number(run.verdict_revision) || 0,
+  };
   if (rows.length > 0) {
-    return {
-      ...safe,
-      workspaces: rows.map(sanitizeRunWorkspaceForClient),
-    };
+    clientRun.workspaces = rows.map(sanitizeRunWorkspaceForClient);
   }
-  return safe;
+  return clientRun;
 }
 
 export function updateAndBroadcastRun(
   runId: string,
   patch: Partial<RunRecord>,
-  opts?: { preserveUpdatedAt?: boolean }
+  opts?: { preserveUpdatedAt?: boolean; bumpVerdictRevision?: boolean }
 ): RunRecord | undefined {
   const updated = updateRunRecord(runId, patch, opts);
+  if (updated) {
+    broadcastToRun(runId, 'run_status', sanitizeRunForClient(updated));
+  }
+  return updated;
+}
+
+export function updateAndBroadcastRunContext(
+  runId: string,
+  patch: {
+    user_notes?: string;
+    user_images?: string;
+    user_attachments?: string;
+  }
+): RunRecord | undefined {
+  const updated = updateRunContextRecord(runId, patch);
   if (updated) {
     broadcastToRun(runId, 'run_status', sanitizeRunForClient(updated));
   }

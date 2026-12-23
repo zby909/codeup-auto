@@ -2,15 +2,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
-import { normalizePathForCompare, UPLOADS_DIR } from '../config.js';
+import { UPLOADS_DIR } from '../config.js';
 import { isUploadFilenameReferenced } from '../db/index.js';
 import { extractAttachmentFile } from '../uploads/extract.js';
+import {
+  isManagedRegularUploadFile,
+  resolveSafeAnyUploadPath,
+  SAFE_ATTACHMENT_UPLOAD_RE,
+} from '../uploads/supplements.js';
 
 export const uploadsRouter = Router();
-
-const SAFE_IMAGE_RE = /^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|gif|webp)$/i;
-const SAFE_ATTACHMENT_RE =
-  /^[a-zA-Z0-9_-]+\.(html|htm|mhtml|mht|md|txt|json|yaml|yml|csv|sql|xml|log)$/i;
 
 const MIME_TO_EXT: Record<string, string> = {
   'image/png': 'png',
@@ -44,24 +45,8 @@ const ALLOWED_DOC_EXTS = new Set([
   'log',
 ]);
 
-function isManagedRegularUploadFile(fullPath: string): boolean {
-  try {
-    const st = fs.lstatSync(fullPath);
-    if (st.isSymbolicLink() || !st.isFile()) return false;
-    const parentNorm = normalizePathForCompare(path.dirname(fullPath));
-    const uploadsNorm = normalizePathForCompare(UPLOADS_DIR);
-    return parentNorm === uploadsNorm;
-  } catch {
-    return false;
-  }
-}
-
 export function resolveSafeUploadPath(filename: string): string | null {
-  const clean = filename.trim();
-  if (!SAFE_IMAGE_RE.test(clean) && !SAFE_ATTACHMENT_RE.test(clean)) return null;
-  const full = path.join(UPLOADS_DIR, clean);
-  if (!isManagedRegularUploadFile(full)) return null;
-  return full;
+  return resolveSafeAnyUploadPath(filename);
 }
 
 export function resolveAttachmentMeta(filename: string): {
@@ -71,7 +56,7 @@ export function resolveAttachmentMeta(filename: string): {
   extractedText: string;
 } | null {
   const clean = filename.trim();
-  if (!SAFE_ATTACHMENT_RE.test(clean)) return null;
+  if (!SAFE_ATTACHMENT_UPLOAD_RE.test(clean)) return null;
   const rawPath = path.join(UPLOADS_DIR, clean);
   if (!isManagedRegularUploadFile(rawPath)) return null;
 

@@ -385,11 +385,25 @@ export const api = {
     userNotes?: string;
     userImageFiles?: string[];
     userAttachmentFiles?: string[];
+    userImages?: UploadedImage[];
+    userAttachments?: UploadedAttachment[];
   }) =>
     request<{ run: RunRecord }>('/api/runs', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  updateRunContext: (
+    runId: string,
+    payload: {
+      user_notes?: string;
+      user_images?: UploadedImage[];
+      user_attachments?: UploadedAttachment[];
+    }
+  ) =>
+    request<{ ok: boolean; run: RunRecord }>(
+      `/api/runs/${encodeURIComponent(runId)}/context`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
   updateRunVerdict: (runId: string, verdict: TestVerdict) =>
     request<{ ok: boolean; run: RunRecord }>(
       `/api/runs/${encodeURIComponent(runId)}/verdict`,

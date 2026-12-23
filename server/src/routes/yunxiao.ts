@@ -25,7 +25,12 @@ import {
   parseStrictLinkedWorkspacesInput,
   sanitizeLinkedWorkspacePrefs,
 } from '../runners/workspaces.js';
-import { resolveSafeUploadPath } from './uploads.js';
+import {
+  hasPrefsSupplements,
+  hasRunSupplements,
+  normalizeUploadAttachmentsInput,
+  normalizeUploadImagesInput,
+} from '../uploads/supplements.js';
 import {
   createYunxiaoBugWorkitem,
   getIdentity,
@@ -279,12 +284,7 @@ yunxiaoRouter.get('/workitems', async (req, res, next) => {
         latestRun: latestRun ? sanitizeRunForClient(latestRun) : null,
         latestTestRun: latestTestRun ? sanitizeRunForClient(latestTestRun) : null,
         cachedRepoId: p?.repo_id || '',
-        hasCachedContext: Boolean(
-          p &&
-            (p.user_notes.trim() ||
-              (p.user_images && p.user_images !== '[]') ||
-              (p.user_attachments && p.user_attachments !== '[]'))
-        ),
+        hasCachedContext: latestRun ? hasRunSupplements(latestRun) : hasPrefsSupplements(p),
       };
     });
 
@@ -299,11 +299,17 @@ yunxiaoRouter.get('/workitems', async (req, res, next) => {
   }
 });
 
-function parseValidUploadList<T extends { filename?: string }>(rawJson: string): T[] {
+function parseStoredPrefsImages(rawJson: string) {
   try {
-    const arr = JSON.parse(rawJson || '[]') as T[];
-    if (!Array.isArray(arr)) return [];
-    return arr.filter((x) => x && typeof x.filename === 'string' && resolveSafeUploadPath(x.filename));
+    return normalizeUploadImagesInput(JSON.parse(rawJson || '[]'));
+  } catch {
+    return [];
+  }
+}
+
+function parseStoredPrefsAttachments(rawJson: string) {
+  try {
+    return normalizeUploadAttachmentsInput(JSON.parse(rawJson || '[]'));
   } catch {
     return [];
   }
@@ -358,12 +364,7 @@ yunxiaoRouter.get('/testhub/repos/:repoId/testcases', async (req, res, next) => 
         latestRun: latestRun ? sanitizeRunForClient(latestRun) : null,
         latestTestRun: latestTestRun ? sanitizeRunForClient(latestTestRun) : null,
         cachedRepoId: p?.repo_id || '',
-        hasCachedContext: Boolean(
-          p &&
-            (p.user_notes.trim() ||
-              (p.user_images && p.user_images !== '[]') ||
-              (p.user_attachments && p.user_attachments !== '[]'))
-        ),
+        hasCachedContext: latestRun ? hasRunSupplements(latestRun) : hasPrefsSupplements(p),
       };
     });
 
@@ -414,8 +415,8 @@ yunxiaoRouter.get('/workitems/:workitemId', async (req, res, next) => {
           review_dialogue_mode: rawPrefs.review_dialogue_mode || '',
           review_custom_prompt: rawPrefs.review_custom_prompt || '',
           user_notes: rawPrefs.user_notes,
-          user_images: parseValidUploadList(rawPrefs.user_images),
-          user_attachments: parseValidUploadList(rawPrefs.user_attachments),
+          user_images: parseStoredPrefsImages(rawPrefs.user_images),
+          user_attachments: parseStoredPrefsAttachments(rawPrefs.user_attachments),
           updated_at: rawPrefs.updated_at,
         }
       : null;
@@ -497,11 +498,25 @@ yunxiaoRouter.put('/workitems/:workitemId/prefs', (req, res) => {
       return;
     }
   }
-  if (Array.isArray(body.user_images)) {
-    patch.user_images = JSON.stringify(body.user_images);
+  if (Object.prototype.hasOwnProperty.call(body, 'user_images')) {
+    try {
+      patch.user_images = JSON.stringify(
+        normalizeUploadImagesInput(body.user_images, { strict: true })
+      );
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
   }
-  if (Array.isArray(body.user_attachments)) {
-    patch.user_attachments = JSON.stringify(body.user_attachments);
+  if (Object.prototype.hasOwnProperty.call(body, 'user_attachments')) {
+    try {
+      patch.user_attachments = JSON.stringify(
+        normalizeUploadAttachmentsInput(body.user_attachments, { strict: true })
+      );
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
   }
   const saved = upsertWorkitemPrefs(req.params.workitemId, patch);
 
