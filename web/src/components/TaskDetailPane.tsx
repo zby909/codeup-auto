@@ -75,7 +75,7 @@ export const DEFAULT_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
   },
   {
     label: '浏览器测试复用调试端口',
-    text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
+    text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用或点击登录即可，一般无需新开空白浏览器或让用户手动重新登录。',
     source: 'system',
   },
 ];
@@ -93,7 +93,7 @@ export const DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
   },
   {
     label: '浏览器测试复用调试端口',
-    text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
+    text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用或点击登录即可，一般无需新开空白浏览器或让用户手动重新登录。',
     source: 'system',
   },
   {

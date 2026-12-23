@@ -402,7 +402,9 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
       if (!aborted && exitCode === 0 && fs.existsSync(lastMsgFile)) {
         try {
           const fromFile = fs.readFileSync(lastMsgFile, 'utf8').trim();
-          if (fromFile && fromFile !== lastSummary) {
+          const normFile = fromFile.replace(/\r\n/g, '\n');
+          const normLast = lastSummary.trim().replace(/\r\n/g, '\n');
+          if (fromFile && normFile !== normLast) {
             lastSummary = fromFile;
             params.onSummary(fromFile);
             params.onEvent({ kind: 'message', title: 'Codex 回复', content: fromFile });

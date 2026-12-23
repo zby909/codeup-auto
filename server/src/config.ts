@@ -264,6 +264,12 @@ export interface QuickPromptPreset {
   source?: QuickPromptSource;
 }
 
+const LEGACY_BROWSER_REUSE_PRESET_LABEL = '浏览器测试复用调试端口';
+const LEGACY_BROWSER_REUSE_PRESET_TEXT =
+  '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。';
+const CURRENT_BROWSER_REUSE_PRESET_TEXT =
+  '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用或点击登录即可，一般无需新开空白浏览器或让用户手动重新登录。';
+
 export const DEFAULT_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
   {
     label: '仅前端（接口先 Mock）',
@@ -276,8 +282,8 @@ export const DEFAULT_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
     source: 'system',
   },
   {
-    label: '浏览器测试复用调试端口',
-    text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
+    label: LEGACY_BROWSER_REUSE_PRESET_LABEL,
+    text: CURRENT_BROWSER_REUSE_PRESET_TEXT,
     source: 'system',
   },
 ];
@@ -328,8 +334,8 @@ export const DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
     source: 'system',
   },
   {
-    label: '浏览器测试复用调试端口',
-    text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
+    label: LEGACY_BROWSER_REUSE_PRESET_LABEL,
+    text: CURRENT_BROWSER_REUSE_PRESET_TEXT,
     source: 'system',
   },
   {
@@ -406,14 +412,20 @@ export function parseQuickPromptPresets(
           rawSrc === 'system' || rawSrc === 'custom' ? rawSrc : undefined;
         const label = item.label.trim().slice(0, 40);
         let text = item.text.trim().slice(0, 1000);
-        // Seamlessly migrate only the exact untouched legacy built-in testcase screenshot preset
+        // Seamlessly migrate only exact untouched legacy built-in presets
         // (preserving any custom or user-edited presets untouched).
-        if (
-          source !== 'custom' &&
-          label === LEGACY_TESTCASE_SCREENSHOT_PRESET_LABEL &&
-          text === LEGACY_TESTCASE_SCREENSHOT_PRESET_TEXT
-        ) {
-          text = CURRENT_TESTCASE_SCREENSHOT_PRESET_TEXT;
+        if (source !== 'custom') {
+          if (
+            label === LEGACY_TESTCASE_SCREENSHOT_PRESET_LABEL &&
+            text === LEGACY_TESTCASE_SCREENSHOT_PRESET_TEXT
+          ) {
+            text = CURRENT_TESTCASE_SCREENSHOT_PRESET_TEXT;
+          } else if (
+            label === LEGACY_BROWSER_REUSE_PRESET_LABEL &&
+            text === LEGACY_BROWSER_REUSE_PRESET_TEXT
+          ) {
+            text = CURRENT_BROWSER_REUSE_PRESET_TEXT;
+          }
         }
         return {
           label,

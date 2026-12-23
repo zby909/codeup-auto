@@ -3042,6 +3042,25 @@ test('Managed Run Screenshots Dir: symlink/file/overlap rejection, Codex resume 
         text: '严格按用例的前置条件、操作步骤与预期结果逐条实测，关键页面状态和失败现场必须截图保存到当前工作目录，并在结果表格中逐条附截图链接。',
         source: 'custom',
       },
+      {
+        label: '浏览器测试复用调试端口',
+        text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
+        source: 'system',
+      },
+      {
+        label: '浏览器测试复用调试端口',
+        text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
+      },
+      {
+        label: '浏览器测试复用调试端口',
+        text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（9224 专属配置）。',
+        source: 'system',
+      },
+      {
+        label: '浏览器测试复用调试端口',
+        text: '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用即可，无需新开空白浏览器或重新登录。',
+        source: 'custom',
+      },
     ])
   );
   assert.equal(migratedPresets[0].text.includes('当前工作目录'), false);
@@ -3051,6 +3070,24 @@ test('Managed Run Screenshots Dir: symlink/file/overlap rejection, Codex resume 
     'user-edited system preset must remain verbatim untouched'
   );
   assert.equal(migratedPresets[2].text.includes('当前工作目录'), true, 'custom presets must never be overwritten');
+  const expectedBrowserPresetText =
+    '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（DevTools / CDP debugger 端口）；该浏览器一般已有登录态，直接复用或点击登录即可，一般无需新开空白浏览器或让用户手动重新登录。';
+  assert.equal(migratedPresets[3].text, expectedBrowserPresetText);
+  assert.equal(
+    migratedPresets[4].text,
+    expectedBrowserPresetText,
+    'legacy system preset without explicit source should also migrate seamlessly'
+  );
+  assert.equal(
+    migratedPresets[5].text,
+    '如需使用浏览器进行页面测试或复现，请优先连接本机已打开的浏览器调试端口（9224 专属配置）。',
+    'user-edited browser system preset must remain untouched'
+  );
+  assert.equal(
+    migratedPresets[6].text.includes('直接复用即可，无需新开空白浏览器或重新登录。'),
+    true,
+    'custom browser reuse preset must never be overwritten'
+  );
 
   // 5. Managed screenshotsDir: PNG appears in screenshots API (CSV/ZIP excluded), previewable even after worktree cleaned, external file stays 403!
   const pngMagic = Buffer.from([

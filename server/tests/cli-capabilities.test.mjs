@@ -4,6 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  createAgyStreamProcessor,
+  extractUnemittedAgyResultResponse,
+} from '../dist/runners/agy.js';
+import {
   parseCodexMcpServersToml,
   parseCodexPluginsToml,
   parseSkillFrontmatter,
@@ -431,4 +435,175 @@ test('scanCliGlobalCapabilities scans claude skills, installed_plugins.json, and
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
+});
+
+test('extractUnemittedAgyResultResponse deduplicates single/multi-step concatenated agy result.response accurately', () => {
+  assert.equal(extractUnemittedAgyResultResponse('   ', ['a']), '');
+  assert.equal(extractUnemittedAgyResultResponse('直接结果\n', []), '直接结果');
+
+  const msg1 = '已移除 engineRunId 的类型定义，正在运行全量单元测试。';
+  const msg2 = '单元测试（114 / 114）均已通过，正在完成浏览器实测。';
+  const msg3 = '已同步移除 engineRunId（全仓 0 残留）：\n- system-log.ts\n- log-display.ts';
+
+  // Single-step exact match (including CRLF/whitespace normalization)
+  assert.equal(extractUnemittedAgyResultResponse(`${msg3.replace(/\n/g, '\r\n')}\r\n`, [msg3]), '');
+
+  // Multi-step zero-separator concatenation (exact real-world agy CLI behavior)
+  assert.equal(extractUnemittedAgyResultResponse(`${msg1}${msg2}${msg3}`, [msg1, msg2, msg3]), '');
+
+  // Multi-step newline-separated concatenation
+  assert.equal(extractUnemittedAgyResultResponse(`${msg1}\n\n${msg2}\n${msg3}`, [msg1, msg2, msg3]), '');
+
+  // Contiguous suffix concatenation (e.g. msg2 + msg3)
+  assert.equal(extractUnemittedAgyResultResponse(`${msg2}${msg3}`, [msg1, msg2, msg3]), '');
+
+  // Un-emitted trailing reply appended after already-emitted progress steps
+  assert.equal(extractUnemittedAgyResultResponse(`${msg1}${msg2}${msg3}`, [msg1, msg2]), msg3);
+  assert.equal(extractUnemittedAgyResultResponse(`${msg1}\n${msg2}\n\n${msg3}`, [msg1, msg2]), msg3);
+
+  // Completely independent fallback summary
+  assert.equal(extractUnemittedAgyResultResponse('全新兜底结论', [msg1]), '全新兜底结论');
+
+  // Short trailing emitted step must NOT chop an unrelated new result sentence
+  assert.equal(
+    extractUnemittedAgyResultResponse('OK, here is the final report', ['步骤一', 'OK']),
+    'OK, here is the final report'
+  );
+});
+
+test('createAgyStreamProcessor avoids duplicate final reply card and preserves clean summary across multi-step turns', () => {
+  const events = [];
+  const summaries = [];
+  const deltas = [];
+  const sessions = [];
+
+  const runProcessor = (lines) => {
+    events.length = 0;
+    summaries.length = 0;
+    deltas.length = 0;
+    sessions.length = 0;
+    const proc = createAgyStreamProcessor({
+      startedAt: Date.now() - 1000,
+      concreteModel: 'gemini-4-neon-xhigh',
+      effectiveEffort: 'xhigh',
+      onSessionId: (sid) => sessions.push(sid),
+      onEvent: (ev) => events.push(ev),
+      onStreamDelta: (d) => deltas.push(d),
+      onSummary: (s) => summaries.push(s),
+    });
+    for (const line of lines) {
+      proc.handleLine(typeof line === 'string' ? line : JSON.stringify(line));
+    }
+    return proc.getState();
+  };
+
+  // 1. Multi-step turn with concatenated result.response -> emits 3 replies (NOT 4), clean lastSummary = msg3
+  const m1 = '已移除 engineRunId，正在运行测试。';
+  const m2 = '单元测试通过，正在浏览器实测。';
+  const m3 = '已同步移除 engineRunId：\n- 完成验证';
+  const state1 = runProcessor([
+    { event: 'init', conversation_id: 'conv-1', init: { model: 'gemini-4-neon-xhigh' } },
+    { event: 'step_update', step_update: { step_index: 5, step_type: 'agent_response', state: 'ACTIVE', text_delta: m1 } },
+    { event: 'step_update', step_update: { step_index: 5, step_type: 'agent_response', state: 'DONE' } },
+    // Duplicate DONE for step 5 must be ignored
+    { event: 'step_update', step_update: { step_index: 5, step_type: 'agent_response', state: 'DONE', text_delta: m1 } },
+    { event: 'step_update', step_update: { step_index: 8, step_type: 'agent_response', state: 'ACTIVE', text_delta: m2 } },
+    { event: 'step_update', step_update: { step_index: 8, step_type: 'agent_response', state: 'DONE' } },
+    { event: 'step_update', step_update: { step_index: 12, step_type: 'agent_response', state: 'ACTIVE', text_delta: m3 } },
+    { event: 'step_update', step_update: { step_index: 12, step_type: 'agent_response', state: 'DONE' } },
+    { event: 'result', result: { conversation_id: 'conv-1', status: 'SUCCESS', response: `${m1}${m2}${m3}` } },
+  ]);
+  const msgEvents1 = events.filter((e) => e.kind === 'message');
+  assert.deepEqual(
+    msgEvents1.map((e) => e.content),
+    [m1, m2, m3]
+  );
+  assert.equal(state1.lastSummary, m3);
+  assert.equal(summaries[summaries.length - 1], m3);
+
+  // 2. Unfinished streaming step (missing DONE) + concatenated result.response -> emits ONLY un-emitted tail & closes delta
+  const state2 = runProcessor([
+    { event: 'step_update', step_update: { step_index: 2, step_type: 'agent_response', state: 'ACTIVE', text_delta: m1 } },
+    { event: 'step_update', step_update: { step_index: 2, step_type: 'agent_response', state: 'DONE' } },
+    { event: 'step_update', step_update: { step_index: 4, step_type: 'agent_response', state: 'ACTIVE', text_delta: m3 } },
+    { event: 'result', result: { status: 'SUCCESS', response: `${m1}${m3}` } },
+  ]);
+  assert.deepEqual(
+    events.filter((e) => e.kind === 'message').map((e) => e.content),
+    [m1, m3]
+  );
+  assert.equal(state2.lastSummary, m3);
+  assert.ok(
+    deltas.some((d) => d.stepKey === 'agy-4' && d.done === true),
+    'dangling stream delta must be closed on result'
+  );
+
+  // 3. Unfinished streaming step + empty result.response -> flushes buffered step once
+  const state3 = runProcessor([
+    { event: 'step_update', step_update: { step_index: 3, step_type: 'agent_response', state: 'ACTIVE', text_delta: m3 } },
+    { event: 'result', result: { status: 'SUCCESS', response: '' } },
+  ]);
+  assert.deepEqual(
+    events.filter((e) => e.kind === 'message').map((e) => e.content),
+    [m3]
+  );
+  assert.equal(state3.lastSummary, m3);
+
+  // 4. Result-only turn (no step_update) -> emits result.response once
+  const state4 = runProcessor([
+    { event: 'result', result: { status: 'SUCCESS', response: m3 } },
+  ]);
+  assert.deepEqual(
+    events.filter((e) => e.kind === 'message').map((e) => e.content),
+    [m3]
+  );
+  assert.equal(state4.lastSummary, m3);
+
+  // 5. Failed result with unfinished ACTIVE delta + empty response MUST NOT promote partial text to message or summary
+  const state5 = runProcessor([
+    { event: 'step_update', step_update: { step_index: 1, step_type: 'agent_response', state: 'ACTIVE', text_delta: m1 } },
+    { event: 'step_update', step_update: { step_index: 1, step_type: 'agent_response', state: 'DONE' } },
+    { event: 'step_update', step_update: { step_index: 3, step_type: 'agent_response', state: 'ACTIVE', text_delta: '最终验证结果为' } },
+    { event: 'result', result: { status: 'ERROR', error: 'model stream aborted', response: '' } },
+  ]);
+  assert.deepEqual(
+    events.filter((e) => e.kind === 'message').map((e) => e.content),
+    [m1],
+    'unfinished partial delta must NOT be emitted as a formal reply on failed result'
+  );
+  assert.equal(state5.lastSummary, m1, 'previous completed summary must be preserved on failed result');
+  assert.equal(summaries[summaries.length - 1], m1);
+  assert.equal(state5.terminalError, 'model stream aborted');
+  assert.ok(
+    deltas.some((d) => d.stepKey === 'agy-3' && d.done === true),
+    'unfinished stream delta must still be closed on failed result'
+  );
+
+  // 6. Failed result carrying response text MUST NOT emit assistant reply or overwrite valid summary
+  const state6 = runProcessor([
+    { event: 'step_update', step_update: { step_index: 1, step_type: 'agent_response', state: 'ACTIVE', text_delta: m1 } },
+    { event: 'step_update', step_update: { step_index: 1, step_type: 'agent_response', state: 'DONE' } },
+    { event: 'result', result: { status: 'FAILED', error: '', response: '部分中断内容' } },
+  ]);
+  assert.deepEqual(
+    events.filter((e) => e.kind === 'message').map((e) => e.content),
+    [m1]
+  );
+  assert.equal(state6.lastSummary, m1);
+  assert.equal(state6.terminalError, '部分中断内容');
+  assert.ok(events.some((e) => e.kind === 'error' && e.content === '部分中断内容'));
+
+  // 7. First DONE carrying final text_delta emits complete message once, and out-of-order pending steps flush in step_index order
+  const state7 = runProcessor([
+    { event: 'step_update', step_update: { step_index: 2, step_type: 'agent_response', state: 'ACTIVE', text_delta: '前半段' } },
+    { event: 'step_update', step_update: { step_index: 2, step_type: 'agent_response', state: 'DONE', text_delta: '后半段' } },
+    { event: 'step_update', step_update: { step_index: 9, step_type: 'agent_response', state: 'ACTIVE', text_delta: '步骤9' } },
+    { event: 'step_update', step_update: { step_index: 5, step_type: 'agent_response', state: 'ACTIVE', text_delta: '步骤5' } },
+    { event: 'result', result: { status: 'SUCCESS', response: '' } },
+  ]);
+  assert.deepEqual(
+    events.filter((e) => e.kind === 'message').map((e) => e.content),
+    ['前半段后半段', '步骤5', '步骤9']
+  );
+  assert.equal(state7.lastSummary, '步骤9');
 });
