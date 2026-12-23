@@ -2,7 +2,13 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DATA_DIR, maskSecret, normalizePathForCompare, RUN_ASSETS_DIR } from '../config.js';
+import {
+  DATA_DIR,
+  maskSecret,
+  normalizePathForCompare,
+  RUN_ASSETS_DIR,
+  WORKTREES_DIR,
+} from '../config.js';
 import {
   listRunWorkspaces,
   type RunEventRecord,
@@ -10,6 +16,32 @@ import {
   type TestEnvProfileRecord,
 } from '../db/index.js';
 import { parseLocalFileHref } from '../git/local-files.js';
+import {
+  getWorktreeRegistryEntry,
+  isManagedContainerPath,
+  isManagedWorktreePath,
+  isWorktreesRootSafeDirectory,
+  readManagedContainerMarker,
+} from '../git/worktree-registry.js';
+import {
+  areAllSegmentsNonSymlinkDirs,
+  ensureRunScreenshotsDir,
+  getVerifiedRunAssetsDir,
+  getVerifiedRunAssetsRoot,
+  getVerifiedRunScreenshotsDir,
+  hasUnsafeRunScreenshotsDir,
+  isLexicalPathInsideRoot,
+  isNonSymlinkDirectory,
+  isPathInsideRoot,
+  SAFE_RUN_ID_RE,
+} from '../run-assets.js';
+
+export {
+  ensureRunScreenshotsDir,
+  getVerifiedRunAssetsDir,
+  getVerifiedRunAssetsRoot,
+  getVerifiedRunScreenshotsDir,
+};
 
 export type TestBrowserMode = 'fresh_headed' | 'fresh_headless' | 'cdp_reuse';
 export type TestAuthType = 'none' | 'storage' | 'credentials';
@@ -1076,12 +1108,6 @@ export const MAX_EMBED_BUG_IMAGES = 4;
 export const MAX_SINGLE_BUG_IMAGE_BYTES = 900 * 1024;
 export const MAX_TOTAL_BUG_IMAGE_BYTES = 3 * 1024 * 1024;
 
-function isPathInsideRoot(candidateReal: string, rootReal: string): boolean {
-  const c = normalizePathForCompare(candidateReal);
-  const r = normalizePathForCompare(rootReal).replace(/[\\/]+$/, '');
-  return c === r || c.startsWith(`${r}/`) || c.startsWith(`${r}\\`);
-}
-
 function detectImageMimeFromMagicBytes(buf: Buffer): string | null {
   if (buf.length < 4) return null;
   // PNG: 89 50 4E 47
@@ -1111,137 +1137,274 @@ function detectImageMimeFromMagicBytes(buf: Buffer): string | null {
   return null;
 }
 
-function isNonSymlinkDirectory(dirPath: string): boolean {
-  if (!dirPath) return false;
+type ManagedDirOwnershipResult =
+  | { kind: 'ok'; realDir: string }
+  | { kind: 'missing' }
+  | { kind: 'blocked'; blockedPaths: string[] };
+
+function collectBlockedPaths(rawPath: string): string[] {
+  const out: string[] = [];
+  const resolved = path.resolve(rawPath);
+  out.push(resolved);
   try {
-    const lst = fs.lstatSync(dirPath);
-    return !lst.isSymbolicLink() && lst.isDirectory();
+    const real = fs.realpathSync(resolved);
+    if (normalizePathForCompare(real) !== normalizePathForCompare(resolved)) {
+      out.push(real);
+    }
   } catch {
-    return false;
+    // symlink target or broken path may not resolve
+  }
+  return out;
+}
+
+/**
+ * Single fail-closed ownership & symlink verifier for run directories shared across
+ * screenshot scanning, bug embedding, and Explorer directory opening.
+ */
+function validateRunDirectoryOwnership(
+  run: RunRecord,
+  candidateDir: string,
+  mode: 'container' | 'worktree' | 'direct' | 'non_git' | 'scratch',
+  repoLocalPath?: string
+): ManagedDirOwnershipResult {
+  const trimmed = (candidateDir || '').trim();
+  if (!trimmed) return { kind: 'missing' };
+  let lst: fs.Stats;
+  try {
+    lst = fs.lstatSync(trimmed);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === 'ENOENT' ? { kind: 'missing' } : { kind: 'blocked', blockedPaths: collectBlockedPaths(trimmed) };
+  }
+  const resolved = path.resolve(trimmed);
+  if (lst.isSymbolicLink() || !lst.isDirectory()) {
+    return { kind: 'blocked', blockedPaths: collectBlockedPaths(resolved) };
+  }
+  const isScratchOrAssets =
+    mode === 'scratch' ||
+    run.repo_id === '__testcase_scratch__' ||
+    isLexicalPathInsideRoot(resolved, path.resolve(RUN_ASSETS_DIR)) ||
+    isPathInsideRoot(resolved, path.resolve(RUN_ASSETS_DIR));
+
+  try {
+    if (isScratchOrAssets) {
+      if (!SAFE_RUN_ID_RE.test(run.id)) {
+        return { kind: 'blocked', blockedPaths: collectBlockedPaths(resolved) };
+      }
+      const verifiedRunDir = getVerifiedRunAssetsDir(run.id);
+      if (!verifiedRunDir) {
+        return { kind: 'blocked', blockedPaths: collectBlockedPaths(resolved) };
+      }
+      if (!areAllSegmentsNonSymlinkDirs(RUN_ASSETS_DIR, resolved)) {
+        return { kind: 'blocked', blockedPaths: collectBlockedPaths(resolved) };
+      }
+      const realDir = fs.realpathSync(resolved);
+      if (!isPathInsideRoot(realDir, verifiedRunDir)) {
+        return { kind: 'blocked', blockedPaths: collectBlockedPaths(resolved) };
+      }
+      return { kind: 'ok', realDir };
+    }
+
+    if (mode === 'container') {
+      const wtRoot = isWorktreesRootSafeDirectory();
+      if (!wtRoot.ok || !isManagedContainerPath(resolved)) {
+        return { kind: 'blocked', blockedPaths: collectBlockedPaths(resolved) };
+      }
+      // Fail-closed: managed ws-* container MUST carry a valid non-symlink marker owned by THIS run
+      const marker = readManagedContainerMarker(resolved);
+      if (!marker || marker.runId !== run.id) {
+        return { kind: 'blocked', blockedPaths: collectBlockedPaths(resolved) };
+      }
+      const realDir = fs.realpathSync(resolved);
+      if (!isPathInsideRoot(realDir, fs.realpathSync(WORKTREES_DIR))) {
+        return { kind: 'blocked', blockedPaths: collectBlockedPaths(resolved) };
+      }
+      return { kind: 'ok', realDir };
+    }
+
+    if (mode === 'worktree') {
+      const wtRoot = isWorktreesRootSafeDirectory();
+      if (!wtRoot.ok || !isManagedWorktreePath(resolved, repoLocalPath)) {
+        return { kind: 'blocked', blockedPaths: collectBlockedPaths(resolved) };
+      }
+      if (!areAllSegmentsNonSymlinkDirs(WORKTREES_DIR, resolved)) {
+        return { kind: 'blocked', blockedPaths: collectBlockedPaths(resolved) };
+      }
+      // Fail-closed: managed Git worktree MUST have a valid worktree-registry entry owned by THIS run
+      const regEntry = getWorktreeRegistryEntry(resolved);
+      if (!regEntry || regEntry.runId !== run.id) {
+        return { kind: 'blocked', blockedPaths: collectBlockedPaths(resolved) };
+      }
+      const realDir = fs.realpathSync(resolved);
+      if (!isPathInsideRoot(realDir, fs.realpathSync(WORKTREES_DIR))) {
+        return { kind: 'blocked', blockedPaths: collectBlockedPaths(resolved) };
+      }
+      return { kind: 'ok', realDir };
+    }
+
+    // Direct or non-Git user-bound workspace directory (already verified non-symlink directory)
+    return { kind: 'ok', realDir: fs.realpathSync(resolved) };
+  } catch {
+    return { kind: 'blocked', blockedPaths: collectBlockedPaths(resolved) };
   }
 }
 
 /**
- * Resolve verified non-symlink screenshot root directories belonging strictly to THIS run
- * (`worktree_path` + `run-assets/<runId>/screenshots`), rejecting root symlinks/junctions
- * and verifying managed `run-assets` paths stay under `RUN_ASSETS_DIR`.
+ * Unified verified workspace & screenshot root resolver shared across screenshot scanning,
+ * bug embedding, and Explorer directory opening.
+ * Note: `verifiedContainerDir` (`ws-*`) is intentionally kept SEPARATE from `workspaceRoots`/`allRoots`
+ * so a valid parent container can NEVER re-authorize a rejected child worktree or rogue subdirectory.
  */
-function resolveStrictRunScreenshotRoots(run: RunRecord): {
+export function resolveStrictRunScreenshotRoots(
+  run: RunRecord,
+  repoLocalPath?: string
+): {
   worktreeRoot: string | null;
   workspaceRoots: string[];
+  verifiedContainerDir: string | null;
   screenshotsRoot: string | null;
+  blockedWorkspaceDirs: string[];
+  sawBlocked: boolean;
+  isMultiWs: boolean;
   allRoots: string[];
 } {
   let worktreeRoot: string | null = null;
   const workspaceRoots: string[] = [];
   const seenWorkspaceNorms = new Set<string>();
-  let screenshotsRoot: string | null = null;
-  let realRunAssetsRoot: string | null = null;
-  if (fs.existsSync(RUN_ASSETS_DIR)) {
-    try {
-      realRunAssetsRoot = fs.realpathSync(RUN_ASSETS_DIR);
-    } catch {
-      realRunAssetsRoot = null;
+  const blockedWorkspaceDirs: string[] = [];
+  const seenBlockedNorms = new Set<string>();
+  const screenshotsRoot = getVerifiedRunScreenshotsDir(run.id);
+  let sawBlocked = !screenshotsRoot && hasUnsafeRunScreenshotsDir(run.id);
+
+  const addValidWorkspace = (realDir: string) => {
+    const norm = normalizePathForCompare(realDir);
+    if (!seenWorkspaceNorms.has(norm)) {
+      seenWorkspaceNorms.add(norm);
+      workspaceRoots.push(realDir);
     }
-  }
-
-  const runAssetsRunDir = path.join(RUN_ASSETS_DIR, run.id);
-  const runScreenshotsDir = path.join(runAssetsRunDir, 'screenshots');
-  const isScratch = run.repo_id === '__testcase_scratch__';
-
-  const tryAcceptWorkspaceDir = (candidateDir: string): string | null => {
-    if (!candidateDir || !isNonSymlinkDirectory(candidateDir)) return null;
-    try {
-      const resolvedWt = path.resolve(candidateDir);
-      const wtParent = path.dirname(resolvedWt);
-      const isUnderRunAssets = isPathInsideRoot(resolvedWt, path.resolve(RUN_ASSETS_DIR));
-      // For scratch sandboxes (which ALWAYS live under RUN_ASSETS_DIR/<runId>) and any path under
-      // RUN_ASSETS_DIR, strictly verify both parent & workspace are real non-symlink directories
-      // contained inside THIS run's managed asset directory (no external bypass).
-      const parentSafe =
-        !isScratch && !isUnderRunAssets
-          ? true
-          : isNonSymlinkDirectory(wtParent) &&
-            Boolean(realRunAssetsRoot) &&
-            isPathInsideRoot(fs.realpathSync(wtParent), path.join(realRunAssetsRoot!, run.id)) &&
-            isPathInsideRoot(fs.realpathSync(resolvedWt), path.join(realRunAssetsRoot!, run.id));
-      if (!parentSafe) return null;
-      const realWt = fs.realpathSync(resolvedWt);
-      if (
-        (!isScratch && !isUnderRunAssets) ||
-        normalizePathForCompare(path.dirname(realWt)) ===
-          normalizePathForCompare(fs.realpathSync(wtParent))
-      ) {
-        const norm = normalizePathForCompare(realWt);
-        if (!seenWorkspaceNorms.has(norm)) {
-          seenWorkspaceNorms.add(norm);
-          workspaceRoots.push(realWt);
-        }
-        return realWt;
+    if (!worktreeRoot) {
+      worktreeRoot = realDir;
+    }
+  };
+  const addBlockedPaths = (paths: string[]) => {
+    sawBlocked = true;
+    for (const p of paths) {
+      const norm = normalizePathForCompare(p);
+      if (norm && !seenBlockedNorms.has(norm)) {
+        seenBlockedNorms.add(norm);
+        blockedWorkspaceDirs.push(p);
       }
-    } catch {
-      return null;
     }
-    return null;
   };
 
-  worktreeRoot = tryAcceptWorkspaceDir(run.worktree_path);
+  const workspaces = listRunWorkspaces(run.id);
+  const isMultiWs = workspaces.length > 1 || Boolean(run.workspace_root_path);
+
+  let verifiedContainerDir: string | null = null;
   if (run.workspace_root_path) {
-    tryAcceptWorkspaceDir(run.workspace_root_path);
-  }
-  for (const ws of listRunWorkspaces(run.id)) {
-    // P0-02: worktree-mode workspaces MUST NOT fall back to source_path after cleanup
-    const dir =
-      ws.workspace_mode === 'worktree'
-        ? (ws.worktree_path || '').trim()
-        : (ws.worktree_path || ws.source_path || '').trim();
-    if (dir) {
-      const accepted = tryAcceptWorkspaceDir(dir);
-      if (!worktreeRoot && accepted) {
-        worktreeRoot = accepted;
-      }
+    const cCheck = validateRunDirectoryOwnership(run, run.workspace_root_path, 'container', repoLocalPath);
+    if (cCheck.kind === 'ok') {
+      verifiedContainerDir = cCheck.realDir;
+    } else if (cCheck.kind === 'blocked') {
+      addBlockedPaths(cCheck.blockedPaths);
     }
   }
 
-  if (
-    isNonSymlinkDirectory(runAssetsRunDir) &&
-    isNonSymlinkDirectory(runScreenshotsDir) &&
-    realRunAssetsRoot
-  ) {
-    try {
-      const realShotDir = fs.realpathSync(runScreenshotsDir);
-      if (isPathInsideRoot(realShotDir, path.join(realRunAssetsRoot, run.id))) {
-        screenshotsRoot = realShotDir;
+  if (workspaces.length > 0) {
+    for (const ws of workspaces) {
+      // P0-02: worktree-mode workspaces MUST NOT fall back to source_path after cleanup
+      const dir =
+        ws.workspace_mode === 'worktree'
+          ? (ws.worktree_path || '').trim()
+          : (ws.worktree_path || ws.source_path || '').trim();
+      if (!dir) continue;
+      const mode: 'worktree' | 'direct' | 'non_git' | 'scratch' =
+        run.repo_id === '__testcase_scratch__'
+          ? 'scratch'
+          : ws.workspace_mode === 'worktree'
+            ? 'worktree'
+            : ws.is_git
+              ? 'direct'
+              : 'non_git';
+      const check = validateRunDirectoryOwnership(run, dir, mode, ws.source_path || repoLocalPath);
+      if (check.kind === 'ok') {
+        addValidWorkspace(check.realDir);
+      } else if (check.kind === 'blocked') {
+        addBlockedPaths(check.blockedPaths);
       }
-    } catch {
-      screenshotsRoot = null;
+    }
+  } else if (run.worktree_path) {
+    const mode: 'worktree' | 'direct' | 'scratch' =
+      run.repo_id === '__testcase_scratch__'
+        ? 'scratch'
+        : run.workspace_mode === 'worktree'
+          ? 'worktree'
+          : 'direct';
+    const check = validateRunDirectoryOwnership(run, run.worktree_path, mode, repoLocalPath);
+    if (check.kind === 'ok') {
+      addValidWorkspace(check.realDir);
+    } else if (check.kind === 'blocked') {
+      addBlockedPaths(check.blockedPaths);
     }
   }
+
+  // Exclude any workspace or container falling inside an explicitly blocked directory
+  // (e.g. a child worktree sitting under a rejected/corrupt/foreign ws-* parent container).
+  const isInsideBlocked = (dirPath: string): boolean =>
+    blockedWorkspaceDirs.some(
+      (b) => isLexicalPathInsideRoot(dirPath, b) || isPathInsideRoot(dirPath, b)
+    );
+  const filteredWorkspaceRoots: string[] = [];
+  for (const wsDir of workspaceRoots) {
+    if (isInsideBlocked(wsDir)) {
+      addBlockedPaths([wsDir]);
+      continue;
+    }
+    filteredWorkspaceRoots.push(wsDir);
+  }
+  if (verifiedContainerDir && isInsideBlocked(verifiedContainerDir)) {
+    verifiedContainerDir = null;
+  }
+  worktreeRoot = filteredWorkspaceRoots[0] || null;
 
   const allRoots = [
-    ...workspaceRoots,
+    ...filteredWorkspaceRoots,
     ...(screenshotsRoot ? [screenshotsRoot] : []),
   ];
-  return { worktreeRoot, workspaceRoots, screenshotsRoot, allRoots };
+  return {
+    worktreeRoot,
+    workspaceRoots: filteredWorkspaceRoots,
+    verifiedContainerDir,
+    screenshotsRoot,
+    blockedWorkspaceDirs,
+    sawBlocked,
+    isMultiWs,
+    allRoots,
+  };
 }
 
 /**
  * Strictly validate that a screenshot path belongs to THIS run's own execution workspace
  * or dedicated `run-assets/<runId>/screenshots` directory (never global uploads, system tmp,
- * original task input `images/`, `private/`, or symlinks/junctions escaping the run).
+ * original task input `images/`, `private/`, rejected child worktrees, non-files/empty files,
+ * or symlinks/junctions escaping the run).
  */
 function resolveStrictRunScreenshotPath(
   run: RunRecord,
-  rawHref: string
+  rawHref: string,
+  repoLocalPath?: string
 ): { ok: true; filePath: string } | { ok: false; error: string } {
   const parsed = parseLocalFileHref(rawHref);
   if (!parsed || !parsed.filePath) {
     return { ok: false, error: '无效的本地截图路径' };
   }
   const cleanRaw = parsed.filePath;
-  const { allRoots: allowedRoots } = resolveStrictRunScreenshotRoots(run);
+  const { allRoots: allowedRoots, blockedWorkspaceDirs } = resolveStrictRunScreenshotRoots(
+    run,
+    repoLocalPath
+  );
   if (allowedRoots.length === 0) {
-    return { ok: false, error: '当前运行工作目录不存在或已被清理' };
+    return { ok: false, error: '当前运行工作目录不存在、已被清理或未通过安全校验' };
   }
 
   const candidatePaths: string[] = [];
@@ -1273,6 +1436,26 @@ function resolveStrictRunScreenshotPath(
       real = fs.realpathSync(cand);
     } catch {
       continue;
+    }
+    const resolvedCand = path.resolve(cand);
+    if (
+      blockedWorkspaceDirs.some(
+        (b) =>
+          isLexicalPathInsideRoot(resolvedCand, b) ||
+          isPathInsideRoot(real, b) ||
+          isPathInsideRoot(resolvedCand, b)
+      )
+    ) {
+      return { ok: false, error: '截图所在工作区归属或安全校验未通过，已拒绝访问' };
+    }
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(real);
+    } catch {
+      continue;
+    }
+    if (!st.isFile() || st.size <= 0) {
+      return { ok: false, error: '本地截图文件无效或为空' };
     }
     const ext = path.extname(real).toLowerCase();
     if (!IMAGE_FILE_EXTS.has(ext)) {
@@ -1381,7 +1564,7 @@ function scanDirForImages(
 export function listRunScreenshots(
   run: RunRecord,
   events: RunEventRecord[],
-  _repoLocalPath?: string,
+  repoLocalPath?: string,
   opts?: { reportEventSeq?: number }
 ): RunScreenshotItem[] {
   const referencedCandidates: string[] = [];
@@ -1404,9 +1587,9 @@ export function listRunScreenshots(
     }
   }
 
-  // 2. Files inside verified non-symlink screenshots dir + all bound run workspace directories (deduped before cap)
+  // 2. Files inside verified non-symlink screenshots dir + all validated run workspace directories (deduped before cap)
   const scanSeen = new Set<string>();
-  const { workspaceRoots, screenshotsRoot } = resolveStrictRunScreenshotRoots(run);
+  const { workspaceRoots, screenshotsRoot } = resolveStrictRunScreenshotRoots(run, repoLocalPath);
   if (screenshotsRoot) {
     scanDirForImages(screenshotsRoot, 2, secondaryCandidates, scanSeen, 40);
   }
@@ -1434,7 +1617,7 @@ export function listRunScreenshots(
 
   const collect = (rawList: string[], source: 'referenced' | 'workspace', target: RunScreenshotItem[]) => {
     for (const raw of rawList) {
-      const resolved = resolveStrictRunScreenshotPath(run, raw);
+      const resolved = resolveStrictRunScreenshotPath(run, raw, repoLocalPath);
       if (!resolved.ok) continue;
       const norm = normalizePathForCompare(resolved.filePath);
       if (seen.has(norm)) continue;
@@ -1469,7 +1652,7 @@ export function listRunScreenshots(
 export function readEmbeddableRunScreenshots(
   run: RunRecord,
   rawPaths: string[],
-  _repoLocalPath?: string
+  repoLocalPath?: string
 ): {
   images: Array<{ name: string; dataUri: string }>;
   skipped: Array<{ name: string; reason: string }>;
@@ -1481,7 +1664,7 @@ export function readEmbeddableRunScreenshots(
 
   for (const raw of rawPaths) {
     if (typeof raw !== 'string' || !raw.trim()) continue;
-    const resolved = resolveStrictRunScreenshotPath(run, raw.trim());
+    const resolved = resolveStrictRunScreenshotPath(run, raw.trim(), repoLocalPath);
     const fallbackName = path.basename(raw.trim()) || 'screenshot';
     if (!resolved.ok) {
       skipped.push({ name: fallbackName, reason: resolved.error || '文件不在当前测试目录范围内' });
@@ -1529,6 +1712,157 @@ export function readEmbeddableRunScreenshots(
   }
 
   return { images, skipped };
+}
+
+function validateSubdirInsideVerifiedRoot(dirPath: string, rootRealDir: string): string | null {
+  if (!dirPath || !rootRealDir) return null;
+  try {
+    const resolvedDir = path.resolve(dirPath);
+    if (!areAllSegmentsNonSymlinkDirs(rootRealDir, resolvedDir)) return null;
+    const realDir = fs.realpathSync(resolvedDir);
+    if (!isPathInsideRoot(realDir, rootRealDir)) return null;
+    return realDir;
+  } catch {
+    return null;
+  }
+}
+
+export type ResolvedRunScreenshotsOpenTarget =
+  | {
+      ok: true;
+      directory: string;
+      source: 'selected' | 'screenshots' | 'managed_dir' | 'workspace';
+    }
+  | {
+      ok: false;
+      status: 400 | 403 | 404;
+      error: string;
+    };
+
+/**
+ * Pure, strictly symlink-safe & ownership-verified resolver for which local directory to
+ * display/open for a run's screenshots. Shared by both `GET /api/runs/:id/screenshots` (`openDir`)
+ * and `POST /api/runs/:id/open-screenshots` so tooltip and Explorer target always match.
+ */
+export function resolveRunScreenshotsOpenTarget(opts: {
+  run: RunRecord;
+  screenshots: RunScreenshotItem[];
+  repoLocalPath?: string;
+  selectedScreenshotPath?: unknown;
+}): ResolvedRunScreenshotsOpenTarget {
+  const { run, screenshots, repoLocalPath, selectedScreenshotPath } = opts;
+  const {
+    worktreeRoot: primaryWorkspaceDir,
+    verifiedContainerDir,
+    screenshotsRoot: verifiedShotsDir,
+    blockedWorkspaceDirs,
+    sawBlocked,
+    isMultiWs,
+    allRoots,
+  } = resolveStrictRunScreenshotRoots(run, repoLocalPath);
+
+  const findValidatedContainingRoot = (filePath: string): { root: string; dir: string } | null => {
+    const resolvedFile = path.resolve(filePath);
+    if (
+      blockedWorkspaceDirs.some(
+        (b) =>
+          isLexicalPathInsideRoot(resolvedFile, b) ||
+          isPathInsideRoot(resolvedFile, b) ||
+          isPathInsideRoot(filePath, b)
+      )
+    ) {
+      return null;
+    }
+    for (const root of allRoots) {
+      if (!isPathInsideRoot(filePath, root)) continue;
+      const validDir = validateSubdirInsideVerifiedRoot(path.dirname(filePath), root);
+      if (validDir) return { root, dir: validDir };
+    }
+    return null;
+  };
+
+  // 1. Optional client-selected screenshot: distinguish omitted (undefined) from invalid input,
+  //    and strictly re-validate against THIS run's verified screenshots (non-empty file, owned root, not blocked).
+  if (selectedScreenshotPath !== undefined) {
+    if (typeof selectedScreenshotPath !== 'string' || !selectedScreenshotPath.trim()) {
+      return {
+        ok: false,
+        status: 400,
+        error: '无效的 screenshotPath 参数',
+      };
+    }
+    const strict = resolveStrictRunScreenshotPath(run, selectedScreenshotPath.trim(), repoLocalPath);
+    if (!strict.ok) {
+      return {
+        ok: false,
+        status: 403,
+        error: strict.error || '所选截图不属于当前会话或无效，已拒绝打开目录',
+      };
+    }
+    const contained = findValidatedContainingRoot(strict.filePath);
+    if (!contained) {
+      return {
+        ok: false,
+        status: 403,
+        error: '安全拦截：所选截图所在目录未通过归属或符号链接校验',
+      };
+    }
+    return {
+      ok: true,
+      directory: contained.dir,
+      source: 'selected',
+    };
+  }
+
+  // 2. Prefer actual valid screenshots returned by listRunScreenshots() (not arbitrary CSV/ZIP files)
+  const validShots: Array<{ root: string; dir: string }> = [];
+  for (const shot of screenshots) {
+    if (!shot?.path) continue;
+    const contained = findValidatedContainingRoot(shot.path);
+    if (contained) {
+      validShots.push(contained);
+    }
+  }
+
+  if (validShots.length > 0) {
+    const primaryHit = validShots[0];
+    if (
+      verifiedShotsDir &&
+      normalizePathForCompare(primaryHit.root) === normalizePathForCompare(verifiedShotsDir)
+    ) {
+      return { ok: true, directory: verifiedShotsDir, source: 'screenshots' };
+    }
+    const sameRootHits = validShots.filter(
+      (h) => normalizePathForCompare(h.root) === normalizePathForCompare(primaryHit.root)
+    );
+    const uniqueDirs = new Set(sameRootHits.map((h) => normalizePathForCompare(h.dir)));
+    const targetDir = uniqueDirs.size === 1 ? primaryHit.dir : primaryHit.root;
+    return { ok: true, directory: targetDir, source: 'screenshots' };
+  }
+
+  // 3. No valid screenshots found yet: prefer verified managed screenshotsDir, then validated workspace fallback
+  if (verifiedShotsDir) {
+    return { ok: true, directory: verifiedShotsDir, source: 'managed_dir' };
+  }
+  const preferredWorkspaceFallback = isMultiWs
+    ? verifiedContainerDir || primaryWorkspaceDir
+    : primaryWorkspaceDir || verifiedContainerDir;
+  if (preferredWorkspaceFallback) {
+    return { ok: true, directory: preferredWorkspaceFallback, source: 'workspace' };
+  }
+
+  if (sawBlocked) {
+    return {
+      ok: false,
+      status: 403,
+      error: '安全拦截：目标截图或工作目录未通过真实目录与归属校验（禁止打开符号链接或越界目录）',
+    };
+  }
+  return {
+    ok: false,
+    status: 404,
+    error: '当前会话暂无可打开的截图目录（目录可能已被清理）',
+  };
 }
 
 function escapeHtml(raw: string): string {

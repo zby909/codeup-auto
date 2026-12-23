@@ -1,8 +1,20 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  createContext,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+} from 'react';
 import { Check, Copy, Image as ImageIcon } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { api } from '../api';
+import { copyTextSafe, formatLocalPathForCopy } from '../utils/clipboard';
 
 const REMARK_PLUGINS = [remarkGfm];
 const LOCAL_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
@@ -374,6 +386,155 @@ const MARKDOWN_COMPONENTS: Components = {
   ),
 };
 
+const InsideInteractiveContext = createContext(false);
+
+function RunLocalImage({
+  proxyUrl,
+  rawPath,
+  alt,
+  onPreviewImg,
+}: {
+  proxyUrl: string;
+  rawPath: string;
+  alt?: string;
+  onPreviewImg?: (url: string) => void;
+}) {
+  const insideInteractive = useContext(InsideInteractiveContext);
+  const [failed, setFailed] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setFailed(false);
+    setCopied(false);
+  }, [proxyUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  if (!failed) {
+    return (
+      <img
+        src={proxyUrl}
+        alt={alt || ''}
+        loading="lazy"
+        onError={() => setFailed(true)}
+        className="max-w-full max-h-96 rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] my-2 object-contain"
+      />
+    );
+  }
+
+  const displayPath = formatLocalPathForCopy(rawPath);
+  const fileName = displayPath.split(/[\\/]/).filter(Boolean).pop() || displayPath;
+  const titleText = alt && alt.trim() && alt.trim() !== fileName ? alt.trim() : fileName;
+
+  const handlePreviewClick = (e: MouseEvent | KeyboardEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    onPreviewImg?.(proxyUrl);
+  };
+
+  const handleCopyPath = async (e: MouseEvent | KeyboardEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const ok = await copyTextSafe(displayPath || rawPath);
+    if (!ok) return;
+    setCopied(true);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
+  };
+
+  const handleKeyActivate = (action: (e: KeyboardEvent) => void) => (e: KeyboardEvent) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      action(e);
+    }
+  };
+
+  return (
+    <span
+      data-testid="run-local-image-fallback"
+      className="inline-flex items-center gap-2 max-w-full rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-2.5 py-1.5 my-1 text-xs text-[#52525B] align-middle flex-wrap"
+    >
+      <ImageIcon className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
+      <span className="font-medium text-[#111113] truncate max-w-[260px]" title={titleText}>
+        {titleText || '本地截图'}
+      </span>
+      {fileName && titleText !== fileName && (
+        <span className="font-mono text-[11px] text-[#71717A] truncate max-w-[200px]" title={displayPath}>
+          {fileName}
+        </span>
+      )}
+      <span className="text-[11px] text-[#71717A]">· 无法内嵌预览</span>
+      <span className="inline-flex items-center gap-1.5 shrink-0">
+        {onPreviewImg &&
+          (insideInteractive ? (
+            <span
+              role="button"
+              tabIndex={0}
+              onClick={handlePreviewClick}
+              onKeyDown={handleKeyActivate(handlePreviewClick)}
+              className="text-[11px] font-medium text-[#2563EB] hover:underline cursor-pointer"
+            >
+              查看原因
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={handlePreviewClick}
+              className="text-[11px] font-medium text-[#2563EB] hover:underline cursor-pointer"
+            >
+              查看原因
+            </button>
+          ))}
+        {insideInteractive ? (
+          <span
+            role="button"
+            tabIndex={0}
+            onClick={(e) => void handleCopyPath(e)}
+            onKeyDown={handleKeyActivate((e) => void handleCopyPath(e))}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11px] text-[#3F3F46] cursor-pointer transition"
+            title={`复制路径：${displayPath}`}
+          >
+            {copied ? (
+              <>
+                <Check className="w-3 h-3 text-emerald-600" />
+                <span>已复制</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-3 h-3" />
+                <span>复制路径</span>
+              </>
+            )}
+          </span>
+        ) : (
+          <button
+            type="button"
+            onClick={(e) => void handleCopyPath(e)}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[11px] text-[#3F3F46] cursor-pointer transition"
+            title={`复制路径：${displayPath}`}
+          >
+            {copied ? (
+              <>
+                <Check className="w-3 h-3 text-emerald-600" />
+                <span>已复制</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-3 h-3" />
+                <span>复制路径</span>
+              </>
+            )}
+          </button>
+        )}
+      </span>
+    </span>
+  );
+}
+
 export const MarkdownView = memo(function MarkdownView({
   content,
   runId,
@@ -383,7 +544,8 @@ export const MarkdownView = memo(function MarkdownView({
   runId?: string;
   onPreviewImg?: (url: string) => void;
 }) {
-  const [openFileErr, setOpenFileErr] = useState('');
+  const [openFileErr, setOpenFileErr] = useState<{ text: string; path?: string } | null>(null);
+  const [copiedErrPath, setCopiedErrPath] = useState(false);
   const errTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -392,10 +554,11 @@ export const MarkdownView = memo(function MarkdownView({
     };
   }, []);
 
-  const showFileErr = useCallback((text: string) => {
-    setOpenFileErr(text);
+  const showFileErr = useCallback((text: string, rawPath?: string) => {
+    setCopiedErrPath(false);
+    setOpenFileErr({ text, path: rawPath ? formatLocalPathForCopy(rawPath) : undefined });
     if (errTimerRef.current) clearTimeout(errTimerRef.current);
-    errTimerRef.current = setTimeout(() => setOpenFileErr(''), 4000);
+    errTimerRef.current = setTimeout(() => setOpenFileErr(null), 6000);
   }, []);
 
   const components = useMemo<Components>(() => {
@@ -407,56 +570,72 @@ export const MarkdownView = memo(function MarkdownView({
         if (href && kind === 'local-image') {
           const proxyUrl = buildRunLocalImageUrl(runId, href);
           return (
-            <button
-              type="button"
-              onClick={() => {
-                if (onPreviewImg) {
-                  onPreviewImg(proxyUrl);
-                } else {
-                  window.open(proxyUrl, '_blank', 'noopener,noreferrer');
-                }
-              }}
-              className="inline-flex items-center gap-1 align-baseline text-[#2563EB] underline decoration-[#2563EB]/35 hover:text-[#1D4ED8] hover:decoration-[#1D4ED8] underline-offset-[3px] cursor-pointer transition"
-              title="点击预览本地截图"
-            >
-              <ImageIcon className="w-3 h-3 shrink-0 self-center opacity-80" />
-              <span>{children}</span>
-            </button>
+            <InsideInteractiveContext.Provider value={true}>
+              <button
+                type="button"
+                onClick={() => {
+                  if (onPreviewImg) {
+                    onPreviewImg(proxyUrl);
+                  } else {
+                    window.open(proxyUrl, '_blank', 'noopener,noreferrer');
+                  }
+                }}
+                className="inline-flex items-center gap-1 align-baseline text-[#2563EB] underline decoration-[#2563EB]/35 hover:text-[#1D4ED8] hover:decoration-[#1D4ED8] underline-offset-[3px] cursor-pointer transition"
+                title="点击预览本地截图"
+              >
+                <ImageIcon className="w-3 h-3 shrink-0 self-center opacity-80" />
+                <span>{children}</span>
+              </button>
+            </InsideInteractiveContext.Provider>
           );
         }
         if (href && kind === 'local-file') {
           return (
-            <button
-              type="button"
-              onClick={() => {
-                void api.openRunFile(runId, href).catch((err) => {
-                  showFileErr(err instanceof Error ? err.message : String(err));
-                });
-              }}
-              className="inline text-left text-[#2563EB] underline decoration-[#2563EB]/35 hover:text-[#1D4ED8] hover:decoration-[#1D4ED8] underline-offset-[3px] cursor-pointer transition"
-              title="在 VS Code 中打开本地文件"
-            >
-              {children}
-            </button>
+            <InsideInteractiveContext.Provider value={true}>
+              <button
+                type="button"
+                onClick={() => {
+                  void api.openRunFile(runId, href).catch((err) => {
+                    showFileErr(err instanceof Error ? err.message : String(err), href);
+                  });
+                }}
+                className="inline text-left text-[#2563EB] underline decoration-[#2563EB]/35 hover:text-[#1D4ED8] hover:decoration-[#1D4ED8] underline-offset-[3px] cursor-pointer transition"
+                title="在 VS Code 中打开本地文件"
+              >
+                {children}
+              </button>
+            </InsideInteractiveContext.Provider>
           );
         }
         return (
-          <a
-            href={href}
-            target="_blank"
-            rel="noreferrer"
-            className="text-[#2563EB] underline decoration-[#2563EB]/35 hover:text-[#1D4ED8] hover:decoration-[#1D4ED8] underline-offset-[3px] transition"
-          >
-            {children}
-          </a>
+          <InsideInteractiveContext.Provider value={true}>
+            <a
+              href={href}
+              target="_blank"
+              rel="noreferrer"
+              className="text-[#2563EB] underline decoration-[#2563EB]/35 hover:text-[#1D4ED8] hover:decoration-[#1D4ED8] underline-offset-[3px] transition"
+            >
+              {children}
+            </a>
+          </InsideInteractiveContext.Provider>
         );
       },
       img: ({ src, alt }) => {
-        const resolvedSrc =
-          src && classifyHref(src) === 'local-image' ? buildRunLocalImageUrl(runId, src) : src;
+        if (src && classifyHref(src) === 'local-image') {
+          const proxyUrl = buildRunLocalImageUrl(runId, src);
+          return (
+            <RunLocalImage
+              key={proxyUrl}
+              proxyUrl={proxyUrl}
+              rawPath={src}
+              alt={alt}
+              onPreviewImg={onPreviewImg}
+            />
+          );
+        }
         return (
           <img
-            src={resolvedSrc}
+            src={src}
             alt={alt || ''}
             loading="lazy"
             className="max-w-full max-h-96 rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] my-2 object-contain"
@@ -496,8 +675,23 @@ export const MarkdownView = memo(function MarkdownView({
         {normalizedContent}
       </ReactMarkdown>
       {openFileErr && (
-        <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1">
-          {openFileErr}
+        <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
+          <span className="min-w-0 break-all">{openFileErr.text}</span>
+          {openFileErr.path && (
+            <button
+              type="button"
+              onClick={() => {
+                void copyTextSafe(openFileErr.path!).then((ok) => {
+                  if (ok) setCopiedErrPath(true);
+                });
+              }}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-300 bg-white hover:bg-amber-100 text-[10.5px] font-medium text-amber-900 shrink-0 cursor-pointer transition"
+              title={`复制路径：${openFileErr.path}`}
+            >
+              {copiedErrPath ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+              <span>{copiedErrPath ? '已复制路径' : '复制路径'}</span>
+            </button>
+          )}
         </div>
       )}
     </div>

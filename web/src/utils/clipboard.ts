@@ -34,3 +34,56 @@ export async function copyTextSafe(text: string): Promise<boolean> {
     document.body.removeChild(textarea);
   }
 }
+
+/**
+ * Convert a raw Markdown/file URL path (e.g. `file:///C:/Users/a/My%20Shot.png?v=1#L42`)
+ * into a clean OS-friendly local path for display & clipboard copy without guessing relative roots.
+ * Aligned with backend `parseLocalFileHref()`: strips raw `#hash` and `?query` BEFORE
+ * single percent-decoding (preserving `%23` -> `#` in real filenames), then strips `:line[:col]`.
+ */
+export function formatLocalPathForCopy(rawPath: string): string {
+  let s = (rawPath || '').trim();
+  if (!s) return '';
+
+  // Strip raw URL hash & query BEFORE percent-decoding so `%23` in filenames survives as `#`
+  const hashIdx = s.indexOf('#');
+  if (hashIdx >= 0) {
+    s = s.slice(0, hashIdx);
+  }
+  const qIdx = s.indexOf('?');
+  if (qIdx >= 0) {
+    s = s.slice(0, qIdx);
+  }
+
+  const isFileUrl = /^file:\/\//i.test(s);
+  if (isFileUrl) {
+    s = s.replace(/^file:\/\/(?:localhost)?/i, '');
+  }
+
+  // Decode percent-encoding once for file:// URLs or encoded local paths (ignoring malformed % sequences)
+  if (isFileUrl || /%[0-9a-fA-F]{2}/.test(s)) {
+    try {
+      s = decodeURIComponent(s);
+    } catch {
+      // keep raw string
+    }
+  }
+
+  // Strip leading slash before Windows drive letter (`/C:/...` -> `C:/...`)
+  if (/^\/+[A-Za-z]:[\\/]/.test(s)) {
+    s = s.replace(/^\/+/, '');
+  }
+
+  // Strip trailing :line or :line:col while preserving Windows drive letter (e.g. `D:`)
+  const lineColMatch = s.match(/^(.*?):(\d+)(?::(\d+))?$/);
+  if (lineColMatch && lineColMatch[1] && !/^[A-Za-z]$/.test(lineColMatch[1])) {
+    s = lineColMatch[1];
+  }
+
+  s = s.trim();
+  // Format Windows drive paths with backslashes for Explorer / Run dialog convenience
+  if (/^[A-Za-z]:[\\/]/.test(s)) {
+    return s.replace(/\//g, '\\');
+  }
+  return s;
+}

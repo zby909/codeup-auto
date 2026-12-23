@@ -65,11 +65,9 @@ export function buildCodexExecArgs(opts: {
       } else {
         args.push('-c', 'approval_policy="never"');
         if (externalWritableRoots.length > 0) {
-          const allWritable = [
-            opts.worktreePath,
-            ...externalWritableRoots,
-            ...(opts.assetsDir && fs.existsSync(opts.assetsDir) ? [opts.assetsDir] : []),
-          ].filter(Boolean);
+          // Do NOT implicitly add parent `opts.assetsDir` here; only grant explicit cwd + writableRoots
+          // (which already contains any managed `screenshots` subdir for writable execute turns).
+          const allWritable = [opts.worktreePath, ...externalWritableRoots].filter(Boolean);
           args.push(
             '-c',
             `sandbox_workspace_write.writable_roots=${serializeTomlStringArray(allWritable)}`

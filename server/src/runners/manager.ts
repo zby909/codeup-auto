@@ -69,6 +69,8 @@ import {
   copyUserAttachmentsWithTracking,
   copyUserImagesForRun,
   copyUserImagesWithTracking,
+  deriveCliWritableRootsWithScreenshots,
+  ensureRunScreenshotsDir,
   launchRunnerProcess,
   parseUploadFilenames,
   resolveModelAndProvider,
@@ -714,7 +716,7 @@ export async function startNewTaskRun(input: {
         recordAndEmit(runId, {
           kind: 'system',
           title: '独立测试沙盒已就绪',
-          content: `工作目录: ${scratchDir}\n模式: 免绑代码仓库的独立测试沙盒，AI 可执行浏览器实测 / 接口校验 / 生成用例文档，并将截图与产物保存在此目录中。`,
+          content: `工作目录: ${scratchDir}\n模式: 免绑代码仓库的独立测试沙盒，AI 可执行浏览器实测 / 接口校验 / 生成用例文档，截图与验收产物将统一保存至本次会话受管目录。`,
         });
       } else if (plannedWorkspaces.length > 1) {
         const worktreeSpecs = plannedWorkspaces.filter(
@@ -1198,6 +1200,7 @@ export async function startNewTaskRun(input: {
       const liveRunForPrompt = getRunById(runId) || initialRun;
       const promptWorkspaces = buildPromptWorkspacesForRun(liveRunForPrompt);
       const execRoots = resolveRunExecutionRoots(liveRunForPrompt);
+      const initialScreenshotsDir = requireWritable ? ensureRunScreenshotsDir(runId) : undefined;
       const prompt = buildInitialPrompt({
         workitem,
         repo,
@@ -1211,6 +1214,7 @@ export async function startNewTaskRun(input: {
         imagePaths,
         userImageCount: userImagePaths.length,
         attachments,
+        screenshotsDir: initialScreenshotsDir,
       });
 
       const userSummaryLines = [`[${workitem.serialNumber}] ${workitem.subject}`];
@@ -1777,11 +1781,16 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
 
           const handoffWorkspaces = buildPromptWorkspacesForRun(capturedExisting);
           const handoffExecRoots = resolveRunExecutionRoots(capturedExisting);
+          const handoffScreenshotsDir =
+            nextMode === 'execute' && nextPerm !== 'readonly'
+              ? ensureRunScreenshotsDir(capturedExisting.id)
+              : undefined;
           const prompt = buildFollowupPrompt(input.message, nextMode, allAttachments, {
             workspaceMode: effectiveFollowupWorkspaceMode,
             isNonGit: isNonGitContinue,
             isTestcase: isTestcaseContinue,
             isScratchSandbox: isScratchContinue,
+            screenshotsDir: handoffScreenshotsDir,
             steeredFromAbort: input.steeredFromAbort,
             handoff: {
               isEngineSwitch: switchingRunner,
@@ -1985,11 +1994,16 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
 
           const allImagePaths = [...yxDownloadedImgPaths, ...deltaImagePaths, ...composerImagePaths];
           const allAttachments = [...deltaAttachments, ...composerAttachments];
+          const resumeScreenshotsDir =
+            nextMode === 'execute' && nextPerm !== 'readonly'
+              ? ensureRunScreenshotsDir(capturedExisting.id)
+              : undefined;
           const prompt = buildFollowupPrompt(input.message, nextMode, allAttachments, {
             workspaceMode: effectiveFollowupWorkspaceMode,
             isNonGit: isNonGitContinue,
             isTestcase: isTestcaseContinue,
             isScratchSandbox: isScratchContinue,
+            screenshotsDir: resumeScreenshotsDir,
             updatedUserNotes: delta.notesChanged ? delta.latestNotes : undefined,
             updatedTestEnv: testEnvUpdatedForContinue ? latestTestEnvForContinue : null,
             newUserImagesCount: deltaImagePaths.length,
@@ -2284,6 +2298,22 @@ async function executeTurn(opts: {
       requireWritable && opts.referenceRoots && opts.referenceRoots.length > 0
         ? await snapshotReferenceRoots(opts.referenceRoots)
         : [];
+    let cliWritableRoots = opts.writableRoots;
+    if (requireWritable) {
+      let screenshotsDir = '';
+      try {
+        screenshotsDir = ensureRunScreenshotsDir(opts.runId);
+        cliWritableRoots = deriveCliWritableRootsWithScreenshots({
+          cwd: opts.worktreePath,
+          writableRoots: opts.writableRoots,
+          referenceRoots: opts.referenceRoots,
+          screenshotsDir,
+        });
+      } catch (err: unknown) {
+        finishEarlyFailure(err, '准备会话截图目录失败');
+        return;
+      }
+    }
     // NEW-P1-01: Final zero-await abort check IMMEDIATELY before spawning OS CLI process
     if (opts.expectedPending?.isAborted()) {
       finalizePendingAbort(opts.runId, opts.expectedPending, '用户中止');
@@ -2296,7 +2326,7 @@ async function executeTurn(opts: {
         runId: opts.runId,
         turnIndex: opts.turnIndex,
         worktreePath: opts.worktreePath,
-        writableRoots: opts.writableRoots,
+        writableRoots: cliWritableRoots,
         referenceRoots: opts.referenceRoots,
         mode: opts.mode,
         prompt: opts.prompt,

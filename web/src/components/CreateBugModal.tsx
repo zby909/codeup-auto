@@ -39,8 +39,11 @@ import {
 import {
   buildBugDraft,
   buildCopyableBugMarkdown,
+  extractParentDir,
   matchPriorityOptionRegex,
+  normalizeDirGroupKey,
 } from '../utils/bugDraft';
+import { copyTextSafe } from '../utils/clipboard';
 import {
   MAX_BUG_EMBED_IMAGES,
   MAX_BUG_TOTAL_EMBED_BYTES,
@@ -193,12 +196,15 @@ export function CreateBugModal({
 
   const [screenshots, setScreenshots] = useState<RunScreenshotItem[]>([]);
   const [worktreePath, setWorktreePath] = useState('');
+  const [screenshotsDir, setScreenshotsDir] = useState('');
+  const [openDir, setOpenDir] = useState('');
   const [loadingShots, setLoadingShots] = useState(false);
   const [selectedShotPaths, setSelectedShotPaths] = useState<string[]>([]);
   const [previewState, setPreviewState] = useState<{ src: string; index?: number } | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [submitErr, setSubmitErr] = useState('');
+  const [folderErr, setFolderErr] = useState('');
   const [createdBug, setCreatedBug] = useState<YunxiaoCreatedBugResult | null>(null);
   const [copiedTpl, setCopiedTpl] = useState(false);
   const [openingFolder, setOpeningFolder] = useState(false);
@@ -243,6 +249,8 @@ export function CreateBugModal({
           const list = res.screenshots || [];
           setScreenshots(list);
           setWorktreePath(res.worktreePath || run?.worktree_path || '');
+          setScreenshotsDir(res.screenshotsDir || '');
+          setOpenDir(res.openDir || '');
           setSelectedShotPaths(
             pickInitialBugScreenshots(list, {
               isScratchRun,
@@ -254,6 +262,8 @@ export function CreateBugModal({
           if (sSeq !== shotsSeqRef.current || openSession !== modalSessionRef.current) return;
           setScreenshots([]);
           setWorktreePath(run?.worktree_path || '');
+          setScreenshotsDir('');
+          setOpenDir('');
           setSelectedShotPaths([]);
         })
         .finally(() => {
@@ -331,6 +341,7 @@ export function CreateBugModal({
     );
     setCreatedBug(null);
     setSubmitErr('');
+    setFolderErr('');
     setMetaErr('');
     setFieldsErr('');
     setCopiedTpl(false);
@@ -349,6 +360,8 @@ export function CreateBugModal({
     setScreenshots([]);
     setSelectedShotPaths([]);
     setWorktreePath('');
+    setScreenshotsDir('');
+    setOpenDir('');
 
     // Remember testRepo -> project mapping if opened from Testhub
     let savedTestRepoProj = '';
@@ -661,6 +674,24 @@ export function CreateBugModal({
     [screenshots]
   );
 
+  const effectiveOpenTarget = useMemo(() => {
+    const pickedShots = screenshots.filter((s) => selectedShotPaths.includes(s.path));
+    if (pickedShots.length > 0) {
+      const dirs = pickedShots.map((s) => extractParentDir(s.path)).filter(Boolean);
+      const uniqueNorms = new Set(dirs.map((d) => normalizeDirGroupKey(d)));
+      if (uniqueNorms.size === 1 && dirs[0]) {
+        return {
+          dirLabel: dirs[0],
+          preferredScreenshotPath: pickedShots[0].path,
+        };
+      }
+    }
+    return {
+      dirLabel: openDir || screenshotsDir || worktreePath,
+      preferredScreenshotPath: undefined as string | undefined,
+    };
+  }, [screenshots, selectedShotPaths, openDir, screenshotsDir, worktreePath]);
+
   if (!open) return null;
 
   const toggleParticipant = (userId: string) => {
@@ -725,31 +756,34 @@ export function CreateBugModal({
   };
 
   const handleCopyTemplate = async () => {
-    const pickedNames = screenshots
-      .filter((s) => selectedShotPaths.includes(s.path))
-      .map((s) => s.name);
+    const pickedShots = screenshots.filter((s) => selectedShotPaths.includes(s.path));
+    const effectiveShots = pickedShots.length > 0 ? pickedShots : screenshots;
     const md = buildCopyableBugMarkdown({
       subject,
       description,
-      screenshotNames: pickedNames.length > 0 ? pickedNames : screenshots.map((s) => s.name),
-      worktreePath,
+      screenshots: effectiveShots.map((s) => ({ name: s.name, path: s.path })),
+      worktreePath: openDir || screenshotsDir || worktreePath,
     });
-    try {
-      await navigator.clipboard.writeText(md);
+    const copied = await copyTextSafe(md);
+    if (copied) {
       setCopiedTpl(true);
       setTimeout(() => setCopiedTpl(false), 2200);
-    } catch {
+    } else {
       setSubmitErr('剪贴板写入失败，请手动选中正文复制');
     }
   };
 
   const handleOpenFolder = async () => {
     if (!run?.id || openingFolder) return;
+    setFolderErr('');
     setOpeningFolder(true);
     try {
-      await api.openRunWorktree(run.id, 'explorer');
+      await api.openRunScreenshots(run.id, {
+        screenshotPath: effectiveOpenTarget.preferredScreenshotPath,
+        reportEventSeq,
+      });
     } catch (e) {
-      setSubmitErr(e instanceof Error ? e.message : String(e));
+      setFolderErr(e instanceof Error ? e.message : String(e));
     } finally {
       setOpeningFolder(false);
     }
@@ -759,6 +793,7 @@ export function CreateBugModal({
     // Keep project, bug type, sprint, assignee, verifier; reset bug-specific title, description, relations, and shots
     setCreatedBug(null);
     setSubmitErr('');
+    setFolderErr('');
     setSubject(workitem?.serialNumber ? `【缺陷】（${workitem.serialNumber}）` : '【缺陷】');
     setDescription('### 复现步骤\n1. \n2. \n\n### 预期结果\n\n### 实际结果\n');
     setRelatedWorkitems([]);
@@ -994,11 +1029,13 @@ export function CreateBugModal({
                     <ExternalLink className="w-3.5 h-3.5" />
                   </a>
                 )}
-                {worktreePath && run?.id && (
+                {effectiveOpenTarget.dirLabel && run?.id && (
                   <button
                     type="button"
+                    disabled={openingFolder}
                     onClick={() => void handleOpenFolder()}
-                    className="btn-secondary h-8 px-3 text-xs"
+                    className="btn-secondary h-8 px-3 text-xs disabled:opacity-50"
+                    title={`在资源管理器打开截图目录：${effectiveOpenTarget.dirLabel}`}
                   >
                     <FolderOpen className="w-3.5 h-3.5" />
                     <span>打开截图目录</span>
@@ -1014,13 +1051,25 @@ export function CreateBugModal({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setCreatedBug(null)}
+                  onClick={() => {
+                    setCreatedBug(null);
+                    setFolderErr('');
+                  }}
                   className="h-8 px-3 rounded-md text-xs text-[#52525B] hover:text-[#111113] hover:bg-black/5 cursor-pointer"
                   title="保留刚刚填写的内容继续微调后提交"
                 >
                   保留内容微调
                 </button>
               </div>
+              {(folderErr || submitErr) && (
+                <div
+                  data-testid="bug-modal-folder-error"
+                  className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 flex items-start gap-2"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span className="break-words">{folderErr || submitErr}</span>
+                </div>
+              )}
             </div>
           ) : (
             <>
@@ -1753,10 +1802,13 @@ export function CreateBugModal({
                 )}
               </div>
 
-              {submitErr && (
-                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 flex items-start gap-2">
+              {(submitErr || folderErr) && (
+                <div
+                  data-testid="bug-modal-form-error"
+                  className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 flex items-start gap-2"
+                >
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span className="break-words">{submitErr}</span>
+                  <span className="break-words">{submitErr || folderErr}</span>
                 </div>
               )}
             </>
@@ -1779,13 +1831,13 @@ export function CreateBugModal({
               )}
               <span>{copiedTpl ? '已复制模板' : '复制 Bug 模板'}</span>
             </button>
-            {worktreePath && run?.id && (
+            {effectiveOpenTarget.dirLabel && run?.id && (
               <button
                 type="button"
                 disabled={openingFolder}
                 onClick={() => void handleOpenFolder()}
-                className="hidden md:inline-flex btn-secondary h-8 px-2.5 text-xs"
-                title={`在资源管理器打开截图所在工作目录：${worktreePath}`}
+                className="hidden md:inline-flex btn-secondary h-8 px-2.5 text-xs disabled:opacity-50"
+                title={`在资源管理器打开截图目录：${effectiveOpenTarget.dirLabel}`}
               >
                 <FolderOpen className="w-3.5 h-3.5" />
                 <span>打开截图目录</span>

@@ -2,13 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
+  Check,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Minus,
   Plus,
   RotateCcw,
   X,
 } from 'lucide-react';
+import { copyTextSafe, formatLocalPathForCopy } from '../utils/clipboard';
 
 export interface LightboxImageItem {
   src: string;
@@ -90,6 +93,7 @@ export function ImageLightbox({
   const [dragging, setDragging] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [loadErrorDetail, setLoadErrorDetail] = useState('');
+  const [copiedLocalPath, setCopiedLocalPath] = useState(false);
 
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const scaleRef = useRef(1);
@@ -124,6 +128,7 @@ export function ImageLightbox({
     setDragging(false);
     setLoadFailed(false);
     setLoadErrorDetail('');
+    setCopiedLocalPath(false);
     dragStateRef.current = null;
   }, [activeSrc]);
 
@@ -235,7 +240,8 @@ export function ImageLightbox({
     if (!activeSrc.startsWith('/api/')) return '';
     try {
       const url = new URL(activeSrc, window.location.origin);
-      return url.searchParams.get('path') || '';
+      const raw = url.searchParams.get('path') || '';
+      return raw ? formatLocalPathForCopy(raw) : '';
     } catch {
       return '';
     }
@@ -340,8 +346,35 @@ export function ImageLightbox({
               '该本地截图文件可能已被系统临时目录或 Worktree 清理，或不在当前任务允许读取的目录范围内。'}
           </div>
           {requestedLocalPath && (
-            <div className="text-[11px] font-mono text-zinc-500 break-all bg-black/30 border border-white/10 rounded-lg px-2.5 py-1.5 text-left">
-              {requestedLocalPath}
+            <div className="space-y-2 pt-1">
+              <div className="select-text text-[11px] font-mono text-zinc-300 break-all bg-black/35 border border-white/10 rounded-lg px-2.5 py-1.5 text-left">
+                {requestedLocalPath}
+              </div>
+              <button
+                type="button"
+                data-testid="lightbox-copy-path-btn"
+                onClick={() => {
+                  void copyTextSafe(requestedLocalPath).then((ok) => {
+                    if (ok) {
+                      setCopiedLocalPath(true);
+                      window.setTimeout(() => setCopiedLocalPath(false), 2000);
+                    }
+                  });
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md border border-white/15 bg-white/10 hover:bg-white/20 text-xs font-medium text-zinc-100 cursor-pointer transition"
+              >
+                {copiedLocalPath ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>已复制路径</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>复制路径</span>
+                  </>
+                )}
+              </button>
             </div>
           )}
         </div>

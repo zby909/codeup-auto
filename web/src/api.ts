@@ -400,8 +400,37 @@ export const api = {
       typeof opts?.reportEventSeq === 'number' && opts.reportEventSeq > 0
         ? `?reportEventSeq=${encodeURIComponent(String(opts.reportEventSeq))}`
         : '';
-    return request<{ screenshots: RunScreenshotItem[]; worktreePath: string }>(
+    return request<{
+      screenshots: RunScreenshotItem[];
+      worktreePath: string;
+      screenshotsDir?: string;
+      openDir?: string;
+    }>(
       `/api/runs/${encodeURIComponent(runId)}/screenshots${qs}`
+    );
+  },
+  openRunScreenshots: (
+    runId: string,
+    opts?: { screenshotPath?: string; reportEventSeq?: number }
+  ) => {
+    const payload: Record<string, unknown> = {};
+    if (opts?.screenshotPath) payload.screenshotPath = opts.screenshotPath;
+    if (typeof opts?.reportEventSeq === 'number' && opts.reportEventSeq > 0) {
+      payload.reportEventSeq = opts.reportEventSeq;
+    }
+    return request<{
+      ok: boolean;
+      target: 'explorer';
+      directory: string;
+      source?: string;
+      launched: string;
+      path: string;
+    }>(
+      `/api/runs/${encodeURIComponent(runId)}/open-screenshots`,
+      {
+        method: 'POST',
+        ...(Object.keys(payload).length > 0 ? { body: JSON.stringify(payload) } : {}),
+      }
     );
   },
   getRun: (runId: string, opts?: { limit?: number; all?: boolean }) => {

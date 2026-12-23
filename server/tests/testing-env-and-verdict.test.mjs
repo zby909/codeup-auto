@@ -1252,3 +1252,736 @@ test('listRunScreenshots and readEmbeddableRunScreenshots reject symlinked scree
     fs.rmSync(outsideDir, { recursive: true, force: true });
   }
 });
+
+test('symlinked RUN_ASSETS_DIR root and <runId> are rejected consistently across ensure, verify, scan, embed, open-target, and /local-image route', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-root-sym-'));
+  const isolatedTmp = path.join(tmpDir, 'isolated-tmp');
+  fs.mkdirSync(isolatedTmp, { recursive: true });
+  const dbPath = path.join(tmpDir, 'test.db');
+  const outsideAssets = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-outside-assets-'));
+  const script = `
+    import assert from 'node:assert/strict';
+    import express from 'express';
+    import fs from 'node:fs';
+    import http from 'node:http';
+    import path from 'node:path';
+    import { RUN_ASSETS_DIR } from './dist/config.js';
+    import { createRunRecord } from './dist/db/index.js';
+    import { resolveOpenScreenshotsRequest, runsRouter } from './dist/routes/runs.js';
+    import {
+      ensureRunScreenshotsDir,
+      getVerifiedRunAssetsDir,
+      getVerifiedRunAssetsRoot,
+      getVerifiedRunScreenshotsDir,
+      listRunScreenshots,
+      readEmbeddableRunScreenshots,
+      resolveRunScreenshotsOpenTarget,
+    } from './dist/testing/service.js';
+
+    const outsideAssets = process.env.TEST_OUTSIDE_ASSETS;
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64'
+    );
+    const outsideShotDir = path.join(outsideAssets, 'runrootsym1', 'screenshots');
+    fs.mkdirSync(outsideShotDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideShotDir, 'stolen.png'), pngBytes);
+
+    // Replace RUN_ASSETS_DIR itself with a symlink/junction pointing to outsideAssets (outside isolated os.tmpdir())
+    if (fs.existsSync(RUN_ASSETS_DIR)) {
+      fs.rmSync(RUN_ASSETS_DIR, { recursive: true, force: true });
+    }
+    fs.symlinkSync(outsideAssets, RUN_ASSETS_DIR, process.platform === 'win32' ? 'junction' : 'dir');
+
+    const run = {
+      id: 'runrootsym1',
+      workitem_id: 'tc:r1:c1',
+      workitem_serial: 'TC-1',
+      workitem_subject: 'Root symlink test',
+      workitem_type: '功能测试',
+      repo_id: '__testcase_scratch__',
+      runner: 'pi',
+      model: '',
+      effort: '',
+      actual_model: '',
+      actual_effort: '',
+      last_usage: '{}',
+      permission_mode: 'default',
+      workspace_mode: 'direct',
+      mode: 'execute',
+      status: 'waiting_review',
+      branch_name: '',
+      base_branch: '',
+      worktree_path: path.join(RUN_ASSETS_DIR, 'runrootsym1', 'workspace'),
+      session_id: '',
+      user_notes: '',
+      summary: '',
+      error_message: '',
+      mr_url: '',
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    };
+    createRunRecord(run);
+
+    assert.equal(getVerifiedRunAssetsRoot(), null);
+    assert.equal(getVerifiedRunAssetsDir(run.id), null);
+    assert.equal(getVerifiedRunScreenshotsDir(run.id), null);
+    assert.throws(() => ensureRunScreenshotsDir(run.id), /符号链接|目录联接/);
+    assert.equal(listRunScreenshots(run, []).length, 0);
+    const stolenViaSym = path.join(RUN_ASSETS_DIR, run.id, 'screenshots', 'stolen.png');
+    const emb = readEmbeddableRunScreenshots(run, [stolenViaSym]);
+    assert.equal(emb.images.length, 0);
+    assert.equal(emb.skipped.length, 1);
+    const openRes = resolveRunScreenshotsOpenTarget({ run, screenshots: [] });
+    assert.equal(openRes.ok, false);
+    assert.equal(openRes.status, 403);
+
+    // Actual HTTP /local-image route must ALSO reject symlinked RUN_ASSETS_DIR root with 403!
+    const app = express();
+    app.use(express.json());
+    app.use('/api/runs', runsRouter);
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const baseUrl = 'http://127.0.0.1:' + server.address().port;
+    try {
+      const rootImgRes = await fetch(
+        baseUrl + '/api/runs/' + run.id + '/local-image?path=' + encodeURIComponent(stolenViaSym)
+      );
+      assert.equal(rootImgRes.status, 403, '/local-image must reject symlinked RUN_ASSETS_DIR root');
+
+      // Priority deny: /open-file must ALSO reject symlinked RUN_ASSETS_DIR root with 403
+      const stolenTxt = path.join(outsideShotDir, 'secret.txt');
+      fs.writeFileSync(stolenTxt, 'secret', 'utf8');
+      const rootOpenFileRes = await fetch(baseUrl + '/api/runs/' + run.id + '/open-file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: path.join(RUN_ASSETS_DIR, run.id, 'screenshots', 'secret.txt') }),
+      });
+      assert.equal(rootOpenFileRes.status, 403, '/open-file must reject symlinked RUN_ASSETS_DIR root');
+
+      // Priority deny even when symlink target lives INSIDE os.tmpdir() (cannot be re-authorized by generic tmpdir root!)
+      const tmpTarget = path.join(process.env.TEMP, 'overlap-target');
+      fs.mkdirSync(path.join(tmpTarget, 'runoverlap1', 'screenshots'), { recursive: true });
+      fs.writeFileSync(path.join(tmpTarget, 'runoverlap1', 'screenshots', 'shot.png'), pngBytes);
+      fs.writeFileSync(path.join(tmpTarget, 'runoverlap1', 'screenshots', 'note.txt'), 'hi', 'utf8');
+      fs.rmSync(RUN_ASSETS_DIR, { recursive: true, force: true });
+      fs.symlinkSync(tmpTarget, RUN_ASSETS_DIR, process.platform === 'win32' ? 'junction' : 'dir');
+      createRunRecord({
+        ...run,
+        id: 'runoverlap1',
+        worktree_path: path.join(RUN_ASSETS_DIR, 'runoverlap1', 'workspace'),
+      });
+      const overlapImgRes = await fetch(
+        baseUrl +
+          '/api/runs/runoverlap1/local-image?path=' +
+          encodeURIComponent(path.join(RUN_ASSETS_DIR, 'runoverlap1', 'screenshots', 'shot.png'))
+      );
+      assert.equal(overlapImgRes.status, 403, 'managed RUN_ASSETS_DIR denial must NOT be overridden by os.tmpdir()');
+      const overlapFileRes = await fetch(baseUrl + '/api/runs/runoverlap1/open-file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: path.join(RUN_ASSETS_DIR, 'runoverlap1', 'screenshots', 'note.txt') }),
+      });
+      assert.equal(overlapFileRes.status, 403, '/open-file managed denial must NOT be overridden by os.tmpdir()');
+
+      // Now restore RUN_ASSETS_DIR as a real dir, and make <runId> itself a symlink/junction -> still 403 everywhere!
+      fs.rmSync(RUN_ASSETS_DIR, { recursive: true, force: true });
+      fs.mkdirSync(RUN_ASSETS_DIR, { recursive: true });
+      const runDirLink = path.join(RUN_ASSETS_DIR, 'runidlink01');
+      fs.symlinkSync(path.join(outsideAssets, 'runrootsym1'), runDirLink, process.platform === 'win32' ? 'junction' : 'dir');
+      const runIdLinkRec = {
+        ...run,
+        id: 'runidlink01',
+        worktree_path: path.join(runDirLink, 'workspace'),
+      };
+      createRunRecord(runIdLinkRec);
+      const runLinkOpenTarget = resolveRunScreenshotsOpenTarget({ run: runIdLinkRec, screenshots: [] });
+      assert.equal(runLinkOpenTarget.ok, false);
+      assert.equal(runLinkOpenTarget.status, 403, 'open-target must reject symlinked <runId> dir');
+      const runLinkImgRes = await fetch(
+        baseUrl +
+          '/api/runs/runidlink01/local-image?path=' +
+          encodeURIComponent(path.join(runDirLink, 'screenshots', 'stolen.png'))
+      );
+      assert.equal(runLinkImgRes.status, 403, '/local-image must reject symlinked <runId> asset dir');
+      const runLinkOpenFileRes = await fetch(baseUrl + '/api/runs/runidlink01/open-file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: path.join(runDirLink, 'screenshots', 'secret.txt') }),
+      });
+      assert.equal(runLinkOpenFileRes.status, 403, '/open-file must reject symlinked <runId> asset dir');
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+    console.log('RUN_ASSETS_ROOT_SYMLINK_GUARD_OK');
+  `;
+  try {
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: path.resolve('server'),
+      env: {
+        ...process.env,
+        TEMP: isolatedTmp,
+        TMP: isolatedTmp,
+        TMPDIR: isolatedTmp,
+        CODEUP_DATA_DIR: tmpDir,
+        CODEUP_DB_PATH: dbPath,
+        TEST_OUTSIDE_ASSETS: outsideAssets,
+      },
+      encoding: 'utf8',
+    });
+    assert.ok(out.includes('RUN_ASSETS_ROOT_SYMLINK_GUARD_OK'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(outsideAssets, { recursive: true, force: true });
+  }
+});
+
+test('resolveRunScreenshotsOpenTarget & ownership guards: CSV/ZIP-only, reportEventSeq parity, container/worktree ownership isolation, non-file/empty-file & symlink rejection', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-open-target-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-open-outside-'));
+  const script = `
+    import assert from 'node:assert/strict';
+    import express from 'express';
+    import fs from 'node:fs';
+    import http from 'node:http';
+    import path from 'node:path';
+    import { WORKTREES_DIR, ensureDataDirs } from './dist/config.js';
+    import {
+      appendRunEvent,
+      createRunRecord,
+      replaceRunWorkspaces,
+    } from './dist/db/index.js';
+    import {
+      MANAGED_CONTAINER_MARKER_FILE,
+      recordWorktreeRegistryEntry,
+      writeManagedContainerMarker,
+    } from './dist/git/worktree-registry.js';
+    import { resolveOpenScreenshotsRequest, runsRouter } from './dist/routes/runs.js';
+    import {
+      ensureRunScreenshotsDir,
+      listRunScreenshots,
+      readEmbeddableRunScreenshots,
+      resolveRunScreenshotsOpenTarget,
+    } from './dist/testing/service.js';
+
+    ensureDataDirs();
+    const outsideDir = process.env.TEST_OUTSIDE_DIR;
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64'
+    );
+    const baseRun = {
+      workitem_id: 'wi-open-1',
+      workitem_serial: 'FGWH-1',
+      workitem_subject: 'Open target test',
+      workitem_type: '任务',
+      repo_id: 'repo-1',
+      runner: 'pi',
+      model: '',
+      effort: '',
+      actual_model: '',
+      actual_effort: '',
+      last_usage: '{}',
+      permission_mode: 'default',
+      workspace_mode: 'worktree',
+      mode: 'execute',
+      status: 'waiting_review',
+      branch_name: 'ai/test',
+      base_branch: 'develop',
+      worktree_path: '',
+      session_id: '',
+      user_notes: '',
+      summary: '',
+      error_message: '',
+      mr_url: '',
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    };
+
+    // Case 1: Managed screenshotsDir has ONLY CSV/ZIP while actual PNG lives in an owned Worktree -> must choose Worktree
+    const wtDir = path.join(WORKTREES_DIR, 'wt-csv-only');
+    fs.mkdirSync(wtDir, { recursive: true });
+    recordWorktreeRegistryEntry(wtDir, {
+      runId: 'openrun01',
+      repoCommonDir: '/repo/.git',
+      linkedNodeModules: [],
+      copiedIgnoredBaseline: {},
+      createdAt: Date.now(),
+    });
+    const wtPng = path.join(wtDir, '01-wt.png');
+    fs.writeFileSync(wtPng, pngBytes);
+    const shotsDir1 = ensureRunScreenshotsDir('openrun01');
+    fs.writeFileSync(path.join(shotsDir1, 'export.csv'), 'a,b\\n1,2\\n', 'utf8');
+    fs.writeFileSync(path.join(shotsDir1, 'bundle.zip'), 'PK', 'utf8');
+
+    const run1 = { ...baseRun, id: 'openrun01', worktree_path: wtDir };
+    createRunRecord(run1);
+    const shots1 = listRunScreenshots(run1, []);
+    assert.equal(shots1.length, 1);
+    const target1 = resolveRunScreenshotsOpenTarget({ run: run1, screenshots: shots1 });
+    assert.equal(target1.ok, true);
+    assert.equal(target1.directory, fs.realpathSync(wtDir));
+
+    // Case 2: Both managed screenshotsDir and Worktree have PNGs;
+    // - selectedScreenshotPath for Worktree PNG opens Worktree
+    // - directory named fake-dir.png, 0-byte empty.png, out-of-scope file -> 403
+    // - non-string / blank selectedScreenshotPath -> 400
+    const managedPng = path.join(shotsDir1, '02-managed.png');
+    fs.writeFileSync(managedPng, pngBytes);
+    const fakeDirPng = path.join(shotsDir1, 'fake-dir.png');
+    fs.mkdirSync(fakeDirPng, { recursive: true });
+    const emptyPng = path.join(shotsDir1, 'empty.png');
+    fs.writeFileSync(emptyPng, Buffer.alloc(0));
+
+    const shots2 = listRunScreenshots(run1, [
+      {
+        id: 99,
+        run_id: 'openrun01',
+        seq: 99,
+        kind: 'message',
+        title: 'AI',
+        content: '![dir](' + fakeDirPng + ') ![empty](' + emptyPng + ')',
+        meta: '{}',
+        created_at: Date.now(),
+      },
+    ]);
+    assert.equal(shots2.some((s) => s.name === 'fake-dir.png' || s.name === 'empty.png'), false, 'listRunScreenshots must reject directory-named png and 0-byte png');
+    const embedBadFiles = readEmbeddableRunScreenshots(run1, [fakeDirPng, emptyPng]);
+    assert.equal(embedBadFiles.images.length, 0);
+    assert.equal(embedBadFiles.skipped.length, 2, 'readEmbeddableRunScreenshots must reject directory-named png and 0-byte png');
+    const targetSelectedWt = resolveRunScreenshotsOpenTarget({
+      run: run1,
+      screenshots: shots2,
+      selectedScreenshotPath: wtPng,
+    });
+    assert.equal(targetSelectedWt.ok, true);
+    assert.equal(targetSelectedWt.source, 'selected');
+    assert.equal(targetSelectedWt.directory, fs.realpathSync(wtDir));
+
+    const fakeDirRes = resolveRunScreenshotsOpenTarget({
+      run: run1,
+      screenshots: shots2,
+      selectedScreenshotPath: fakeDirPng,
+    });
+    assert.equal(fakeDirRes.ok, false);
+    assert.equal(fakeDirRes.status, 403);
+
+    const emptyFileRes = resolveRunScreenshotsOpenTarget({
+      run: run1,
+      screenshots: shots2,
+      selectedScreenshotPath: emptyPng,
+    });
+    assert.equal(emptyFileRes.ok, false);
+    assert.equal(emptyFileRes.status, 403);
+
+    const blankRes = resolveRunScreenshotsOpenTarget({
+      run: run1,
+      screenshots: shots2,
+      selectedScreenshotPath: '   ',
+    });
+    assert.equal(blankRes.ok, false);
+    assert.equal(blankRes.status, 400);
+
+    const nonStrRes = resolveRunScreenshotsOpenTarget({
+      run: run1,
+      screenshots: shots2,
+      selectedScreenshotPath: 12345,
+    });
+    assert.equal(nonStrRes.ok, false);
+    assert.equal(nonStrRes.status, 400);
+
+    const outsidePng = path.join(outsideDir, 'evil.png');
+    fs.writeFileSync(outsidePng, pngBytes);
+    const targetEvil = resolveRunScreenshotsOpenTarget({
+      run: run1,
+      screenshots: shots2,
+      selectedScreenshotPath: outsidePng,
+    });
+    assert.equal(targetEvil.ok, false);
+    assert.equal(targetEvil.status, 403);
+
+    // Case 3: reportEventSeq parity — Event 1 references wtPng, Event 2 (newer) references managedPng
+    // Ensuring timestamps make managedPng newer than wtPng:
+    const pastSec = (Date.now() - 10_000) / 1000;
+    fs.utimesSync(wtPng, pastSec, pastSec);
+    const ev1 = appendRunEvent({
+      run_id: 'openrun01',
+      kind: 'message',
+      title: '历史报告',
+      content: '![old](' + wtPng + ')',
+      meta: '{}',
+      created_at: Date.now() - 10_000,
+    });
+    const ev2 = appendRunEvent({
+      run_id: 'openrun01',
+      kind: 'message',
+      title: '最新报告',
+      content: '![new](' + managedPng + ')',
+      meta: '{}',
+      created_at: Date.now(),
+    });
+    const shotsForEv1 = listRunScreenshots(run1, [ev1, ev2], undefined, { reportEventSeq: ev1.seq });
+    const targetEv1 = resolveRunScreenshotsOpenTarget({ run: run1, screenshots: shotsForEv1 });
+    assert.equal(targetEv1.ok, true);
+    assert.equal(targetEv1.directory, fs.realpathSync(wtDir), 'reportEventSeq=ev1 must select Worktree dir');
+    const shotsAll = listRunScreenshots(run1, [ev1, ev2]);
+    const targetAll = resolveRunScreenshotsOpenTarget({ run: run1, screenshots: shotsAll });
+    assert.equal(targetAll.ok, true);
+    assert.equal(targetAll.directory, fs.realpathSync(shotsDir1), 'latest report without seq selects managed screenshotsDir');
+
+    // Verify HTTP GET ?reportEventSeq & POST /open-screenshots parameter validation
+    const app = express();
+    app.use(express.json());
+    app.use('/api/runs', runsRouter);
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const baseUrl = 'http://127.0.0.1:' + server.address().port;
+    try {
+      const getEv1 = await fetch(baseUrl + '/api/runs/openrun01/screenshots?reportEventSeq=' + ev1.seq);
+      assert.equal(getEv1.status, 200);
+      const getEv1Json = await getEv1.json();
+      assert.equal(getEv1Json.openDir, fs.realpathSync(wtDir));
+
+      // Exact POST route resolver alignment with GET for valid reportEventSeq (without spawning Explorer)
+      const postResolvedEv1 = resolveOpenScreenshotsRequest(run1, { reportEventSeq: ev1.seq });
+      assert.equal(postResolvedEv1.ok, true);
+      assert.equal(postResolvedEv1.directory, getEv1Json.openDir, 'POST open-screenshots must match GET openDir for valid reportEventSeq');
+      const postResolvedAll = resolveOpenScreenshotsRequest(run1, {});
+      assert.equal(postResolvedAll.ok, true);
+
+      const getAll = await fetch(baseUrl + '/api/runs/openrun01/screenshots');
+      assert.equal(getAll.status, 200);
+      const getAllJson = await getAll.json();
+      assert.equal(getAllJson.openDir, fs.realpathSync(shotsDir1));
+      assert.equal(postResolvedAll.directory, getAllJson.openDir, 'POST default open-screenshots must match GET default openDir');
+
+      // Both GET and POST reject invalid reportEventSeq consistently with 400 (including unsafe integers > MAX_SAFE_INTEGER)
+      for (const badQuery of ['0', '-5', 'abc', '', '9007199254740992', '1e100']) {
+        const badGet = await fetch(
+          baseUrl + '/api/runs/openrun01/screenshots?reportEventSeq=' + encodeURIComponent(badQuery)
+        );
+        assert.equal(badGet.status, 400, 'GET invalid reportEventSeq must return 400: ' + badQuery);
+      }
+
+      for (const badBody of [
+        { screenshotPath: '' },
+        { screenshotPath: '   ' },
+        { screenshotPath: 123 },
+        { reportEventSeq: 0 },
+        { reportEventSeq: -5 },
+        { reportEventSeq: 'abc' },
+        { reportEventSeq: '' },
+        { reportEventSeq: null },
+        { reportEventSeq: 9007199254740992 },
+        { reportEventSeq: 1e100 },
+      ]) {
+        const badRes = await fetch(baseUrl + '/api/runs/openrun01/open-screenshots', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(badBody),
+        });
+        assert.equal(badRes.status, 400, 'invalid open-screenshots body must return 400: ' + JSON.stringify(badBody));
+      }
+      for (const forbiddenShot of [fakeDirPng, emptyPng, outsidePng]) {
+        const badRes = await fetch(baseUrl + '/api/runs/openrun01/open-screenshots', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ screenshotPath: forbiddenShot }),
+        });
+        assert.equal(badRes.status, 403, 'invalid screenshot target must return 403: ' + forbiddenShot);
+      }
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+
+    // Case 4: Strict ownership fail-closed checks:
+    // 4a. Managed worktree missing registry entry -> blocked across scan, embed, open
+    const unregWt = path.join(WORKTREES_DIR, 'wt-missing-reg');
+    fs.mkdirSync(unregWt, { recursive: true });
+    const unregShot = path.join(unregWt, 'leak.png');
+    fs.writeFileSync(unregShot, pngBytes);
+    const unregRun = { ...baseRun, id: 'openrun_unreg', worktree_path: unregWt };
+    assert.equal(listRunScreenshots(unregRun, []).length, 0);
+    assert.equal(readEmbeddableRunScreenshots(unregRun, [unregShot]).images.length, 0);
+    assert.equal(resolveRunScreenshotsOpenTarget({ run: unregRun, screenshots: [] }).status, 403);
+
+    // 4b. Managed worktree owned by a DIFFERENT runId -> blocked across scan, embed, open
+    const foreignWt = path.join(WORKTREES_DIR, 'wt-foreign-owner');
+    fs.mkdirSync(foreignWt, { recursive: true });
+    recordWorktreeRegistryEntry(foreignWt, {
+      runId: 'other-run-owner',
+      repoCommonDir: '/repo/.git',
+      linkedNodeModules: [],
+      copiedIgnoredBaseline: {},
+      createdAt: Date.now(),
+    });
+    const foreignShot = path.join(foreignWt, 'secret.png');
+    fs.writeFileSync(foreignShot, pngBytes);
+    const foreignRun = { ...baseRun, id: 'openrun_foreign', worktree_path: foreignWt };
+    assert.equal(listRunScreenshots(foreignRun, []).length, 0);
+    assert.equal(readEmbeddableRunScreenshots(foreignRun, [foreignShot]).images.length, 0);
+    assert.equal(resolveRunScreenshotsOpenTarget({ run: foreignRun, screenshots: [] }).status, 403);
+
+    // 4c. Managed ws-* container with missing marker, corrupt JSON marker, wrong runId, OR symlinked marker ->
+    //     blocked across scan, embed, AND open-target!
+    const assertContainerRejectedAll = (containerDir, runId, label) => {
+      const childShot = path.join(containerDir, 'direct.png');
+      fs.writeFileSync(childShot, pngBytes);
+      const r = { ...baseRun, id: runId, worktree_path: '', workspace_root_path: containerDir };
+      assert.equal(listRunScreenshots(r, []).length, 0, label + ': scan must reject');
+      assert.equal(readEmbeddableRunScreenshots(r, [childShot]).images.length, 0, label + ': embed must reject');
+      assert.equal(resolveRunScreenshotsOpenTarget({ run: r, screenshots: [] }).status, 403, label + ': open must return 403');
+    };
+
+    const cNoMarker = path.join(WORKTREES_DIR, 'ws-no-marker');
+    fs.mkdirSync(cNoMarker, { recursive: true });
+    assertContainerRejectedAll(cNoMarker, 'openrun_c1', 'missing marker');
+
+    const cCorrupt = path.join(WORKTREES_DIR, 'ws-corrupt-marker');
+    fs.mkdirSync(cCorrupt, { recursive: true });
+    fs.writeFileSync(path.join(cCorrupt, MANAGED_CONTAINER_MARKER_FILE), '{not-valid-json', 'utf8');
+    assertContainerRejectedAll(cCorrupt, 'openrun_c2', 'corrupt marker');
+
+    const cWrongOwner = path.join(WORKTREES_DIR, 'ws-wrong-owner');
+    fs.mkdirSync(cWrongOwner, { recursive: true });
+    writeManagedContainerMarker(cWrongOwner, { runId: 'someone-else' });
+    assertContainerRejectedAll(cWrongOwner, 'openrun_c3', 'wrong runId marker');
+
+    const cSymMarker = path.join(WORKTREES_DIR, 'ws-sym-marker');
+    fs.mkdirSync(cSymMarker, { recursive: true });
+    const extMarkerTarget = path.join(outsideDir, 'forged-marker.json');
+    fs.writeFileSync(
+      extMarkerTarget,
+      JSON.stringify({ version: 1, kind: 'codeup-multi-workspace-container', runId: 'openrun_c4' }),
+      'utf8'
+    );
+    try {
+      fs.symlinkSync(extMarkerTarget, path.join(cSymMarker, MANAGED_CONTAINER_MARKER_FILE), 'file');
+      assertContainerRejectedAll(cSymMarker, 'openrun_c4', 'symlinked marker');
+    } catch (err) {
+      // On Windows without Developer Mode / admin privilege, file symlinks may throw EPERM; skip only on EPERM
+      if (err?.code !== 'EPERM') throw err;
+    }
+
+    // 4d. Reverse isolation: INVALID parent ws-* container (corrupt marker) + VALID-registry child worktree
+    //     -> child worktree MUST be excluded from scan, embed, default open-target (403!), AND /local-image + /open-file!
+    const badParentContainer = path.join(WORKTREES_DIR, 'ws-bad-parent-iso');
+    fs.mkdirSync(badParentContainer, { recursive: true });
+    fs.writeFileSync(path.join(badParentContainer, MANAGED_CONTAINER_MARKER_FILE), '{corrupt', 'utf8');
+    const childUnderBadParent = path.join(badParentContainer, 'repo-child-valid-reg');
+    fs.mkdirSync(childUnderBadParent, { recursive: true });
+    recordWorktreeRegistryEntry(childUnderBadParent, {
+      runId: 'openrun_rev_iso',
+      repoCommonDir: '/repo-child/.git',
+      linkedNodeModules: [],
+      copiedIgnoredBaseline: {},
+      createdAt: Date.now(),
+    });
+    const revChildShot = path.join(childUnderBadParent, 'child.png');
+    const revChildCode = path.join(childUnderBadParent, 'index.ts');
+    fs.writeFileSync(revChildShot, pngBytes);
+    fs.writeFileSync(revChildCode, 'export const x = 1;\\n', 'utf8');
+    const revIsoRun = {
+      ...baseRun,
+      id: 'openrun_rev_iso',
+      worktree_path: childUnderBadParent,
+      workspace_root_path: badParentContainer,
+    };
+    createRunRecord(revIsoRun);
+    replaceRunWorkspaces('openrun_rev_iso', [
+      {
+        id: 'openrun_rev_iso:primary',
+        run_id: 'openrun_rev_iso',
+        repo_id: 'r-rev',
+        repo_name: 'repo-child',
+        source_path: '/repo-child',
+        is_git: true,
+        role: 'primary',
+        access: 'write',
+        workspace_mode: 'worktree',
+        worktree_path: childUnderBadParent,
+        branch_name: 'ai/rev',
+        base_branch: 'develop',
+        repo_common_dir: '/repo-child/.git',
+        mr_url: '',
+        delivery_status: 'pending',
+        delivered_head_oid: '',
+        sort_order: 0,
+        created_at: Date.now(),
+      },
+    ]);
+    assert.equal(listRunScreenshots(revIsoRun, []).length, 0, 'child under blocked parent container must not be scanned');
+    assert.equal(readEmbeddableRunScreenshots(revIsoRun, [revChildShot]).images.length, 0, 'child under blocked parent container must not be embedded');
+    const revOpen = resolveRunScreenshotsOpenTarget({ run: revIsoRun, screenshots: [] });
+    assert.equal(revOpen.ok, false, 'child under blocked parent container must NOT become fallback open target');
+    assert.equal(revOpen.status, 403);
+
+    // Also verify HTTP /local-image and /open-file reject child under blocked parent container with 403 (even under os.tmpdir()!)
+    const app2 = express();
+    app2.use(express.json());
+    app2.use('/api/runs', runsRouter);
+    const server2 = http.createServer(app2);
+    await new Promise((resolve) => server2.listen(0, '127.0.0.1', resolve));
+    const baseUrl2 = 'http://127.0.0.1:' + server2.address().port;
+    try {
+      const revImgRes = await fetch(
+        baseUrl2 + '/api/runs/openrun_rev_iso/local-image?path=' + encodeURIComponent(revChildShot)
+      );
+      assert.equal(revImgRes.status, 403, '/local-image must reject child under blocked parent container');
+      const revCodeRes = await fetch(baseUrl2 + '/api/runs/openrun_rev_iso/open-file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: revChildCode }),
+      });
+      assert.equal(revCodeRes.status, 403, '/open-file must reject child under blocked parent container');
+    } finally {
+      await new Promise((resolve) => server2.close(resolve));
+    }
+
+    // Case 5: Valid parent ws-* container MUST NEVER re-authorize a conflicting child worktree!
+    const validContainer = path.join(WORKTREES_DIR, 'ws-parent-iso');
+    fs.mkdirSync(validContainer, { recursive: true });
+    writeManagedContainerMarker(validContainer, { runId: 'openrun_iso' });
+    const ownedChild = path.join(validContainer, 'repo-good');
+    const conflictChild = path.join(validContainer, 'repo-conflict');
+    fs.mkdirSync(ownedChild, { recursive: true });
+    fs.mkdirSync(conflictChild, { recursive: true });
+    recordWorktreeRegistryEntry(ownedChild, {
+      runId: 'openrun_iso',
+      repoCommonDir: '/repo-good/.git',
+      linkedNodeModules: [],
+      copiedIgnoredBaseline: {},
+      createdAt: Date.now(),
+    });
+    recordWorktreeRegistryEntry(conflictChild, {
+      runId: 'other-run-hijack',
+      repoCommonDir: '/repo-conflict/.git',
+      linkedNodeModules: [],
+      copiedIgnoredBaseline: {},
+      createdAt: Date.now(),
+    });
+    const goodChildShot = path.join(ownedChild, 'ok.png');
+    const badChildShot = path.join(conflictChild, 'stolen.png');
+    fs.writeFileSync(goodChildShot, pngBytes);
+    fs.writeFileSync(badChildShot, pngBytes);
+    const isoRun = {
+      ...baseRun,
+      id: 'openrun_iso',
+      worktree_path: ownedChild,
+      workspace_root_path: validContainer,
+    };
+    createRunRecord(isoRun);
+    replaceRunWorkspaces('openrun_iso', [
+      {
+        id: 'openrun_iso:primary',
+        run_id: 'openrun_iso',
+        repo_id: 'r-good',
+        repo_name: 'repo-good',
+        source_path: '/repo-good',
+        is_git: true,
+        role: 'primary',
+        access: 'write',
+        workspace_mode: 'worktree',
+        worktree_path: ownedChild,
+        branch_name: 'ai/iso',
+        base_branch: 'develop',
+        repo_common_dir: '/repo-good/.git',
+        mr_url: '',
+        delivery_status: 'pending',
+        delivered_head_oid: '',
+        sort_order: 0,
+        created_at: Date.now(),
+      },
+      {
+        id: 'openrun_iso:ws1',
+        run_id: 'openrun_iso',
+        repo_id: 'r-conflict',
+        repo_name: 'repo-conflict',
+        source_path: '/repo-conflict',
+        is_git: true,
+        role: 'linked',
+        access: 'write',
+        workspace_mode: 'worktree',
+        worktree_path: conflictChild,
+        branch_name: 'ai/iso',
+        base_branch: 'develop',
+        repo_common_dir: '/repo-conflict/.git',
+        mr_url: '',
+        delivery_status: 'pending',
+        delivered_head_oid: '',
+        sort_order: 1,
+        created_at: Date.now(),
+      },
+    ]);
+    const isoShots = listRunScreenshots(isoRun, [
+      {
+        id: 1,
+        run_id: 'openrun_iso',
+        seq: 1,
+        kind: 'message',
+        title: 'AI',
+        content: '![' + 'good](' + goodChildShot + ') ![bad](' + badChildShot + ')',
+        meta_json: '',
+        created_at: Date.now(),
+      },
+    ]);
+    assert.deepEqual(isoShots.map((s) => s.name), ['ok.png'], 'conflicting child worktree must NOT be scanned via valid parent container');
+    assert.equal(readEmbeddableRunScreenshots(isoRun, [badChildShot]).images.length, 0);
+    const badSelected = resolveRunScreenshotsOpenTarget({
+      run: isoRun,
+      screenshots: isoShots,
+      selectedScreenshotPath: badChildShot,
+    });
+    assert.equal(badSelected.ok, false);
+    assert.equal(badSelected.status, 403, 'valid parent container must NOT re-authorize conflicting child worktree');
+
+    // Case 6: Symlinked/junctioned fallbacks (worktree, ws-* container, direct workspace) -> all 403
+    const symWt = path.join(WORKTREES_DIR, 'wt-sym-fallback');
+    fs.symlinkSync(outsideDir, symWt, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.equal(
+      resolveRunScreenshotsOpenTarget({ run: { ...baseRun, id: 'openrun02', worktree_path: symWt }, screenshots: [] }).status,
+      403
+    );
+
+    const symContainer = path.join(WORKTREES_DIR, 'ws-sym-container');
+    fs.symlinkSync(outsideDir, symContainer, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.equal(
+      resolveRunScreenshotsOpenTarget({
+        run: { ...baseRun, id: 'openrun03', worktree_path: '', workspace_root_path: symContainer },
+        screenshots: [],
+      }).status,
+      403
+    );
+
+    const symDirect = path.join(outsideDir, 'direct-link');
+    const realSub = path.join(outsideDir, 'real-sub');
+    fs.mkdirSync(realSub, { recursive: true });
+    fs.symlinkSync(realSub, symDirect, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.equal(
+      resolveRunScreenshotsOpenTarget({
+        run: { ...baseRun, id: 'openrun04', workspace_mode: 'direct', worktree_path: symDirect },
+        screenshots: [],
+      }).status,
+      403
+    );
+
+    console.log('OPEN_TARGET_GUARD_OK');
+  `;
+  try {
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: path.resolve('server'),
+      env: {
+        ...process.env,
+        CODEUP_DATA_DIR: tmpDir,
+        CODEUP_DB_PATH: dbPath,
+        TEST_OUTSIDE_DIR: outsideDir,
+      },
+      encoding: 'utf8',
+    });
+    assert.ok(out.includes('OPEN_TARGET_GUARD_OK'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+});

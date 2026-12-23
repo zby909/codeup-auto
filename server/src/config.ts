@@ -310,10 +310,16 @@ export const DEFAULT_REVIEW_PROMPT_PRESETS: QuickPromptPreset[] = [
   },
 ];
 
+const LEGACY_TESTCASE_SCREENSHOT_PRESET_LABEL = '按步骤实测并留关键截图';
+const LEGACY_TESTCASE_SCREENSHOT_PRESET_TEXT =
+  '严格按用例的前置条件、操作步骤与预期结果逐条实测，关键页面状态和失败现场必须截图保存到当前工作目录，并在结果表格中逐条附截图链接。';
+const CURRENT_TESTCASE_SCREENSHOT_PRESET_TEXT =
+  '严格按用例的前置条件、操作步骤与预期结果逐条实测，关键页面状态和失败现场必须截图，并在结果表格中逐条附截图链接。';
+
 export const DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
   {
-    label: '按步骤实测并留关键截图',
-    text: '严格按用例的前置条件、操作步骤与预期结果逐条实测，关键页面状态和失败现场必须截图保存到当前工作目录，并在结果表格中逐条附截图链接。',
+    label: LEGACY_TESTCASE_SCREENSHOT_PRESET_LABEL,
+    text: CURRENT_TESTCASE_SCREENSHOT_PRESET_TEXT,
     source: 'system',
   },
   {
@@ -398,9 +404,20 @@ export function parseQuickPromptPresets(
         const rawSrc = (item as unknown as Record<string, unknown>).source;
         const source: QuickPromptSource | undefined =
           rawSrc === 'system' || rawSrc === 'custom' ? rawSrc : undefined;
+        const label = item.label.trim().slice(0, 40);
+        let text = item.text.trim().slice(0, 1000);
+        // Seamlessly migrate only the exact untouched legacy built-in testcase screenshot preset
+        // (preserving any custom or user-edited presets untouched).
+        if (
+          source !== 'custom' &&
+          label === LEGACY_TESTCASE_SCREENSHOT_PRESET_LABEL &&
+          text === LEGACY_TESTCASE_SCREENSHOT_PRESET_TEXT
+        ) {
+          text = CURRENT_TESTCASE_SCREENSHOT_PRESET_TEXT;
+        }
         return {
-          label: item.label.trim().slice(0, 40),
-          text: item.text.trim().slice(0, 1000),
+          label,
+          text,
           ...(source ? { source } : {}),
         };
       })

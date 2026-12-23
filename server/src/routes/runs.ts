@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
-import { normalizeBranchName } from '../config.js';
+import { normalizeBranchName, RUN_ASSETS_DIR, WORKTREES_DIR } from '../config.js';
 import {
   deleteRunRecord,
   getRepoById,
@@ -109,7 +109,14 @@ import { tryBatchCleanupWorktree } from '../storage/service.js';
 import { assertUpdateIdle } from '../updater/service.js';
 import { createCodeupChangeRequest } from '../yunxiao/client.js';
 import { isTestcaseWorkitemId } from '../yunxiao/testhub.js';
-import { listRunScreenshots, parseStrictTestVerdict } from '../testing/service.js';
+import {
+  getVerifiedRunScreenshotsDir,
+  listRunScreenshots,
+  parseStrictTestVerdict,
+  resolveRunScreenshotsOpenTarget,
+  resolveStrictRunScreenshotRoots,
+} from '../testing/service.js';
+import { isLexicalPathInsideRoot, isPathInsideRoot } from '../run-assets.js';
 
 export const runsRouter = Router();
 
@@ -1489,6 +1496,40 @@ runsRouter.post('/:id/open', (req, res, next) => {
   }
 });
 
+function buildRunLocalFileGuardParams(
+  run: ReturnType<typeof getRunById> & object,
+  repoLocalPath?: string
+): {
+  worktreePath: string;
+  repoLocalPath?: string;
+  extraWorkspaceRoots: string[];
+  blockedRoots: string[];
+} {
+  const strictRoots = resolveStrictRunScreenshotRoots(run, repoLocalPath);
+  const blockedRoots = strictRoots.blockedWorkspaceDirs.filter((b) => {
+    if (
+      isLexicalPathInsideRoot(b, WORKTREES_DIR) ||
+      isPathInsideRoot(b, WORKTREES_DIR) ||
+      isLexicalPathInsideRoot(b, RUN_ASSETS_DIR) ||
+      isPathInsideRoot(b, RUN_ASSETS_DIR)
+    ) {
+      return true;
+    }
+    try {
+      return fs.lstatSync(b).isSymbolicLink();
+    } catch {
+      return false;
+    }
+  });
+  return {
+    worktreePath: strictRoots.worktreeRoot || '',
+    // P0-02: Never fall back to main repo when a worktree run was cleaned!
+    repoLocalPath: run.workspace_mode === 'direct' ? repoLocalPath : undefined,
+    extraWorkspaceRoots: strictRoots.workspaceRoots,
+    blockedRoots,
+  };
+}
+
 runsRouter.get('/:id/local-image', (req, res, next) => {
   try {
     const fetchSite =
@@ -1506,17 +1547,10 @@ runsRouter.get('/:id/local-image', (req, res, next) => {
     }
     const rawHref = typeof req.query.path === 'string' ? req.query.path : '';
     const repo = getRepoById(run.repo_id);
-    const execRoots = resolveRunExecutionRoots(run);
-    const extraWorkspaceRoots = [
-      ...execRoots.allWorkspacePaths,
-      ...(run.workspace_root_path ? [run.workspace_root_path] : []),
-    ];
+    const guardParams = buildRunLocalFileGuardParams(run, repo?.local_path);
     const resolved = resolveAllowedRunLocalFile({
       runId: run.id,
-      worktreePath: execRoots.cwd || run.worktree_path,
-      // P0-02: Never fall back to main repo when a worktree run was cleaned!
-      repoLocalPath: run.workspace_mode === 'direct' ? repo?.local_path : undefined,
-      extraWorkspaceRoots,
+      ...guardParams,
       rawHref,
       kind: 'image',
     });
@@ -1545,17 +1579,10 @@ runsRouter.post('/:id/open-file', (req, res, next) => {
     }
     const rawHref = typeof req.body?.path === 'string' ? req.body.path : '';
     const repo = getRepoById(run.repo_id);
-    const execRoots = resolveRunExecutionRoots(run);
-    const extraWorkspaceRoots = [
-      ...execRoots.allWorkspacePaths,
-      ...(run.workspace_root_path ? [run.workspace_root_path] : []),
-    ];
+    const guardParams = buildRunLocalFileGuardParams(run, repo?.local_path);
     const resolved = resolveAllowedRunLocalFile({
       runId: run.id,
-      worktreePath: execRoots.cwd || run.worktree_path,
-      // P0-02: Never fall back to main repo when a worktree run was cleaned!
-      repoLocalPath: run.workspace_mode === 'direct' ? repo?.local_path : undefined,
-      extraWorkspaceRoots,
+      ...guardParams,
       rawHref,
       kind: 'code',
     });
@@ -2146,19 +2173,116 @@ runsRouter.patch('/:id/verdict', (req, res) => {
   });
 });
 
+function parseOptionalReportEventSeq(
+  raw: unknown,
+  isPresent: boolean
+): { ok: true; value?: number } | { ok: false; error: string } {
+  if (!isPresent || raw === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (typeof raw === 'number') {
+    if (Number.isSafeInteger(raw) && raw > 0) return { ok: true, value: raw };
+    return { ok: false, error: '无效的 reportEventSeq 参数（须为正整数）' };
+  }
+  if (typeof raw === 'string' && /^[1-9]\d*$/.test(raw.trim())) {
+    const parsed = Number(raw.trim());
+    if (Number.isSafeInteger(parsed) && parsed > 0) return { ok: true, value: parsed };
+  }
+  return { ok: false, error: '无效的 reportEventSeq 参数（须为正整数）' };
+}
+
+export function resolveOpenScreenshotsRequest(
+  run: NonNullable<ReturnType<typeof getRunById>>,
+  rawBody: unknown
+):
+  | { ok: true; directory: string; source: 'selected' | 'screenshots' | 'managed_dir' | 'workspace' }
+  | { ok: false; status: 400 | 403 | 404; error: string } {
+  const body =
+    rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+      ? (rawBody as Record<string, unknown>)
+      : {};
+  const hasScreenshotPath =
+    Object.prototype.hasOwnProperty.call(body, 'screenshotPath') &&
+    body.screenshotPath !== undefined;
+  if (hasScreenshotPath) {
+    if (typeof body.screenshotPath !== 'string' || !body.screenshotPath.trim()) {
+      return { ok: false, status: 400, error: '无效的 screenshotPath 参数' };
+    }
+  }
+  const hasReportEventSeq =
+    Object.prototype.hasOwnProperty.call(body, 'reportEventSeq') &&
+    body.reportEventSeq !== undefined;
+  const parsedSeq = parseOptionalReportEventSeq(body.reportEventSeq, hasReportEventSeq);
+  if (!parsedSeq.ok) {
+    return { ok: false, status: 400, error: parsedSeq.error };
+  }
+  const repo = run.repo_id ? getRepoById(run.repo_id) : undefined;
+  const events = listRunMessageEvents(run.id);
+  const screenshots = listRunScreenshots(run, events, repo?.local_path, {
+    reportEventSeq: parsedSeq.value,
+  });
+  return resolveRunScreenshotsOpenTarget({
+    run,
+    screenshots,
+    repoLocalPath: repo?.local_path,
+    ...(hasScreenshotPath ? { selectedScreenshotPath: body.screenshotPath } : {}),
+  });
+}
+
 runsRouter.get('/:id/screenshots', (req, res) => {
   const run = getRunById(req.params.id);
   if (!run) {
     res.status(404).json({ error: '未找到执行记录' });
     return;
   }
+  const hasReportEventSeq =
+    Object.prototype.hasOwnProperty.call(req.query, 'reportEventSeq') &&
+    req.query.reportEventSeq !== undefined;
+  const parsedSeq = parseOptionalReportEventSeq(req.query.reportEventSeq, hasReportEventSeq);
+  if (!parsedSeq.ok) {
+    res.status(400).json({ error: parsedSeq.error });
+    return;
+  }
   const repo = run.repo_id ? getRepoById(run.repo_id) : undefined;
-  const rawSeq = typeof req.query.reportEventSeq === 'string' ? Number(req.query.reportEventSeq) : NaN;
-  const reportEventSeq = Number.isInteger(rawSeq) && rawSeq > 0 ? rawSeq : undefined;
   const events = listRunMessageEvents(run.id);
-  const screenshots = listRunScreenshots(run, events, repo?.local_path, { reportEventSeq });
+  const screenshots = listRunScreenshots(run, events, repo?.local_path, {
+    reportEventSeq: parsedSeq.value,
+  });
+  const verifiedShotsDir = getVerifiedRunScreenshotsDir(run.id);
+  const openTarget = resolveRunScreenshotsOpenTarget({
+    run,
+    screenshots,
+    repoLocalPath: repo?.local_path,
+  });
   res.json({
     screenshots,
     worktreePath: run.worktree_path || '',
+    screenshotsDir: verifiedShotsDir || '',
+    openDir: openTarget.ok ? openTarget.directory : '',
   });
+});
+
+runsRouter.post('/:id/open-screenshots', (req, res, next) => {
+  try {
+    const run = getRunById(req.params.id);
+    if (!run) {
+      res.status(404).json({ error: '未找到执行记录' });
+      return;
+    }
+    const resolved = resolveOpenScreenshotsRequest(run, req.body);
+    if (!resolved.ok) {
+      res.status(resolved.status).json({ error: resolved.error });
+      return;
+    }
+    const result = openWorktreeExternally(resolved.directory, 'explorer');
+    res.json({
+      ok: true,
+      target: 'explorer',
+      directory: resolved.directory,
+      source: resolved.source,
+      ...result,
+    });
+  } catch (err) {
+    next(err);
+  }
 });

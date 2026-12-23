@@ -726,3 +726,65 @@ test('shared formatBytes and parseJsonMeta handle edge inputs safely', async () 
   assert.deepEqual(parseJsonMeta('[1,2]'), {});
   assert.deepEqual(parseJsonMeta('{bad'), {});
 });
+
+test('formatLocalPathForCopy strips query/hash/line suffixes while preserving encoded # and Chinese filenames', async () => {
+  const { formatLocalPathForCopy } = await tsImport(
+    '../../web/src/utils/clipboard.ts',
+    import.meta.url
+  );
+  assert.equal(formatLocalPathForCopy('D:/shots/a.png?v=123'), 'D:\\shots\\a.png');
+  assert.equal(formatLocalPathForCopy('file:///D:/src/app.ts#L42'), 'D:\\src\\app.ts');
+  assert.equal(formatLocalPathForCopy('D:/src/app.ts:42:8'), 'D:\\src\\app.ts');
+  assert.equal(
+    formatLocalPathForCopy('file:///D:/shots/bug%231%20%E6%88%AA%E5%9B%BE.png?v=9#top'),
+    'D:\\shots\\bug#1 截图.png'
+  );
+  assert.equal(
+    formatLocalPathForCopy('file:///C:/Users/demo/Downloads/FGWH-1341/04-detail-run.png'),
+    'C:\\Users\\demo\\Downloads\\FGWH-1341\\04-detail-run.png'
+  );
+  assert.equal(formatLocalPathForCopy('./shots/01.png?t=1#L10'), './shots/01.png');
+  assert.equal(formatLocalPathForCopy('/tmp/my%20shot%232.png:12'), '/tmp/my shot#2.png');
+  assert.equal(formatLocalPathForCopy('   '), '');
+});
+
+test('buildCopyableBugMarkdown groups mixed-directory screenshots cleanly and preserves single-dir format', async () => {
+  const { buildCopyableBugMarkdown } = await tsImport(
+    '../../web/src/utils/bugDraft.ts',
+    import.meta.url
+  );
+  // Single directory -> concise inline header
+  const single = buildCopyableBugMarkdown({
+    subject: '单目录缺陷',
+    description: '复现步骤',
+    screenshots: [
+      { name: '01.png', path: 'D:\\data\\run-assets\\r1\\screenshots\\01.png' },
+      { name: '02.png', path: 'D:\\data\\run-assets\\r1\\screenshots\\02.png' },
+    ],
+  });
+  assert.ok(single.includes('### 本地截图清单（目录：`D:\\data\\run-assets\\r1\\screenshots`）'));
+  assert.ok(single.includes('- 01.png'));
+  assert.ok(single.includes('- 02.png'));
+
+  // Mixed directories (managed screenshotsDir + Worktree) -> grouped per directory without mislabeling
+  const mixed = buildCopyableBugMarkdown({
+    subject: '混合目录缺陷',
+    description: '复现步骤',
+    screenshots: [
+      { name: '01-managed.png', path: 'D:\\data\\run-assets\\r1\\screenshots\\01-managed.png' },
+      { name: '02-wt.png', path: 'D:\\data\\worktrees\\wt1\\02-wt.png' },
+    ],
+  });
+  assert.ok(mixed.includes('**目录：`D:\\data\\run-assets\\r1\\screenshots`**\n- 01-managed.png'));
+  assert.ok(mixed.includes('**目录：`D:\\data\\worktrees\\wt1`**\n- 02-wt.png'));
+  assert.equal(mixed.includes('### 本地截图清单（目录：'), false);
+
+  // Legacy screenshotNames + worktreePath signature still supported
+  const legacy = buildCopyableBugMarkdown({
+    subject: '兼容旧入参',
+    description: '正文',
+    screenshotNames: ['legacy.png'],
+    worktreePath: '/tmp/wt',
+  });
+  assert.ok(legacy.includes('### 本地截图清单（目录：`/tmp/wt`）\n- legacy.png'));
+});

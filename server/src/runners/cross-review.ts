@@ -31,6 +31,8 @@ import {
   copyUserAttachmentsWithTracking,
   copyUserImagesForRun,
   copyUserImagesWithTracking,
+  deriveCliWritableRootsWithScreenshots,
+  ensureRunScreenshotsDir,
   launchRunnerProcess,
   parseUploadFilenames,
   resolveModelAndProvider,
@@ -1000,6 +1002,14 @@ async function launchCrossReviewLoop(
           isCoderWriteStep && turnExecRoots.referenceRoots.length > 0
             ? await snapshotReferenceRoots(turnExecRoots.referenceRoots)
             : [];
+        const stepWritableRoots = isCoderWriteStep
+          ? deriveCliWritableRootsWithScreenshots({
+              cwd: turnExecRoots.cwd || existing.worktree_path,
+              writableRoots: turnExecRoots.writableRoots,
+              referenceRoots: turnExecRoots.referenceRoots,
+              screenshotsDir: ensureRunScreenshotsDir(existing.id),
+            })
+          : undefined;
         // Zero-await final abort guard right before spawning child process
         if (aborted) {
           return {
@@ -1015,7 +1025,7 @@ async function launchCrossReviewLoop(
           runId: existing.id,
           turnIndex: stepTurn,
           worktreePath: turnExecRoots.cwd || existing.worktree_path,
-          writableRoots: cfg.mode === 'execute' ? turnExecRoots.writableRoots : undefined,
+          writableRoots: stepWritableRoots,
           referenceRoots: turnExecRoots.referenceRoots,
           mode: cfg.mode,
           permissionMode: cfg.permissionMode,

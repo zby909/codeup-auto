@@ -66,6 +66,11 @@ const {
 } = await import('../dist/runners/runtime-state.js');
 const { clearYunxiaoCache, getWorkitemDetail, normalizeWorkitemActivities } = await import('../dist/yunxiao/client.js');
 const { parseYunxiaoRichText } = await import('../dist/yunxiao/richtext.js');
+const {
+  deriveCliWritableRootsWithScreenshots,
+  ensureRunScreenshotsDir,
+  getVerifiedRunScreenshotsDir,
+} = await import('../dist/runners/context-sync.js');
 const { buildCodexExecArgs } = await import('../dist/runners/codex.js');
 const { buildClaudeExecArgs } = await import('../dist/runners/claude.js');
 const { serializeTomlStringArray } = await import('../dist/runners/types.js');
@@ -85,7 +90,9 @@ const {
   StorageActionError,
   tryBatchCleanupWorktree,
 } = await import('../dist/storage/service.js');
-const { listRunScreenshots } = await import('../dist/testing/service.js');
+const { listRunScreenshots, resolveRunScreenshotsOpenTarget } = await import(
+  '../dist/testing/service.js'
+);
 const { runsRouter } = await import('../dist/routes/runs.js');
 const { yunxiaoRouter } = await import('../dist/routes/yunxiao.js');
 
@@ -2839,6 +2846,340 @@ test('Pre-Release Deep Audit Regressions: multi-dirty DELETE, direct+linked recr
       execFileSync(process.execPath, ['--input-type=module', '-e', secondCheck], { env, stdio: 'pipe' });
     } finally {
       fs.rmSync(legacyDir, { recursive: true, force: true });
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('Managed Run Screenshots Dir: symlink/file/overlap rejection, Codex resume no parent assetsDir expansion, prompt injection, CSV/ZIP filtering, screenshotsDir API, and external 403 boundary', async () => {
+  const { repoDir: dirPrimary } = createGitRepoWithOrigin('shot-primary');
+  const repoPrimary = registerRepo('shot-primary', 'shot-primary', dirPrimary);
+
+  // 1. ensureRunScreenshotsDir creates verified dir under RUN_ASSETS_DIR/<runId>/screenshots
+  const safeRunId = 'shotrun000000001';
+  const shotsDir = ensureRunScreenshotsDir(safeRunId);
+  assert.equal(fs.existsSync(shotsDir), true);
+  assert.equal(getVerifiedRunScreenshotsDir(safeRunId), shotsDir);
+
+  // Reject invalid runId
+  assert.throws(() => ensureRunScreenshotsDir('../escape'), /无效的会话 ID/);
+
+  // Reject regular file colliding at `screenshots`
+  const fileCollideRunId = 'shotfilecollide1';
+  const fileCollideRunDir = path.join(RUN_ASSETS_DIR, fileCollideRunId);
+  fs.mkdirSync(fileCollideRunDir, { recursive: true });
+  fs.writeFileSync(path.join(fileCollideRunDir, 'screenshots'), 'not a dir', 'utf8');
+  assert.throws(() => ensureRunScreenshotsDir(fileCollideRunId), /不是有效目录/);
+  assert.equal(getVerifiedRunScreenshotsDir(fileCollideRunId), null);
+
+  // Reject symlink/junction at `screenshots` and at `<runId>`
+  const symlinkTarget = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-shot-sym-target-'));
+  try {
+    const symShotRunId = 'shotsymchild0001';
+    const symShotRunDir = path.join(RUN_ASSETS_DIR, symShotRunId);
+    fs.mkdirSync(symShotRunDir, { recursive: true });
+    fs.symlinkSync(symlinkTarget, path.join(symShotRunDir, 'screenshots'), process.platform === 'win32' ? 'junction' : 'dir');
+    assert.throws(() => ensureRunScreenshotsDir(symShotRunId), /符号链接|目录联接/);
+    assert.equal(getVerifiedRunScreenshotsDir(symShotRunId), null);
+
+    const symParentRunId = 'shotsymparent001';
+    fs.symlinkSync(symlinkTarget, path.join(RUN_ASSETS_DIR, symParentRunId), process.platform === 'win32' ? 'junction' : 'dir');
+    assert.throws(() => ensureRunScreenshotsDir(symParentRunId), /符号链接|目录联接/);
+    assert.equal(getVerifiedRunScreenshotsDir(symParentRunId), null);
+  } finally {
+    fs.rmSync(symlinkTarget, { recursive: true, force: true });
+  }
+
+  // 2. deriveCliWritableRootsWithScreenshots appends shotsDir, skips actual duplicates, rejects readonly overlap
+  const derived = deriveCliWritableRootsWithScreenshots({
+    cwd: dirPrimary,
+    writableRoots: [],
+    referenceRoots: [],
+    screenshotsDir: shotsDir,
+  });
+  assert.deepEqual(derived, [shotsDir]);
+  const deduped = deriveCliWritableRootsWithScreenshots({
+    cwd: dirPrimary,
+    writableRoots: [shotsDir],
+    referenceRoots: [],
+    screenshotsDir: shotsDir,
+  });
+  assert.deepEqual(deduped, [shotsDir], 'duplicate shotsDir must be deduplicated');
+  assert.throws(
+    () =>
+      deriveCliWritableRootsWithScreenshots({
+        cwd: dirPrimary,
+        writableRoots: [],
+        referenceRoots: [path.dirname(shotsDir)],
+        screenshotsDir: shotsDir,
+      }),
+    /路径重叠/
+  );
+
+  // 3. Codex resume with shotsDir in writableRoots MUST NOT implicitly add parent `assetsDir` to writable_roots!
+  const parentAssetsDir = path.join(RUN_ASSETS_DIR, safeRunId);
+  const codexResumeArgs = buildCodexExecArgs({
+    mode: 'execute',
+    permissionMode: 'default',
+    worktreePath: dirPrimary,
+    writableRoots: derived,
+    lastMsgFile: path.join(parentAssetsDir, 'last.txt'),
+    assetsDir: parentAssetsDir,
+    resumeSessionId: 'sess-shot-1',
+  });
+  const wrArg = codexResumeArgs.find((a) => a.startsWith('sandbox_workspace_write.writable_roots='));
+  assert.ok(wrArg, 'Codex resume must pass writable_roots');
+  const parsedWr = JSON.parse(wrArg.slice('sandbox_workspace_write.writable_roots='.length));
+  assert.ok(parsedWr.includes(shotsDir), 'screenshotsDir must be writable on Codex resume');
+  assert.equal(
+    parsedWr.some((p) => normalizePathForCompare(p) === normalizePathForCompare(parentAssetsDir)),
+    false,
+    'parent assetsDir must NOT be implicitly promoted to writable_roots on Codex resume'
+  );
+  // Plan / readonly modes never emit writable_roots even if screenshotsDir is passed
+  const codexPlanResume = buildCodexExecArgs({
+    mode: 'plan',
+    permissionMode: 'default',
+    worktreePath: dirPrimary,
+    writableRoots: derived,
+    lastMsgFile: path.join(parentAssetsDir, 'last.txt'),
+    assetsDir: parentAssetsDir,
+    resumeSessionId: 'sess-shot-2',
+  });
+  assert.equal(
+    codexPlanResume.some((a) => a.startsWith('sandbox_workspace_write.writable_roots=')),
+    false
+  );
+
+  // 4. Prompt builder includes concise managed screenshots dir on execute (initial & followup), omits on plan
+  const mockWorkitem = {
+    id: 'wi-shot-1',
+    serialNumber: 'FGWH-1341',
+    subject: 'System Log 验收',
+    category: 'Task',
+    workitemTypeName: '任务',
+    statusId: 's1',
+    statusName: '处理中',
+    assignedToName: '我',
+    creatorName: '我',
+    priority: '中',
+    seriousLevel: '',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    isMine: true,
+    descriptionMarkdown: '验证页面',
+    images: [],
+    comments: [],
+    attachments: [],
+    workflowStatuses: [],
+  };
+  const expectedDisplayDir = shotsDir.replace(/\\/g, '/');
+  const execInitPrompt = buildInitialPrompt({
+    workitem: mockWorkitem,
+    repo: repoPrimary,
+    mode: 'execute',
+    userNotes: '',
+    imagePaths: [],
+    screenshotsDir: shotsDir,
+  });
+  assert.ok(execInitPrompt.includes(expectedDisplayDir), 'execute initial prompt should include screenshotsDir');
+  const planInitPrompt = buildInitialPrompt({
+    workitem: mockWorkitem,
+    repo: repoPrimary,
+    mode: 'plan',
+    userNotes: '',
+    imagePaths: [],
+  });
+  assert.equal(planInitPrompt.includes(expectedDisplayDir), false, 'plan prompt must omit screenshotsDir');
+  const execFollowup = buildFollowupPrompt('请验证页面', 'execute', [], {
+    screenshotsDir: shotsDir,
+  });
+  assert.ok(execFollowup.includes(expectedDisplayDir), 'execute followup (incl. plan->execute) should include screenshotsDir');
+
+  // Execute + readonly (omitting screenshotsDir) must NOT instruct AI to save screenshots to disk
+  const readonlyTestcaseInit = buildInitialPrompt({
+    workitem: { ...mockWorkitem, isTestcase: true },
+    repo: null,
+    mode: 'execute',
+    userNotes: '',
+    imagePaths: [],
+  });
+  assert.equal(readonlyTestcaseInit.includes('请保存'), false, 'readonly testcase initial prompt must omit save-screenshot directive');
+  assert.equal(readonlyTestcaseInit.includes('可直接存放'), false, 'scratch workspace label should remain neutral');
+  const readonlyScratchInit = buildInitialPrompt({
+    workitem: mockWorkitem,
+    repo: null,
+    mode: 'execute',
+    userNotes: '',
+    imagePaths: [],
+  });
+  assert.equal(readonlyScratchInit.includes('请保存'), false, 'readonly scratch initial prompt must omit save-screenshot directive');
+  assert.equal(readonlyScratchInit.includes('可直接存放'), false, 'scratch target repo label should remain neutral');
+  const readonlyTcFollowup = buildFollowupPrompt('继续检查', 'execute', [], {
+    isTestcase: true,
+    isScratchSandbox: true,
+  });
+  assert.equal(readonlyTcFollowup.includes('请保存'), false, 'readonly testcase followup must omit save-screenshot directive');
+
+  // Legacy persisted built-in testcase screenshot preset migrates seamlessly while custom & user-edited system presets stay intact
+  const editedSystemText =
+    '严格按用例的前置条件、操作步骤与预期结果逐条实测，关键页面状态和失败现场必须截图保存到当前工作目录（我的自定义补充）。';
+  const migratedPresets = parseQuickPromptPresets(
+    JSON.stringify([
+      {
+        label: '按步骤实测并留关键截图',
+        text: '严格按用例的前置条件、操作步骤与预期结果逐条实测，关键页面状态和失败现场必须截图保存到当前工作目录，并在结果表格中逐条附截图链接。',
+        source: 'system',
+      },
+      {
+        label: '按步骤实测并留关键截图',
+        text: editedSystemText,
+        source: 'system',
+      },
+      {
+        label: '按步骤实测并留关键截图',
+        text: '严格按用例的前置条件、操作步骤与预期结果逐条实测，关键页面状态和失败现场必须截图保存到当前工作目录，并在结果表格中逐条附截图链接。',
+        source: 'custom',
+      },
+    ])
+  );
+  assert.equal(migratedPresets[0].text.includes('当前工作目录'), false);
+  assert.equal(
+    migratedPresets[1].text,
+    editedSystemText,
+    'user-edited system preset must remain verbatim untouched'
+  );
+  assert.equal(migratedPresets[2].text.includes('当前工作目录'), true, 'custom presets must never be overwritten');
+
+  // 5. Managed screenshotsDir: PNG appears in screenshots API (CSV/ZIP excluded), previewable even after worktree cleaned, external file stays 403!
+  const pngMagic = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+    0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+    0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+  ]);
+  const managedPng = path.join(shotsDir, '01-system-log.png');
+  const managedCsv = path.join(shotsDir, 'actual-export.csv');
+  const managedZip = path.join(shotsDir, 'all-shots.zip');
+  fs.writeFileSync(managedPng, pngMagic);
+  fs.writeFileSync(managedCsv, 'col1,col2\n1,2\n', 'utf8');
+  fs.writeFileSync(managedZip, Buffer.from([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+
+  makeBaseRun(safeRunId, repoPrimary, {
+    worktree_path: '', // simulate cleaned worktree!
+    status: 'completed',
+  });
+  replaceRunWorkspaces(safeRunId, [
+    {
+      id: `${safeRunId}:primary`,
+      run_id: safeRunId,
+      repo_id: repoPrimary.id,
+      repo_name: repoPrimary.name,
+      source_path: dirPrimary,
+      is_git: true,
+      role: 'primary',
+      access: 'write',
+      workspace_mode: 'worktree',
+      worktree_path: '',
+      branch_name: 'ai/fgwh-1341-shot',
+      base_branch: 'develop',
+      repo_common_dir: '',
+      mr_url: '',
+      delivery_status: 'merged',
+      delivered_head_oid: '',
+      sort_order: 0,
+      created_at: Date.now(),
+    },
+  ]);
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/runs', runsRouter);
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
+  try {
+    const shotsRes = await fetch(`${baseUrl}/api/runs/${safeRunId}/screenshots`);
+    assert.equal(shotsRes.status, 200);
+    const shotsJson = await shotsRes.json();
+    assert.equal(shotsJson.screenshotsDir, shotsDir);
+    assert.equal(shotsJson.openDir, shotsDir, 'GET /screenshots openDir should match resolved open target');
+    assert.equal(shotsJson.screenshots.length, 1, 'CSV and ZIP must NOT appear in screenshots list');
+    assert.equal(shotsJson.screenshots[0].name, '01-system-log.png');
+
+    // Verify pure resolver agrees with GET openDir
+    const pureResolved = resolveRunScreenshotsOpenTarget({
+      run: getRunById(safeRunId),
+      screenshots: shotsJson.screenshots,
+      repoLocalPath: dirPrimary,
+    });
+    assert.equal(pureResolved.ok, true);
+    assert.equal(pureResolved.directory, shotsJson.openDir);
+
+    // POST /open-screenshots rejects out-of-scope selected screenshotPath with 403 (without launching explorer)
+    const badOpenRes = await fetch(`${baseUrl}/api/runs/${safeRunId}/open-screenshots`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ screenshotPath: path.resolve(process.cwd(), 'docs/assets/hero-banner.jpg') }),
+    });
+    assert.equal(badOpenRes.status, 403);
+
+    // POST /open-screenshots rejects a run whose fallback worktree is a symlink/junction with 403
+    const symOpenRunId = 'symopenrun000001';
+    const symFallbackLink = path.join(WORKTREES_DIR, 'wt-sym-open-route');
+    const symFallbackTarget = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-sym-open-tgt-'));
+    try {
+      fs.symlinkSync(symFallbackTarget, symFallbackLink, process.platform === 'win32' ? 'junction' : 'dir');
+      makeBaseRun(symOpenRunId, repoPrimary, {
+        worktree_path: symFallbackLink,
+        workspace_mode: 'worktree',
+        status: 'completed',
+      });
+      const symOpenRes = await fetch(`${baseUrl}/api/runs/${symOpenRunId}/open-screenshots`, {
+        method: 'POST',
+      });
+      assert.equal(symOpenRes.status, 403);
+    } finally {
+      try {
+        fs.rmSync(symFallbackLink, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+      fs.rmSync(symFallbackTarget, { recursive: true, force: true });
+    }
+
+    // Managed screenshot remains previewable even after worktree is cleaned
+    const imgRes = await fetch(
+      `${baseUrl}/api/runs/${safeRunId}/local-image?path=${encodeURIComponent(managedPng)}`
+    );
+    assert.equal(imgRes.status, 200);
+    assert.equal(imgRes.headers.get('content-type'), 'image/png');
+
+    // CSV inside managed screenshots dir passes resolveAllowedRunLocalFile(kind: 'code')
+    const csvCheck = resolveAllowedRunLocalFile({
+      runId: safeRunId,
+      worktreePath: '',
+      rawHref: managedCsv,
+      kind: 'code',
+    });
+    assert.equal(csvCheck.ok, true);
+
+    // Untrusted external image outside allowed roots & os.tmpdir() stays strictly 403
+    const outsideJpg = path.resolve(process.cwd(), 'docs/assets/hero-banner.jpg');
+    const relToTmp = path.relative(normalizePathForCompare(os.tmpdir()), normalizePathForCompare(outsideJpg));
+    const isOutsideTmp = relToTmp.startsWith('..') || path.isAbsolute(relToTmp);
+    if (fs.existsSync(outsideJpg) && isOutsideTmp) {
+      const outsideRes = await fetch(
+        `${baseUrl}/api/runs/${safeRunId}/local-image?path=${encodeURIComponent(outsideJpg)}`
+      );
+      assert.equal(outsideRes.status, 403, 'files outside workspace and trusted roots must stay 403');
     }
   } finally {
     await new Promise((resolve) => server.close(resolve));

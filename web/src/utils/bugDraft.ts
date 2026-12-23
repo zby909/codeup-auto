@@ -206,14 +206,62 @@ export function buildBugDraft(params: {
   };
 }
 
+export function extractParentDir(filePath: string): string {
+  const trimmed = (filePath || '').trim().replace(/[\\/]+$/, '');
+  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (idx <= 0) return '';
+  // Preserve Windows drive root `C:\`
+  if (idx === 2 && /^[A-Za-z]:/.test(trimmed)) {
+    return trimmed.slice(0, 3);
+  }
+  return trimmed.slice(0, idx);
+}
+
+export function normalizeDirGroupKey(dir: string): string {
+  const clean = dir.replace(/\\/g, '/').replace(/\/+$/, '');
+  return /^[A-Za-z]:/.test(clean) ? clean.toLowerCase() : clean;
+}
+
 export function buildCopyableBugMarkdown(params: {
   subject: string;
   description: string;
   screenshotNames?: string[];
+  screenshots?: Array<{ name: string; path: string }>;
   worktreePath?: string;
 }): string {
   const parts = [`# ${params.subject.trim() || '缺陷单'}`, params.description.trim()];
-  if (params.screenshotNames && params.screenshotNames.length > 0) {
+  if (params.screenshots && params.screenshots.length > 0) {
+    const groups: Array<{ key: string; dir: string; items: Array<{ name: string; path: string }> }> = [];
+    const byKey = new Map<string, { key: string; dir: string; items: Array<{ name: string; path: string }> }>();
+    for (const shot of params.screenshots) {
+      const dir = extractParentDir(shot.path) || (params.worktreePath || '').trim();
+      const key = dir ? normalizeDirGroupKey(dir) : '';
+      let group = byKey.get(key);
+      if (!group) {
+        group = { key, dir, items: [] };
+        byKey.set(key, group);
+        groups.push(group);
+      }
+      group.items.push(shot);
+    }
+    if (groups.length === 1) {
+      const only = groups[0];
+      parts.push(
+        `### 本地截图清单${only.dir ? `（目录：\`${only.dir}\`）` : ''}\n${only.items
+          .map((s) => `- ${s.name}`)
+          .join('\n')}`
+      );
+    } else {
+      const groupedLines = groups
+        .map((g) => {
+          const header = g.dir ? `**目录：\`${g.dir}\`**` : '**未归类目录**';
+          const files = g.items.map((s) => `- ${g.dir ? s.name : s.path}`).join('\n');
+          return `${header}\n${files}`;
+        })
+        .join('\n\n');
+      parts.push(`### 本地截图清单\n${groupedLines}`);
+    }
+  } else if (params.screenshotNames && params.screenshotNames.length > 0) {
     parts.push(
       `### 本地截图清单${params.worktreePath ? `（目录：\`${params.worktreePath}\`）` : ''}\n${params.screenshotNames
         .map((n) => `- ${n}`)

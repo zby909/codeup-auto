@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { PI_SESSIONS_DIR, RUN_ASSETS_DIR } from '../config.js';
+import { normalizePathForCompare, PI_SESSIONS_DIR, RUN_ASSETS_DIR } from '../config.js';
 import {
   getRunById,
   getSettings,
@@ -9,7 +9,12 @@ import {
   type WorkitemPrefsRecord,
 } from '../db/index.js';
 import { resolveAttachmentMeta, resolveSafeUploadPath } from '../routes/uploads.js';
-import { collectTestEnvSecrets, createRunSecretRedactor } from '../testing/service.js';
+import {
+  collectTestEnvSecrets,
+  createRunSecretRedactor,
+  ensureRunScreenshotsDir,
+  getVerifiedRunScreenshotsDir,
+} from '../testing/service.js';
 import { collectWorkitemImageRefs } from '../yunxiao/client.js';
 import type {
   YunxiaoAttachment,
@@ -547,6 +552,62 @@ export function extractPiSessionRunId(entryName: string): string | null {
   if (turnScoped) return turnScoped[1];
   const legacy = entryName.match(/codeup-([a-zA-Z0-9_-]+?)(?:\.[^.]+|$)/);
   return legacy ? legacy[1] : null;
+}
+
+export { ensureRunScreenshotsDir, getVerifiedRunScreenshotsDir };
+
+function isPathInsideDir(childPath: string, parentDir: string): boolean {
+  const rel = path.relative(normalizePathForCompare(parentDir), normalizePathForCompare(childPath));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/**
+ * Derives CLI-facing writable roots by appending an optional managed screenshots dir
+ * without mutating the workspace model (`resolveRunExecutionRoots`), and verifies no
+ * overlap with readonly reference roots.
+ */
+export function deriveCliWritableRootsWithScreenshots(opts: {
+  cwd?: string;
+  writableRoots?: string[];
+  referenceRoots?: string[];
+  screenshotsDir?: string;
+}): string[] {
+  const base = Array.isArray(opts.writableRoots) ? [...opts.writableRoots] : [];
+  const shots = (opts.screenshotsDir || '').trim();
+  if (!shots) return base;
+  const realShots = (() => {
+    try {
+      return fs.realpathSync(shots);
+    } catch {
+      return path.resolve(shots);
+    }
+  })();
+  for (const refDir of opts.referenceRoots || []) {
+    if (!refDir) continue;
+    const realRef = (() => {
+      try {
+        return fs.realpathSync(refDir);
+      } catch {
+        return path.resolve(refDir);
+      }
+    })();
+    if (isPathInsideDir(realShots, realRef) || isPathInsideDir(realRef, realShots)) {
+      throw Object.assign(
+        new Error(`安全拦截：会话截图目录「${shots}」与只读参考目录「${refDir}」存在路径重叠，已中止启动`),
+        { status: 400 }
+      );
+    }
+  }
+  const cwdNorm = opts.cwd ? normalizePathForCompare(opts.cwd) : '';
+  const shotsNorm = normalizePathForCompare(realShots);
+  if (cwdNorm && isPathInsideDir(realShots, opts.cwd!)) {
+    return base;
+  }
+  const seen = new Set(base.filter(Boolean).map((p) => normalizePathForCompare(p)));
+  if (!seen.has(shotsNorm)) {
+    base.push(realShots);
+  }
+  return base;
 }
 
 export function cleanupRunDiskAssets(runId: string): void {

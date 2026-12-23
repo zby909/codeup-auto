@@ -83,7 +83,7 @@ export const DEFAULT_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
 export const DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS: QuickPromptPreset[] = [
   {
     label: '按步骤实测并留关键截图',
-    text: '严格按用例的前置条件、操作步骤与预期结果逐条实测，关键页面状态和失败现场必须截图保存到当前工作目录，并在结果表格中逐条附截图链接。',
+    text: '严格按用例的前置条件、操作步骤与预期结果逐条实测，关键页面状态和失败现场必须截图，并在结果表格中逐条附截图链接。',
     source: 'system',
   },
   {

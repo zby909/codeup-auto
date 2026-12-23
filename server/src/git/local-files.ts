@@ -8,7 +8,14 @@ import {
   PORT,
   RUN_ASSETS_DIR,
   UPLOADS_DIR,
+  WORKTREES_DIR,
 } from '../config.js';
+import {
+  areAllSegmentsNonSymlinkDirs,
+  getVerifiedRunAssetsDir,
+  isLexicalPathInsideRoot,
+  isPathInsideRoot,
+} from '../run-assets.js';
 import { resolveCliSpawnSpec, shouldHideChildWindow } from '../runners/detect.js';
 
 const execFileAsync = promisify(execFile);
@@ -340,6 +347,7 @@ export function resolveAllowedRunLocalFile(opts: {
   worktreePath?: string;
   repoLocalPath?: string;
   extraWorkspaceRoots?: string[];
+  blockedRoots?: string[];
   rawHref: string;
   kind: 'image' | 'code';
 }): { ok: true; file: ResolvedRunLocalFile } | { ok: false; status: number; error: string } {
@@ -353,15 +361,55 @@ export function resolveAllowedRunLocalFile(opts: {
     return { ok: false, status: 400, error: '仅允许预览常见位图格式（png / jpg / webp / gif / bmp）' };
   }
 
-  const runAssetsDir = path.join(RUN_ASSETS_DIR, opts.runId);
+  const verifiedRunAssetsDir = getVerifiedRunAssetsDir(opts.runId);
+  const resolvedRunAssetsRoot = path.resolve(RUN_ASSETS_DIR);
+  const resolvedWorktreesRoot = path.resolve(WORKTREES_DIR);
+  const blockedRoots = (opts.blockedRoots || []).filter(Boolean);
+  const isBlockedPath = (candPath: string, realPath?: string): boolean =>
+    blockedRoots.some(
+      (b) =>
+        isLexicalPathInsideRoot(candPath, b) ||
+        isPathInsideRoot(candPath, b) ||
+        (realPath ? isLexicalPathInsideRoot(realPath, b) || isPathInsideRoot(realPath, b) : false)
+    );
+
+  const safeWorkspaceRoot = (candidate: string): string => {
+    const trimmed = (candidate || '').trim();
+    if (!trimmed || !fs.existsSync(trimmed)) return '';
+    const resolved = path.resolve(trimmed);
+    if (isBlockedPath(resolved)) return '';
+    if (
+      isLexicalPathInsideRoot(resolved, resolvedRunAssetsRoot) ||
+      isPathInsideRoot(resolved, resolvedRunAssetsRoot)
+    ) {
+      if (!verifiedRunAssetsDir) return '';
+      if (!areAllSegmentsNonSymlinkDirs(RUN_ASSETS_DIR, resolved)) return '';
+      try {
+        const real = fs.realpathSync(resolved);
+        return isPathInsideRoot(real, verifiedRunAssetsDir) ? real : '';
+      } catch {
+        return '';
+      }
+    }
+    return trimmed;
+  };
+
+  const explicitWorkspaceRoots = Array.from(
+    new Set(
+      [
+        safeWorkspaceRoot(opts.worktreePath || ''),
+        safeWorkspaceRoot(opts.repoLocalPath || ''),
+        ...(opts.extraWorkspaceRoots || []).map((r) => safeWorkspaceRoot(r)),
+      ].filter((p) => Boolean(p && fs.existsSync(p)))
+    )
+  );
+
   const homeDir = os.homedir();
   const baseRoots = Array.from(
     new Set(
       [
-        opts.worktreePath || '',
-        opts.repoLocalPath || '',
-        ...(opts.extraWorkspaceRoots || []),
-        runAssetsDir,
+        ...explicitWorkspaceRoots,
+        verifiedRunAssetsDir || '',
         UPLOADS_DIR,
         os.tmpdir(),
         process.env.TEMP || '',
@@ -423,6 +471,7 @@ export function resolveAllowedRunLocalFile(opts: {
 
   let matchedRealPath = '';
   let sawExistingOutsideRoot = false;
+  let priorityDenyError = '';
 
   for (const cand of candidates) {
     if (!fs.existsSync(cand)) continue;
@@ -432,6 +481,47 @@ export function resolveAllowedRunLocalFile(opts: {
     } catch {
       continue;
     }
+    const resolvedCand = path.resolve(cand);
+
+    // Priority deny 1: explicitly blocked workspace / container paths can NEVER be re-authorized by generic roots (e.g. os.tmpdir())
+    if (isBlockedPath(resolvedCand, realPath)) {
+      priorityDenyError = '安全限制：目标所在工作区未通过归属或安全校验，已拒绝访问';
+      continue;
+    }
+
+    // Priority deny 2: any path touching managed RUN_ASSETS_DIR MUST pass strict non-symlink verification for THIS run
+    const touchesRunAssets =
+      isLexicalPathInsideRoot(resolvedCand, resolvedRunAssetsRoot) ||
+      isPathInsideRoot(realPath, resolvedRunAssetsRoot);
+    if (touchesRunAssets) {
+      const parentSafe =
+        Boolean(verifiedRunAssetsDir) &&
+        areAllSegmentsNonSymlinkDirs(RUN_ASSETS_DIR, path.dirname(resolvedCand)) &&
+        isPathInsideRoot(realPath, verifiedRunAssetsDir!);
+      if (!parentSafe) {
+        priorityDenyError = '安全限制：受管会话资产目录校验未通过或路径越界，已拒绝访问';
+        continue;
+      }
+      matchedRealPath = realPath;
+      break;
+    }
+
+    // Priority deny 3: any path touching managed WORKTREES_DIR MUST belong to THIS run's explicitly validated workspaces
+    const touchesWorktrees =
+      isLexicalPathInsideRoot(resolvedCand, resolvedWorktreesRoot) ||
+      isPathInsideRoot(realPath, resolvedWorktreesRoot);
+    if (touchesWorktrees) {
+      const insideExplicitWs = explicitWorkspaceRoots.some((root) =>
+        isRealPathInsideRoot(realPath, root)
+      );
+      if (!insideExplicitWs) {
+        priorityDenyError = '安全限制：目标受管工作区不属于当前会话或未通过归属校验，已拒绝访问';
+        continue;
+      }
+      matchedRealPath = realPath;
+      break;
+    }
+
     const insideAllowed = allowedRoots.some((root) => isRealPathInsideRoot(realPath, root));
     if (!insideAllowed) {
       sawExistingOutsideRoot = true;
@@ -442,6 +532,9 @@ export function resolveAllowedRunLocalFile(opts: {
   }
 
   if (!matchedRealPath) {
+    if (priorityDenyError) {
+      return { ok: false, status: 403, error: priorityDenyError };
+    }
     if (sawExistingOutsideRoot) {
       return { ok: false, status: 403, error: '安全限制：拒绝访问当前工作区与受信任目录之外的文件' };
     }
