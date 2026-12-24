@@ -1515,7 +1515,16 @@ function resolveStrictRunScreenshotPath(
       blockedWorkspaceDirs.some(
         (b) => isLexicalPathInsideRoot(targetPath, b) || isPathInsideRoot(targetPath, b)
       );
-    const anyCandidateHitsBlocked = candidatePaths.some((cand) => isBlockedLexical(path.resolve(cand)));
+    const slashNormalizedRel = !isAbs && cleanRaw.includes('\\') ? cleanRaw.replace(/\\/g, '/') : '';
+    const slashRelCandidates = slashNormalizedRel
+      ? [
+          ...(screenshotsRoot ? [path.resolve(screenshotsRoot, slashNormalizedRel)] : []),
+          ...workspaceRoots.map((root) => path.resolve(root, slashNormalizedRel)),
+        ]
+      : [];
+    const anyCandidateHitsBlocked =
+      candidatePaths.some((cand) => isBlockedLexical(path.resolve(cand))) ||
+      slashRelCandidates.some((cand) => isBlockedLexical(path.resolve(cand)));
     const literalInsideManagedOrBlocked =
       anyCandidateHitsBlocked ||
       (Boolean(resolvedLiteral) &&

@@ -3443,6 +3443,15 @@ test('Managed Run Screenshots Dir: symlink/file/overlap rejection, Codex resume 
         kind: 'image',
       });
       assert.equal(relNestedBlocked.ok, false, 'relative path under nested blocked subdir must not re-anchor');
+
+      const relNestedBlockedPosix = resolveAllowedRunLocalFile({
+        runId: safeRunId,
+        worktreePath: goodWs,
+        blockedRoots: [blockedNested],
+        rawHref: `blocked-child/old/run-assets/${safeRunId}/screenshots/01-system-log.png`,
+        kind: 'image',
+      });
+      assert.equal(relNestedBlockedPosix.ok, false, 'POSIX relative path under nested blocked subdir must not re-anchor');
     } finally {
       fs.rmSync(blockedParent, { recursive: true, force: true });
     }
@@ -3543,7 +3552,7 @@ test('Managed Run Screenshots Dir: symlink/file/overlap rejection, Codex resume 
           kind: 'message',
           title: 'reply',
           content:
-            "[查看截图](screenshots/01-system-log.png '截图\\说明') [括号标题](screenshots\\01-system-log.png (截图\\说明))",
+            "[查看截图](screenshots/01-system-log.png '截图\\说明') [括号标题](screenshots/01-system-log.png (截图\\说明))",
           meta: '',
           created_at: Date.now(),
         },
@@ -3563,7 +3572,7 @@ test('Managed Run Screenshots Dir: symlink/file/overlap rejection, Codex resume 
           seq: 12,
           kind: 'message',
           title: 'reply',
-          content: '[括号标题](screenshots\\01-system-log.png (截图\\说明))',
+          content: '[括号标题](screenshots/01-system-log.png (截图\\说明))',
           meta: '',
           created_at: Date.now(),
         },
@@ -3590,7 +3599,7 @@ test('Managed Run Screenshots Dir: symlink/file/overlap rejection, Codex resume 
           seq: 13,
           kind: 'message',
           title: 'reply',
-          content: "[单引号标题](screenshots\\01-system-log.png '截图\\说明')",
+          content: "[单引号标题](screenshots/01-system-log.png '截图\\说明')",
           meta: '',
           created_at: Date.now(),
         },

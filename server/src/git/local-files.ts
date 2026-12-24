@@ -569,7 +569,15 @@ export function resolveAllowedRunLocalFile(opts: {
   // by an LLM or invalidated after moving the portable directory (e.g. `.../run-assets/<runId>/screenshots/a.png`).
   if (!matchedRealPath && !priorityDenyError && !sawExistingOutsideRoot && verifiedRunAssetsDir) {
     const resolvedLiteral = isAbs ? path.resolve(parsed.filePath) : '';
-    const anyCandidateHitsBlocked = candidates.some((cand) => isBlockedPath(path.resolve(cand)));
+    const slashNormalizedRel = !isAbs && parsed.filePath.includes('\\')
+      ? parsed.filePath.replace(/\\/g, '/')
+      : '';
+    const slashRelCandidates = slashNormalizedRel
+      ? baseRoots.map((root) => path.resolve(root, slashNormalizedRel))
+      : [];
+    const anyCandidateHitsBlocked =
+      candidates.some((cand) => isBlockedPath(path.resolve(cand))) ||
+      slashRelCandidates.some((cand) => isBlockedPath(path.resolve(cand)));
     const literalInsideManagedOrBlocked =
       anyCandidateHitsBlocked ||
       (Boolean(resolvedLiteral) &&
