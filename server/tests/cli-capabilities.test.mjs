@@ -63,10 +63,31 @@ test('scanCliGlobalCapabilities scans agy user skills, installed plugins, and MC
       path.join(tmpHome, '.gemini', 'config', 'skills', 'apifox-cli', 'SKILL.md'),
       '---\nname: apifox-cli\ndescription: Manage Apifox specs\n---\n'
     );
+    writeFileEnsure(
+      path.join(tmpHome, '.gemini', 'antigravity-cli', 'skills', 'cli-global-skill', 'SKILL.md'),
+      '---\nname: cli-global-skill\ndescription: AGY CLI global skill\n---\n'
+    );
+    writeFileEnsure(
+      path.join(tmpHome, '.gemini', 'skills', 'gemini-shared', 'SKILL.md'),
+      '---\nname: gemini-shared\ndescription: Gemini shared skill\n---\n'
+    );
+    writeFileEnsure(
+      path.join(tmpHome, '.agents', 'skills', 'stacknest-deploy', 'SKILL.md'),
+      '---\nname: stacknest-deploy\ndescription: Shared agents skill\n---\n'
+    );
+    // Duplicate in ~/.agents/skills should lose to ~/.gemini/config/skills
+    writeFileEnsure(
+      path.join(tmpHome, '.agents', 'skills', 'apifox-cli', 'SKILL.md'),
+      '---\nname: apifox-cli\ndescription: Duplicate shared copy\n---\n'
+    );
     // Built-in should NEVER be included
     writeFileEnsure(
       path.join(tmpHome, '.gemini', 'antigravity', 'builtin', 'skills', 'internal-only', 'SKILL.md'),
       '---\nname: internal-only\ndescription: Built-in skill\n---\n'
+    );
+    writeFileEnsure(
+      path.join(tmpHome, '.gemini', 'antigravity-cli', 'builtin', 'skills', 'cli-builtin', 'SKILL.md'),
+      '---\nname: cli-builtin\ndescription: CLI built-in skill\n---\n'
     );
     writeFileEnsure(
       path.join(tmpHome, '.gemini', 'config', 'mcp_config.json'),
@@ -120,10 +141,17 @@ test('scanCliGlobalCapabilities scans agy user skills, installed plugins, and MC
 
     const cap = scanCliGlobalCapabilities('agy', { homeDir: tmpHome });
     assert.deepEqual(
-      cap.skills.map((s) => `${s.source}:${s.name}`),
-      ['user:apifox-cli']
+      cap.skills.map((s) => `${s.source}:${s.name}`).sort(),
+      [
+        'shared:gemini-shared',
+        'shared:stacknest-deploy',
+        'user:apifox-cli',
+        'user:cli-global-skill',
+      ]
     );
-    assert.equal(cap.skills[0].path, '~/.gemini/config/skills/apifox-cli');
+    const apifoxSkill = cap.skills.find((s) => s.name === 'apifox-cli');
+    assert.equal(apifoxSkill?.path, '~/.gemini/config/skills/apifox-cli');
+    assert.equal(apifoxSkill?.description, 'Manage Apifox specs');
 
     assert.equal(cap.plugins.length, 2);
     assert.equal(cap.plugins[0].name, 'Figma');
@@ -148,6 +176,7 @@ test('scanCliGlobalCapabilities scans agy user skills, installed plugins, and MC
     assert.equal(serialized.includes('REAL_TOKEN'), false);
     assert.equal(serialized.includes('hide-me'), false);
     assert.equal(serialized.includes('internal-only'), false);
+    assert.equal(serialized.includes('cli-builtin'), false);
     assert.equal(serialized.includes('figma-use'), false);
     assert.equal(serialized.includes('disabled_mcp'), false);
   } finally {

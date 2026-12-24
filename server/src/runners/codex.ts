@@ -41,6 +41,7 @@ function collectExternalWritableRoots(worktreePath: string, writableRoots?: stri
 export function buildCodexExecArgs(opts: {
   mode: RunnerExecutionParams['mode'];
   permissionMode: RunnerExecutionParams['permissionMode'];
+  reviewVerify?: boolean;
   worktreePath: string;
   writableRoots?: string[];
   lastMsgFile: string;
@@ -53,8 +54,9 @@ export function buildCodexExecArgs(opts: {
   const safeModel = validateOptionalCliArg('Codex 模型', opts.model);
   const safeEffort = validateOptionalCliArg('Codex 思考强度', opts.effort);
   const args: string[] = ['exec'];
-  const isReadOnly = opts.mode !== 'execute' || opts.permissionMode === 'readonly';
-  const isFullBypass = !isReadOnly && opts.permissionMode === 'full';
+  const isVerify = Boolean(opts.reviewVerify);
+  const isReadOnly = !isVerify && (opts.mode !== 'execute' || opts.permissionMode === 'readonly');
+  const isFullBypass = !isVerify && !isReadOnly && opts.permissionMode === 'full';
   const sandboxMode = isReadOnly ? 'read-only' : 'workspace-write';
   const externalWritableRoots = isReadOnly
     ? []
@@ -70,9 +72,12 @@ export function buildCodexExecArgs(opts: {
         args.push('-c', 'sandbox_permissions=["disk-full-read-access"]', '-c', 'mcp_servers={}');
       } else {
         args.push('-c', 'approval_policy="never"');
+        if (isVerify) {
+          args.push('-c', 'sandbox_workspace_write.network_access=true');
+        }
         if (externalWritableRoots.length > 0) {
           // Do NOT implicitly add parent `opts.assetsDir` here; only grant explicit cwd + writableRoots
-          // (which already contains any managed `screenshots` subdir for writable execute turns).
+          // (which already contains any managed `screenshots` subdir for writable/verify turns).
           const allWritable = [opts.worktreePath, ...externalWritableRoots].filter(Boolean);
           args.push(
             '-c',
@@ -93,6 +98,10 @@ export function buildCodexExecArgs(opts: {
   args.push('--json', '--skip-git-repo-check', '-C', opts.worktreePath, '-o', opts.lastMsgFile);
   if (isFullBypass) {
     args.push('--dangerously-bypass-approvals-and-sandbox');
+  } else if (isVerify) {
+    // Reviewer verification mode: workspace-write sandbox with localhost/CDP network access and
+    // configured MCP servers active; source code protection is enforced by server-side snapshots.
+    args.push('--approve-for-me', '-c', 'sandbox_workspace_write.network_access=true');
   } else if (isReadOnly) {
     args.push(
       '-s',
@@ -106,7 +115,9 @@ export function buildCodexExecArgs(opts: {
     // --approve-for-me already enables workspace-write sandbox; Codex CLI forbids combining it with -s/--sandbox
     args.push('--approve-for-me');
   }
-  if (opts.assetsDir && fs.existsSync(opts.assetsDir)) {
+  // In reviewVerify mode, NEVER add parent `assetsDir` via `--add-dir` (which grants workspace-write
+  // access in Codex); only grant explicit externalWritableRoots (managed screenshotsDir), matching resume!
+  if (!isVerify && opts.assetsDir && fs.existsSync(opts.assetsDir)) {
     args.push('--add-dir', opts.assetsDir);
   }
   for (const extraDir of externalWritableRoots) {
@@ -136,17 +147,21 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
   const codexDefaultModel = readCodexConfigDefaults().model;
   const effectiveModel = params.model || codexDefaultModel || 'Codex 默认';
 
-  const isReadOnly = params.mode !== 'execute' || params.permissionMode === 'readonly';
-  const isFullBypass = !isReadOnly && params.permissionMode === 'full';
-  const sandboxLabel = isReadOnly
-    ? 'read-only'
-    : isFullBypass
-      ? 'danger-full-access (bypass)'
-      : 'workspace-write (approve-for-me)';
+  const isVerify = Boolean(params.reviewVerify);
+  const isReadOnly = !isVerify && (params.mode !== 'execute' || params.permissionMode === 'readonly');
+  const isFullBypass = !isVerify && !isReadOnly && params.permissionMode === 'full';
+  const sandboxLabel = isVerify
+    ? 'verify (实测 · workspace-write + network + MCP)'
+    : isReadOnly
+      ? 'read-only'
+      : isFullBypass
+        ? 'danger-full-access (bypass)'
+        : 'workspace-write (approve-for-me)';
 
   const args = buildCodexExecArgs({
     mode: params.mode,
     permissionMode: params.permissionMode,
+    reviewVerify: isVerify,
     worktreePath: params.worktreePath,
     writableRoots: params.writableRoots,
     lastMsgFile,

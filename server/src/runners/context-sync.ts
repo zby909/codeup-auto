@@ -101,57 +101,142 @@ export function resolveModelAndProvider(
   return { model, provider: '' };
 }
 
-export function launchRunnerProcess(
-  runner: RunnerType,
-  execParams: RunnerExecutionParams
-): RunningHandle {
-  // Collect both explicitly delivered turn secrets AND current test env secrets on the run
-  // (so cross-review sessions resuming a test run are also covered automatically).
-  const secretPool: string[] = [...(execParams.redactSecrets || [])];
-  if (execParams.runId) {
+function createDynamicRunSecretRedactor(runId: string | undefined, baseSecrets: string[]) {
+  const secretSet = new Set<string>();
+  for (const s of baseSecrets) {
+    if (s && s.trim()) secretSet.add(s);
+  }
+  let trackedEnvId = '';
+  if (runId) {
     try {
-      const runRec = getRunById(execParams.runId);
-      if (runRec?.test_env_id) {
-        const envRec = getTestEnvProfileById(runRec.test_env_id);
-        if (envRec) {
-          secretPool.push(...collectTestEnvSecrets(envRec));
-        }
-      }
+      trackedEnvId = getRunById(runId)?.test_env_id || '';
     } catch {
-      // non-fatal
+      trackedEnvId = '';
     }
   }
-  const redactor = createRunSecretRedactor(secretPool);
+  let lastEnvUpdatedAt = -1;
 
-  const wrappedParams: RunnerExecutionParams = !redactor.hasSecrets
+  const loadDbSecrets = (): boolean => {
+    if (!trackedEnvId) return false;
+    try {
+      const envRec = getTestEnvProfileById(trackedEnvId);
+      if (!envRec) return false;
+      const updatedAt = envRec.updated_at || 0;
+      if (updatedAt === lastEnvUpdatedAt) return false;
+      lastEnvUpdatedAt = updatedAt;
+      let added = false;
+      for (const sec of collectTestEnvSecrets(envRec)) {
+        if (sec && !secretSet.has(sec)) {
+          secretSet.add(sec);
+          added = true;
+        }
+      }
+      return added;
+    } catch {
+      return false;
+    }
+  };
+
+  loadDbSecrets();
+  let active = createRunSecretRedactor(Array.from(secretSet));
+  const getCurrent = () => {
+    if (loadDbSecrets()) {
+      active = createRunSecretRedactor(Array.from(secretSet));
+    }
+    return active;
+  };
+
+  return {
+    get shouldWrap() {
+      return active.hasSecrets || Boolean(trackedEnvId);
+    },
+    getCurrent,
+    redactText: (text: string) => {
+      const r = getCurrent();
+      return r.hasSecrets ? r.redactText(text) : text;
+    },
+    redactMeta: (meta: Record<string, unknown>) => {
+      const r = getCurrent();
+      return r.hasSecrets ? r.redactMeta(meta) : meta;
+    },
+    redactStreamSnapshot: (text: string, done: boolean) => {
+      const r = getCurrent();
+      return r.hasSecrets ? r.redactStreamSnapshot(text, done) : text;
+    },
+    createStreamFilter: (onEmit: (chunk: string) => void) => {
+      let cachedRedactor = getCurrent();
+      const emitRedacted = (emitted: string) => {
+        if (!emitted) return;
+        const latest = getCurrent();
+        onEmit(latest.hasSecrets ? latest.redactText(emitted) : emitted);
+      };
+      let inner = cachedRedactor.createStreamFilter(emitRedacted);
+      return {
+        push: (chunk: string) => {
+          const latest = getCurrent();
+          if (latest !== cachedRedactor) {
+            inner.flush();
+            cachedRedactor = latest;
+            inner = cachedRedactor.createStreamFilter(emitRedacted);
+          }
+          inner.push(chunk);
+        },
+        flush: () => {
+          getCurrent();
+          inner.flush();
+        },
+      };
+    },
+  };
+}
+
+export function launchRunnerProcess(
+  runner: RunnerType,
+  execParams: RunnerExecutionParams,
+  spawnRunnerFn?: (r: RunnerType, params: RunnerExecutionParams) => RunningHandle
+): RunningHandle {
+  // P1-04: Dynamic live secret redactor unions explicitly delivered historical secrets WITH live DB
+  // test-env secrets (1 PK lookup per event, 0ms rotation lag), redacting BOTH resolved outputs AND rejections!
+  const dynRedactor = createDynamicRunSecretRedactor(
+    execParams.runId,
+    execParams.redactSecrets || []
+  );
+
+  const wrappedParams: RunnerExecutionParams = !dynRedactor.shouldWrap
     ? execParams
     : {
         ...execParams,
-        redactText: redactor.redactText,
-        createStreamFilter: redactor.createStreamFilter,
+        redactText: (t) => dynRedactor.redactText(t),
+        createStreamFilter: dynRedactor.createStreamFilter,
         onEvent: (ev) => {
-          execParams.onEvent({
-            ...ev,
-            title: redactor.redactText(ev.title),
-            content: redactor.redactText(ev.content),
-            ...(ev.meta !== undefined ? { meta: redactor.redactMeta(ev.meta) } : {}),
-          });
+          const r = dynRedactor.getCurrent();
+          execParams.onEvent(
+            r.hasSecrets
+              ? {
+                  ...ev,
+                  title: r.redactText(ev.title),
+                  content: r.redactText(ev.content),
+                  ...(ev.meta !== undefined ? { meta: r.redactMeta(ev.meta) } : {}),
+                }
+              : ev
+          );
         },
         onSummary: (summary) => {
-          execParams.onSummary(redactor.redactText(summary));
+          execParams.onSummary(dynRedactor.redactText(summary));
         },
         onStreamDelta: execParams.onStreamDelta
           ? (chunk) => {
               execParams.onStreamDelta?.({
                 ...chunk,
-                text: redactor.redactStreamSnapshot(chunk.text, Boolean(chunk.done)),
+                text: dynRedactor.redactStreamSnapshot(chunk.text, Boolean(chunk.done)),
               });
             }
           : undefined,
       };
 
-  const rawHandle =
-    runner === 'codex'
+  const rawHandle = spawnRunnerFn
+    ? spawnRunnerFn(runner, wrappedParams)
+    : runner === 'codex'
       ? startCodexRun(wrappedParams)
       : runner === 'claude'
         ? startClaudeRun(wrappedParams)
@@ -159,15 +244,31 @@ export function launchRunnerProcess(
           ? startPiRun(wrappedParams)
           : startAgyRun(wrappedParams);
 
-  if (!redactor.hasSecrets) return rawHandle;
+  if (!dynRedactor.shouldWrap) return rawHandle;
 
   return {
     ...rawHandle,
-    done: rawHandle.done.then((res) => ({
-      ...res,
-      summary: redactor.redactText(res.summary || ''),
-      ...(res.error ? { error: redactor.redactText(res.error) } : {}),
-    })),
+    done: rawHandle.done.then(
+      (res) => ({
+        ...res,
+        summary: dynRedactor.redactText(res.summary || ''),
+        ...(res.error ? { error: dynRedactor.redactText(res.error) } : {}),
+      }),
+      (err) => {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const safeErr = new Error(dynRedactor.redactText(rawMsg)) as Error & {
+          status?: number;
+        };
+        if (
+          err &&
+          typeof err === 'object' &&
+          typeof (err as { status?: unknown }).status === 'number'
+        ) {
+          safeErr.status = (err as { status: number }).status;
+        }
+        throw safeErr;
+      }
+    ),
   };
 }
 

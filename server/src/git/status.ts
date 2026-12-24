@@ -389,6 +389,8 @@ export async function assertWorktreeBranchMatch(
     actionLabel: string;
     branchRules?: BranchProtectionRules;
     expectedRepoIdentity?: string;
+    requireRepoIdentityMatch?: boolean;
+    requireExactBranch?: boolean;
   }
 ): Promise<{ currentBranch: string; branchMismatchWarning?: string }> {
   const insp = await inspectGitRepo(worktreePath);
@@ -398,7 +400,13 @@ export async function assertWorktreeBranchMatch(
   if (!insp.isGitRepo) {
     throw new Error(`硬护栏拦截：工作目录已不是有效的 Git 仓库，禁止${opts.actionLabel}！`);
   }
-  if (opts.requireWritable && opts.expectedRepoIdentity) {
+  if (opts.requireRepoIdentityMatch && !opts.expectedRepoIdentity) {
+    throw Object.assign(
+      new Error(`硬护栏拦截：缺少任务绑定的 Git 仓库身份指纹，已阻止${opts.actionLabel}！`),
+      { status: 409 }
+    );
+  }
+  if ((opts.requireWritable || opts.requireRepoIdentityMatch) && opts.expectedRepoIdentity) {
     const matches = await matchesRepoIdentityFingerprint(opts.expectedRepoIdentity, worktreePath);
     if (!matches) {
       throw Object.assign(
@@ -424,6 +432,21 @@ export async function assertWorktreeBranchMatch(
     if (normalizedExpected && currentBranch !== normalizedExpected) {
       throw new Error(
         `硬护栏拦截：工作目录当前已切到分支 "${currentBranch}"，与任务绑定分支 "${normalizedExpected}" 不一致，已阻止${opts.actionLabel}！请先切回 "${normalizedExpected}" 后再继续。`
+      );
+    }
+  } else if (opts.requireExactBranch) {
+    if (!currentBranch || currentBranch === 'HEAD') {
+      throw Object.assign(
+        new Error(`硬护栏拦截：工作目录当前处于游离 HEAD 状态，禁止${opts.actionLabel}！`),
+        { status: 409 }
+      );
+    }
+    if (normalizedExpected && currentBranch !== normalizedExpected) {
+      throw Object.assign(
+        new Error(
+          `硬护栏拦截：工作目录当前已切到分支 "${currentBranch}"，与任务绑定分支 "${normalizedExpected}" 不一致，已阻止${opts.actionLabel}！请先切回 "${normalizedExpected}" 后再继续。`
+        ),
+        { status: 409 }
       );
     }
   } else if (normalizedExpected && currentBranch && currentBranch !== normalizedExpected) {

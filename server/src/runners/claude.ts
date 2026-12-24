@@ -10,6 +10,9 @@ import type { RunnerExecutionParams, RunningHandle } from './types.js';
 const CLAUDE_WORKSPACE_TOOLS =
   'Read,Glob,Grep,Edit,Write,MultiEdit,NotebookEdit,Bash,LS,WebFetch,WebSearch';
 const CLAUDE_READONLY_DISALLOWED_TOOLS = 'Edit,Write,MultiEdit,NotebookEdit,Bash,PowerShell';
+const CLAUDE_REVIEW_VERIFY_ALLOWED_TOOLS =
+  'Read,Glob,Grep,LS,Bash,PowerShell,WebFetch,WebSearch,mcp__*';
+const CLAUDE_REVIEW_VERIFY_DISALLOWED_TOOLS = 'Edit,Write,MultiEdit,NotebookEdit';
 
 function summarizeClaudeToolInput(
   toolName: string,
@@ -41,15 +44,18 @@ function summarizeClaudeToolInput(
 export function buildClaudeExecArgs(opts: {
   mode: RunnerExecutionParams['mode'];
   permissionMode?: RunnerExecutionParams['permissionMode'];
+  reviewVerify?: boolean;
   worktreePath?: string;
   writableRoots?: string[];
+  readOnlyDirs?: string[];
   assetsDir?: string;
   resumeSessionId?: string;
   model?: string;
   effort?: string;
 }): string[] {
-  const isReadOnly = opts.mode !== 'execute' || opts.permissionMode === 'readonly';
-  const isFullBypass = !isReadOnly && opts.permissionMode === 'full';
+  const isVerify = Boolean(opts.reviewVerify);
+  const isReadOnly = !isVerify && (opts.mode !== 'execute' || opts.permissionMode === 'readonly');
+  const isFullBypass = !isVerify && !isReadOnly && opts.permissionMode === 'full';
 
   const args: string[] = [
     '-p',
@@ -59,7 +65,18 @@ export function buildClaudeExecArgs(opts: {
     '--include-partial-messages',
   ];
 
-  if (isReadOnly) {
+  if (isVerify) {
+    // Reviewer verification mode: allow browser/MCP/read/diagnostic shell tools without interactive
+    // prompts (`dontAsk`), while hard-disabling all built-in file editing tools (NEVER full bypass).
+    args.push(
+      '--permission-mode',
+      'dontAsk',
+      '--allowedTools',
+      CLAUDE_REVIEW_VERIFY_ALLOWED_TOOLS,
+      '--disallowedTools',
+      CLAUDE_REVIEW_VERIFY_DISALLOWED_TOOLS
+    );
+  } else if (isReadOnly) {
     args.push(
       '--permission-mode',
       'plan',
@@ -88,9 +105,21 @@ export function buildClaudeExecArgs(opts: {
   const seenDirs = new Set<string>(
     opts.worktreePath ? [normalizePathForCompare(opts.worktreePath)] : []
   );
-  if (opts.assetsDir && fs.existsSync(opts.assetsDir)) {
+  // In reviewVerify mode, NEVER implicitly grant parent `assetsDir`; grant ONLY explicit
+  // writableRoots (managed screenshotsDir) and explicit readOnlyDirs (images/attachments subdirs).
+  if (!isVerify && opts.assetsDir && fs.existsSync(opts.assetsDir)) {
     args.push('--add-dir', opts.assetsDir);
     seenDirs.add(normalizePathForCompare(opts.assetsDir));
+  }
+  if (isVerify && Array.isArray(opts.readOnlyDirs)) {
+    for (const rawDir of opts.readOnlyDirs) {
+      const dir = (rawDir || '').trim();
+      if (!dir || !fs.existsSync(dir)) continue;
+      const norm = normalizePathForCompare(dir);
+      if (!norm || seenDirs.has(norm)) continue;
+      seenDirs.add(norm);
+      args.push('--add-dir', dir);
+    }
   }
   // Only grant `--add-dir` to external writable roots when NOT in readonly/plan mode
   if (!isReadOnly && Array.isArray(opts.writableRoots)) {
@@ -135,20 +164,35 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
   const assetsDir = ensureVerifiedRunAssetsSubdir(params.runId);
 
   const claudeDefaults = readClaudeConfigDefaults();
-  const isReadOnly = params.mode !== 'execute' || params.permissionMode === 'readonly';
-  const isFullBypass = !isReadOnly && params.permissionMode === 'full';
-  const permLabel = isReadOnly
-    ? 'plan (只读禁写)'
-    : isFullBypass
-      ? 'dangerously-skip-permissions (完全放行)'
-      : 'acceptEdits + workspace tools (工作区自动)';
+  const isVerify = Boolean(params.reviewVerify);
+  const isReadOnly = !isVerify && (params.mode !== 'execute' || params.permissionMode === 'readonly');
+  const isFullBypass = !isVerify && !isReadOnly && params.permissionMode === 'full';
+  const permLabel = isVerify
+    ? 'verify (实测禁改源码 · 允许浏览器/MCP/命令)'
+    : isReadOnly
+      ? 'plan (只读禁写)'
+      : isFullBypass
+        ? 'dangerously-skip-permissions (完全放行)'
+        : 'acceptEdits + workspace tools (工作区自动)';
+
+  const verifyReadOnlyDirs: string[] = [];
+  if (isVerify) {
+    const imgDir = path.join(assetsDir, 'images');
+    const attDir = path.join(assetsDir, 'attachments');
+    if (params.imagePaths.length > 0 && fs.existsSync(imgDir)) verifyReadOnlyDirs.push(imgDir);
+    if ((params.attachmentPaths || []).length > 0 && fs.existsSync(attDir)) {
+      verifyReadOnlyDirs.push(attDir);
+    }
+  }
 
   const effectiveModel = params.model || claudeDefaults.model || 'Claude 默认';
   const args = buildClaudeExecArgs({
     mode: params.mode,
     permissionMode: params.permissionMode,
+    reviewVerify: isVerify,
     worktreePath: params.worktreePath,
     writableRoots: params.writableRoots,
+    readOnlyDirs: verifyReadOnlyDirs,
     assetsDir,
     resumeSessionId: params.resumeSessionId,
     model: params.model,

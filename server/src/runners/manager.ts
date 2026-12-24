@@ -79,6 +79,7 @@ import {
   resolveValidUploadImageFilenames,
 } from './context-sync.js';
 import {
+  getCrossIntegrityBlockState,
   getResumableCrossCheckpoint,
   interjectCrossReviewSession,
   isCrossReviewActive,
@@ -164,6 +165,7 @@ export {
   cleanupRunDiskAssets,
   clearRunQueue,
   getActiveRunIds,
+  getCrossIntegrityBlockState,
   getResumableCrossCheckpoint,
   getRunQueue,
   hasActiveDirectRunOnRepo,
@@ -1514,6 +1516,15 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
     if (activeHandles.has(input.runId) || (!input.steeredFromAbort && steeringRuns.has(input.runId))) {
       throw new Error('该任务当前正在运行中，请等待本轮结束或先中止');
     }
+    // P1-03: Check integrity block FIRST (before worktree existence) so cleaned-worktree runs still return HTTP 409
+    if (getCrossIntegrityBlockState(existing)) {
+      throw Object.assign(
+        new Error(
+          '上次双 AI 互审触发了工作区完整性护栏拦截，已暂停普通追问与自动续跑；请先人工核查工作区改动并在页面确认解除拦截后再继续'
+        ),
+        { status: 409 }
+      );
+    }
     if (!existing.worktree_path || !fs.existsSync(existing.worktree_path)) {
       throw new Error('该任务没有可用的工作目录（可能已被清理），请重新启动新任务');
     }
@@ -2617,6 +2628,7 @@ export async function startCrossReviewSession(input: {
   maxFixRounds?: number;
   customPrompt?: string;
   reviewScope?: 'full' | 'uncommitted';
+  reviewExecutionMode?: 'verify' | 'static';
 }): Promise<{ run: RunRecord; crossSessionId: string }> {
   return startCrossReviewLoopSession(input, (id) => {
     void drainNextQueuedFollowup(id);
@@ -2639,6 +2651,15 @@ export async function enqueueFollowup(input: ContinueTaskInput): Promise<{
 }> {
   const existing = getRunById(input.runId);
   if (!existing) throw new Error('执行记录不存在');
+  // P1-03: Check integrity block BEFORE worktree existence so cleaned-worktree runs still return HTTP 409
+  if (getCrossIntegrityBlockState(existing)) {
+    throw Object.assign(
+      new Error(
+        '上次双 AI 互审触发了工作区完整性护栏拦截，已暂停排队与续跑；请先人工核查工作区改动并在页面确认解除拦截后再继续'
+      ),
+      { status: 409 }
+    );
+  }
   if (!existing.worktree_path || !fs.existsSync(existing.worktree_path)) {
     throw new Error('该任务没有可用的工作目录（可能已被清理），请重新启动新任务');
   }
@@ -2675,11 +2696,26 @@ export async function steerTaskRun(input: ContinueTaskInput): Promise<{
   try {
     const existing = getRunById(input.runId);
     if (!existing) throw new Error('执行记录不存在');
-    if (!existing.worktree_path || !fs.existsSync(existing.worktree_path)) {
-      throw new Error('该任务没有可用的工作目录（可能已被清理），请重新启动新任务');
-    }
+    // P1-03: Check active cross-review & integrity block BEFORE worktree existence!
     if (steeringRuns.has(input.runId)) {
       throw Object.assign(new Error('正在切换执行上一条插队指令，请稍候片刻'), { status: 409 });
+    }
+    if (isCrossReviewActive(input.runId)) {
+      throw Object.assign(
+        new Error('当前正在进行双 AI 实时交叉验证，请使用互审实时插话框发送指示，暂不支持通用插队接管'),
+        { status: 409 }
+      );
+    }
+    if (getCrossIntegrityBlockState(existing)) {
+      throw Object.assign(
+        new Error(
+          '上次双 AI 互审触发了工作区完整性护栏拦截，已禁止通过插队继续写入；请先人工核查工作区改动并在页面确认解除拦截后再继续'
+        ),
+        { status: 409 }
+      );
+    }
+    if (!existing.worktree_path || !fs.existsSync(existing.worktree_path)) {
+      throw new Error('该任务没有可用的工作目录（可能已被清理），请重新启动新任务');
     }
 
     if (!activeHandles.has(input.runId)) {
@@ -2721,6 +2757,17 @@ export async function steerTaskRun(input: ContinueTaskInput): Promise<{
             { status: 409 }
           );
         }
+      }
+
+      // P1-03: Re-check latest checkpoint after abort exit in case an integrity violation occurred
+      const postAbortRun = getRunById(input.runId);
+      if (postAbortRun && getCrossIntegrityBlockState(postAbortRun)) {
+        throw Object.assign(
+          new Error(
+            '上一轮 Reviewer 实测触发了工作区只读护栏拦截，已阻止自动插队接管；请先人工核查工作区改动'
+          ),
+          { status: 409 }
+        );
       }
 
       try {
@@ -2827,6 +2874,15 @@ export async function recreateRunWorktree(
       existing.status === 'queued'
     ) {
       throw Object.assign(new Error('任务仍在运行中，无法重建 Worktree'), { status: 409 });
+    }
+    // R4-P1-01: Block recreateRunWorktree from silently wiping an unacknowledged integrity block
+    if (getCrossIntegrityBlockState(existing)) {
+      throw Object.assign(
+        new Error(
+          '上次双 AI 互审触发了工作区完整性护栏拦截，请先人工核查工作区与参考目录并在页面解除拦截后再重建 Worktree'
+        ),
+        { status: 409 }
+      );
     }
 
     const allWorkspaces = resolveRunWorkspaces(existing);

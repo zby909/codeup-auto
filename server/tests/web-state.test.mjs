@@ -1635,3 +1635,77 @@ test('v0.6.4 frontend state: lossless delta patch merge, V064-02 explicit non-ov
   assert.equal(rescan.removedSelectedCount, 1);
   assert.deepEqual(rescan.changedSelectedNames, ['a.png']);
 });
+
+test('P1-06: resolveEffectiveReviewExecutionMode honors user click > async saved prefs > same-run banner > verify default', async () => {
+  const { resolveEffectiveReviewExecutionMode } = await tsImport(
+    '../../web/src/components/diff/deliveryHelpers.ts',
+    import.meta.url
+  );
+  const bannerStaticOtherRun = {
+    run_id: 'run-old',
+    meta: JSON.stringify({ isCrossBanner: true, reviewExecutionMode: 'static' }),
+  };
+  const bannerStaticSameRun = {
+    run_id: 'run-1',
+    meta: JSON.stringify({ isCrossBanner: true, reviewExecutionMode: 'static' }),
+  };
+  const bannerVerifySameRun = {
+    run_id: 'run-1',
+    meta: JSON.stringify({ isCrossBanner: true, reviewExecutionMode: 'verify' }),
+  };
+
+  // 1. Default without prefs or same-run banner is 'verify' (ignores other run's banner!)
+  assert.equal(
+    resolveEffectiveReviewExecutionMode({
+      runId: 'run-1',
+      userOverride: null,
+      savedPrefMode: undefined,
+      events: [bannerStaticOtherRun],
+    }),
+    'verify'
+  );
+
+  // 2. Async workitemPrefs arriving with 'static' overrides default AND overrides same-run verify banner
+  assert.equal(
+    resolveEffectiveReviewExecutionMode({
+      runId: 'run-1',
+      userOverride: null,
+      savedPrefMode: 'static',
+      events: [bannerVerifySameRun],
+    }),
+    'static'
+  );
+
+  // 3. Saved 'verify' preference MUST NOT be overwritten by an older 'static' banner
+  assert.equal(
+    resolveEffectiveReviewExecutionMode({
+      runId: 'run-1',
+      userOverride: null,
+      savedPrefMode: 'verify',
+      events: [bannerStaticSameRun],
+    }),
+    'verify'
+  );
+
+  // 4. Without savedPrefMode, same-run historical banner is honored
+  assert.equal(
+    resolveEffectiveReviewExecutionMode({
+      runId: 'run-1',
+      userOverride: null,
+      savedPrefMode: undefined,
+      events: [bannerStaticSameRun],
+    }),
+    'static'
+  );
+
+  // 5. Explicit in-session user click takes highest priority over saved prefs and banners
+  assert.equal(
+    resolveEffectiveReviewExecutionMode({
+      runId: 'run-1',
+      userOverride: 'verify',
+      savedPrefMode: 'static',
+      events: [bannerStaticSameRun],
+    }),
+    'verify'
+  );
+});

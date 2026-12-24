@@ -3439,6 +3439,17 @@ export default function App() {
     }
   }, [flushActiveContext, syncRunSnapshotToLists]);
 
+  const handleAcknowledgeCrossIntegrity = useCallback(async () => {
+    const reqRunId = activeRunIdRef.current;
+    if (!reqRunId) return;
+    const res = await api.acknowledgeCrossIntegrity(reqRunId);
+    const merged = syncRunSnapshotToLists(res.run);
+    if (activeRunIdRef.current === reqRunId) {
+      if (merged) setActiveRun(merged);
+      setServerCrossCheckpoint(null);
+    }
+  }, [syncRunSnapshotToLists]);
+
   const handleInterjectCrossReview = useCallback(
     async (payload: {
       message: string;
@@ -4160,25 +4171,44 @@ export default function App() {
   }, [yunxiaoSyncInfo.detailIsStale, detail, activeRun?.synced_yunxiao_state]);
 
   const activeCrossCheckpoint = useMemo<CrossReviewCheckpoint | null>(() => {
-    if (
-      !activeRun ||
-      (activeRun.status !== 'aborted' && activeRun.status !== 'failed') ||
-      !activeRun.worktree_path
-    ) {
-      return null;
-    }
+    if (!activeRun || activeRun.status === 'running') return null;
     if (activeRun.cross_state && activeRun.cross_state.trim()) {
       try {
         const parsed = JSON.parse(activeRun.cross_state) as CrossReviewCheckpoint;
         if (parsed && parsed.crossSessionId) {
-          return { ...parsed, status: 'interrupted' };
+          const isPendingUnverified =
+            parsed.reviewExecutionMode === 'verify' && parsed.integrityStatus === 'pending';
+          const effectiveViolation =
+            (parsed.integrityViolation || '').trim() ||
+            (isPendingUnverified
+              ? '上次 Reviewer 实测验证尚未完成工作区完整性核验（进程可能异常中断），禁止直接断点续跑，请人工核查工作区改动后再重新发起互审。'
+              : '');
+          if (
+            effectiveViolation ||
+            ((activeRun.status === 'aborted' || activeRun.status === 'failed') &&
+              Boolean(activeRun.worktree_path))
+          ) {
+            return {
+              ...parsed,
+              ...(effectiveViolation ? { integrityViolation: effectiveViolation } : {}),
+              status: 'interrupted',
+            };
+          }
         }
       } catch {
         // ignore parse error
       }
     }
     if (serverCrossCheckpoint && serverCrossCheckpoint.runId === activeRun.id) {
-      return serverCrossCheckpoint.cp;
+      const cp = serverCrossCheckpoint.cp;
+      if (
+        cp?.integrityViolation ||
+        (cp?.reviewExecutionMode === 'verify' && cp?.integrityStatus === 'pending') ||
+        ((activeRun.status === 'aborted' || activeRun.status === 'failed') &&
+          Boolean(activeRun.worktree_path))
+      ) {
+        return cp;
+      }
     }
     return null;
   }, [activeRun, serverCrossCheckpoint]);
@@ -5008,6 +5038,7 @@ export default function App() {
                         onRemoveQueued={handleRemoveQueuedItem}
                         onClearQueue={handleClearQueue}
                         onResumeCrossReview={handleResumeCrossReview}
+                        onAcknowledgeIntegrity={handleAcknowledgeCrossIntegrity}
                         onInterjectCrossReview={handleInterjectCrossReview}
                         onAbort={handleAbortRun}
                         onGoToDiff={handleGoToDiff}
@@ -5064,6 +5095,7 @@ export default function App() {
                         onSaveReviewPrefs={persistPrefs}
                         onBeforeCrossReview={handleBeforeCrossReview}
                         onResumeCrossReview={handleResumeCrossReview}
+                        onAcknowledgeIntegrity={handleAcknowledgeCrossIntegrity}
                         onRunUpdated={handleDiffRunUpdated}
                         onWorkitemUpdated={handleDiffWorkitemUpdated}
                         onAbort={handleAbortRun}

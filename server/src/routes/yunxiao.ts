@@ -458,6 +458,8 @@ yunxiaoRouter.get('/workitems/:workitemId', async (req, res, next) => {
           review_model: rawPrefs.review_model || '',
           review_effort: rawPrefs.review_effort || '',
           review_dialogue_mode: rawPrefs.review_dialogue_mode || '',
+          review_execution_mode:
+            rawPrefs.review_execution_mode === 'static' ? 'static' : 'verify',
           review_custom_prompt: rawPrefs.review_custom_prompt || '',
           user_notes: rawPrefs.user_notes,
           user_images: parseStoredPrefsImages(rawPrefs.user_images),
@@ -520,6 +522,16 @@ yunxiaoRouter.put('/workitems/:workitemId/prefs', (req, res) => {
   }
   if (body.workspace_mode === 'worktree' || body.workspace_mode === 'direct') {
     patch.workspace_mode = body.workspace_mode;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(body, 'review_execution_mode') &&
+    body.review_execution_mode !== undefined
+  ) {
+    if (body.review_execution_mode !== 'verify' && body.review_execution_mode !== 'static') {
+      res.status(400).json({ error: 'review_execution_mode 参数无效（仅允许 verify 或 static）' });
+      return;
+    }
+    patch.review_execution_mode = body.review_execution_mode;
   }
   if (body.linked_workspaces !== undefined) {
     try {

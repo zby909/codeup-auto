@@ -216,6 +216,7 @@ export function inspectPiSessionTranscriptTools(
 export function computePiResumeToolModifiers(opts: {
   resumeSessionId?: string;
   isReadOnly: boolean;
+  excludedTools?: string[];
   sessionsDir?: string;
   piAgentDir?: string;
 }): string[] {
@@ -227,20 +228,29 @@ export function computePiResumeToolModifiers(opts: {
   if (!state.hasRecordedLoadout) return [];
 
   const activeSet = new Set(state.activeTools);
+  const excludedSet = new Set(
+    (opts.excludedTools || []).map((t) => t.trim().toLowerCase()).filter(Boolean)
+  );
   const defaultTools = resolvePiDefaultTools(opts.piAgentDir);
   const modifiers: string[] = [];
   const seen = new Set<string>();
 
   for (const tool of defaultTools) {
-    if (!activeSet.has(tool) && isExactToolName(tool) && !seen.has(tool)) {
+    if (
+      !excludedSet.has(tool.toLowerCase()) &&
+      !activeSet.has(tool) &&
+      isExactToolName(tool) &&
+      !seen.has(tool)
+    ) {
       seen.add(tool);
       modifiers.push(`+${tool}`);
     }
   }
   // If an intermediate readonly turn (`--no-mcp`) removed previously active MCP/extension
-  // tools from this session, re-add them too so resuming writable mode restores full parity.
+  // tools from this session, re-add them too so resuming writable/verify mode restores full parity.
   for (const tool of state.removedTools) {
     if (
+      !excludedSet.has(tool.toLowerCase()) &&
       !PI_BUILTIN_TOOL_NAMES.has(tool) &&
       !activeSet.has(tool) &&
       isExactToolName(tool) &&
@@ -253,11 +263,14 @@ export function computePiResumeToolModifiers(opts: {
   return modifiers;
 }
 
+const PI_REVIEW_VERIFY_EXCLUDED_TOOLS = ['edit', 'write'];
+
 export function buildPiExecArgs(opts: {
   sessionId: string;
   sessionDir?: string;
   mode: RunnerExecutionParams['mode'];
   permissionMode?: RunnerExecutionParams['permissionMode'];
+  reviewVerify?: boolean;
   model?: string;
   provider?: string;
   effort?: string;
@@ -290,9 +303,25 @@ export function buildPiExecArgs(opts: {
     args.push('--thinking', opts.effort);
   }
 
-  const isReadOnly = opts.mode !== 'execute' || opts.permissionMode === 'readonly';
+  const isVerify = Boolean(opts.reviewVerify);
+  const isReadOnly = !isVerify && (opts.mode !== 'execute' || opts.permissionMode === 'readonly');
   let unlockedTools: string[] = [];
-  if (isReadOnly) {
+  if (isVerify) {
+    // Reviewer verification mode: keep read/search/bash/powershell + ALL MCP/extension tools active,
+    // while strictly disabling built-in file editing tools (`edit`, `write`).
+    const modifiers = computePiResumeToolModifiers({
+      resumeSessionId: opts.resumeSessionId,
+      isReadOnly: false,
+      excludedTools: PI_REVIEW_VERIFY_EXCLUDED_TOOLS,
+      sessionsDir: sessionDir,
+      piAgentDir: opts.piAgentDir,
+    });
+    if (modifiers.length > 0) {
+      args.push('--tools', modifiers.join(','));
+      unlockedTools = modifiers.map((m) => m.slice(1));
+    }
+    args.push('--exclude-tools', PI_REVIEW_VERIFY_EXCLUDED_TOOLS.join(','));
+  } else if (isReadOnly) {
     args.push('--tools', 'read,grep,find,ls', '--no-mcp');
   } else {
     const modifiers = computePiResumeToolModifiers({
@@ -374,6 +403,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
       sessionDir: PI_SESSIONS_DIR,
       mode: params.mode,
       permissionMode: params.permissionMode,
+      reviewVerify: Boolean(params.reviewVerify),
       model: params.model,
       provider: params.provider,
       effort: params.effort,
@@ -427,7 +457,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   params.onEvent({
     kind: 'system',
     title: 'Pi CLI 已启动',
-    content: `Session: ${sessionId} | Mode: ${params.mode} | Model: ${params.model || '默认'}${params.effort ? ` | Thinking: ${params.effort}` : ''}${unlockedTools.length > 0 ? ` | 已恢复执行工具: ${unlockedTools.slice(0, 6).join(', ')}${unlockedTools.length > 6 ? ` 等 ${unlockedTools.length} 项` : ''}` : ''}`,
+    content: `Session: ${sessionId} | Mode: ${params.reviewVerify ? 'verify (实测禁改源码 · 允许浏览器/MCP/命令)' : params.mode} | Model: ${params.model || '默认'}${params.effort ? ` | Thinking: ${params.effort}` : ''}${unlockedTools.length > 0 ? ` | 已恢复执行工具: ${unlockedTools.slice(0, 6).join(', ')}${unlockedTools.length > 6 ? ` 等 ${unlockedTools.length} 项` : ''}` : ''}`,
   });
 
   let buffer = '';

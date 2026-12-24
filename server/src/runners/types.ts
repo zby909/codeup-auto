@@ -1,6 +1,7 @@
 export type RunnerType = 'agy' | 'codex' | 'claude' | 'pi';
 export type RunMode = 'plan' | 'execute';
 export type PermissionMode = 'workspace' | 'full' | 'readonly';
+export type CrossReviewExecutionMode = 'verify' | 'static';
 export type WorkspaceMode = 'worktree' | 'direct';
 export type WorkspaceAccess = 'write' | 'readonly';
 export type WorkspaceRole = 'primary' | 'linked';
@@ -98,6 +99,12 @@ export interface RunnerExecutionParams {
   model?: string;
   effort?: string;
   permissionMode?: PermissionMode;
+  /**
+   * Reviewer live-verification mode during Dual-AI Cross-Review:
+   * enables browser/MCP/read/diagnostic commands and writing screenshots to `screenshotsDir`,
+   * while disabling built-in source editing tools where the CLI supports it and NEVER granting `full` bypass.
+   */
+  reviewVerify?: boolean;
   provider?: string;
   resumeSessionId?: string;
   extraEnv?: Record<string, string>;

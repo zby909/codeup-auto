@@ -1,14 +1,17 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { normalizePathForCompare } from '../config.js';
 import {
   countRunUserEvents,
   getRepoById,
   getRunById,
+  getTestEnvProfileById,
   getWorkitemPrefs,
   listRunEvents,
   recentRunMessages,
   upsertWorkitemPrefs,
   type CrossReviewCheckpoint,
+  type CrossReviewExecutionMode,
   type CrossReviewIncrementalContext,
   type CrossReviewScope,
   type CrossUserInterjection,
@@ -17,11 +20,13 @@ import {
   type RunWorkspaceRecord,
 } from '../db/index.js';
 import {
+  assertWorktreeBranchMatch,
   getGitHeadOid,
   getWorktreeDiff,
   isGitAncestor,
   type WorktreeDiffResult,
 } from '../git/service.js';
+import { collectTestEnvSecrets, createRunSecretRedactor } from '../testing/service.js';
 import { isUpdateInProgress } from '../updater/service.js';
 import { saveWorkitemImagesWithTracking } from '../yunxiao/client.js';
 import { resolveRunSupplements } from '../uploads/supplements.js';
@@ -64,7 +69,11 @@ import {
   acquireWorkspaceWriteLocks,
   activeHandles,
   createPendingHandle,
+  hasActiveDirectRunOnPath,
+  hasActiveDirectRunOnRepo,
+  isRepoCommonMergeActive,
   isRepoMergeActive,
+  SCRATCH_REPO_ID,
   steeredAbortHandles,
   steeringRuns,
 } from './runtime-state.js';
@@ -85,9 +94,12 @@ import {
   precheckWritableRunWorkspaces,
   resolveRunExecutionRoots,
   resolveRunWorkspaces,
+  snapshotContainerShell,
   snapshotReferenceRoots,
   validateExecutionRootIsolation,
+  verifyContainerShellUnchanged,
   verifyReferenceRootsUnchanged,
+  type ContainerShellSnapshot,
 } from './workspaces.js';
 
 const UNTIL_PASS_MAX_FIX_ROUNDS = 8;
@@ -109,6 +121,27 @@ interface ActiveCrossSessionController {
 }
 
 const activeCrossSessions = new Map<string, ActiveCrossSessionController>();
+// P1-04: Process-local in-memory secret pools keyed by crossSessionId (NEVER persisted to DB)
+// so pausing & resuming a verify cross-review still redacts historical credentials even after key rotation!
+const MAX_TRACKED_SECRET_SESSIONS = 64;
+const crossSessionSecretPools = new Map<string, Set<string>>();
+
+function getOrCreateSessionSecretPool(crossSessionId: string): Set<string> {
+  let pool = crossSessionSecretPools.get(crossSessionId);
+  if (!pool) {
+    if (crossSessionSecretPools.size >= MAX_TRACKED_SECRET_SESSIONS) {
+      const oldestKey = crossSessionSecretPools.keys().next().value;
+      if (oldestKey) crossSessionSecretPools.delete(oldestKey);
+    }
+    pool = new Set<string>();
+    crossSessionSecretPools.set(crossSessionId, pool);
+  }
+  return pool;
+}
+
+export function clearCrossSessionSecretPools(): void {
+  crossSessionSecretPools.clear();
+}
 
 export function isCrossReviewActive(runId: string): boolean {
   return activeCrossSessions.has(runId);
@@ -341,6 +374,66 @@ function extractSessionIdFromSystemEvent(ev: RunEventRecord): string {
   return m && m[1] && m[1] !== '-' ? m[1].trim() : '';
 }
 
+/**
+ * Inspects a run's persisted cross-review integrity block state WITHOUT requiring the
+ * worktree directory to still exist on disk (P1-03). Used to enforce uniform HTTP 409
+ * interception across /continue, /queue, /steer, /review-diff, /review-diff/resume,
+ * and to ensure /review-diff/acknowledge-integrity can always clear cross_state even
+ * after a worktree has been cleaned up.
+ */
+export function getCrossIntegrityBlockState(
+  run: RunRecord,
+  events?: RunEventRecord[]
+): {
+  crossSessionId: string;
+  integrityStatus?: CrossReviewCheckpoint['integrityStatus'];
+  integrityViolation: string;
+} | null {
+  if (run.cross_state && run.cross_state.trim()) {
+    try {
+      const parsed = JSON.parse(run.cross_state) as CrossReviewCheckpoint;
+      if (parsed && parsed.crossSessionId) {
+        const explicitViolation =
+          typeof parsed.integrityViolation === 'string' ? parsed.integrityViolation.trim() : '';
+        const isPendingVerify =
+          parsed.reviewExecutionMode === 'verify' && parsed.integrityStatus === 'pending';
+        if (explicitViolation || isPendingVerify) {
+          return {
+            crossSessionId: parsed.crossSessionId,
+            integrityStatus: parsed.integrityStatus,
+            integrityViolation:
+              explicitViolation ||
+              '上次 Reviewer 实测验证尚未完成工作区完整性核验（进程可能异常中断），禁止直接续跑，请人工核查工作区改动后再解除拦截。',
+          };
+        }
+        return null;
+      }
+    } catch {
+      // fall through
+    }
+  }
+  if (run.status === 'failed' || run.status === 'aborted') {
+    const evList = events ?? listRunEvents(run.id);
+    for (let i = evList.length - 1; i >= 0; i--) {
+      const ev = evList[i];
+      const m = parseSafeEventMeta(ev.meta);
+      if (m.integrityAcknowledged === true) return null;
+      if (m.isCrossDialogue !== true) return null;
+      if (m.reviewerIntegrityViolation === true && ev.content.trim()) {
+        return {
+          crossSessionId: typeof m.crossSessionId === 'string' ? m.crossSessionId : '',
+          integrityStatus: 'violation',
+          integrityViolation: ev.content.trim(),
+        };
+      }
+      if (ev.kind === 'done' && (m.verdict === 'PASS' || m.verdict === 'NEEDS_FIX')) {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
 export function getResumableCrossCheckpoint(
   run: RunRecord,
   events?: RunEventRecord[]
@@ -348,7 +441,7 @@ export function getResumableCrossCheckpoint(
   const writableGit = getWritableGitRunWorkspaces(run);
   const hasAnyWorkspace =
     Boolean(run.worktree_path) || writableGit.some((w) => Boolean(getEffectiveWorkspacePath(w)));
-  if (!hasAnyWorkspace) {
+  if (!hasAnyWorkspace && !getCrossIntegrityBlockState(run, events)) {
     return null;
   }
 
@@ -363,7 +456,30 @@ export function getResumableCrossCheckpoint(
         ['agy', 'codex', 'claude', 'pi'].includes(parsed.reviewerRunner) &&
         (parsed.stage === 'brief' || parsed.stage === 'reviewer' || parsed.stage === 'coder')
       ) {
-        return { ...parsed, status: 'interrupted' };
+        const reviewExecutionMode: CrossReviewExecutionMode =
+          parsed.reviewExecutionMode === 'verify' ? 'verify' : 'static';
+        // P0-02: Never allow a non-autoFix checkpoint to resume into writable Coder execute
+        const safeStage = parsed.stage === 'coder' && !parsed.autoFix ? 'reviewer' : parsed.stage;
+        const explicitViolation =
+          typeof parsed.integrityViolation === 'string' && parsed.integrityViolation.trim()
+            ? parsed.integrityViolation.trim()
+            : '';
+        // P1-02: An interrupted verify turn still in 'pending' integrity state must fail closed
+        const pendingViolation =
+          !explicitViolation &&
+          reviewExecutionMode === 'verify' &&
+          parsed.integrityStatus === 'pending'
+            ? '上次 Reviewer 实测验证尚未完成工作区完整性核验（进程可能异常中断），禁止直接断点续跑，请人工核查工作区改动后再重新发起互审。'
+            : '';
+        const finalViolation = explicitViolation || pendingViolation;
+        return {
+          ...parsed,
+          stage: safeStage,
+          reviewExecutionMode,
+          ...(parsed.integrityStatus ? { integrityStatus: parsed.integrityStatus } : {}),
+          ...(finalViolation ? { integrityViolation: finalViolation } : {}),
+          status: 'interrupted',
+        };
       }
     } catch {
       // fall through to event reconstruction
@@ -440,6 +556,8 @@ export function getResumableCrossCheckpoint(
       : prefs?.review_custom_prompt || '';
   const reviewScope: CrossReviewScope =
     bannerMeta.reviewScope === 'uncommitted' ? 'uncommitted' : 'full';
+  const reviewExecutionMode: CrossReviewExecutionMode =
+    bannerMeta.reviewExecutionMode === 'verify' ? 'verify' : 'static';
   const baseHeadOid =
     typeof bannerMeta.baseHeadOid === 'string' ? bannerMeta.baseHeadOid : undefined;
   let baseHeadOids: Record<string, string> | undefined;
@@ -457,15 +575,21 @@ export function getResumableCrossCheckpoint(
 
   let reviewerSessionId = '';
   let pass = 1;
-  let stage: 'reviewer' | 'coder' = 'reviewer';
+  let stage: 'brief' | 'reviewer' | 'coder' = 'reviewer';
+  let sawCoderFixHandoff = false;
   let lastReviewSummary = '';
   let lastReviewerActualModel = reviewerModel || rawRevRunner.toUpperCase();
   let lastCoderReply = '';
+  let integrityViolation = '';
 
   for (let i = bannerIdx + 1; i < evList.length; i++) {
     const ev = evList[i];
     const m = parseSafeEventMeta(ev.meta);
     if (m.crossSessionId !== targetSessionId) continue;
+
+    if (m.reviewerIntegrityViolation === true && ev.content.trim()) {
+      integrityViolation = ev.content.trim();
+    }
 
     if (m.isBriefHandoff === true) {
       pass = 1;
@@ -475,9 +599,10 @@ export function getResumableCrossCheckpoint(
 
     if (m.isCrossHandoff === true) {
       const r = typeof m.round === 'number' && m.round >= 1 ? m.round : pass;
-      if (m.to === 'coder') {
+      if (m.to === 'coder' && autoFix) {
         pass = r;
         stage = 'coder';
+        sawCoderFixHandoff = true;
       } else if (m.to === 'reviewer') {
         pass = r + 1;
         stage = 'reviewer';
@@ -498,9 +623,19 @@ export function getResumableCrossCheckpoint(
       }
     } else if (m.actor === 'coder') {
       if (typeof m.round === 'number' && m.round >= 1) pass = m.round;
-      stage = 'coder';
-      if (ev.kind === 'message' && ev.content.trim()) {
-        lastCoderReply = ev.content.trim();
+      // P0-02: Coder context brief (`stage: 'brief'` or before any Reviewer->Coder fix handoff)
+      // MUST NEVER be reconstructed as writable `stage: 'coder'`, especially when `autoFix === false`!
+      const isBriefEvent =
+        m.isBriefTurn === true ||
+        m.stage === 'brief' ||
+        (typeof m.phaseLabel === 'string' && m.phaseLabel.includes('上下文参考'));
+      if (isBriefEvent || !autoFix || (!sawCoderFixHandoff && m.stage !== 'coder')) {
+        stage = isBriefEvent ? 'brief' : 'reviewer';
+      } else {
+        stage = 'coder';
+        if (ev.kind === 'message' && ev.content.trim()) {
+          lastCoderReply = ev.content.trim();
+        }
       }
     }
   }
@@ -515,11 +650,13 @@ export function getResumableCrossCheckpoint(
     maxFixRounds,
     customPrompt,
     reviewScope,
+    reviewExecutionMode,
     ...(baseHeadOid ? { baseHeadOid } : {}),
     ...(baseHeadOids ? { baseHeadOids } : {}),
+    ...(integrityViolation ? { integrityViolation } : {}),
     reviewerSessionId,
     pass,
-    stage,
+    stage: stage === 'coder' && !autoFix ? 'reviewer' : stage,
     lastReviewSummary,
     lastReviewerActualModel,
     lastCoderReply,
@@ -529,17 +666,112 @@ export function getResumableCrossCheckpoint(
   };
 }
 
+async function assertReviewerVerifyWorkspaceReady(run: RunRecord, actionLabel: string) {
+  const execRoots = validateExecutionRootIsolation(run, {
+    mode: 'execute',
+    permissionMode: 'workspace',
+  });
+  const allWorkspaces = resolveRunWorkspaces(run);
+  const multi = allWorkspaces.length > 1;
+  for (const ws of allWorkspaces) {
+    const wsPath = getEffectiveWorkspacePath(ws);
+    const label = ws.repo_name || ws.repo_id || ws.id;
+    if (!wsPath || !fs.existsSync(wsPath)) {
+      throw Object.assign(
+        new Error(`工作区「${label}」目录不存在或已被清理，无法执行「${actionLabel}」`),
+        { status: 400 }
+      );
+    }
+    const wsRepo =
+      ws.repo_id && ws.repo_id !== SCRATCH_REPO_ID ? getRepoById(ws.repo_id) : undefined;
+    // P1-05: Enforce direct-mode conflict checks on ALL direct workspaces (writable AND readonly refs)
+    if (ws.workspace_mode === 'direct') {
+      const busyByPath = hasActiveDirectRunOnPath(wsPath, run.id);
+      const busyByRepo =
+        !busyByPath && ws.repo_id && ws.repo_id !== SCRATCH_REPO_ID
+          ? hasActiveDirectRunOnRepo(ws.repo_id, run.id)
+          : undefined;
+      const busyDirect = busyByPath || busyByRepo;
+      if (busyDirect) {
+        throw Object.assign(
+          new Error(
+            `工作区「${label}」已有主目录直连任务 [${busyDirect.workitem_serial}] 正在运行，请等待其结束后再执行「${actionLabel}」。`
+          ),
+          { status: 409 }
+        );
+      }
+    }
+    if (isWorkspaceGit(ws)) {
+      if (
+        isRepoCommonMergeActive(wsPath) ||
+        (wsRepo?.local_path && isRepoCommonMergeActive(wsRepo.local_path)) ||
+        isRepoMergeActive(wsPath, run.id)
+      ) {
+        throw Object.assign(
+          new Error(
+            `仓库「${label}」当前正在执行本地分支合并，请等待合并完成后再执行「${actionLabel}」。`
+          ),
+          { status: 409 }
+        );
+      }
+      // P1-05: Validate Git repo identity AND exact expected branch on ALL Git workspaces
+      // (`requireRepoIdentityMatch: true` fails closed with HTTP 409 if repo_common_dir is missing or mismatched;
+      // `requireWritable: false` preserves single-round review on protected branches like `develop` while blocking wrong branches/detached HEAD!)
+      const effectiveRepoIdentity = (
+        ws.repo_common_dir ||
+        (ws.role === 'primary' ? run.repo_common_dir : '') ||
+        ''
+      ).trim();
+      if (ws.access === 'write') {
+        await assertWorktreeBranchMatch(wsPath, ws.branch_name || '', {
+          requireWritable: false,
+          requireRepoIdentityMatch: true,
+          requireExactBranch: true,
+          actionLabel: multi ? `${actionLabel}（${label}）` : actionLabel,
+          branchRules: wsRepo,
+          expectedRepoIdentity: effectiveRepoIdentity || undefined,
+        });
+      } else {
+        await assertWorktreeBranchMatch(wsPath, '', {
+          requireWritable: false,
+          requireRepoIdentityMatch: true,
+          requireExactBranch: false,
+          actionLabel: multi ? `${actionLabel}（只读参考 ${label}）` : `${actionLabel}（只读参考）`,
+          expectedRepoIdentity: effectiveRepoIdentity || undefined,
+        });
+      }
+    }
+  }
+  return execRoots;
+}
+
+function dedupeNormalizedPaths(paths: string[]): string[] {
+  const seen = new Map<string, string>();
+  for (const raw of paths) {
+    const clean = (raw || '').trim();
+    if (!clean) continue;
+    const norm = normalizePathForCompare(clean);
+    if (!norm || seen.has(norm)) continue;
+    seen.set(norm, clean);
+  }
+  return Array.from(seen.values());
+}
+
 async function launchCrossReviewLoop(
   existing: RunRecord,
   initialCheckpoint: CrossReviewCheckpoint,
   isResume: boolean,
-  onDrainQueue?: (runId: string) => void
+  onDrainQueue?: (runId: string) => void,
+  launchRunnerFn: typeof launchRunnerProcess = launchRunnerProcess
 ): Promise<{ run: RunRecord; crossSessionId: string }> {
-  const autoFix = initialCheckpoint.autoFix;
+  const autoFix = initialCheckpoint.autoFix === true;
   const untilPass = autoFix && initialCheckpoint.untilPass === true;
   const maxFixRounds = clampFixRounds(autoFix, untilPass, initialCheckpoint.maxFixRounds);
   const reviewScope: CrossReviewScope =
     initialCheckpoint.reviewScope === 'uncommitted' ? 'uncommitted' : 'full';
+  const reviewExecutionMode: CrossReviewExecutionMode =
+    initialCheckpoint.reviewExecutionMode === 'verify' ? 'verify' : 'static';
+  const isVerifyReview = reviewExecutionMode === 'verify';
 
   // Reserve slot before async diff/inspect checks so concurrent clicks cannot launch two cross-reviews
   const pending = createPendingHandle(existing.id);
@@ -671,9 +903,14 @@ async function launchCrossReviewLoop(
       existing.permission_mode === 'full' && execRoots.referenceRoots.length === 0
         ? 'full'
         : 'workspace';
+    const needsActiveExecution = autoFix || isVerifyReview;
     execRoots = validateExecutionRootIsolation(existing, {
-      mode: autoFix ? 'execute' : 'plan',
-      permissionMode: autoFix ? effectiveCoderPerm : 'readonly',
+      mode: needsActiveExecution ? 'execute' : 'plan',
+      permissionMode: autoFix
+        ? effectiveCoderPerm
+        : isVerifyReview
+          ? 'workspace'
+          : 'readonly',
     });
 
     if (autoFix) {
@@ -685,6 +922,9 @@ async function launchCrossReviewLoop(
         checkDirectConflicts: true,
         excludeRunId: existing.id,
       });
+    }
+    if (isVerifyReview) {
+      execRoots = await assertReviewerVerifyWorkspaceReady(existing, '双 AI Reviewer 实测验证');
     }
 
     let baseHeadOid = (initialCheckpoint.baseHeadOid || '').trim();
@@ -766,6 +1006,9 @@ async function launchCrossReviewLoop(
       maxFixRounds,
       customPrompt,
       reviewScope,
+      reviewExecutionMode,
+      integrityStatus: undefined,
+      integrityViolation: undefined,
       ...(baseHeadOid ? { baseHeadOid } : {}),
       ...(Object.keys(baseHeadOids).length > 0 ? { baseHeadOids } : {}),
       ...(incrementalContext ? { incrementalContext } : {}),
@@ -876,6 +1119,7 @@ async function launchCrossReviewLoop(
       review_model: (initialCheckpoint.reviewerModel || '').trim(),
       review_effort: revEffort,
       review_dialogue_mode: dialogueModeStr,
+      review_execution_mode: reviewExecutionMode,
       review_custom_prompt: customPrompt,
     });
   }
@@ -884,8 +1128,12 @@ async function launchCrossReviewLoop(
     reviewScope === 'uncommitted'
       ? `范围：仅未提交改动（基线 ${checkpoint.baseHeadOid ? checkpoint.baseHeadOid.slice(0, 8) : 'HEAD'}）`
       : '范围：全量需求审查';
+  const execModeLabel = isVerifyReview
+    ? '方式：实测验证（可浏览器/MCP/命令，禁写源码）'
+    : '方式：纯静态只读';
   const bannerMetaParts = [
     scopeLabel,
+    execModeLabel,
     `当前变更文件：${initialDiff.files.length} 个`,
     isMultiGit
       ? `多仓库：${writableGitWorkspaces.map((w) => w.repo_name || w.id).join(' + ')}`
@@ -900,10 +1148,10 @@ async function launchCrossReviewLoop(
   if (isResume) {
     const resumeStageLabel =
       checkpoint.stage === 'brief'
-        ? '主 AI 上下文交底 → 第 1 轮 Reviewer 审查'
+        ? `主 AI 上下文交底 → 第 1 轮 Reviewer ${isVerifyReview ? '实测审查' : '只读审查'}`
         : checkpoint.stage === 'coder'
           ? `第 ${checkpoint.pass} 轮 Coder 自动修复 → 自动衔接第 ${checkpoint.pass + 1} 轮 Reviewer 复核`
-          : `第 ${checkpoint.pass} 轮 Reviewer 审查`;
+          : `第 ${checkpoint.pass} 轮 Reviewer ${isVerifyReview ? '实测审查' : '只读审查'}`;
     recordAndEmit(existing.id, {
       kind: 'system',
       title: `断点续跑双 AI 实时交叉验证（${resumeStageLabel}）`,
@@ -918,6 +1166,7 @@ async function launchCrossReviewLoop(
         maxFixRounds,
         customPrompt,
         reviewScope,
+        reviewExecutionMode,
         ...(checkpoint.baseHeadOid ? { baseHeadOid: checkpoint.baseHeadOid } : {}),
         ...(checkpoint.baseHeadOids ? { baseHeadOids: checkpoint.baseHeadOids } : {}),
         reviewerRunner: initialCheckpoint.reviewerRunner,
@@ -933,7 +1182,7 @@ async function launchCrossReviewLoop(
         ? untilPass
           ? `启动双 AI 实时交叉验证（${reviewerTag} ⇄ ${coderTag} · ${reviewScope === 'uncommitted' ? '仅未提交改动 · ' : ''}直至可提交 · 安全上限 ${maxFixRounds} 轮）`
           : `启动双 AI 实时交叉验证（${reviewerTag} ⇄ ${coderTag} · ${reviewScope === 'uncommitted' ? '仅未提交改动 · ' : ''}最多 ${maxFixRounds} 轮自动修复）`
-        : `启动交叉 AI Code Review（Reviewer: ${reviewerTag}${reviewScope === 'uncommitted' ? ' · 仅未提交改动' : ''}）`,
+        : `启动交叉 AI Code Review（Reviewer: ${reviewerTag}${reviewScope === 'uncommitted' ? ' · 仅未提交改动' : ''}${isVerifyReview ? ' · 实测验证' : ' · 纯静态'}）`,
       content: bannerMetaParts.join(' | '),
       meta: {
         isCrossDialogue: true,
@@ -944,6 +1193,7 @@ async function launchCrossReviewLoop(
         maxFixRounds,
         customPrompt,
         reviewScope,
+        reviewExecutionMode,
         ...(checkpoint.baseHeadOid ? { baseHeadOid: checkpoint.baseHeadOid } : {}),
         ...(checkpoint.baseHeadOids ? { baseHeadOids: checkpoint.baseHeadOids } : {}),
         reviewerRunner: initialCheckpoint.reviewerRunner,
@@ -963,9 +1213,42 @@ async function launchCrossReviewLoop(
     let lastReviewerActualModel =
       checkpoint.lastReviewerActualModel || revModel || initialCheckpoint.reviewerRunner.toUpperCase();
     let stepTurn = countRunUserEvents(existing.id) + 1;
+    // P1-04: Session-scoped in-memory secret pool survives pause/resume in the same server process;
+    // if the server restarted (pool absent) and testEnv rotated since last turn, drop old reviewerSessionId
+    // so an un-redactable historical session is never resumed!
+    const hadInMemoryPool = crossSessionSecretPools.has(crossSessionId);
+    const dispatchedSecretPool = getOrCreateSessionSecretPool(crossSessionId);
+    if (isResume && isVerifyReview && reviewerSessionId && existing.test_env_id) {
+      const currentEnvOnResume = getTestEnvProfileById(existing.test_env_id) || null;
+      const prevEnvTs = checkpoint.testEnvUpdatedAt;
+      const curEnvTs = currentEnvOnResume?.updated_at || 0;
+      // P1-04 + R4-P1-02: Fail closed after server restart whenever the in-memory secret pool is absent
+      // AND we cannot positively prove the resumed session holds ONLY current DB secrets
+      // (either it previously absorbed rotated secrets, lacks testEnvUpdatedAt, or timestamp differs).
+      if (
+        !hadInMemoryPool &&
+        (checkpoint.reviewerSessionHasRotatedSecrets === true ||
+          prevEnvTs === undefined ||
+          curEnvTs !== prevEnvTs)
+      ) {
+        reviewerSessionId = '';
+        persistCheckpoint({
+          reviewerSessionId: '',
+          reviewerSessionHasRotatedSecrets: false,
+          testEnvUpdatedAt: curEnvTs,
+        });
+        recordAndEmit(existing.id, {
+          kind: 'system',
+          title: '检测到重启后测试环境凭据状态可能变更，已重置 Reviewer 会话以防旧凭据回显',
+          content: '本轮续跑将使用最新测试环境配置重新建立 Reviewer 实测会话。',
+          meta: { isCrossDialogue: true, crossSessionId },
+        });
+      }
+    }
 
     const runActorTurn = async (cfg: {
       actor: 'reviewer' | 'coder';
+      stage: 'brief' | 'reviewer' | 'coder';
       round: number;
       phaseLabel: string;
       runner: RunnerType;
@@ -974,6 +1257,8 @@ async function launchCrossReviewLoop(
       provider: string;
       permissionMode: PermissionMode;
       mode: RunMode;
+      reviewVerify?: boolean;
+      redactSecrets?: string[];
       prompt: string;
       imagePaths?: string[];
       attachmentPaths?: string[];
@@ -986,6 +1271,8 @@ async function launchCrossReviewLoop(
       error?: string;
       actualModel: string;
       durationMs: number;
+      integrityViolation?: string;
+      integrityIncomplete?: string;
     }> => {
       await getRunnerModelsCatalog().catch(() => {});
       if (aborted) {
@@ -1013,14 +1300,25 @@ async function launchCrossReviewLoop(
         .map((w) => getEffectiveWorkspacePath(w))
         .filter(Boolean);
       const isCoderWriteStep = cfg.actor === 'coder' && cfg.mode === 'execute';
+      const isReviewerVerifyStep = cfg.actor === 'reviewer' && Boolean(cfg.reviewVerify);
       const releaseActorWriteLock = isCoderWriteStep
         ? acquireWorkspaceWriteLocks(
             writableLockPaths.length > 0 ? writableLockPaths : [existing.worktree_path],
             '双 AI 互审自动修复',
             existing.id
           )
-        : null;
-      // NEW-P1-02 & P1-04 & NEW-P1-01: Put ALL post-lock live prechecks, reference snapshots,
+        : isReviewerVerifyStep
+          ? acquireWorkspaceWriteLocks(
+              dedupeNormalizedPaths([
+                ...(writableLockPaths.length > 0 ? writableLockPaths : [existing.worktree_path]),
+                ...execRoots.allWorkspacePaths,
+                ...execRoots.referenceRoots,
+              ]),
+              '双 AI Reviewer 实测',
+              existing.id
+            )
+          : null;
+      // NEW-P1-02 & P1-04 & NEW-P1-01: Put ALL post-lock live prechecks, integrity snapshots,
       // final abort check, CLI launch, and post-turn verification inside ONE outer try/finally!
       try {
         let turnExecRoots = execRoots;
@@ -1033,11 +1331,66 @@ async function launchCrossReviewLoop(
             excludeRunId: existing.id,
           });
           execRoots = turnExecRoots;
+        } else if (isReviewerVerifyStep) {
+          turnExecRoots = await assertReviewerVerifyWorkspaceReady(
+            latestRunForActor,
+            `第 ${cfg.round} 轮 Reviewer 实测验证`
+          );
+          execRoots = turnExecRoots;
         }
         const refSnapshots =
           isCoderWriteStep && turnExecRoots.referenceRoots.length > 0
-            ? await snapshotReferenceRoots(turnExecRoots.referenceRoots)
+            ? await snapshotReferenceRoots(turnExecRoots.referenceRoots, {
+                includeIgnoredFiles: true,
+              })
             : [];
+        // P0-01 + NEW-P1-01: Snapshot EVERY concrete workspace individually (`allWorkspacePaths` + any external
+        // writable/reference roots). Writable workspaces skip `.gitignore` caches (so running tests/Vite doesn't
+        // false-positive), while readonly reference directories include `.gitignore`d files (catching `.env` tampering!).
+        const reviewerReadonlyProtectedPaths = isReviewerVerifyStep
+          ? dedupeNormalizedPaths(turnExecRoots.referenceRoots)
+          : [];
+        const reviewerReadonlyNormSet = new Set(
+          reviewerReadonlyProtectedPaths.map(normalizePathForCompare)
+        );
+        const reviewerWritableProtectedPaths = isReviewerVerifyStep
+          ? dedupeNormalizedPaths([
+              ...turnExecRoots.allWorkspacePaths,
+              ...turnExecRoots.writableRoots,
+              ...(turnExecRoots.allWorkspacePaths.length === 0 &&
+              (turnExecRoots.cwd || existing.worktree_path)
+                ? [turnExecRoots.cwd || existing.worktree_path]
+                : []),
+            ]).filter((p) => !reviewerReadonlyNormSet.has(normalizePathForCompare(p)))
+          : [];
+        const reviewerProtectedPaths = isReviewerVerifyStep
+          ? dedupeNormalizedPaths([
+              ...reviewerWritableProtectedPaths,
+              ...reviewerReadonlyProtectedPaths,
+            ])
+          : [];
+        // If multi-workspace uses a container root distinct from concrete workspaces, also snapshot
+        // its shallow top-level shell (immune to outer `.git`/`.gitignore`) to catch stray root files.
+        const containerRoot = (latestRunForActor.workspace_root_path || '').trim();
+        const isDistinctContainerCwd =
+          isReviewerVerifyStep &&
+          Boolean(containerRoot) &&
+          !reviewerProtectedPaths.some(
+            (p) => normalizePathForCompare(p) === normalizePathForCompare(containerRoot)
+          );
+        const reviewerProtectedSnapshots = isReviewerVerifyStep
+          ? [
+              ...(await snapshotReferenceRoots(reviewerWritableProtectedPaths, {
+                includeIgnoredFiles: false,
+              })),
+              ...(await snapshotReferenceRoots(reviewerReadonlyProtectedPaths, {
+                includeIgnoredFiles: true,
+              })),
+            ]
+          : [];
+        const containerShellSnapshot: ContainerShellSnapshot | null = isDistinctContainerCwd
+          ? snapshotContainerShell(containerRoot, reviewerProtectedPaths)
+          : null;
         const stepWritableRoots = isCoderWriteStep
           ? deriveCliWritableRootsWithScreenshots({
               cwd: turnExecRoots.cwd || existing.worktree_path,
@@ -1045,7 +1398,17 @@ async function launchCrossReviewLoop(
               referenceRoots: turnExecRoots.referenceRoots,
               screenshotsDir: ensureRunScreenshotsDir(existing.id),
             })
-          : undefined;
+          : isReviewerVerifyStep
+            ? deriveCliWritableRootsWithScreenshots({
+                cwd: '',
+                writableRoots: [],
+                referenceRoots: dedupeNormalizedPaths([
+                  ...reviewerProtectedPaths,
+                  ...(turnExecRoots.cwd ? [turnExecRoots.cwd] : []),
+                ]),
+                screenshotsDir: ensureRunScreenshotsDir(existing.id),
+              })
+            : undefined;
         // Zero-await final abort guard right before spawning child process
         if (aborted) {
           return {
@@ -1057,7 +1420,18 @@ async function launchCrossReviewLoop(
           };
         }
 
-        const handle = launchRunnerProcess(cfg.runner, {
+        // P1-02: Synchronously persist `integrityStatus: 'pending'` BEFORE spawning Reviewer verify CLI
+        // so any crash/restart prior to post-turn verification fails closed and blocks auto-resume!
+        if (isReviewerVerifyStep) {
+          persistCheckpoint({
+            pass: cfg.round,
+            stage: 'reviewer',
+            integrityStatus: 'pending',
+            integrityViolation: undefined,
+          });
+        }
+
+        const handle = launchRunnerFn(cfg.runner, {
           runId: existing.id,
           turnIndex: stepTurn,
           worktreePath: turnExecRoots.cwd || existing.worktree_path,
@@ -1065,6 +1439,8 @@ async function launchCrossReviewLoop(
           referenceRoots: turnExecRoots.referenceRoots,
           mode: cfg.mode,
           permissionMode: cfg.permissionMode,
+          reviewVerify: isReviewerVerifyStep,
+          redactSecrets: cfg.redactSecrets,
           prompt: cfg.prompt,
           imagePaths: cfg.imagePaths || [],
           attachmentPaths: cfg.attachmentPaths,
@@ -1104,8 +1480,10 @@ async function launchCrossReviewLoop(
                 ...(ev.meta || {}),
                 isCrossDialogue: true,
                 isReview: cfg.actor === 'reviewer' && ev.kind === 'message',
+                ...(cfg.stage === 'brief' ? { isBriefTurn: true } : {}),
                 crossSessionId,
                 actor: cfg.actor,
+                stage: cfg.stage,
                 runner: cfg.runner,
                 model: actualModel,
                 round: cfg.round,
@@ -1133,9 +1511,117 @@ async function launchCrossReviewLoop(
         });
 
         currentChild = handle;
-        const res = await handle.done;
-        currentChild = null;
-        broadcastStreamDelta(existing.id, { done: true, crossSessionId });
+        let res: { exitCode: number; summary: string; error?: string };
+        try {
+          res = await handle.done;
+        } catch (doneErr) {
+          // P1-02: Even if handle.done rejects unexpectedly, catch and STILL run post-turn integrity verification!
+          res = {
+            exitCode: 1,
+            summary: capturedSummary,
+            error: doneErr instanceof Error ? doneErr.message : String(doneErr),
+          };
+        } finally {
+          currentChild = null;
+          broadcastStreamDelta(existing.id, { done: true, crossSessionId });
+        }
+
+        let reviewerIntegrityViolation = '';
+        let reviewerIntegrityIncomplete = '';
+        if (isReviewerVerifyStep) {
+          // Fail-closed post-turn integrity verification: runs EVEN on non-zero exit, rejection, or abort,
+          // never swallows verification exceptions, and NEVER resets/cleans the working tree.
+          try {
+            if (reviewerProtectedSnapshots.length === 0) {
+              reviewerIntegrityViolation = '缺少受保护目录执行前快照，无法确认 Reviewer 实测未修改源码';
+            } else {
+              const verifiedItems = await verifyReferenceRootsUnchanged(
+                reviewerProtectedSnapshots,
+                { dirLabel: '受保护工作区/参考目录' }
+              );
+              if (containerShellSnapshot) {
+                const shellIssue = verifyContainerShellUnchanged(
+                  containerShellSnapshot,
+                  reviewerProtectedPaths
+                );
+                if (shellIssue) verifiedItems.push(shellIssue);
+              }
+              const violations = verifiedItems.filter((x) => x.severity === 'violation');
+              const incomplete = verifiedItems.filter((x) => x.severity === 'incomplete');
+              if (violations.length > 0) {
+                reviewerIntegrityViolation = violations
+                  .map((v) => `- ${v.dirPath}: ${v.detail}`)
+                  .join('\n');
+              } else if (incomplete.length > 0) {
+                reviewerIntegrityIncomplete = incomplete
+                  .map((v) => `- ${v.dirPath}: ${v.detail}`)
+                  .join('\n');
+              }
+            }
+          } catch (verifyErr) {
+            const msg = verifyErr instanceof Error ? verifyErr.message : String(verifyErr);
+            reviewerIntegrityViolation = `工作区完整性核验执行失败（按安全护栏阻断）：${msg}`;
+          }
+
+          if (reviewerIntegrityViolation) {
+            const violationErr = `安全拦截：Reviewer 实测期间修改了受保护目录，已中止互审并禁止自动续跑，请人工核查工作区改动。\n${reviewerIntegrityViolation}`;
+            // P1-02: Persist blocking checkpoint SYNCHRONOUSLY BEFORE emitting events or awaiting async delivery cleanup!
+            persistCheckpoint(
+              {
+                pass: cfg.round,
+                stage: 'reviewer',
+                status: 'interrupted',
+                integrityStatus: 'violation',
+                integrityViolation: reviewerIntegrityViolation,
+                interruptedReason: violationErr,
+              },
+              { status: 'failed', error_message: violationErr }
+            );
+            recordAndEmit(existing.id, {
+              kind: 'error',
+              title: '安全拦截：Reviewer 实测期间修改了受保护目录',
+              content: `${reviewerIntegrityViolation}\n\n已保留当前工作区现场（未执行 reset/clean），已阻断自动 PASS 与断点续跑；请人工核查改动后再重新发起互审。`,
+              meta: {
+                isCrossDialogue: true,
+                crossSessionId,
+                actor: 'reviewer',
+                stage: 'reviewer',
+                round: cfg.round,
+                reviewerIntegrityViolation: true,
+              },
+            });
+            const latestRunNow = getRunById(existing.id);
+            if (latestRunNow) {
+              await invalidateModifiedWorkspaceDeliveries(latestRunNow).catch(() => {});
+            }
+            return {
+              exitCode: res.exitCode || 1,
+              summary: (res.summary || capturedSummary).trim(),
+              error: violationErr,
+              actualModel,
+              durationMs: Date.now() - t0,
+              integrityViolation: reviewerIntegrityViolation,
+            };
+          }
+          if (reviewerIntegrityIncomplete) {
+            persistCheckpoint({ integrityStatus: 'incomplete' });
+            recordAndEmit(existing.id, {
+              kind: 'system',
+              title: 'Reviewer 实测工作区核验范围说明（需人工确认）',
+              content: reviewerIntegrityIncomplete,
+              meta: {
+                isCrossDialogue: true,
+                crossSessionId,
+                actor: 'reviewer',
+                stage: 'reviewer',
+                round: cfg.round,
+                reviewerIntegrityIncomplete: true,
+              },
+            });
+          } else {
+            persistCheckpoint({ integrityStatus: 'verified' });
+          }
+        }
 
         let readonlyViolationMsg = '';
         if (isCoderWriteStep) {
@@ -1146,15 +1632,8 @@ async function launchCrossReviewLoop(
               const incomplete = refItems.filter((x) => x.severity === 'incomplete');
               if (violations.length > 0) {
                 const detailText = violations.map((v) => `- ${v.dirPath}: ${v.detail}`).join('\n');
-                readonlyViolationMsg = `检测到只读参考目录在自动修复期间发生变更，已中止后续互审循环，请人工核查：\n${detailText}`;
-                recordAndEmit(existing.id, {
-                  kind: 'error',
-                  title: '安全拦截：检测到只读参考目录在自动修复期间发生变更',
-                  content: detailText,
-                  meta: { isCrossDialogue: true, crossSessionId, readonlyViolation: true },
-                });
-              }
-              if (incomplete.length > 0) {
+                readonlyViolationMsg = `检测到只读参考目录在自动修复期间发生变更，已中止后续互审循环并禁止自动续跑，请人工核查：\n${detailText}`;
+              } else if (incomplete.length > 0) {
                 recordAndEmit(existing.id, {
                   kind: 'system',
                   title: '只读参考目录核验范围说明',
@@ -1162,25 +1641,53 @@ async function launchCrossReviewLoop(
                   meta: { isCrossDialogue: true, crossSessionId, readonlyIncomplete: true },
                 });
               }
-            } catch {
-              // non-fatal
+            } catch (refVerifyErr) {
+              const msg = refVerifyErr instanceof Error ? refVerifyErr.message : String(refVerifyErr);
+              readonlyViolationMsg = `只读参考目录完整性核验执行失败（按安全护栏阻断）：${msg}`;
             }
+          }
+          if (readonlyViolationMsg) {
+            // NEW-P1-01: Persist blocking integrityViolation SYNCHRONOUSLY and fail closed EVEN on exitCode 130 / resteer!
+            persistCheckpoint(
+              {
+                pass: cfg.round,
+                stage: 'coder',
+                status: 'interrupted',
+                integrityStatus: 'violation',
+                integrityViolation: readonlyViolationMsg,
+                interruptedReason: readonlyViolationMsg,
+              },
+              { status: 'failed', error_message: readonlyViolationMsg }
+            );
+            recordAndEmit(existing.id, {
+              kind: 'error',
+              title: '安全拦截：检测到只读参考目录在自动修复期间发生变更',
+              content: `${readonlyViolationMsg}\n\n已保留当前工作区现场并禁止自动续跑/重启，请先人工核查参考目录改动。`,
+              meta: {
+                isCrossDialogue: true,
+                crossSessionId,
+                actor: 'coder',
+                stage: 'coder',
+                round: cfg.round,
+                readonlyViolation: true,
+                reviewerIntegrityViolation: true,
+              },
+            });
           }
           const latestRunNow = getRunById(existing.id);
           if (latestRunNow) {
             await invalidateModifiedWorkspaceDeliveries(latestRunNow).catch(() => {});
           }
-        }
-
-        // P1-03: On confirmed readonly violation during Coder AutoFix, fail the turn so the loop stops with checkpoint intact
-        if (readonlyViolationMsg && res.exitCode !== 130) {
-          return {
-            exitCode: res.exitCode || 1,
-            summary: (res.summary || capturedSummary).trim(),
-            error: readonlyViolationMsg,
-            actualModel,
-            durationMs: Date.now() - t0,
-          };
+          if (readonlyViolationMsg) {
+            return {
+              exitCode: res.exitCode || 1,
+              summary: (res.summary || capturedSummary).trim(),
+              error: readonlyViolationMsg,
+              actualModel,
+              durationMs: Date.now() - t0,
+              integrityViolation: readonlyViolationMsg,
+            };
+          }
         }
 
         return {
@@ -1189,6 +1696,7 @@ async function launchCrossReviewLoop(
           error: res.error,
           actualModel,
           durationMs: Date.now() - t0,
+          ...(reviewerIntegrityIncomplete ? { integrityIncomplete: reviewerIntegrityIncomplete } : {}),
         };
       } finally {
         releaseActorWriteLock?.();
@@ -1301,6 +1809,11 @@ async function launchCrossReviewLoop(
         promptWorkspaces.length > 1
           ? buildMultiRepoRulesBlock(promptWorkspaces)
           : repo?.extra_rules || '';
+      const reviewTestEnv =
+        isVerifyReview && existing.test_env_id
+          ? getTestEnvProfileById(existing.test_env_id) || null
+          : null;
+      const reviewScreenshotsDir = isVerifyReview ? ensureRunScreenshotsDir(existing.id) : '';
 
       let coderBrief = (checkpoint.coderBrief || '').trim();
       const shouldRunCoderBrief =
@@ -1315,6 +1828,7 @@ async function launchCrossReviewLoop(
           : '整理审查上下文参考';
         const briefRes = await runActorTurn({
           actor: 'coder',
+          stage: 'brief',
           round: 1,
           phaseLabel: briefPhaseLabel,
           runner: existing.runner,
@@ -1356,7 +1870,9 @@ async function launchCrossReviewLoop(
           recordAndEmit(existing.id, {
             kind: 'system',
             title: `已收到开发者打断插话 → 跳过交底，直接进入 Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 第 1 轮审查`,
-            content: '已携带开发者最新指示进入只读审查...',
+            content: isVerifyReview
+              ? '已携带开发者最新指示进入 Reviewer 实测审查...'
+              : '已携带开发者最新指示进入只读审查...',
             meta: {
               isCrossDialogue: true,
               isCrossHandoff: true,
@@ -1425,6 +1941,7 @@ async function launchCrossReviewLoop(
                 ? `最近 ${checkpoint.incrementalContext.userInstructions.length} 条修改指令`
                 : '',
             !coderBrief && checkpoint.incrementalContext?.coderSummary ? 'Coder 最近回复摘要' : '',
+            reviewTestEnv ? `测试环境 (${reviewTestEnv.name})` : '',
             repo?.extra_rules?.trim() ? '仓库规范' : '',
             '不获取需求与补充',
           ].filter(Boolean);
@@ -1445,6 +1962,7 @@ async function launchCrossReviewLoop(
             reviewNonImageYunxiaoAttachments.length > 0
               ? `原单附件 (${reviewNonImageYunxiaoAttachments.length} 份)`
               : '',
+            reviewTestEnv ? `测试环境 (${reviewTestEnv.name})` : '',
             repo?.extra_rules?.trim() ? '仓库规范' : '',
             reviewUserNotes ? `人工补充要求 (${reviewUserNotes.length} 字)` : '',
             reviewAttachments.length > 0 ? `${reviewAttachments.length} 份需求附件` : '',
@@ -1469,7 +1987,8 @@ async function launchCrossReviewLoop(
         Math.max(baseMaxReviewPasses, checkpoint.effectiveMaxPasses || 0, checkpoint.pass || 1)
       );
       const startPass = Math.min(effectiveMaxPasses, Math.max(1, checkpoint.pass || 1));
-      let resumeDirectlyIntoCoder = isResume && checkpoint.stage === 'coder';
+      // P0-02: Only allow direct Coder resume when autoFix === true
+      let resumeDirectlyIntoCoder = isResume && autoFix && checkpoint.stage === 'coder';
       if (resumeDirectlyIntoCoder && autoFix) {
         effectiveMaxPasses = Math.min(hardMaxPasses, Math.max(effectiveMaxPasses, startPass + 1));
       }
@@ -1574,23 +2093,66 @@ async function launchCrossReviewLoop(
               curDiffHash === lastReviewDiffHash;
 
             const isFinalCheck = autoFix && pass === effectiveMaxPasses;
+            const reviewModeTag = isVerifyReview ? '实测' : '只读';
             const reviewPhaseLabel = userFollowupReadonlyPass
-              ? `第 ${pass} 轮只读复核（响应人工插话）`
+              ? `第 ${pass} 轮${reviewModeTag}复核（响应人工插话）`
               : pass === 1
                 ? untilPass
-                  ? '第 1 轮只读审查（直至可提交）'
-                  : '第 1 轮只读审查'
+                  ? `第 1 轮${reviewModeTag}审查（直至可提交）`
+                  : `第 1 轮${reviewModeTag}审查`
                 : isFinalCheck
-                  ? `第 ${pass} 轮最终复核`
+                  ? `第 ${pass} 轮最终${isVerifyReview ? '实测' : ''}复核`
                   : untilPass
-                    ? `第 ${pass} 轮复核（直至可提交）`
-                    : `第 ${pass} 轮复核审查`;
+                    ? `第 ${pass} 轮${isVerifyReview ? '实测' : ''}复核（直至可提交）`
+                    : `第 ${pass} 轮${reviewModeTag}复核`;
 
             const freshForReviewer = getUndeliveredInterjections('reviewer');
             const revInterjectionImages = copyInterjectionImages(
               freshForReviewer,
               `xr-rev-uimg-${crossSessionId.slice(-4)}-r${pass}a${reviewerAttempt}`
             );
+
+            const hasExistingRevSession = Boolean(
+              (pass > 1 || isResume || reviewerReinterjected || userFollowupReadonlyPass) &&
+                reviewerSessionId
+            );
+
+            // P1-04: Refresh testEnv at turn time AND accumulate every dispatched secret in memory
+            // so mid-review token rotations still redact both historical and current credentials.
+            const latestRunForEnv = getRunById(existing.id) || existing;
+            const turnTestEnv =
+              isVerifyReview && latestRunForEnv.test_env_id
+                ? getTestEnvProfileById(latestRunForEnv.test_env_id) || reviewTestEnv
+                : null;
+            if (turnTestEnv) {
+              for (const sec of collectTestEnvSecrets(turnTestEnv)) {
+                dispatchedSecretPool.add(sec);
+              }
+              const curEnvTs = turnTestEnv.updated_at || 0;
+              if (!hasExistingRevSession) {
+                // Brand-new Reviewer session: bind checkpoint timestamp strictly to this session's initial credentials
+                if (
+                  checkpoint.testEnvUpdatedAt !== curEnvTs ||
+                  checkpoint.reviewerSessionHasRotatedSecrets
+                ) {
+                  persistCheckpoint({
+                    testEnvUpdatedAt: curEnvTs,
+                    reviewerSessionHasRotatedSecrets: false,
+                  });
+                }
+              } else if (
+                checkpoint.testEnvUpdatedAt === undefined ||
+                checkpoint.testEnvUpdatedAt !== curEnvTs
+              ) {
+                // R4-P1-02: Existing Reviewer session reused after credential rotation: NEVER overwrite its
+                // original `testEnvUpdatedAt`, and explicitly mark `reviewerSessionHasRotatedSecrets: true`
+                // so any future restart (empty in-memory pool) forces a clean fresh session!
+                if (!checkpoint.reviewerSessionHasRotatedSecrets) {
+                  persistCheckpoint({ reviewerSessionHasRotatedSecrets: true });
+                }
+              }
+            }
+            const turnRedactSecrets = Array.from(dispatchedSecretPool);
 
             const reviewPrompt =
               pass === 1 && !userFollowupReadonlyPass
@@ -1602,6 +2164,10 @@ async function launchCrossReviewLoop(
                     untilPass,
                     customPrompt,
                     reviewScope,
+                    reviewExecutionMode,
+                    testEnv: turnTestEnv,
+                    screenshotsDir: reviewScreenshotsDir,
+                    hasExistingReviewerSession: hasExistingRevSession,
                     coderBrief,
                     incrementalContext: checkpoint.incrementalContext,
                     workitemSubject: workitem?.subject || existing.workitem_subject,
@@ -1628,6 +2194,10 @@ async function launchCrossReviewLoop(
                     untilPass,
                     customPrompt,
                     reviewScope,
+                    reviewExecutionMode,
+                    testEnv: turnTestEnv,
+                    screenshotsDir: reviewScreenshotsDir,
+                    hasExistingReviewerSession: hasExistingRevSession,
                     previousReviewSummary: lastSummary,
                     userInterjections,
                     newUserInterjections: freshForReviewer,
@@ -1638,6 +2208,7 @@ async function launchCrossReviewLoop(
 
             revRes = await runActorTurn({
               actor: 'reviewer',
+              stage: 'reviewer',
               round: pass,
               phaseLabel: reviewPhaseLabel,
               runner: initialCheckpoint.reviewerRunner,
@@ -1646,6 +2217,8 @@ async function launchCrossReviewLoop(
               provider: revProvider,
               permissionMode: 'readonly',
               mode: 'plan',
+              reviewVerify: isVerifyReview,
+              redactSecrets: turnRedactSecrets,
               prompt: reviewPrompt,
               imagePaths:
                 pass === 1 && !userFollowupReadonlyPass
@@ -1655,16 +2228,27 @@ async function launchCrossReviewLoop(
                 pass === 1 && !userFollowupReadonlyPass
                   ? reviewAttachments.map((a) => a.localPath)
                   : [],
-              resumeSessionId:
-                (pass > 1 || isResume || reviewerReinterjected || userFollowupReadonlyPass) &&
-                reviewerSessionId
-                  ? reviewerSessionId
-                  : undefined,
+              resumeSessionId: hasExistingRevSession ? reviewerSessionId : undefined,
               persistCoderSession: false,
               onLaunched: () => {
                 markInterjectionsDelivered(freshForReviewer, 'reviewer');
               },
             });
+
+            // Check workspace integrity violation FIRST — even before abort/resteer — so mutations
+            // made prior to crash/abort/interrupt are NEVER hidden, auto-passed, or auto-resumed!
+            if (revRes.integrityViolation) {
+              resteerRequested = false;
+              const violationErr =
+                revRes.error ||
+                `安全拦截：Reviewer 实测期间修改了受保护目录，已中止互审并禁止自动续跑，请人工核查工作区改动。\n${revRes.integrityViolation}`;
+              resolveLoopDone({
+                exitCode: revRes.exitCode || 1,
+                summary: lastSummary,
+                error: violationErr,
+              });
+              return;
+            }
 
             if (aborted) {
               if (!steeredAbortHandles.has(compositeHandle)) {
@@ -1689,7 +2273,9 @@ async function launchCrossReviewLoop(
               recordAndEmit(existing.id, {
                 kind: 'system',
                 title: `已打断第 ${pass} 轮 Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) → 携带开发者最新插话重新审查`,
-                content: '正在将你刚才的人工指示注入 Reviewer 继续本轮只读审查...',
+                content: isVerifyReview
+                  ? '正在将你刚才的人工指示注入 Reviewer 继续本轮实测审查...'
+                  : '正在将你刚才的人工指示注入 Reviewer 继续本轮只读审查...',
                 meta: {
                   isCrossDialogue: true,
                   isCrossHandoff: true,
@@ -1757,9 +2343,10 @@ async function launchCrossReviewLoop(
           let staleVerdict = false;
           let passDiffFingerprint = '';
           let passFullDiffFingerprint = '';
+          const reviewerIntegrityIncomplete = Boolean(revRes.integrityIncomplete);
           if (verdict === 'PASS') {
-            if (!curDiffHash) {
-              // Content could not be reliably hashed (e.g. git diff exceeded 10MB buffer)
+            if (reviewerIntegrityIncomplete || !curDiffHash) {
+              // Incomplete integrity check or unhashable diff MUST NOT produce a verified auto-PASS fingerprint
               staleVerdict = true;
             } else {
               const postCollected = await collectMultiWorkspaceDiff(
@@ -1807,7 +2394,9 @@ async function launchCrossReviewLoop(
               recordAndEmit(existing.id, {
                 kind: 'system',
                 title: `Reviewer 本轮审查完成，检测到开发者中途插话 → 继续由 Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 响应`,
-                content: '正在携带你刚才的补充问题 / 裁决继续只读复核...',
+                content: isVerifyReview
+                  ? '正在携带你刚才的补充问题 / 裁决继续实测复核...'
+                  : '正在携带你刚才的补充问题 / 裁决继续只读复核...',
                 meta: {
                   isCrossDialogue: true,
                   isCrossHandoff: true,
@@ -1825,15 +2414,18 @@ async function launchCrossReviewLoop(
               title: `交叉 Code Review 完成（${initialCheckpoint.reviewerRunner.toUpperCase()} / ${revRes.actualModel} · ${(revRes.durationMs / 1000).toFixed(1)}s）`,
               content:
                 verdict === 'PASS'
-                  ? staleVerdict
-                    ? '结论：PASS（⚠️ 注意：审查期间工作区发生了新改动，该结论仅针对送审前快照，建议核对或重新审查）'
-                    : '结论：PASS（未发现阻塞问题，可直接验收提交）'
+                  ? reviewerIntegrityIncomplete
+                    ? '结论：PASS（⚠️ 注意：实测期间部分受保护目录未能完整核验，请人工确认工作区后再提交）'
+                    : staleVerdict
+                      ? '结论：PASS（⚠️ 注意：审查期间工作区发生了新改动，该结论仅针对送审前快照，建议核对或重新审查）'
+                      : '结论：PASS（未发现阻塞问题，可直接验收提交）'
                   : '结论：NEEDS_FIX（发现待修复项，可一键交由 Coder 自动修复）',
               meta: {
                 isCrossDialogue: true,
                 crossSessionId,
                 verdict,
                 reviewScope,
+                reviewExecutionMode,
                 ...(verdict === 'PASS' && passDiffFingerprint
                   ? {
                       diffFingerprint: passDiffFingerprint,
@@ -1841,6 +2433,7 @@ async function launchCrossReviewLoop(
                     }
                   : {}),
                 ...(staleVerdict ? { staleVerdict: true } : {}),
+                ...(reviewerIntegrityIncomplete ? { integrityIncomplete: true } : {}),
               },
             });
             updateAndBroadcastRun(existing.id, {
@@ -1855,7 +2448,7 @@ async function launchCrossReviewLoop(
 
           if (verdict === 'PASS') {
             if (effectiveNewInterjections.length > 0 && pass < hardMaxPasses) {
-              passedDiffHashBeforeInterjection = curDiffHash;
+              passedDiffHashBeforeInterjection = reviewerIntegrityIncomplete ? '' : curDiffHash;
               effectiveMaxPasses = Math.min(hardMaxPasses, Math.max(effectiveMaxPasses, pass + 1));
               persistCheckpoint({ effectiveMaxPasses });
               recordAndEmit(existing.id, {
@@ -1874,20 +2467,26 @@ async function launchCrossReviewLoop(
             } else {
               recordAndEmit(existing.id, {
                 kind: 'done',
-                title: staleVerdict
-                  ? `双 AI 交叉验证通过（第 ${pass} 轮 PASS · 审查期间工作区有新改动）`
-                  : `双 AI 交叉验证通过（第 ${pass} 轮 Reviewer 复核 PASS）`,
-                content: staleVerdict
-                  ? `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 对送审快照给出了 PASS，但审查期间工作区产生了新修改，建议核对后再提交。`
-                  : `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 确认无阻塞问题，代码已可验收提交。`,
+                title: reviewerIntegrityIncomplete
+                  ? `双 AI 交叉验证通过（第 ${pass} 轮 PASS · 部分目录未完整核验，请人工确认）`
+                  : staleVerdict
+                    ? `双 AI 交叉验证通过（第 ${pass} 轮 PASS · 审查期间工作区有新改动）`
+                    : `双 AI 交叉验证通过（第 ${pass} 轮 Reviewer 复核 PASS）`,
+                content: reviewerIntegrityIncomplete
+                  ? `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 给出了 PASS，但实测期间部分受保护目录未能完整核验，请人工确认工作区无意外改动后再提交。`
+                  : staleVerdict
+                    ? `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 对送审快照给出了 PASS，但审查期间工作区产生了新修改，建议核对后再提交。`
+                    : `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 确认无阻塞问题，代码已可验收提交。`,
                 meta: {
                   isCrossDialogue: true,
                   crossSessionId,
                   verdict: 'PASS',
                   reviewScope,
+                  reviewExecutionMode,
                   ...(passDiffFingerprint ? { diffFingerprint: passDiffFingerprint } : {}),
                   ...(passFullDiffFingerprint ? { fullDiffFingerprint: passFullDiffFingerprint } : {}),
                   ...(staleVerdict ? { staleVerdict: true } : {}),
+                  ...(reviewerIntegrityIncomplete ? { integrityIncomplete: true } : {}),
                 },
               });
               updateAndBroadcastRun(existing.id, {
@@ -1962,6 +2561,11 @@ async function launchCrossReviewLoop(
               },
             });
           }
+        }
+
+        // P0-02: Hard second guard — NEVER enter writable Coder execute when autoFix is false!
+        if (!autoFix) {
+          break;
         }
 
         const isResumingCoderThisPass = resumeDirectlyIntoCoder;
@@ -2088,6 +2692,7 @@ async function launchCrossReviewLoop(
           // (never overwrite `user_notes` so concurrent user draft edits are preserved).
           coderRes = await runActorTurn({
             actor: 'coder',
+            stage: 'coder',
             round: pass,
             phaseLabel: coderReinterjected
               ? `第 ${pass} 轮实时调整修复`
@@ -2102,6 +2707,7 @@ async function launchCrossReviewLoop(
             provider: coderProvider,
             permissionMode: coderPerm,
             mode: 'execute',
+            redactSecrets: Array.from(dispatchedSecretPool),
             prompt: coderPrompt,
             imagePaths: [...coderDeltaImages, ...coderInterjectionImages],
             attachmentPaths: coderDeltaAttachments.map((a) => a.localPath),
@@ -2130,6 +2736,18 @@ async function launchCrossReviewLoop(
           });
 
           broadcastToRun(existing.id, 'diff_updated', { crossSessionId, round: pass });
+
+          // NEW-P1-01: Readonly reference dir violation MUST take precedence over abort and resteer!
+          if (coderRes.integrityViolation) {
+            resteerRequested = false;
+            const errMsg = coderRes.error || coderRes.integrityViolation;
+            resolveLoopDone({
+              exitCode: coderRes.exitCode || 1,
+              summary: lastSummary,
+              error: errMsg,
+            });
+            return;
+          }
 
           if (aborted) {
             if (!steeredAbortHandles.has(compositeHandle)) {
@@ -2280,8 +2898,8 @@ async function launchCrossReviewLoop(
           kind: 'system',
           title: `第 ${pass} 轮修复完成（${(coderRes.durationMs / 1000).toFixed(1)}s）→ 交回 Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 复核新 Diff`,
           content: hasReviewerInterjection
-            ? '已重新计算最新代码变更并附带 Coder 回复说明与开发者中途插话，进入下一轮只读复核...'
-            : '已重新计算最新代码变更并附带 Coder 回复说明，进入下一轮只读复核...',
+            ? `已重新计算最新代码变更并附带 Coder 回复说明与开发者中途插话，进入下一轮${isVerifyReview ? '实测复核' : '只读复核'}...`
+            : `已重新计算最新代码变更并附带 Coder 回复说明，进入下一轮${isVerifyReview ? '实测复核' : '只读复核'}...`,
           meta: {
             isCrossDialogue: true,
             isCrossHandoff: true,
@@ -2318,7 +2936,18 @@ async function launchCrossReviewLoop(
       completedNormally = true;
       resolveLoopDone({ exitCode: 0, summary: lastSummary });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const latestEnvForCatch = existing.test_env_id
+        ? getTestEnvProfileById(existing.test_env_id)
+        : null;
+      const catchSecrets = [
+        ...Array.from(dispatchedSecretPool),
+        ...(latestEnvForCatch ? collectTestEnvSecrets(latestEnvForCatch) : []),
+      ];
+      const msg =
+        catchSecrets.length > 0
+          ? createRunSecretRedactor(catchSecrets).redactText(rawMsg)
+          : rawMsg;
       recordAndEmit(existing.id, {
         kind: 'error',
         title: '双 AI 交叉验证异常',
@@ -2336,6 +2965,9 @@ async function launchCrossReviewLoop(
       }
       if (activeCrossSessions.get(existing.id) === crossController) {
         activeCrossSessions.delete(existing.id);
+      }
+      if (completedNormally) {
+        crossSessionSecretPools.delete(crossSessionId);
       }
       if (completedNormally && !aborted && onDrainQueue && hasQueuedFollowups(existing.id)) {
         setTimeout(() => onDrainQueue(existing.id), 80);
@@ -2357,8 +2989,10 @@ export async function startCrossReviewLoopSession(
     maxFixRounds?: number;
     customPrompt?: string;
     reviewScope?: CrossReviewScope;
+    reviewExecutionMode?: CrossReviewExecutionMode;
   },
-  onDrainQueue?: (runId: string) => void
+  onDrainQueue?: (runId: string) => void,
+  launchRunnerFn?: typeof launchRunnerProcess
 ): Promise<{ run: RunRecord; crossSessionId: string }> {
   if (isUpdateInProgress()) {
     throw Object.assign(
@@ -2373,6 +3007,15 @@ export async function startCrossReviewLoopSession(
     if (activeHandles.has(input.runId) || steeringRuns.has(input.runId)) {
       throw new Error('该任务当前正在运行中，请等待本轮结束或先中止后再启动交叉验证');
     }
+    const integrityBlock = getCrossIntegrityBlockState(existing);
+    if (integrityBlock) {
+      throw Object.assign(
+        new Error(
+          '上次双 AI 互审触发了工作区完整性护栏拦截，请先人工核查工作区改动并点击「解除拦截」后再重新发起互审'
+        ),
+        { status: 409 }
+      );
+    }
     const writableGit = getWritableGitRunWorkspaces(existing);
     if (writableGit.length === 0) {
       throw new Error('当前会话没有可写 Git 工作区，无法启动交叉验证');
@@ -2384,7 +3027,7 @@ export async function startCrossReviewLoopSession(
           `工作区「${ws.repo_name || ws.id}」的目录不存在或已被清理，请先恢复工作区后再启动交叉验证`
         );
       }
-      if (isRepoMergeActive(wsPath)) {
+      if (isRepoMergeActive(wsPath) || isRepoCommonMergeActive(wsPath)) {
         throw Object.assign(
           new Error(`工作区「${ws.repo_name || ws.id}」正在执行写入或目录清理，请稍候完成后再启动交叉验证`),
           { status: 409 }
@@ -2395,6 +3038,8 @@ export async function startCrossReviewLoopSession(
     const autoFix = input.autoFix === true;
     const untilPass = autoFix && input.untilPass === true;
     const maxFixRounds = clampFixRounds(autoFix, untilPass, input.maxFixRounds);
+    const reviewExecutionMode: CrossReviewExecutionMode =
+      input.reviewExecutionMode === 'static' ? 'static' : 'verify';
     const crossSessionId = `xr-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
 
     return await launchCrossReviewLoop(
@@ -2409,6 +3054,7 @@ export async function startCrossReviewLoopSession(
         maxFixRounds,
         customPrompt: (input.customPrompt || '').trim(),
         reviewScope: input.reviewScope === 'uncommitted' ? 'uncommitted' : 'full',
+        reviewExecutionMode,
         reviewerSessionId: '',
         pass: 1,
         stage: existing.session_id ? 'brief' : 'reviewer',
@@ -2420,7 +3066,8 @@ export async function startCrossReviewLoopSession(
         updatedAt: Date.now(),
       },
       false,
-      onDrainQueue
+      onDrainQueue,
+      launchRunnerFn
     );
   } finally {
     releaseControl();
@@ -2429,7 +3076,8 @@ export async function startCrossReviewLoopSession(
 
 export async function resumeCrossReviewLoopSession(
   runId: string,
-  onDrainQueue?: (runId: string) => void
+  onDrainQueue?: (runId: string) => void,
+  launchRunnerFn?: typeof launchRunnerProcess
 ): Promise<{ run: RunRecord; crossSessionId: string }> {
   if (isUpdateInProgress()) {
     throw Object.assign(
@@ -2444,6 +3092,16 @@ export async function resumeCrossReviewLoopSession(
     if (activeHandles.has(runId) || steeringRuns.has(runId)) {
       throw new Error('该任务当前正在运行中，请等待本轮结束或先中止');
     }
+    // P1-03: Check integrity block BEFORE workspace existence so cleaned-worktree runs still return HTTP 409!
+    const integrityBlock = getCrossIntegrityBlockState(existing);
+    if (integrityBlock) {
+      throw Object.assign(
+        new Error(
+          `上次实测审查触发了工作区只读护栏拦截，禁止直接断点续跑。请先人工核查工作区改动后再解除拦截。\n${integrityBlock.integrityViolation}`
+        ),
+        { status: 409 }
+      );
+    }
     const writableGit = getWritableGitRunWorkspaces(existing);
     if (writableGit.length === 0) {
       throw new Error('当前会话没有可写 Git 工作区，无法续跑交叉验证');
@@ -2455,7 +3113,7 @@ export async function resumeCrossReviewLoopSession(
           `工作区「${ws.repo_name || ws.id}」的目录不存在或已被清理，无法续跑交叉验证`
         );
       }
-      if (isRepoMergeActive(wsPath)) {
+      if (isRepoMergeActive(wsPath) || isRepoCommonMergeActive(wsPath)) {
         throw Object.assign(
           new Error(`工作区「${ws.repo_name || ws.id}」正在执行写入或目录清理，请稍候完成后再续跑交叉验证`),
           { status: 409 }
@@ -2467,8 +3125,18 @@ export async function resumeCrossReviewLoopSession(
     if (!checkpoint) {
       throw new Error('当前任务没有可续跑的双 AI 互审断点，请前往审阅页重新发起互审');
     }
+    if (checkpoint.integrityViolation || checkpoint.integrityStatus === 'pending') {
+      throw Object.assign(
+        new Error(
+          `上次实测审查触发了工作区只读护栏拦截，禁止直接断点续跑。请先人工核查工作区改动后再重新发起互审。\n${
+            checkpoint.integrityViolation || '上次 Reviewer 实测验证未完成工作区完整性核验'
+          }`
+        ),
+        { status: 409 }
+      );
+    }
 
-    return await launchCrossReviewLoop(existing, checkpoint, true, onDrainQueue);
+    return await launchCrossReviewLoop(existing, checkpoint, true, onDrainQueue, launchRunnerFn);
   } finally {
     releaseControl();
   }

@@ -58,6 +58,96 @@ export function buildAgyPlanSettings(): {
   };
 }
 
+export function buildAgyVerifySettings(): {
+  permissions: { allow: string[]; deny: string[] };
+} {
+  // Reviewer verification mode: allow read_file(*), command(*), and mcp(*) (e.g. Chrome DevTools /
+  // Playwright MCP), while denying write_file(*) and mutating shell commands.
+  // Server-side workspace snapshots still enforce hard integrity checks after every turn.
+  return {
+    permissions: {
+      allow: ['read_file(*)', 'command(*)', 'mcp(*)'],
+      deny: ['write_file(*)', `command(regex:${AGY_READONLY_MUTATING_CMD_REGEX})`],
+    },
+  };
+}
+
+export function buildAgyExecArgs(opts: {
+  mode: RunnerExecutionParams['mode'];
+  permissionMode?: RunnerExecutionParams['permissionMode'];
+  reviewVerify?: boolean;
+  settingsPath?: string;
+  concreteModel?: string;
+  effectiveEffort?: string;
+  resumeSessionId?: string;
+  worktreePath?: string;
+  assetsDir?: string;
+  writableRoots?: string[];
+  readOnlyDirs?: string[];
+}): string[] {
+  const isVerify = Boolean(opts.reviewVerify);
+  const isReadOnly = !isVerify && (opts.mode !== 'execute' || opts.permissionMode === 'readonly');
+
+  const args: string[] = [
+    '--input-format',
+    'stream-json',
+    '--output-format',
+    'stream-json',
+    '--mode',
+    isVerify || isReadOnly ? 'plan' : 'auto',
+  ];
+
+  if (isVerify || isReadOnly) {
+    if (opts.settingsPath) {
+      args.push('--settings', opts.settingsPath);
+    }
+  } else {
+    args.push('--dangerously-skip-permissions');
+  }
+
+  if (opts.concreteModel) {
+    args.push('--model', opts.concreteModel);
+  }
+  if (opts.effectiveEffort && !inferEffortFromModelId(opts.concreteModel || '')) {
+    args.push('--effort', opts.effectiveEffort);
+  }
+  if (opts.resumeSessionId) {
+    args.push('--conversation', opts.resumeSessionId);
+  }
+
+  const seenAddDirs = new Set<string>(
+    opts.worktreePath ? [normalizePathForCompare(opts.worktreePath)] : []
+  );
+  // In reviewVerify mode, NEVER implicitly grant parent `assetsDir` (which holds settings/temp files);
+  // grant ONLY explicit writableRoots (managed screenshotsDir) and explicit readOnlyDirs (images/attachments).
+  if (!isVerify && opts.assetsDir && fs.existsSync(opts.assetsDir)) {
+    args.push('--add-dir', opts.assetsDir);
+    seenAddDirs.add(normalizePathForCompare(opts.assetsDir));
+  }
+  if (isVerify && Array.isArray(opts.readOnlyDirs)) {
+    for (const rawDir of opts.readOnlyDirs) {
+      const dir = (rawDir || '').trim();
+      if (!dir || !fs.existsSync(dir)) continue;
+      const norm = normalizePathForCompare(dir);
+      if (!norm || seenAddDirs.has(norm)) continue;
+      seenAddDirs.add(norm);
+      args.push('--add-dir', dir);
+    }
+  }
+  if (!isReadOnly && Array.isArray(opts.writableRoots)) {
+    for (const rawDir of opts.writableRoots) {
+      const dir = (rawDir || '').trim();
+      if (!dir || !fs.existsSync(dir)) continue;
+      const norm = normalizePathForCompare(dir);
+      if (!norm || seenAddDirs.has(norm)) continue;
+      seenAddDirs.add(norm);
+      args.push('--add-dir', dir);
+    }
+  }
+
+  return args;
+}
+
 export function extractUnemittedAgyResultResponse(
   resultResponse: string,
   emittedResponses: readonly string[]
@@ -388,27 +478,24 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
   const spec = resolveCliSpawnSpec('agy');
   const assetsDir = ensureVerifiedRunAssetsSubdir(params.runId);
 
-  const isReadOnly = params.mode !== 'execute' || params.permissionMode === 'readonly';
+  const isVerify = Boolean(params.reviewVerify);
+  const isReadOnly = !isVerify && (params.mode !== 'execute' || params.permissionMode === 'readonly');
 
-  const args: string[] = [
-    '--input-format',
-    'stream-json',
-    '--output-format',
-    'stream-json',
-    '--mode',
-    isReadOnly ? 'plan' : 'auto',
-  ];
-
-  if (!isReadOnly) {
-    args.push('--dangerously-skip-permissions');
-  } else {
-    const planSettingsPath = writeVerifiedRunAssetFile(
+  let settingsPath: string | undefined;
+  if (isVerify) {
+    settingsPath = writeVerifiedRunAssetFile(
+      assetsDir,
+      'agy-verify-settings.json',
+      JSON.stringify(buildAgyVerifySettings(), null, 2),
+      { mode: 'replace' }
+    );
+  } else if (isReadOnly) {
+    settingsPath = writeVerifiedRunAssetFile(
       assetsDir,
       'agy-plan-settings.json',
       JSON.stringify(buildAgyPlanSettings(), null, 2),
       { mode: 'replace' }
     );
-    args.push('--settings', planSettingsPath);
   }
 
   const { concreteModel, effectiveEffort } = resolveAgyConcreteModel(
@@ -416,33 +503,29 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
     params.effort
   );
 
-  if (concreteModel) {
-    args.push('--model', concreteModel);
-  }
-  if (effectiveEffort && !inferEffortFromModelId(concreteModel)) {
-    args.push('--effort', effectiveEffort);
-  }
-  if (params.resumeSessionId) {
-    args.push('--conversation', params.resumeSessionId);
-  }
-
-  const seenAddDirs = new Set<string>(
-    params.worktreePath ? [normalizePathForCompare(params.worktreePath)] : []
-  );
-  if (fs.existsSync(assetsDir)) {
-    args.push('--add-dir', assetsDir);
-    seenAddDirs.add(normalizePathForCompare(assetsDir));
-  }
-  if (!isReadOnly && Array.isArray(params.writableRoots)) {
-    for (const rawDir of params.writableRoots) {
-      const dir = (rawDir || '').trim();
-      if (!dir || !fs.existsSync(dir)) continue;
-      const norm = normalizePathForCompare(dir);
-      if (!norm || seenAddDirs.has(norm)) continue;
-      seenAddDirs.add(norm);
-      args.push('--add-dir', dir);
+  const verifyReadOnlyDirs: string[] = [];
+  if (isVerify) {
+    const imgDir = path.join(assetsDir, 'images');
+    const attDir = path.join(assetsDir, 'attachments');
+    if (params.imagePaths.length > 0 && fs.existsSync(imgDir)) verifyReadOnlyDirs.push(imgDir);
+    if ((params.attachmentPaths || []).length > 0 && fs.existsSync(attDir)) {
+      verifyReadOnlyDirs.push(attDir);
     }
   }
+
+  const args = buildAgyExecArgs({
+    mode: params.mode,
+    permissionMode: params.permissionMode,
+    reviewVerify: isVerify,
+    settingsPath,
+    concreteModel,
+    effectiveEffort,
+    resumeSessionId: params.resumeSessionId,
+    worktreePath: params.worktreePath,
+    assetsDir,
+    writableRoots: params.writableRoots,
+    readOnlyDirs: verifyReadOnlyDirs,
+  });
 
   if (!spec || spec.shell) {
     return {
@@ -468,10 +551,15 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
+  const modeLabel = isVerify
+    ? 'plan (实测审查 · 允许浏览器/MCP/命令，禁写源码)'
+    : isReadOnly
+      ? 'plan (只读禁写)'
+      : 'auto (Turbo 自动执行)';
   params.onEvent({
     kind: 'system',
     title: 'Antigravity CLI (agy) 已启动',
-    content: `Mode: ${isReadOnly ? 'plan (只读禁写)' : 'auto (Turbo 自动执行)'} | Model: ${concreteModel || readAgyConfigDefaultModel() || '本机默认'}${effectiveEffort ? ` | Effort: ${effectiveEffort}` : ''}`,
+    content: `Mode: ${modeLabel} | Model: ${concreteModel || readAgyConfigDefaultModel() || '本机默认'}${effectiveEffort ? ` | Effort: ${effectiveEffort}` : ''}`,
   });
 
   const imageLines =

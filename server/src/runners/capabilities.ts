@@ -727,21 +727,44 @@ function makeLocation(
 function scanAgyCapabilities(homeDir: string): CliCapabilities {
   const configRoot = path.join(homeDir, '.gemini', 'config');
   const skillsDir = path.join(configRoot, 'skills');
+  const cliGlobalSkillsDir = path.join(homeDir, '.gemini', 'antigravity-cli', 'skills');
+  const geminiSharedSkillsDir = path.join(homeDir, '.gemini', 'skills');
+  const sharedAgentsSkillsDir = path.join(homeDir, '.agents', 'skills');
   const pluginsDir = path.join(configRoot, 'plugins');
   const mcpConfigPath = path.join(configRoot, 'mcp_config.json');
   const configJsonPath = path.join(configRoot, 'config.json');
 
   const locations: CliScannedLocation[] = [
     makeLocation('skills', '用户全局 Skills', skillsDir, homeDir, true),
+    makeLocation('skills', 'AGY CLI 全局 Skills', cliGlobalSkillsDir, homeDir, true),
+    makeLocation('skills', 'Gemini 共享 Skills', geminiSharedSkillsDir, homeDir, true),
+    makeLocation('skills', '通用 Agent Skills', sharedAgentsSkillsDir, homeDir, true),
     makeLocation('mcp', '用户全局 MCP', mcpConfigPath, homeDir, false),
     makeLocation('plugins', '已装插件目录', pluginsDir, homeDir, true),
   ];
 
-  const skills: CliSkillItem[] = scanSkillsDirectory(skillsDir, {
-    homeDir,
-    source: 'user',
-    sourceLabel: '用户全局',
-  });
+  const skills: CliSkillItem[] = [
+    ...scanSkillsDirectory(skillsDir, {
+      homeDir,
+      source: 'user',
+      sourceLabel: '用户全局',
+    }),
+    ...scanSkillsDirectory(cliGlobalSkillsDir, {
+      homeDir,
+      source: 'user',
+      sourceLabel: 'AGY CLI 全局',
+    }),
+    ...scanSkillsDirectory(geminiSharedSkillsDir, {
+      homeDir,
+      source: 'shared',
+      sourceLabel: '共享 ~/.gemini',
+    }),
+    ...scanSkillsDirectory(sharedAgentsSkillsDir, {
+      homeDir,
+      source: 'shared',
+      sourceLabel: '共享 ~/.agents',
+    }),
+  ];
   const plugins: CliPluginItem[] = [];
   const mcps: CliMcpItem[] = parseJsonMcpServers(mcpConfigPath, homeDir, 'user', '用户配置');
 

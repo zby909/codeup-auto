@@ -374,6 +374,7 @@ export interface YunxiaoWorkflowStatus {
 }
 
 export type CrossReviewScope = 'full' | 'uncommitted';
+export type CrossReviewExecutionMode = 'verify' | 'static';
 
 export interface CrossUserInterjection {
   id: string;
@@ -394,6 +395,7 @@ export interface CrossReviewCheckpoint {
   maxFixRounds: number;
   customPrompt: string;
   reviewScope?: CrossReviewScope;
+  reviewExecutionMode?: CrossReviewExecutionMode;
   baseHeadOid?: string;
   coderBrief?: string;
   userInterjections?: CrossUserInterjection[];
@@ -405,6 +407,8 @@ export interface CrossReviewCheckpoint {
   lastCoderReply: string;
   status: 'running' | 'interrupted';
   interruptedReason?: string;
+  integrityStatus?: 'pending' | 'verified' | 'incomplete' | 'violation';
+  integrityViolation?: string;
   updatedAt: number;
 }
 
@@ -687,6 +691,7 @@ export interface WorkitemPrefs {
   review_model?: string;
   review_effort?: string;
   review_dialogue_mode?: 'single' | 'loop-2' | 'until-pass' | '';
+  review_execution_mode?: CrossReviewExecutionMode;
   review_custom_prompt?: string;
   user_notes: string;
   user_images: UploadedImage[];

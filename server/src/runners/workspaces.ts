@@ -323,7 +323,10 @@ export function validateExecutionRootIsolation(
 export interface ReferenceRootSnapshot {
   dirPath: string;
   isGit: boolean;
+  includeIgnoredFiles?: boolean;
   headOid: string;
+  headRef?: string;
+  commonDir?: string;
   statusPorcelain: string;
   gitContentDigest: string;
   nonGitDigest: string;
@@ -336,6 +339,148 @@ export interface ReferenceRootSnapshot {
   probeError?: string;
 }
 
+export interface ContainerShellSnapshot {
+  containerDir: string;
+  excludedNames: string[];
+  digest: string;
+  entries: string[];
+  complete: boolean;
+  incompleteReasons: string[];
+  error?: string;
+}
+
+export function snapshotContainerShell(
+  containerDir: string,
+  childWorkspacePaths: string[]
+): ContainerShellSnapshot {
+  const excludedSet = new Set<string>();
+  const normContainer = normalizePathForCompare(containerDir);
+  for (const child of childWorkspacePaths) {
+    if (!child) continue;
+    const rel = path.relative(normContainer, normalizePathForCompare(child));
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+    const topSeg = rel.split(/[\\/]/)[0];
+    if (topSeg) excludedSet.add(process.platform === 'win32' ? topSeg.toLowerCase() : topSeg);
+  }
+  const excludedNames = Array.from(excludedSet).sort();
+  if (!containerDir || !fs.existsSync(containerDir)) {
+    return {
+      containerDir,
+      excludedNames,
+      digest: '',
+      entries: [],
+      complete: false,
+      incompleteReasons: [],
+      error: '容器工作区根目录不存在或无法访问',
+    };
+  }
+  try {
+    const dirents = fs.readdirSync(containerDir, { withFileTypes: true });
+    dirents.sort((a, b) => a.name.localeCompare(b.name));
+    const entries: string[] = [];
+    const incompleteReasons: string[] = [];
+    for (const ent of dirents) {
+      const key = process.platform === 'win32' ? ent.name.toLowerCase() : ent.name;
+      if (excludedSet.has(key)) continue;
+      const abs = path.join(containerDir, ent.name);
+      if (ent.isSymbolicLink()) {
+        try {
+          const target = fs.readlinkSync(abs);
+          entries.push(`L:${ent.name}->${target}`);
+        } catch {
+          entries.push(`L:${ent.name}->ERR`);
+          incompleteReasons.push(`符号链接 ${ent.name} 无法读取目标`);
+        }
+      } else if (ent.isDirectory()) {
+        const sub = computeNonGitDirQuickDigest(abs, 500);
+        entries.push(`D:${ent.name}:${sub.digest}`);
+        if (!sub.complete) {
+          const parts: string[] = [];
+          if (sub.truncated) parts.push('深度超限或超过 500 项已抽样截断');
+          if (sub.errorCount > 0) parts.push(`${sub.errorCount} 个条目无法读取`);
+          if (sub.skippedLargeCount > 0) parts.push(`${sub.skippedLargeCount} 个大文件仅比对元信息`);
+          if (sub.skippedTreeItems) parts.push('跳过了构建产物目录或符号链接');
+          incompleteReasons.push(`子目录 ${ent.name}（${parts.join('；') || '含未完整校验项'}）`);
+        }
+      } else {
+        const fh = hashFileQuick(abs);
+        entries.push(`F:${ent.name}:${fh.sig}`);
+        if (fh.readError) {
+          incompleteReasons.push(`顶层文件 ${ent.name} 无法读取内容`);
+        } else if (fh.skippedLarge) {
+          incompleteReasons.push(`顶层文件 ${ent.name} 大于 4MB 仅比对大小与修改时间`);
+        }
+      }
+    }
+    const digest = crypto.createHash('sha256').update(entries.join('\n')).digest('hex');
+    return {
+      containerDir,
+      excludedNames,
+      digest,
+      entries,
+      complete: incompleteReasons.length === 0,
+      incompleteReasons,
+    };
+  } catch (err) {
+    return {
+      containerDir,
+      excludedNames,
+      digest: '',
+      entries: [],
+      complete: false,
+      incompleteReasons: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export function verifyContainerShellUnchanged(
+  before: ContainerShellSnapshot,
+  childWorkspacePaths: string[]
+): ReferenceRootVerificationItem | null {
+  if (before.error) {
+    return {
+      dirPath: before.containerDir,
+      detail: `无法完成多仓容器根目录核验（${before.error}）`,
+      severity: 'violation',
+    };
+  }
+  const after = snapshotContainerShell(before.containerDir, childWorkspacePaths);
+  if (after.error) {
+    return {
+      dirPath: before.containerDir,
+      detail: `多仓容器根目录执行后异常（${after.error}）`,
+      severity: 'violation',
+    };
+  }
+  if (after.digest !== before.digest) {
+    const beforeSet = new Set(before.entries);
+    const diffNames = after.entries
+      .filter((e) => !beforeSet.has(e))
+      .map((e) => e.split(':')[1] || e)
+      .slice(0, 6);
+    return {
+      dirPath: before.containerDir,
+      detail:
+        diffNames.length > 0
+          ? `多仓容器根目录出现新增或修改条目：${diffNames.join('、')}`
+          : '多仓容器根目录顶层条目在实测期间发生变更',
+      severity: 'violation',
+    };
+  }
+  if (!before.complete || !after.complete) {
+    const reasons = Array.from(
+      new Set([...(before.incompleteReasons || []), ...(after.incompleteReasons || [])])
+    ).slice(0, 4);
+    return {
+      dirPath: before.containerDir,
+      detail: `多仓容器根目录抽样范围内未发现变化（${reasons.join('；') || '含未完整校验条目'}）`,
+      severity: 'incomplete',
+    };
+  }
+  return null;
+}
+
 interface FileQuickHashResult {
   sig: string;
   readError: boolean;
@@ -345,7 +490,14 @@ interface FileQuickHashResult {
 function hashFileQuick(absPath: string, maxHashBytes = 4 * 1024 * 1024): FileQuickHashResult {
   try {
     const st = fs.lstatSync(absPath);
-    if (st.isSymbolicLink()) return { sig: 'SYMLINK', readError: false, skippedLarge: false };
+    if (st.isSymbolicLink()) {
+      try {
+        const linkTarget = fs.readlinkSync(absPath);
+        return { sig: `SYMLINK:${linkTarget}`, readError: false, skippedLarge: false };
+      } catch {
+        return { sig: 'SYMLINK:ERR', readError: true, skippedLarge: false };
+      }
+    }
     if (!st.isFile()) return { sig: 'NONFILE', readError: false, skippedLarge: false };
     if (st.size > maxHashBytes) {
       return {
@@ -446,32 +598,77 @@ function computeNonGitDirQuickDigest(
  * Captures content-level digest of ALL tracked modifications (unstaged + staged) AND untracked files
  * inside a Git readonly reference repo so re-editing an already-dirty file is ALWAYS detected (P0-01).
  */
-async function computeGitContentSnapshot(dirPath: string): Promise<{
+const GIT_IGNORED_SKIP_DIRS = new Set(['node_modules', '.pnpm', '.git']);
+
+function isInsideSkippedIgnoredDir(relPath: string): boolean {
+  const segs = relPath.split(/[\\/]/);
+  return segs.some((s) => GIT_IGNORED_SKIP_DIRS.has(s));
+}
+
+async function computeGitContentSnapshot(
+  dirPath: string,
+  opts?: { includeIgnoredFiles?: boolean }
+): Promise<{
   headOid: string;
+  headRef: string;
+  commonDir: string;
   statusPorcelain: string;
   gitContentDigest: string;
   complete: boolean;
   truncated: boolean;
   skippedLargeCount: number;
+  skippedTreeItems: boolean;
   readErrorCount: number;
   probeError?: string;
 }> {
-  const [headRes, statusRes, diffUnstagedRes, diffStagedRes, untrackedRes] = await Promise.all([
+  const includeIgnored = opts?.includeIgnoredFiles === true;
+  const [
+    headRes,
+    symRes,
+    commonRes,
+    statusRes,
+    diffUnstagedRes,
+    diffStagedRes,
+    untrackedRes,
+    ignoredRes,
+  ] = await Promise.all([
     runGit(dirPath, ['rev-parse', 'HEAD'], 6_000),
+    runGit(dirPath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], 6_000),
+    runGit(dirPath, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 6_000),
     runGit(dirPath, ['status', '--porcelain', '--untracked-files=all'], 8_000),
     runGit(dirPath, ['diff', '--binary', '--no-ext-diff', '--'], 12_000),
     runGit(dirPath, ['diff', '--cached', '--binary', '--no-ext-diff', '--'], 12_000),
     runGit(dirPath, ['ls-files', '--others', '--exclude-standard', '-z'], 8_000),
+    includeIgnored
+      ? runGit(dirPath, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z'], 8_000)
+      : Promise.resolve({ exitCode: 0, stdout: '', stderr: '' }),
   ]);
+  // `symbolic-ref --quiet` exits 0 on a named branch and 1 on detached HEAD; any other exit is a probe failure.
+  const symOk = symRes.exitCode === 0 || symRes.exitCode === 1;
+  const headRef =
+    symRes.exitCode === 0 && symRes.stdout.trim()
+      ? `branch:${symRes.stdout.trim()}`
+      : symRes.exitCode === 1
+        ? 'detached'
+        : '';
+  const commonDir =
+    commonRes.exitCode === 0 && commonRes.stdout.trim()
+      ? normalizePathForCompare(commonRes.stdout.trim())
+      : '';
   const failed =
     headRes.exitCode !== 0 ||
+    !symOk ||
+    commonRes.exitCode !== 0 ||
     statusRes.exitCode !== 0 ||
     diffUnstagedRes.exitCode !== 0 ||
     diffStagedRes.exitCode !== 0 ||
-    untrackedRes.exitCode !== 0;
+    untrackedRes.exitCode !== 0 ||
+    (includeIgnored && ignoredRes.exitCode !== 0);
 
   const h = crypto.createHash('sha256');
   h.update(`H:${headRes.stdout.trim()}\0`);
+  h.update(`R:${headRef}\0`);
+  h.update(`G:${commonDir}\0`);
   h.update(`S:${statusRes.stdout}\0`);
   h.update(`U:${diffUnstagedRes.stdout}\0`);
   h.update(`C:${diffStagedRes.stdout}\0`);
@@ -482,6 +679,7 @@ async function computeGitContentSnapshot(dirPath: string): Promise<{
     .sort();
   let truncated = false;
   let skippedLargeCount = 0;
+  let skippedTreeItems = false;
   let readErrorCount = 0;
   const maxUntracked = 500;
   for (let i = 0; i < untrackedFiles.length; i++) {
@@ -496,25 +694,57 @@ async function computeGitContentSnapshot(dirPath: string): Promise<{
     h.update(`N:${rel}:${fh.sig}\0`);
   }
 
+  if (includeIgnored && ignoredRes.exitCode === 0) {
+    const rawIgnored = ignoredRes.stdout.split('\0').filter(Boolean).sort();
+    const scanIgnored: string[] = [];
+    for (const rel of rawIgnored) {
+      if (isInsideSkippedIgnoredDir(rel)) {
+        skippedTreeItems = true;
+        continue;
+      }
+      scanIgnored.push(rel);
+    }
+    const maxIgnored = 500;
+    for (let i = 0; i < scanIgnored.length; i++) {
+      if (i >= maxIgnored) {
+        truncated = true;
+        break;
+      }
+      const rel = scanIgnored[i];
+      const fh = hashFileQuick(path.join(dirPath, rel));
+      if (fh.readError) readErrorCount++;
+      if (fh.skippedLarge) skippedLargeCount++;
+      h.update(`I:${rel}:${fh.sig}\0`);
+    }
+  }
+
   return {
     headOid: headRes.exitCode === 0 ? headRes.stdout.trim() : '',
+    headRef,
+    commonDir,
     statusPorcelain: statusRes.exitCode === 0 ? statusRes.stdout : '',
     gitContentDigest: h.digest('hex'),
-    complete: !failed && !truncated && skippedLargeCount === 0 && readErrorCount === 0,
+    complete:
+      !failed && !truncated && !skippedTreeItems && skippedLargeCount === 0 && readErrorCount === 0,
     truncated,
     skippedLargeCount,
+    skippedTreeItems,
     readErrorCount,
     probeError: failed
-      ? 'Git 状态或 Diff 探测命令返回非零退出码'
+      ? 'Git 状态、分支引用或 Diff 探测命令返回非零退出码'
       : readErrorCount > 0
-        ? `${readErrorCount} 个未追踪文件无法读取内容`
+        ? `${readErrorCount} 个未追踪/忽略文件无法读取内容`
         : undefined,
   };
 }
 
 export async function snapshotReferenceRoots(
-  referenceRoots: string[]
+  referenceRoots: string[],
+  opts?: { includeIgnoredFiles?: boolean }
 ): Promise<ReferenceRootSnapshot[]> {
+  // Default true for readonly reference directories (catches `.gitignore`d `.env`/local file tampering!);
+  // callers protecting writable worktrees during Reviewer live tests explicitly pass `false` so `.vite/` caches don't false-positive.
+  const includeIgnoredFiles = opts?.includeIgnoredFiles !== false;
   const snaps: ReferenceRootSnapshot[] = [];
   for (const dirPath of referenceRoots) {
     if (!dirPath) continue;
@@ -522,6 +752,7 @@ export async function snapshotReferenceRoots(
       snaps.push({
         dirPath,
         isGit: false,
+        includeIgnoredFiles,
         headOid: '',
         statusPorcelain: '',
         gitContentDigest: '',
@@ -538,6 +769,7 @@ export async function snapshotReferenceRoots(
       snaps.push({
         dirPath,
         isGit: true,
+        includeIgnoredFiles,
         headOid: '',
         statusPorcelain: '',
         gitContentDigest: '',
@@ -549,17 +781,21 @@ export async function snapshotReferenceRoots(
       continue;
     }
     if (gitCheck.isGitRepo) {
-      const g = await computeGitContentSnapshot(dirPath);
+      const g = await computeGitContentSnapshot(dirPath, { includeIgnoredFiles });
       snaps.push({
         dirPath,
         isGit: true,
+        includeIgnoredFiles,
         headOid: g.headOid,
+        headRef: g.headRef,
+        commonDir: g.commonDir,
         statusPorcelain: g.statusPorcelain,
         gitContentDigest: g.gitContentDigest,
         nonGitDigest: '',
         complete: g.complete,
         truncated: g.truncated,
         skippedLargeCount: g.skippedLargeCount,
+        skippedTreeItems: g.skippedTreeItems,
         probeError: g.probeError,
       });
     } else {
@@ -660,16 +896,18 @@ export interface ReferenceRootVerificationItem {
 }
 
 export async function verifyReferenceRootsUnchanged(
-  before: ReferenceRootSnapshot[]
+  before: ReferenceRootSnapshot[],
+  opts?: { dirLabel?: string }
 ): Promise<ReferenceRootVerificationItem[]> {
+  const dirLabel = (opts?.dirLabel || '只读参考目录').trim() || '只读参考目录';
   const items: ReferenceRootVerificationItem[] = [];
   for (const snap of before) {
     if (snap.missingBefore) {
       items.push({
         dirPath: snap.dirPath,
         detail: fs.existsSync(snap.dirPath)
-          ? '只读参考目录执行前不存在，但执行后出现了该路径，请核实'
-          : snap.probeError || '执行前只读参考目录不存在，无法完成变更核验',
+          ? `${dirLabel}执行前不存在，但执行后出现了该路径，请核实`
+          : snap.probeError || `执行前${dirLabel}不存在，无法完成变更核验`,
         severity: 'violation',
       });
       continue;
@@ -677,7 +915,7 @@ export async function verifyReferenceRootsUnchanged(
     if (!snap.dirPath || !fs.existsSync(snap.dirPath)) {
       items.push({
         dirPath: snap.dirPath,
-        detail: '只读参考目录在执行后已不存在或被移动',
+        detail: `${dirLabel}在执行后已不存在或被移动`,
         severity: 'violation',
       });
       continue;
@@ -685,22 +923,26 @@ export async function verifyReferenceRootsUnchanged(
     if (snap.gitProbeFailed) {
       items.push({
         dirPath: snap.dirPath,
-        detail: `无法完成只读参考目录的 Git 核验（${snap.probeError || 'Git 状态异常'}），请人工确认该目录未被修改`,
+        detail: `无法完成${dirLabel}的 Git 核验（${snap.probeError || 'Git 状态异常'}），请人工确认该目录未被修改`,
         severity: 'violation',
       });
       continue;
     }
     if (snap.isGit) {
-      const after = await computeGitContentSnapshot(snap.dirPath);
+      const after = await computeGitContentSnapshot(snap.dirPath, {
+        includeIgnoredFiles: snap.includeIgnoredFiles === true,
+      });
       if (snap.probeError || after.probeError) {
         items.push({
           dirPath: snap.dirPath,
-          detail: `无法完成只读参考目录的完整 Git 核验（${after.probeError || snap.probeError}），请人工确认该目录未被修改`,
+          detail: `无法完成${dirLabel}的完整 Git 核验（${after.probeError || snap.probeError}），请人工确认该目录未被修改`,
           severity: 'violation',
         });
         continue;
       }
       if (
+        after.commonDir !== (snap.commonDir ?? after.commonDir) ||
+        after.headRef !== (snap.headRef ?? after.headRef) ||
         after.headOid !== snap.headOid ||
         after.statusPorcelain !== snap.statusPorcelain ||
         after.gitContentDigest !== snap.gitContentDigest
@@ -711,20 +953,29 @@ export async function verifyReferenceRootsUnchanged(
           .filter((l) => l && !beforeLines.has(l))
           .slice(0, 8);
         const detail =
-          after.headOid !== snap.headOid
-            ? `HEAD 发生变更（${snap.headOid.slice(0, 7)} → ${after.headOid.slice(0, 7)}）`
-            : newLines.length > 0
-              ? `检测到工作区新增/修改文件：${newLines.join('；')}`
-              : '检测到已有修改文件或未追踪文件的内容发生变更';
+          snap.commonDir && after.commonDir !== snap.commonDir
+            ? 'Git 仓库身份（common-dir）在执行后发生变更'
+            : snap.headRef && after.headRef !== snap.headRef
+              ? `分支引用发生变更（${snap.headRef} → ${after.headRef || 'unknown'}）`
+              : after.headOid !== snap.headOid
+                ? `HEAD 发生变更（${snap.headOid.slice(0, 7)} → ${after.headOid.slice(0, 7)}）`
+                : newLines.length > 0
+                  ? `检测到工作区新增/修改文件：${newLines.join('；')}`
+                  : snap.includeIgnoredFiles
+                    ? '检测到已有修改文件、未追踪文件或 .gitignore 忽略文件的内容发生变更'
+                    : '检测到已有修改文件或未追踪文件的内容发生变更';
         items.push({ dirPath: snap.dirPath, detail, severity: 'violation' });
       } else if (!snap.complete || !after.complete) {
         const reasons: string[] = [];
-        if (snap.truncated || after.truncated) reasons.push('未追踪文件超过 500 项已截断');
+        if (snap.truncated || after.truncated) reasons.push('未追踪/忽略文件超过 500 项已截断');
         const largeCnt = Math.max(snap.skippedLargeCount || 0, after.skippedLargeCount || 0);
-        if (largeCnt > 0) reasons.push(`${largeCnt} 个大于 4MB 的未追踪文件仅比对大小与修改时间`);
+        if (largeCnt > 0) reasons.push(`${largeCnt} 个大于 4MB 文件仅比对大小与修改时间`);
+        if (snap.skippedTreeItems || after.skippedTreeItems) {
+          reasons.push('已跳过 node_modules / .pnpm 等依赖目录中的忽略文件');
+        }
         items.push({
           dirPath: snap.dirPath,
-          detail: `Git 参考目录抽样范围内未发现变化（${reasons.join('；') || '含未完整校验项'}；不含 .gitignore 忽略文件）`,
+          detail: `Git ${dirLabel}抽样范围内未发现变化（${reasons.join('；') || '含未完整校验项'}${snap.includeIgnoredFiles ? '' : '；不含 .gitignore 忽略文件'}）`,
           severity: 'incomplete',
         });
       }
@@ -733,13 +984,13 @@ export async function verifyReferenceRootsUnchanged(
       if (after.digest !== snap.nonGitDigest) {
         items.push({
           dirPath: snap.dirPath,
-          detail: '只读参考目录的文件内容或修改时间在执行后发生变化',
+          detail: `${dirLabel}的文件内容或修改时间在执行后发生变化`,
           severity: 'violation',
         });
       } else if (snap.probeError || after.errorCount > 0) {
         items.push({
           dirPath: snap.dirPath,
-          detail: `非 Git 参考目录存在无法读取的条目（${snap.probeError || `${after.errorCount} 个条目`}），无法确认完整只读性`,
+          detail: `非 Git ${dirLabel}存在无法读取的条目（${snap.probeError || `${after.errorCount} 个条目`}），无法确认完整只读性`,
           severity: 'incomplete',
         });
       } else if (!snap.complete || !after.complete) {
@@ -752,7 +1003,7 @@ export async function verifyReferenceRootsUnchanged(
         }
         items.push({
           dirPath: snap.dirPath,
-          detail: `非 Git 参考目录抽样范围内未发现变化（${reasons.join('；')}）`,
+          detail: `非 Git ${dirLabel}抽样范围内未发现变化（${reasons.join('；')}）`,
           severity: 'incomplete',
         });
       }

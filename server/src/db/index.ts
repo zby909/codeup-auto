@@ -335,12 +335,18 @@ for (const col of [
   'review_model',
   'review_effort',
   'review_dialogue_mode',
+  'review_execution_mode',
   'review_custom_prompt',
   'test_env_id',
   'linked_workspaces_json',
 ] as const) {
   if (!prefCols.has(col)) {
-    const defVal = col === 'linked_workspaces_json' ? "'[]'" : "''";
+    const defVal =
+      col === 'linked_workspaces_json'
+        ? "'[]'"
+        : col === 'review_execution_mode'
+          ? "'verify'"
+          : "''";
     db.exec(`ALTER TABLE workitem_prefs ADD COLUMN ${col} TEXT NOT NULL DEFAULT ${defVal};`);
   }
 }
@@ -818,6 +824,8 @@ export interface CrossUserInterjection {
   deliveredToCoder?: boolean;
 }
 
+export type CrossReviewExecutionMode = 'verify' | 'static';
+
 export interface CrossReviewCheckpoint {
   crossSessionId: string;
   reviewerRunner: 'agy' | 'codex' | 'claude' | 'pi';
@@ -829,6 +837,11 @@ export interface CrossReviewCheckpoint {
   effectiveMaxPasses?: number;
   customPrompt: string;
   reviewScope?: CrossReviewScope;
+  reviewExecutionMode?: CrossReviewExecutionMode;
+  testEnvUpdatedAt?: number;
+  reviewerSessionHasRotatedSecrets?: boolean;
+  integrityStatus?: 'pending' | 'verified' | 'incomplete' | 'violation';
+  integrityViolation?: string;
   baseHeadOid?: string;
   baseHeadOids?: Record<string, string>;
   coderBrief?: string;
@@ -1868,7 +1881,7 @@ export function recoverStaleRunningRuns(): number {
   if (stale.length === 0) return 0;
   const now = Date.now();
   const stmt = db.prepare(
-    "UPDATE runs SET status = 'aborted', error_message = ?, cross_state = ?, runtime_revision = runtime_revision + 1, updated_at = ? WHERE id = ?"
+    'UPDATE runs SET status = ?, error_message = ?, cross_state = ?, runtime_revision = runtime_revision + 1, updated_at = ? WHERE id = ?'
   );
   const lastEventStmt = db.prepare(
     'SELECT meta FROM run_events WHERE run_id = ? ORDER BY seq DESC LIMIT 1'
@@ -1876,6 +1889,7 @@ export function recoverStaleRunningRuns(): number {
   for (const r of stale) {
     const lastEv = lastEventStmt.get(r.id) as { meta?: string } | undefined;
     let wasCross = false;
+    let unverifiedReviewerVerify = false;
     let nextCrossState = r.cross_state || '';
     if (nextCrossState) {
       try {
@@ -1883,7 +1897,19 @@ export function recoverStaleRunningRuns(): number {
         if (parsed && parsed.crossSessionId) {
           wasCross = true;
           parsed.status = 'interrupted';
-          parsed.interruptedReason = '服务重启中断';
+          if (
+            parsed.reviewExecutionMode === 'verify' &&
+            (parsed.integrityStatus === 'pending' || parsed.stage === 'reviewer')
+          ) {
+            unverifiedReviewerVerify = true;
+            parsed.integrityStatus = 'pending';
+            parsed.integrityViolation =
+              parsed.integrityViolation ||
+              '服务在 Reviewer 实测验证完成工作区完整性核验前意外重启，无法确认受保护目录是否被修改；为安全起见已禁止直接断点续跑，请人工核查工作区改动后再重新发起互审。';
+            parsed.interruptedReason = parsed.integrityViolation;
+          } else {
+            parsed.interruptedReason = '服务重启中断';
+          }
           parsed.updatedAt = now;
           nextCrossState = JSON.stringify(parsed);
         }
@@ -1898,19 +1924,32 @@ export function recoverStaleRunningRuns(): number {
         wasCross = false;
       }
     }
-    const errText = wasCross
-      ? '服务重启导致双 AI 交叉验证中断，可点击「一键断点续跑」接着未完成阶段继续'
-      : '服务重启导致本轮中断，可点击「一键重试本轮」继续';
-    stmt.run(errText, nextCrossState, now, r.id);
+    const nextStatus = unverifiedReviewerVerify ? 'failed' : 'aborted';
+    const errText = unverifiedReviewerVerify
+      ? '服务在 Reviewer 实测审查完成核验前意外重启，已禁止自动续跑，请人工核查工作区改动后再重新发起互审'
+      : wasCross
+        ? '服务重启导致双 AI 交叉验证中断，可点击「一键断点续跑」接着未完成阶段继续'
+        : '服务重启导致本轮中断，可点击「一键重试本轮」继续';
+    stmt.run(nextStatus, errText, nextCrossState, now, r.id);
     appendRunEvent({
       run_id: r.id,
       kind: 'error',
-      title: wasCross ? '双 AI 互审中断（服务已重启）' : '进程中断（服务已重启）',
-      content: wasCross
-        ? '上一次服务退出时双 AI 交叉验证仍在运行，已保留断点与双方会话，可点击下方「一键断点续跑」无缝继续。'
-        : '上一次服务退出时该任务仍在运行，已自动标记为中断状态，可点击下方「一键重试本轮」恢复。',
+      title: unverifiedReviewerVerify
+        ? '安全拦截：Reviewer 实测核验前服务重启（禁止自动续跑）'
+        : wasCross
+          ? '双 AI 互审中断（服务已重启）'
+          : '进程中断（服务已重启）',
+      content: unverifiedReviewerVerify
+        ? '服务在 Reviewer 实测验证执行或核验期间意外重启，无法确认工作区与参考目录是否被修改。已保留当前工作区现场并禁止自动断点续跑，请先人工核查代码变更后再重新发起互审。'
+        : wasCross
+          ? '上一次服务退出时双 AI 交叉验证仍在运行，已保留断点与双方会话，可点击下方「一键断点续跑」无缝继续。'
+          : '上一次服务退出时该任务仍在运行，已自动标记为中断状态，可点击下方「一键重试本轮」恢复。',
       meta: wasCross
-        ? JSON.stringify({ isCrossDialogue: true, isInterruptedCross: true })
+        ? JSON.stringify({
+            isCrossDialogue: true,
+            isInterruptedCross: true,
+            ...(unverifiedReviewerVerify ? { reviewerIntegrityViolation: true } : {}),
+          })
         : '{}',
       created_at: now,
     });
@@ -2464,6 +2503,7 @@ export interface WorkitemPrefsRecord {
   review_model: string;
   review_effort: string;
   review_dialogue_mode: string;
+  review_execution_mode: string;
   review_custom_prompt: string;
   user_notes: string;
   user_images: string;
@@ -2506,6 +2546,8 @@ export function upsertWorkitemPrefs(
     review_model: patch.review_model ?? existing?.review_model ?? '',
     review_effort: patch.review_effort ?? existing?.review_effort ?? '',
     review_dialogue_mode: patch.review_dialogue_mode ?? existing?.review_dialogue_mode ?? '',
+    review_execution_mode:
+      patch.review_execution_mode ?? existing?.review_execution_mode ?? 'verify',
     review_custom_prompt: patch.review_custom_prompt ?? existing?.review_custom_prompt ?? '',
     user_notes: patch.user_notes ?? existing?.user_notes ?? '',
     user_images: patch.user_images ?? existing?.user_images ?? '[]',
@@ -2516,9 +2558,9 @@ export function upsertWorkitemPrefs(
   db.prepare(`
     INSERT INTO workitem_prefs (
       workitem_id, repo_id, base_branch, workspace_mode, linked_workspaces_json, test_env_id, test_env_id_set, runner, model, effort, permission_mode,
-      review_runner, review_model, review_effort, review_dialogue_mode, review_custom_prompt,
+      review_runner, review_model, review_effort, review_dialogue_mode, review_execution_mode, review_custom_prompt,
       user_notes, user_images, user_attachments, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(workitem_id) DO UPDATE SET
       repo_id = excluded.repo_id,
       base_branch = excluded.base_branch,
@@ -2534,6 +2576,7 @@ export function upsertWorkitemPrefs(
       review_model = excluded.review_model,
       review_effort = excluded.review_effort,
       review_dialogue_mode = excluded.review_dialogue_mode,
+      review_execution_mode = excluded.review_execution_mode,
       review_custom_prompt = excluded.review_custom_prompt,
       user_notes = excluded.user_notes,
       user_images = excluded.user_images,
@@ -2555,6 +2598,7 @@ export function upsertWorkitemPrefs(
     next.review_model,
     next.review_effort,
     next.review_dialogue_mode,
+    next.review_execution_mode,
     next.review_custom_prompt,
     next.user_notes,
     next.user_images,

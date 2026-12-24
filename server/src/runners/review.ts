@@ -1,11 +1,13 @@
 import type {
+  CrossReviewExecutionMode,
   CrossReviewIncrementalContext,
   CrossReviewScope,
   CrossUserInterjection,
   RunRecord,
+  TestEnvProfileRecord,
 } from '../db/index.js';
 import type { WorktreeDiffResult } from '../git/service.js';
-import { buildAttachmentsBlock, type PromptAttachment } from './prompt.js';
+import { buildAttachmentsBlock, buildTestEnvBlock, type PromptAttachment } from './prompt.js';
 
 export type ReviewVerdict = 'PASS' | 'NEEDS_FIX';
 export type ReviewScope = CrossReviewScope;
@@ -171,7 +173,7 @@ export function buildCoderContextBriefPrompt(input: {
   const focusLine = userFocus ? `\n- 用户本次特别关注的审查重点：${userFocus}\n` : '';
   return `# 为 Reviewer 整理上下文参考（只读）
 
-另一款 AI 引擎即将以只读模式审查你当前的${isUncommittedScope ? '未提交增量改动' : '分支代码改动'}。请保持**只读（不要修改文件，也无需重跑耗时构建）**，基于你对本任务的完整记忆，用中文写一份简明、客观的上下文参考供 Reviewer 了解背景：
+另一款 AI 引擎即将独立审查你当前的${isUncommittedScope ? '未提交增量改动' : '分支代码改动'}。请保持**只读（不要修改文件，也无需重跑耗时构建）**，基于你对本任务的完整记忆，用中文写一份简明、客观的上下文参考供 Reviewer 了解背景：
 
 ${
   isUncommittedScope
@@ -192,6 +194,10 @@ export function buildCrossReviewPrompt(input: {
   untilPass?: boolean;
   customPrompt?: string;
   reviewScope?: ReviewScope;
+  reviewExecutionMode?: CrossReviewExecutionMode;
+  testEnv?: TestEnvProfileRecord | null;
+  screenshotsDir?: string;
+  hasExistingReviewerSession?: boolean;
   coderBrief?: string;
   incrementalContext?: IncrementalReviewContext;
   workitemSubject?: string;
@@ -211,6 +217,14 @@ export function buildCrossReviewPrompt(input: {
 }): string {
   const { run, diff, round, autoFix, untilPass } = input;
   const isUncommittedScope = input.reviewScope === 'uncommitted';
+  const isVerifyMode = input.reviewExecutionMode === 'verify';
+  const displayScreenshotsDir = isVerifyMode
+    ? (input.screenshotsDir || '').trim().replace(/\\/g, '/')
+    : '';
+  const testEnvSection =
+    isVerifyMode && !input.hasExistingReviewerSession
+      ? buildTestEnvBlock(input.testEnv, { includeSecrets: true })
+      : '';
   const userFocus = (input.customPrompt || '').trim();
   const focusSection = userFocus
     ? `\n## 用户本次指定的互审重点（最高优先级）\n${userFocus}\n`
@@ -309,16 +323,24 @@ export function buildCrossReviewPrompt(input: {
     ? '本轮已开启「直至可提交」互审循环：请区分真正影响正确性/回归的阻塞问题与纯风格偏好，确认无阻塞问题后直接给 PASS。'
     : autoFix
       ? '如存在需要修复的阻塞问题，本轮结束后将自动交由 Coder 处理并由你复核。'
-      : '本轮为单轮只读审查，如有需改动项请给出清晰可执行的建议。';
+      : isVerifyMode
+        ? '本轮为单轮审查（支持实测验证），如有需改动项请给出清晰可执行的建议。'
+        : '本轮为单轮只读审查，如有需改动项请给出清晰可执行的建议。';
+  const reviewModeIntro = isVerifyMode
+    ? '请你作为资深研发 Reviewer 独立审查以下任务的代码改动（**严禁修改任何业务源码、参考目录或执行 Git 写操作**；可按需运行只读检查、测试命令或通过浏览器 / MCP 实测验证）：'
+    : '请你作为资深研发 Reviewer，以**严格只读模式**审阅以下任务的代码改动（**严禁修改任何文件**）：';
+  const screenshotsOutputRule = displayScreenshotsDir
+    ? `\n- 如执行浏览器实测截图，请将截图保存至 \`${displayScreenshotsDir}\`，严禁在业务仓库目录写入临时文件。`
+    : '';
 
   return `# 交叉代码审查（Cross-Engine Code Review · ${isUncommittedScope ? '仅未提交改动 · ' : ''}第 ${round} 轮）
 
-请你作为资深研发 Reviewer，以**严格只读模式**审阅以下任务的代码改动（**严禁修改任何文件**）：
+${reviewModeIntro}
 
 - **关联任务**：[${run.workitem_serial}] (${run.workitem_type}) ${effectiveSubject}
 ${branchMetaLine}${scopeMetaLine}
 - **编码引擎 (Coder)**：${run.runner.toUpperCase()} (${run.actual_model || run.model || '默认'})
-${workspacesSection}${interjectionSection}${focusSection}${scopeSection}${coderContextSection}${userNotesSection}${descSection}${commentsSection}${yunxiaoAttSection}${rulesSection}${attSection}${imageSection}
+${workspacesSection}${testEnvSection}${interjectionSection}${focusSection}${scopeSection}${coderContextSection}${userNotesSection}${descSection}${commentsSection}${yunxiaoAttSection}${rulesSection}${attSection}${imageSection}
 ## 变更文件清单（共 ${diff.files.length} 个）
 ${formatFilesSummary(diff)}
 
@@ -329,7 +351,11 @@ ${formatPatchForPrompt(diff, 45_000)}
 
 ## 审查输出协议
 - 请在**第一行**给出机器可读结论标记：\`结论标记：PASS\`（可提交）或 \`结论标记：NEEDS_FIX\`（存在阻塞问题需先处理）。
-- 正文请用中文 Markdown 自由组织你的独立审查结论（带具体文件与位置；可按需只读查看工作区源码核实上下文，无需读取 \`.data/run-assets\` 下的临时日志）。
+- ${
+    isVerifyMode
+      ? '正文请用中文 Markdown 自由组织你的独立审查结论（带具体文件、位置与必要的实测证据；无需读取 `.data/run-assets` 下的临时日志）。'
+      : '正文请用中文 Markdown 自由组织你的独立审查结论（带具体文件与位置；可按需只读查看工作区源码核实上下文，无需读取 `.data/run-assets` 下的临时日志）。'
+  }${screenshotsOutputRule}
 - ${loopNote}
 `;
 }
@@ -403,7 +429,7 @@ ${input.reviewMarkdown}
   }
   return `# 交叉验证协作修复（第 ${input.round} 轮）
 
-另一款引擎 **${input.reviewerLabel}** 刚完成了只读 Code Review，意见如下：
+另一款引擎 **${input.reviewerLabel}** 刚完成了交叉 Code Review，意见如下：
 ${workspacesSection}${repoRulesSection}${interjectionSection}${focusNote}${scopeGuardNote}${updatedNotesSection}${attSection}${imgNote}
 ---
 ${input.reviewMarkdown}
@@ -505,6 +531,10 @@ export function buildCrossReverifyPrompt(input: {
   untilPass?: boolean;
   customPrompt?: string;
   reviewScope?: ReviewScope;
+  reviewExecutionMode?: CrossReviewExecutionMode;
+  testEnv?: TestEnvProfileRecord | null;
+  screenshotsDir?: string;
+  hasExistingReviewerSession?: boolean;
   previousReviewSummary?: string;
   userInterjections?: CrossUserInterjection[];
   newUserInterjections?: CrossUserInterjection[];
@@ -514,6 +544,14 @@ export function buildCrossReverifyPrompt(input: {
 }): string {
   const { run, diff, round, coderReply, isFinalCheck, untilPass } = input;
   const isUncommittedScope = input.reviewScope === 'uncommitted';
+  const isVerifyMode = input.reviewExecutionMode === 'verify';
+  const displayScreenshotsDir = isVerifyMode
+    ? (input.screenshotsDir || '').trim().replace(/\\/g, '/')
+    : '';
+  const testEnvSection =
+    isVerifyMode && !input.hasExistingReviewerSession
+      ? buildTestEnvBlock(input.testEnv, { includeSecrets: true })
+      : '';
   const userFocus = (input.customPrompt || '').trim();
   const focusNote = userFocus
     ? `\n## 用户最初指定的审查重点\n${userFocus}\n`
@@ -535,16 +573,23 @@ export function buildCrossReverifyPrompt(input: {
     untilPass && round >= 3
       ? `\n> **收敛提示（第 ${round} 轮 · 直至可提交模式）**：请聚焦真正影响正确性或回归的阻塞问题；若风格偏好或 Coder 的权衡依据充分成立，请勿反复打回，确认无阻塞即标记 \`结论标记：PASS\`。\n`
       : '';
-  const introLine = input.userFollowupOnly
-    ? '开发者在只读审查过程中补充了新的问题或人工裁决，请你继续以**严格只读模式**结合当前 Diff 回应并更新审查结论（**严禁修改任何文件**）：'
-    : `Coder (${run.runner.toUpperCase()}) 已根据上一轮审查意见完成了处理与回复，请你以**严格只读模式**复核最新 Diff（**严禁修改任何文件**）：`;
+  const introLine = isVerifyMode
+    ? input.userFollowupOnly
+      ? '开发者在审查过程中补充了新的问题或人工裁决，请你结合最新 Diff 独立核实并更新审查结论（**严禁修改任何业务源码、参考目录或执行 Git 写操作**；可按需浏览器 / MCP 实测）：'
+      : `Coder (${run.runner.toUpperCase()}) 已根据上一轮审查意见完成了处理与回复，请你独立复核最新 Diff（**严禁修改任何业务源码、参考目录或执行 Git 写操作**；可按需复测验证）：`
+    : input.userFollowupOnly
+      ? '开发者在只读审查过程中补充了新的问题或人工裁决，请你继续以**严格只读模式**结合当前 Diff 回应并更新审查结论（**严禁修改任何文件**）：'
+      : `Coder (${run.runner.toUpperCase()}) 已根据上一轮审查意见完成了处理与回复，请你以**严格只读模式**复核最新 Diff（**严禁修改任何文件**）：`;
+  const screenshotsRule = displayScreenshotsDir
+    ? `\n- 如需保存实测截图，请写至 \`${displayScreenshotsDir}\`，严禁在业务仓库目录写入临时文件。`
+    : '';
   const coderSection = input.userFollowupOnly
     ? ''
     : `\n## Coder 本轮回复说明\n${coderReply ? coderReply.slice(0, 12_000) : '（Coder 已完成修改，无额外文本说明）'}\n`;
   return `# 交叉代码复核（Cross-Engine Re-Verify · ${isUncommittedScope ? '仅未提交改动 · ' : ''}第 ${round} 轮${isFinalCheck ? ' · 最终复核' : ''}）
 
 ${introLine}
-${interjectionSection}${focusNote}${scopeNote}${convergenceNote}${prevSummarySection}${coderSection}
+${testEnvSection}${interjectionSection}${focusNote}${scopeNote}${convergenceNote}${prevSummarySection}${coderSection}
 ## 最新变更文件清单（共 ${diff.files.length} 个）
 ${formatFilesSummary(diff)}
 
@@ -555,7 +600,7 @@ ${formatPatchForPrompt(diff, 45_000)}
 
 ## 复核输出协议
 - 请在**第一行**给出结论标记：\`结论标记：PASS\`（上一轮阻塞问题已解决或 Coder 理由成立且无新回归）或 \`结论标记：NEEDS_FIX\`（仍有未解决阻塞问题）。
-- 复核聚焦验证上轮问题闭环与真实新回归，避免顺着上轮修补无谓扩大改动面。
+- 复核聚焦验证上轮问题闭环与真实新回归，避免顺着上轮修补无谓扩大改动面。${screenshotsRule}
 - 正文请用中文 Markdown 简明说明逐项核对结果与剩余问题（如通过可直接说明可提交）。
 `;
 }

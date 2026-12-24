@@ -2,6 +2,7 @@ import type {
   CdpStatusResult,
   CliInfo,
   CrossReviewCheckpoint,
+  CrossReviewExecutionMode,
   CrossReviewScope,
   CrossUserInterjection,
   DeliveryDraft,
@@ -747,6 +748,7 @@ export const api = {
       maxFixRounds?: number;
       customPrompt?: string;
       reviewScope?: CrossReviewScope;
+      reviewExecutionMode?: CrossReviewExecutionMode;
     }
   ) =>
     request<{ ok: boolean; run: RunRecord; crossSessionId: string }>(
@@ -759,6 +761,11 @@ export const api = {
   resumeCrossReview: (runId: string) =>
     request<{ ok: boolean; run: RunRecord; crossSessionId: string }>(
       `/api/runs/${encodeURIComponent(runId)}/review-diff/resume`,
+      { method: 'POST' }
+    ),
+  acknowledgeCrossIntegrity: (runId: string) =>
+    request<{ ok: boolean; run: RunRecord }>(
+      `/api/runs/${encodeURIComponent(runId)}/review-diff/acknowledge-integrity`,
       { method: 'POST' }
     ),
   interjectCrossReview: (

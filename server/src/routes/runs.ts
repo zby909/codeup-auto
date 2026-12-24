@@ -76,6 +76,7 @@ import {
   continueTaskRun,
   enqueueFollowup,
   getActiveRunIds,
+  getCrossIntegrityBlockState,
   getResumableCrossCheckpoint,
   getRunQueue,
   hasActiveDirectRunOnRepo,
@@ -557,6 +558,14 @@ runsRouter.post('/:id/complete', (req, res) => {
   }
   if (isRunActive(run.id) || run.status === 'running' || run.status === 'queued') {
     res.status(409).json({ error: '任务仍在运行中，请等待本轮结束或先中止后再标记完成' });
+    return;
+  }
+  // R4-P1-01: Block manual complete from silently clearing an unacknowledged integrity block
+  if (getCrossIntegrityBlockState(run)) {
+    res.status(409).json({
+      error:
+        '上次双 AI 互审触发了工作区完整性护栏拦截，请先人工核查工作区与参考目录并在页面解除拦截后再标记完成',
+    });
     return;
   }
   if (hasQueuedFollowups(run.id)) {
@@ -1845,6 +1854,14 @@ runsRouter.post('/:id/review-diff', async (req, res, next) => {
       typeof req.body?.customPrompt === 'string' ? req.body.customPrompt.trim() : undefined;
     const reviewScope =
       req.body?.reviewScope === 'uncommitted' ? 'uncommitted' : 'full';
+    let reviewExecutionMode: 'verify' | 'static' = 'verify';
+    if (req.body?.reviewExecutionMode !== undefined) {
+      if (req.body.reviewExecutionMode !== 'verify' && req.body.reviewExecutionMode !== 'static') {
+        res.status(400).json({ error: 'reviewExecutionMode 参数无效（仅允许 verify 或 static）' });
+        return;
+      }
+      reviewExecutionMode = req.body.reviewExecutionMode;
+    }
 
     const result = await startCrossReviewSession({
       runId: run.id,
@@ -1856,6 +1873,7 @@ runsRouter.post('/:id/review-diff', async (req, res, next) => {
       maxFixRounds,
       customPrompt,
       reviewScope,
+      reviewExecutionMode,
     });
 
     res.json({
@@ -1873,6 +1891,13 @@ runsRouter.post('/:id/review-diff/resume', async (req, res, next) => {
     const run = getRunById(req.params.id);
     if (!run) {
       res.status(404).json({ error: '未找到执行记录' });
+      return;
+    }
+    const integrityBlock = getCrossIntegrityBlockState(run);
+    if (integrityBlock) {
+      res.status(409).json({
+        error: `上次实测审查触发了工作区只读护栏拦截，禁止直接断点续跑。请先人工核查工作区改动后再解除拦截。\n${integrityBlock.integrityViolation}`,
+      });
       return;
     }
     if (getWritableGitRunWorkspaces(run).length === 0) {
@@ -1909,6 +1934,51 @@ runsRouter.post('/:id/review-diff/interject', async (req, res, next) => {
       interruptCurrent,
     });
     res.json({ ok: true, ...result, run: sanitizeRunForClient(result.run) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+runsRouter.post('/:id/review-diff/acknowledge-integrity', (req, res, next) => {
+  try {
+    assertUpdateIdle();
+    const releaseControl = acquireRunControlLock(req.params.id, '解除完整性护栏拦截');
+    try {
+      const run = getRunById(req.params.id);
+      if (!run) {
+        res.status(404).json({ error: '未找到执行记录' });
+        return;
+      }
+      if (isRunActive(run.id) || run.status === 'running') {
+        res.status(409).json({ error: '任务当前正在运行中，请等待结束后再操作' });
+        return;
+      }
+      // P1-03: Inspect persisted integrity block directly (works even after worktree cleanup!)
+      const block = getCrossIntegrityBlockState(run);
+      if (!block) {
+        res.json({ ok: true, run: sanitizeRunForClient(run) });
+        return;
+      }
+      const nextStatus = run.status === 'failed' ? 'waiting_review' : run.status;
+      const updated = updateAndBroadcastRun(run.id, {
+        cross_state: '',
+        status: nextStatus,
+        error_message: '',
+      });
+      recordAndEmit(run.id, {
+        kind: 'system',
+        title: '人工已核查工作区并解除完整性护栏拦截',
+        content: '开发者已确认人工核查现场（未自动还原文件），现可继续普通追问或重新发起双 AI 互审。',
+        meta: {
+          isCrossDialogue: true,
+          ...(block.crossSessionId ? { crossSessionId: block.crossSessionId } : {}),
+          integrityAcknowledged: true,
+        },
+      });
+      res.json({ ok: true, run: sanitizeRunForClient(updated || run) });
+    } finally {
+      releaseControl();
+    }
   } catch (err) {
     next(err);
   }

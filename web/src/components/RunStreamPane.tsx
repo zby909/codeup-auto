@@ -36,6 +36,7 @@ import {
 import { api } from '../api';
 import { copyTextSafe } from '../utils/clipboard';
 import { readFileAsDataUrl } from '../utils/format';
+import { confirmDialog } from './ConfirmDialogHost';
 import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
 import {
   SCRATCH_REPO_ID,
@@ -102,6 +103,7 @@ interface RunStreamPaneProps {
   onRemoveQueued?: (itemId: string) => Promise<QueuedFollowupItem | null>;
   onClearQueue?: () => Promise<void>;
   onResumeCrossReview?: () => Promise<void>;
+  onAcknowledgeIntegrity?: () => Promise<void>;
   onInterjectCrossReview?: (payload: {
     message: string;
     userImageFiles?: string[];
@@ -146,6 +148,7 @@ const RunComposer = memo(function RunComposer({
   onRemoveQueued,
   onClearQueue,
   onResumeCrossReview,
+  onAcknowledgeIntegrity,
   onInterjectCrossReview,
   onAbort,
   onRecreateWorktree,
@@ -171,6 +174,7 @@ const RunComposer = memo(function RunComposer({
   onRemoveQueued?: RunStreamPaneProps['onRemoveQueued'];
   onClearQueue?: RunStreamPaneProps['onClearQueue'];
   onResumeCrossReview?: () => Promise<void>;
+  onAcknowledgeIntegrity?: () => Promise<void>;
   onInterjectCrossReview?: RunStreamPaneProps['onInterjectCrossReview'];
   onAbort: () => Promise<void>;
   onRecreateWorktree?: () => Promise<void>;
@@ -927,9 +931,79 @@ const RunComposer = memo(function RunComposer({
           </div>
         )}
 
-        {!isRunning && (run.status === 'failed' || run.status === 'aborted') && run.worktree_path && worktreeExists !== false && (
-          <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 flex-wrap">
-            {crossCheckpoint && onResumeCrossReview ? (
+        {!isRunning &&
+          (Boolean(crossCheckpoint?.integrityViolation) ||
+            ((run.status === 'failed' || run.status === 'aborted') &&
+              Boolean(run.worktree_path) &&
+              worktreeExists !== false)) && (
+          <div
+            className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 flex-wrap ${
+              crossCheckpoint?.integrityViolation
+                ? 'border-rose-200 bg-rose-50'
+                : 'border-amber-200 bg-amber-50'
+            }`}
+          >
+            {crossCheckpoint?.integrityViolation ? (
+              <>
+                <div className="text-xs text-rose-950 min-w-0">
+                  <span className="font-semibold">
+                    {crossCheckpoint.integrityStatus === 'pending'
+                      ? `双 AI 互审在第 ${crossCheckpoint.pass} 轮实测核验完成前异常中断（已禁止自动续跑）`
+                      : `双 AI 互审在第 ${crossCheckpoint.pass} 轮触发工作区只读护栏拦截（已禁止自动续跑）`}
+                  </span>
+                  <span className="text-rose-800/90">
+                    {crossCheckpoint.integrityStatus === 'pending'
+                      ? '（无法确认受保护目录是否发生变更，已保留工作区现场并暂停续跑，请先人工核查后再解除拦截）。'
+                      : '（检测到受保护目录发生变更，已保留工作区现场未自动还原，请先人工核查代码改动后再解除拦截）。'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {onAcknowledgeIntegrity && (
+                    <button
+                      type="button"
+                      disabled={resumingCross || Boolean(sending)}
+                      onClick={async () => {
+                        const ok = await confirmDialog({
+                          title: '确认解除完整性护栏拦截？',
+                          message:
+                            '解除后不会自动还原任何文件，仅清除安全拦截状态，允许继续普通追问或重新发起互审。请确认已人工核查当前工作区改动。',
+                          confirmLabel: '我已核查，解除拦截',
+                          cancelLabel: '再核查一下',
+                          tone: 'warning',
+                        });
+                        if (!ok) return;
+                        const reqRunId = run.id;
+                        const myActionToken = ++actionTokenRef.current;
+                        setResumingCross(true);
+                        setErr('');
+                        try {
+                          await onAcknowledgeIntegrity();
+                        } catch (e) {
+                          if (activeDraftRunIdRef.current === reqRunId) {
+                            setErr(e instanceof Error ? e.message : String(e));
+                          }
+                        } finally {
+                          if (isMountedRef.current && actionTokenRef.current === myActionToken) {
+                            setResumingCross(false);
+                          }
+                        }
+                      }}
+                      className="btn-secondary px-3 py-1.5 text-xs shrink-0"
+                    >
+                      <span>已核查，解除拦截</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onGoToDiff}
+                    className="btn-secondary px-3 py-1.5 text-xs shrink-0"
+                  >
+                    <ArrowLeftRight className="w-3.5 h-3.5" />
+                    <span>去审阅页核查 / 重配</span>
+                  </button>
+                </div>
+              </>
+            ) : crossCheckpoint && onResumeCrossReview ? (
               <>
                 <div className="text-xs text-amber-950 min-w-0">
                   <span className="font-semibold">
@@ -939,7 +1013,9 @@ const RunComposer = memo(function RunComposer({
                       ? '主 AI 上下文交底'
                       : crossCheckpoint.stage === 'coder'
                         ? 'Coder 自动修复'
-                        : 'Reviewer 只读审查'}
+                        : crossCheckpoint.reviewExecutionMode === 'verify'
+                          ? 'Reviewer 实测审查'
+                          : 'Reviewer 只读审查'}
                     」处中断
                   </span>
                   <span className="text-amber-800/90">
@@ -1107,7 +1183,9 @@ const RunComposer = memo(function RunComposer({
                     ? '主 AI 上下文交底'
                     : activeCrossState.stage === 'coder'
                       ? 'Coder 修复中'
-                      : 'Reviewer 审查中'}
+                      : activeCrossState.reviewExecutionMode === 'verify'
+                        ? 'Reviewer 实测审查中'
+                        : 'Reviewer 只读审查中'}
                   ）· 插话将作为最高优先级人工裁决注入互审
                 </span>
               </span>
@@ -1690,6 +1768,7 @@ export const RunStreamPane = memo(function RunStreamPane({
   onRemoveQueued,
   onClearQueue,
   onResumeCrossReview,
+  onAcknowledgeIntegrity,
   onInterjectCrossReview,
   onAbort,
   onGoToDiff,
@@ -2834,6 +2913,7 @@ export const RunStreamPane = memo(function RunStreamPane({
         onRemoveQueued={onRemoveQueued}
         onClearQueue={onClearQueue}
         onResumeCrossReview={onResumeCrossReview}
+        onAcknowledgeIntegrity={onAcknowledgeIntegrity}
         onInterjectCrossReview={onInterjectCrossReview}
         onAbort={onAbort}
         onRecreateWorktree={onRecreateWorktree}

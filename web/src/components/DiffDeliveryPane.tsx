@@ -53,6 +53,7 @@ import {
   parseEventMeta,
   patchRunDeliveryState,
   rememberMergeTarget,
+  resolveEffectiveReviewExecutionMode,
   REVIEW_PROMPT_PRESETS,
   saveDeliveryDraft,
   subscribeRunDeliveryState,
@@ -70,6 +71,7 @@ import {
   SCRATCH_REPO_ID,
   type CliInfo,
   type CrossReviewCheckpoint,
+  type CrossReviewExecutionMode,
   type CrossReviewScope,
   type OpenWorktreeTarget,
   type QuickPromptPreset,
@@ -105,6 +107,7 @@ interface DiffDeliveryPaneProps {
   onSaveReviewPrefs: (workitemId: string, patch: Partial<WorkitemPrefs>) => void;
   onBeforeCrossReview?: () => Promise<void>;
   onResumeCrossReview?: () => Promise<void>;
+  onAcknowledgeIntegrity?: () => Promise<void>;
   onRunUpdated: () => Promise<void>;
   onWorkitemUpdated: () => Promise<void>;
   onAbort: () => Promise<void>;
@@ -130,6 +133,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   onSaveReviewPrefs,
   onBeforeCrossReview,
   onResumeCrossReview,
+  onAcknowledgeIntegrity,
   onRunUpdated,
   onWorkitemUpdated,
   onAbort,
@@ -205,6 +209,24 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const [reviewEffort, setReviewEffort] = useState('');
   const [dialogueMode, setDialogueMode] = useState<'single' | 'loop-2' | 'until-pass'>('until-pass');
   const [reviewScope, setReviewScope] = useState<CrossReviewScope>('full');
+  const [reviewExecOverride, setReviewExecOverride] = useState<{
+    scopeKey: string;
+    mode: CrossReviewExecutionMode;
+  } | null>(null);
+  const reviewExecScopeKey = `${workitem.id}:${run?.id || ''}`;
+  const reviewExecutionMode = useMemo<CrossReviewExecutionMode>(
+    () =>
+      resolveEffectiveReviewExecutionMode({
+        runId: run?.id || '',
+        userOverride:
+          reviewExecOverride && reviewExecOverride.scopeKey === reviewExecScopeKey
+            ? reviewExecOverride.mode
+            : null,
+        savedPrefMode: workitemPrefs?.review_execution_mode,
+        events,
+      }),
+    [run?.id, reviewExecOverride, reviewExecScopeKey, workitemPrefs?.review_execution_mode, events]
+  );
   const [reviewCustomPrompt, setReviewCustomPrompt] = useState('');
   const [startingReview, setStartingReview] = useState(false);
   const [copiedReview, setCopiedReview] = useState(false);
@@ -566,6 +588,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           : workitemPrefs?.review_custom_prompt || ''
       );
       setReviewScope(crossCheckpoint?.reviewScope === 'uncommitted' ? 'uncommitted' : 'full');
+      setReviewExecOverride(null);
     } else {
       setDiff(null);
       setDraftHint({});
@@ -776,6 +799,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     if (!run || workitemPrefs?.review_runner) return;
     if (hydratedHistoryRunRef.current === run.id) return;
     for (let i = events.length - 1; i >= 0; i--) {
+      if (events[i].run_id !== run.id) continue;
       const m = parseEventMeta(events[i].meta);
       if (m.isCrossBanner === true && typeof m.reviewerRunner === 'string') {
         const rr = m.reviewerRunner;
@@ -1645,6 +1669,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       review_model: reviewModel,
       review_effort: reviewEffort,
       review_dialogue_mode: dialogueMode,
+      review_execution_mode: reviewExecutionMode,
       review_custom_prompt: reviewCustomPrompt,
     });
     try {
@@ -1664,6 +1689,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         maxFixRounds,
         customPrompt: trimmedPrompt || undefined,
         reviewScope,
+        reviewExecutionMode,
       });
       if (activeRunIdRef.current !== requestRunId) return;
       // Jump straight to Tab 02 so the user watches the live Dual-AI dialogue full-screen with zero duplicate rendering!
@@ -1857,14 +1883,23 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         title: crossStreamingLabel || '双 AI 实时对话进行中',
         onClick: () => scrollToRef(reviewSectionRef),
       }
-    : crossCheckpoint
+    : crossCheckpoint?.integrityViolation
       ? {
           id: 'review',
           label: '双 AI 互审',
-          value: `R${crossCheckpoint.pass} 可续跑`,
-          tone: 'warning',
+          value: `R${crossCheckpoint.pass} 需人工核查`,
+          tone: 'danger',
+          title: 'Reviewer 实测期间触发工作区只读护栏拦截，请人工核查改动',
           onClick: () => scrollToRef(reviewSectionRef),
         }
+      : crossCheckpoint
+        ? {
+            id: 'review',
+            label: '双 AI 互审',
+            value: `R${crossCheckpoint.pass} 可续跑`,
+            tone: 'warning',
+            onClick: () => scrollToRef(reviewSectionRef),
+          }
       : isPassVerifying
         ? {
             id: 'review',
@@ -3491,6 +3526,38 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                   </div>
 
                   <div className="grid grid-cols-[64px_minmax(0,1fr)] items-center gap-2">
+                    <span className="text-[var(--ink-secondary)]">审查方式</span>
+                    <div className="grid grid-cols-2 rounded-md border border-[var(--line)] bg-[var(--surface-nav)] p-0.5 gap-0.5">
+                      {(
+                        [
+                          { id: 'verify' as const, label: '实测验证' },
+                          { id: 'static' as const, label: '纯静态' },
+                        ] as const
+                      ).map((opt) => {
+                        const active = reviewExecutionMode === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={startingReview || run.status === 'running'}
+                            onClick={() => {
+                              setReviewExecOverride({ scopeKey: reviewExecScopeKey, mode: opt.id });
+                              onSaveReviewPrefs(workitem.id, { review_execution_mode: opt.id });
+                            }}
+                            className={`h-6 rounded text-[11px] font-medium transition cursor-pointer disabled:opacity-45 ${
+                              active
+                                ? 'bg-[var(--surface-panel)] text-[var(--ink-primary)] shadow-sm border border-[var(--line)]'
+                                : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-[64px_minmax(0,1fr)] items-center gap-2">
                     <span className="text-[var(--ink-secondary)]">协作模式</span>
                     <select
                       value={dialogueMode}
@@ -3504,10 +3571,20 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     >
                       <option value="until-pass">直至 PASS（上限 8 轮）</option>
                       <option value="loop-2">互审修复（最多 2 轮）</option>
-                      <option value="single">仅单轮只读 Review</option>
+                      <option value="single">
+                        {reviewExecutionMode === 'verify' ? '仅单轮 Review（实测）' : '仅单轮只读 Review'}
+                      </option>
                     </select>
                   </div>
                 </div>
+
+                {reviewExecutionMode === 'verify' && (
+                  <div className="rounded-md border border-[var(--line)] bg-[var(--surface-nav)] px-2.5 py-1.5 text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+                    实测验证：允许 Reviewer 按需使用浏览器、MCP 和测试命令；禁止修改源码，轮后自动核验工作区，异常时中止互审并保留现场。
+                    {(activeWorkspaceMode === 'direct' || readonlyWorkspaces.length > 0) &&
+                      '（直连与只读参考目录同步受快照护栏保护）'}
+                  </div>
+                )}
 
                 {reviewScope === 'uncommitted' && diff && (
                   <div
@@ -3637,7 +3714,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                       {startingReview
                         ? '启动中...'
                         : dialogueMode === 'single'
-                          ? '开始只读 Review'
+                          ? reviewExecutionMode === 'verify'
+                            ? '开始实测 Review'
+                            : '开始只读 Review'
                           : '启动双 AI 实时互审'}
                     </span>
                   </button>
@@ -3656,6 +3735,13 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                               {crossStreamingLabel || '双 AI 实时对话进行中...'}
                             </span>
                           </span>
+                        ) : crossCheckpoint?.integrityViolation ? (
+                          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[var(--danger-soft)] border border-[var(--danger-border)] text-[var(--danger)] text-[11px] font-medium">
+                            <AlertTriangle className="w-3 h-3 shrink-0" />
+                            <span>
+                              第 {crossCheckpoint.pass} 轮 · 只读护栏拦截（禁止自动续跑）
+                            </span>
+                          </span>
                         ) : crossCheckpoint ? (
                           <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[var(--warning-soft)] border border-[var(--warning-border)] text-[var(--warning)] text-[11px] font-medium">
                             <RotateCcw className="w-3 h-3 shrink-0" />
@@ -3665,7 +3751,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                                 ? '交底'
                                 : crossCheckpoint.stage === 'coder'
                                   ? '修复'
-                                  : '审查'}
+                                  : crossCheckpoint.reviewExecutionMode === 'verify'
+                                    ? '实测审查'
+                                    : '审查'}
                               中断（可续跑）
                             </span>
                           </span>
@@ -3718,8 +3806,64 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                         )}
                       </div>
 
+                      {!isCrossRunning && crossCheckpoint?.integrityViolation && (
+                        <div className="rounded-md border border-[var(--danger-border)] bg-[var(--danger-soft)] px-2.5 py-2 text-[11px] text-[var(--danger)] space-y-1.5">
+                          <div className="font-medium">
+                            {crossCheckpoint.integrityStatus === 'pending'
+                              ? 'Reviewer 实测核验未完成（进程异常中断/重启），无法确认工作区与参考目录是否发生变更。已保留现场并暂停续跑，请先人工核查后再解除拦截：'
+                              : '检测到受保护目录在互审期间发生变更，已保留工作区现场（未执行 reset/clean）并暂停续跑。请先人工核查改动后再解除拦截：'}
+                          </div>
+                          <div className="whitespace-pre-wrap break-all font-mono text-[10.5px] opacity-90 max-h-24 overflow-y-auto">
+                            {crossCheckpoint.integrityViolation}
+                          </div>
+                          {onAcknowledgeIntegrity && (
+                            <div className="pt-0.5">
+                              <button
+                                type="button"
+                                disabled={startingReview || run.status === 'running'}
+                                onClick={async () => {
+                                  const ok = await confirmDialog({
+                                    title: '确认解除完整性护栏拦截？',
+                                    message:
+                                      '解除后不会自动还原任何文件，仅清除安全拦截状态，允许继续发送普通追问或重新发起双 AI 互审。请确认已人工核查当前工作区 Diff 与参考目录。',
+                                    confirmLabel: '我已核查，解除拦截',
+                                    cancelLabel: '再核查一下',
+                                    tone: 'warning',
+                                  });
+                                  if (!ok) return;
+                                  const requestRunId = run.id;
+                                  setStartingReview(true);
+                                  setFeedback(null);
+                                  try {
+                                    await onAcknowledgeIntegrity();
+                                  } catch (e) {
+                                    if (activeRunIdRef.current === requestRunId) {
+                                      setFeedback({
+                                        type: 'err',
+                                        text: e instanceof Error ? e.message : String(e),
+                                      });
+                                    }
+                                  } finally {
+                                    if (activeRunIdRef.current === requestRunId) {
+                                      setStartingReview(false);
+                                    }
+                                  }
+                                }}
+                                className="btn-secondary h-7 px-2.5 text-[11px]"
+                              >
+                                <ShieldCheck className="w-3 h-3" />
+                                <span>已核查现场，解除拦截</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        {!isCrossRunning && crossCheckpoint && onResumeCrossReview && (
+                        {!isCrossRunning &&
+                          crossCheckpoint &&
+                          !crossCheckpoint.integrityViolation &&
+                          onResumeCrossReview && (
                           <button
                             type="button"
                             disabled={startingReview || run.status === 'running'}
@@ -3802,7 +3946,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                               <span>{copiedReview ? '已复制' : '复制'}</span>
                             </button>
 
-                            {!isCrossRunning && (
+                            {!isCrossRunning && !crossCheckpoint?.integrityViolation && (
                               <button
                                 type="button"
                                 disabled={sendingFix || run.status === 'running'}

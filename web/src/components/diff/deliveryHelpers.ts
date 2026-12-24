@@ -1,4 +1,4 @@
-import type { QuickPromptPreset } from '../../types';
+import type { CrossReviewExecutionMode, QuickPromptPreset } from '../../types';
 import { parseJsonMeta } from '../../utils/format';
 
 export const REVIEW_PROMPT_PRESETS: QuickPromptPreset[] = [
@@ -31,6 +31,39 @@ export const REVIEW_PROMPT_PRESETS: QuickPromptPreset[] = [
 
 export function parseEventMeta(raw?: string): Record<string, unknown> {
   return parseJsonMeta(raw);
+}
+
+/**
+ * Pure precedence resolver for Reviewer execution mode (P1-06):
+ * 1. Explicit in-session user click
+ * 2. Explicitly saved workitem_prefs.review_execution_mode
+ * 3. Current run's own latest cross-review banner (ignoring events from other runs)
+ * 4. Default 'verify'
+ */
+export function resolveEffectiveReviewExecutionMode(input: {
+  runId: string;
+  userOverride?: CrossReviewExecutionMode | null;
+  savedPrefMode?: CrossReviewExecutionMode | '' | null;
+  events?: Array<{ run_id?: string; meta?: string }>;
+}): CrossReviewExecutionMode {
+  if (input.userOverride === 'static' || input.userOverride === 'verify') {
+    return input.userOverride;
+  }
+  if (input.savedPrefMode === 'static' || input.savedPrefMode === 'verify') {
+    return input.savedPrefMode;
+  }
+  const evs = input.events || [];
+  for (let i = evs.length - 1; i >= 0; i--) {
+    if (input.runId && evs[i].run_id && evs[i].run_id !== input.runId) continue;
+    const m = parseEventMeta(evs[i].meta);
+    if (m.isCrossBanner === true) {
+      if (m.reviewExecutionMode === 'static' || m.reviewExecutionMode === 'verify') {
+        return m.reviewExecutionMode;
+      }
+      break;
+    }
+  }
+  return 'verify';
 }
 
 export function loadRecentMergeTargets(repoId?: string): string[] {
