@@ -250,7 +250,7 @@ export function buildInitialPrompt(params: {
         : `## 当前执行模式：AI 用例实测（EXECUTE）
 - 请按「前置条件 → 测试步骤 → 预期结果」逐步执行实际验证（严格按上方测试环境配置启动/复用浏览器，或结合 Apifox CLI 等工具进行真实操作与校验）。${
             displayScreenshotsDir
-              ? `\n- 关键截图与导出文件请保存至 \`${displayScreenshotsDir}\`，并在回复中给出可点击的绝对路径链接。`
+              ? `\n- 关键截图与导出文件请保存至 \`${displayScreenshotsDir}\`，回复中附 \`screenshots/文件名\` 或完整路径链接。`
               : ''
           }
 - 除非人工明确要求，否则不要修改业务源码或执行任何 Git 提交/推送。
@@ -301,13 +301,13 @@ ${tcModeInstructions}
 - 当前运行在免绑代码仓库的独立测试沙盒目录中，无需也不能执行 Git 分支/提交操作。
 - 请结合上方需求/缺陷与测试环境配置，执行浏览器实测验收、缺陷复现、接口校验或生成测试文档/用例产物。${
             displayScreenshotsDir
-              ? `\n- 关键截图与导出文件请保存至 \`${displayScreenshotsDir}\`，并在回复中给出可点击的绝对路径链接。`
+              ? `\n- 关键截图与导出文件请保存至 \`${displayScreenshotsDir}\`，回复中附 \`screenshots/文件名\` 或完整路径链接。`
               : ''
           }
 - 完成后用中文输出清晰结论与核对证据；若为实测验收任务，回复最后一行请单独输出标准结论标记之一：\`[VERDICT: PASS]\`、\`[VERDICT: FAIL]\` 或 \`[VERDICT: BLOCKED]\`。`
         : !hasAnyGitWritable
           ? `## 当前执行模式：目录执行（EXECUTE）
-- 当前工作目录为普通本地目录（非 Git 仓库），可直接读写目录内文件，无需执行 Git 分支/提交操作。${hasAnyReadonlyLinked ? '\n- 标注为 `readonly` 的参考目录请保持只读，不要修改。' : ''}${displayScreenshotsDir ? `\n- 截图与验收产物请保存至：\`${displayScreenshotsDir}\`（回复中附绝对路径链接）。` : ''}
+- 当前工作目录为普通本地目录（非 Git 仓库），可直接读写目录内文件，无需执行 Git 分支/提交操作。${hasAnyReadonlyLinked ? '\n- 标注为 `readonly` 的参考目录请保持只读，不要修改。' : ''}${displayScreenshotsDir ? `\n- 截图与验收产物请保存至：\`${displayScreenshotsDir}\`（回复中附 \`screenshots/文件名\` 或完整路径链接）。` : ''}
 ${!isMultiWs && repo?.check_command ? `- 完成后可运行校验命令：\`${repo.check_command}\`` : ''}
 - 完成后用中文简明总结改动与验证情况。`
           : `## 当前执行模式：编码执行（EXECUTE）
@@ -317,7 +317,7 @@ ${
     : hasAnyNonGitWritable
       ? '- 包含混合工作区（详见上方「工作区」清单），请按各目录类型直接修改对应文件并验证。'
       : '- 运行在隔离的 Git Worktree 分支上，可直接修改代码并运行验证。'
-}${hasAnyReadonlyLinked ? '\n- 标注为 `readonly` 的参考目录仅作只读参考，请勿修改。' : ''}${displayScreenshotsDir ? `\n- 截图与验收产物请保存至：\`${displayScreenshotsDir}\`（回复中附绝对路径链接）。` : ''}
+}${hasAnyReadonlyLinked ? '\n- 标注为 `readonly` 的参考目录仅作只读参考，请勿修改。' : ''}${displayScreenshotsDir ? `\n- 截图与验收产物请保存至：\`${displayScreenshotsDir}\`（回复中附 \`screenshots/文件名\` 或完整路径链接）。` : ''}
 - 请勿执行 \`git push\` 或切换/合并主分支（交付由人工审阅后触发）。
 ${!isMultiWs && repo?.check_command ? `- 完成后可运行校验命令：\`${repo.check_command}\`` : ''}
 - 完成后用中文简明总结改动与验证情况。`;
@@ -591,7 +591,7 @@ export function buildFollowupPrompt(
 
   const displayScreenshotsDir = screenshotsDir.trim().replace(/\\/g, '/');
   const screenshotsHint = displayScreenshotsDir
-    ? `截图与验收产物请保存至 \`${displayScreenshotsDir}\`（回复中附绝对路径链接）。`
+    ? `截图与验收产物请保存至 \`${displayScreenshotsDir}\`（回复中附 \`screenshots/文件名\` 或完整路径链接）。`
     : '';
   const modeReminder =
     mode === 'execute'

@@ -26,6 +26,7 @@ import {
 import {
   areAllSegmentsNonSymlinkDirs,
   ensureRunScreenshotsDir,
+  extractSameRunAssetsRelativeSubpath,
   getVerifiedRunAssetsDir,
   getVerifiedRunAssetsRoot,
   getVerifiedRunScreenshotsDir,
@@ -1399,19 +1400,36 @@ function resolveStrictRunScreenshotPath(
     return { ok: false, error: '无效的本地截图路径' };
   }
   const cleanRaw = parsed.filePath;
-  const { allRoots: allowedRoots, blockedWorkspaceDirs } = resolveStrictRunScreenshotRoots(
-    run,
-    repoLocalPath
-  );
+  const {
+    allRoots: allowedRoots,
+    screenshotsRoot,
+    workspaceRoots,
+    blockedWorkspaceDirs,
+  } = resolveStrictRunScreenshotRoots(run, repoLocalPath);
   if (allowedRoots.length === 0) {
     return { ok: false, error: '当前运行工作目录不存在、已被清理或未通过安全校验' };
   }
 
+  const verifiedRunAssetsDir = getVerifiedRunAssetsDir(run.id);
+  const resolvedRunAssetsRoot = path.resolve(RUN_ASSETS_DIR);
+  const resolvedWorktreesRoot = path.resolve(WORKTREES_DIR);
+  const isWinAbs = /^[A-Za-z]:[\\/]/.test(cleanRaw);
+  const isAbs = isWinAbs || path.isAbsolute(cleanRaw);
+
   const candidatePaths: string[] = [];
-  if (path.isAbsolute(cleanRaw)) {
+  if (isAbs) {
     candidatePaths.push(cleanRaw);
   } else {
-    for (const root of allowedRoots) {
+    if (screenshotsRoot) {
+      candidatePaths.push(path.resolve(screenshotsRoot, cleanRaw));
+      if (verifiedRunAssetsDir) {
+        const fromRunAssets = path.resolve(verifiedRunAssetsDir, cleanRaw);
+        if (isLexicalPathInsideRoot(fromRunAssets, screenshotsRoot)) {
+          candidatePaths.push(fromRunAssets);
+        }
+      }
+    }
+    for (const root of workspaceRoots) {
       candidatePaths.push(path.resolve(root, cleanRaw));
     }
   }
@@ -1429,13 +1447,15 @@ function resolveStrictRunScreenshotPath(
     }
   }
 
-  for (const cand of candidatePaths) {
-    if (!fs.existsSync(cand)) continue;
+  const validateCandidate = (
+    cand: string
+  ): { ok: true; filePath: string } | { ok: false; error: string } | null => {
+    if (!fs.existsSync(cand)) return null;
     let real: string;
     try {
       real = fs.realpathSync(cand);
     } catch {
-      continue;
+      return null;
     }
     const resolvedCand = path.resolve(cand);
     if (
@@ -1448,11 +1468,22 @@ function resolveStrictRunScreenshotPath(
     ) {
       return { ok: false, error: '截图所在工作区归属或安全校验未通过，已拒绝访问' };
     }
+    const touchesRunAssets =
+      isLexicalPathInsideRoot(resolvedCand, resolvedRunAssetsRoot) ||
+      isPathInsideRoot(real, resolvedRunAssetsRoot);
+    if (
+      touchesRunAssets &&
+      (!verifiedRunAssetsDir ||
+        !areAllSegmentsNonSymlinkDirs(RUN_ASSETS_DIR, path.dirname(resolvedCand)) ||
+        !isPathInsideRoot(real, verifiedRunAssetsDir))
+    ) {
+      return { ok: false, error: '受管会话截图目录校验未通过或路径越界，已拒绝外发' };
+    }
     let st: fs.Stats;
     try {
       st = fs.statSync(real);
     } catch {
-      continue;
+      return null;
     }
     if (!st.isFile() || st.size <= 0) {
       return { ok: false, error: '本地截图文件无效或为空' };
@@ -1468,6 +1499,42 @@ function resolveStrictRunScreenshotPath(
       return { ok: true, filePath: real };
     }
     return { ok: false, error: '截图不在当前测试会话的工作目录范围内，已拒绝外发' };
+  };
+
+  for (const cand of candidatePaths) {
+    const res = validateCandidate(cand);
+    if (res) return res;
+  }
+
+  // Safe same-run re-anchoring fallback when the literal path does not exist on disk
+  // (e.g. LLM dropped a parent folder segment before `.data/run-assets/<runId>/screenshots/...`
+  // or portable directory was relocated).
+  if (verifiedRunAssetsDir) {
+    const resolvedLiteral = isAbs ? path.resolve(cleanRaw) : '';
+    const isBlockedLexical = (targetPath: string) =>
+      blockedWorkspaceDirs.some(
+        (b) => isLexicalPathInsideRoot(targetPath, b) || isPathInsideRoot(targetPath, b)
+      );
+    const anyCandidateHitsBlocked = candidatePaths.some((cand) => isBlockedLexical(path.resolve(cand)));
+    const literalInsideManagedOrBlocked =
+      anyCandidateHitsBlocked ||
+      (Boolean(resolvedLiteral) &&
+        (isLexicalPathInsideRoot(resolvedLiteral, resolvedRunAssetsRoot) ||
+          isLexicalPathInsideRoot(resolvedLiteral, resolvedWorktreesRoot) ||
+          isBlockedLexical(resolvedLiteral)));
+    if (!literalInsideManagedOrBlocked) {
+      const reanchoredRel = extractSameRunAssetsRelativeSubpath(cleanRaw, run.id);
+      if (reanchoredRel) {
+        const reanchoredCandidates = [path.resolve(verifiedRunAssetsDir, reanchoredRel)];
+        if (!reanchoredRel.includes('/') && screenshotsRoot) {
+          reanchoredCandidates.push(path.resolve(screenshotsRoot, reanchoredRel));
+        }
+        for (const cand of reanchoredCandidates) {
+          const res = validateCandidate(cand);
+          if (res) return res;
+        }
+      }
+    }
   }
 
   return { ok: false, error: '本地截图文件不存在或不在当前测试工作目录范围内' };
@@ -1506,7 +1573,10 @@ function extractCandidateImagePathsFromMarkdown(md: string): string[] {
         }
         i = j;
       }
-      const dest = raw.trim().replace(/\s+"[^"]*"$/, '').trim();
+      const dest = raw
+        .trim()
+        .replace(/\s+(?:"(?:\\.|[^"\r\n])*"|'(?:\\.|[^'\r\n])*'|\((?:\\.|[^()\r\n])*\))$/, '')
+        .trim();
       if (dest && /\.(?:png|jpe?g|webp|gif|bmp)(?:$|[?#])/i.test(dest)) {
         out.push(dest);
       }

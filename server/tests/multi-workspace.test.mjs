@@ -71,6 +71,7 @@ const {
   ensureRunScreenshotsDir,
   getVerifiedRunScreenshotsDir,
 } = await import('../dist/runners/context-sync.js');
+const { extractSameRunAssetsRelativeSubpath } = await import('../dist/run-assets.js');
 const { buildCodexExecArgs } = await import('../dist/runners/codex.js');
 const { buildClaudeExecArgs } = await import('../dist/runners/claude.js');
 const { serializeTomlStringArray } = await import('../dist/runners/types.js');
@@ -90,9 +91,11 @@ const {
   StorageActionError,
   tryBatchCleanupWorktree,
 } = await import('../dist/storage/service.js');
-const { listRunScreenshots, resolveRunScreenshotsOpenTarget } = await import(
-  '../dist/testing/service.js'
-);
+const {
+  listRunScreenshots,
+  readEmbeddableRunScreenshots,
+  resolveRunScreenshotsOpenTarget,
+} = await import('../dist/testing/service.js');
 const { runsRouter } = await import('../dist/routes/runs.js');
 const { yunxiaoRouter } = await import('../dist/routes/yunxiao.js');
 
@@ -3218,6 +3221,412 @@ test('Managed Run Screenshots Dir: symlink/file/overlap rejection, Codex resume 
       );
       assert.equal(outsideRes.status, 403, 'files outside workspace and trusted roots must stay 403');
     }
+
+    // 6. Same-run re-anchoring & relative screenshot resolution (recovers LLM-truncated install prefixes & portable folder moves)
+    assert.equal(
+      extractSameRunAssetsRelativeSubpath(
+        'D:\\software\\codeup-auto-prebuilt\\codeup-auto-win-x64\\.data\\run-assets\\ce8b2400dab942d1\\screenshots\\source-path-edit-empty.png',
+        'ce8b2400dab942d1'
+      ),
+      'screenshots/source-path-edit-empty.png'
+    );
+    assert.equal(
+      extractSameRunAssetsRelativeSubpath(
+        '/old/portable/.data/run-assets/ce8b2400dab942d1/screenshots/nested/shot.png',
+        'ce8b2400dab942d1'
+      ),
+      'screenshots/nested/shot.png'
+    );
+    assert.equal(
+      extractSameRunAssetsRelativeSubpath(
+        'D:\\old\\.data\\ce8b2400dab942d1\\screenshots\\shot.png',
+        'ce8b2400dab942d1'
+      ),
+      'screenshots/shot.png'
+    );
+    assert.equal(
+      extractSameRunAssetsRelativeSubpath(
+        'D:\\old\\.data\\run-assets\\otherRunId000001\\screenshots\\shot.png',
+        'ce8b2400dab942d1'
+      ),
+      null,
+      'must never match a foreign runId'
+    );
+    assert.equal(
+      extractSameRunAssetsRelativeSubpath(
+        'D:\\old\\.data\\run-assets\\ce8b2400dab942d1\\screenshots\\..\\..\\other\\shot.png',
+        'ce8b2400dab942d1'
+      ),
+      null,
+      'must reject parent traversal in extracted tail'
+    );
+    assert.equal(
+      extractSameRunAssetsRelativeSubpath(
+        'D:\\old\\run-assets\\ce8b2400dab942d1\\..\\run-assets\\ce8b2400dab942d1\\screenshots\\shot.png',
+        'ce8b2400dab942d1'
+      ),
+      null,
+      'must reject parent traversal anywhere before run-assets marker too'
+    );
+    assert.equal(
+      extractSameRunAssetsRelativeSubpath(
+        '..\\blocked\\old\\run-assets\\ce8b2400dab942d1\\screenshots\\shot.png',
+        'ce8b2400dab942d1'
+      ),
+      null,
+      'must reject relative traversal prefix before run-assets marker'
+    );
+    assert.equal(
+      extractSameRunAssetsRelativeSubpath(
+        'D:\\old\\.data\\run-assets\\ce8b2400dab942d1\\private\\secret.png',
+        'ce8b2400dab942d1'
+      ),
+      null,
+      'must reject private/ subtree'
+    );
+    assert.equal(
+      extractSameRunAssetsRelativeSubpath(
+        'D:\\old\\.data\\run-assets\\ce8b2400dab942d1\\screenshots\\shot.png:ads',
+        'ce8b2400dab942d1'
+      ),
+      null,
+      'must reject Windows ADS / colon in tail'
+    );
+
+    const truncatedPrefixHref = `D:\\software\\codeup-auto-prebuilt\\codeup-auto-win-x64\\.data\\run-assets\\${safeRunId}\\screenshots\\01-system-log.png`;
+    const truncatedRes = await fetch(
+      `${baseUrl}/api/runs/${safeRunId}/local-image?path=${encodeURIComponent(truncatedPrefixHref)}`
+    );
+    assert.equal(truncatedRes.status, 200, 'truncated install prefix for same run must re-anchor and serve 200');
+    assert.equal(truncatedRes.headers.get('content-type'), 'image/png');
+
+    const droppedRunAssetsSegHref = `D:\\old-portable\\.data\\${safeRunId}\\screenshots\\01-system-log.png`;
+    assert.equal(
+      (
+        await fetch(
+          `${baseUrl}/api/runs/${safeRunId}/local-image?path=${encodeURIComponent(droppedRunAssetsSegHref)}`
+        )
+      ).status,
+      200
+    );
+
+    const droppedScreenshotsSegHref = `D:\\old-portable\\.data\\run-assets\\${safeRunId}\\01-system-log.png`;
+    assert.equal(
+      (
+        await fetch(
+          `${baseUrl}/api/runs/${safeRunId}/local-image?path=${encodeURIComponent(droppedScreenshotsSegHref)}`
+        )
+      ).status,
+      200
+    );
+
+    // Relative `screenshots/<file>` and bare `<file>` both resolve for local-image
+    for (const relHref of ['screenshots/01-system-log.png', '01-system-log.png', `.data/run-assets/${safeRunId}/screenshots/01-system-log.png`]) {
+      const relRes = await fetch(
+        `${baseUrl}/api/runs/${safeRunId}/local-image?path=${encodeURIComponent(relHref)}`
+      );
+      assert.equal(relRes.status, 200, `relative screenshot link "${relHref}" should serve 200`);
+    }
+
+    // Foreign runId with truncated prefix MUST NOT resolve to current run
+    const foreignRunId = 'shotrunforeign02';
+    const foreignShotsDir = ensureRunScreenshotsDir(foreignRunId);
+    fs.writeFileSync(path.join(foreignShotsDir, '01-system-log.png'), pngMagic);
+    const foreignTruncatedRes = await fetch(
+      `${baseUrl}/api/runs/${safeRunId}/local-image?path=${encodeURIComponent(
+        `D:\\old-portable\\.data\\run-assets\\${foreignRunId}\\screenshots\\01-system-log.png`
+      )}`
+    );
+    assert.equal(foreignTruncatedRes.status, 404, 'foreign runId truncated prefix must never resolve');
+
+    // Nonexistent path lexically inside RUN_ASSETS_DIR/<foreignRunId>/run-assets/<safeRunId>/... must NOT re-anchor
+    const insideForeignAssetsRes = await fetch(
+      `${baseUrl}/api/runs/${safeRunId}/local-image?path=${encodeURIComponent(
+        path.join(RUN_ASSETS_DIR, foreignRunId, 'run-assets', safeRunId, 'screenshots', '01-system-log.png')
+      )}`
+    );
+    assert.equal(insideForeignAssetsRes.status, 404, 'path lexically inside RUN_ASSETS_DIR must not re-anchor');
+
+    // Symlink inside managed screenshots dir stays strictly 403 even when accessed via truncated prefix
+    const symEscapeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-reanchor-sym-'));
+    try {
+      const symTargetPng = path.join(symEscapeDir, 'escape.png');
+      fs.writeFileSync(symTargetPng, pngMagic);
+      const symSubDir = path.join(shotsDir, 'linked-sub');
+      fs.symlinkSync(symEscapeDir, symSubDir, process.platform === 'win32' ? 'junction' : 'dir');
+      const symTruncatedRes = await fetch(
+        `${baseUrl}/api/runs/${safeRunId}/local-image?path=${encodeURIComponent(
+          `D:\\old-portable\\.data\\run-assets\\${safeRunId}\\screenshots\\linked-sub\\escape.png`
+        )}`
+      );
+      assert.equal(symTruncatedRes.status, 403, 'symlink inside screenshots dir must stay 403 after re-anchoring');
+    } finally {
+      try {
+        fs.rmSync(path.join(shotsDir, 'linked-sub'), { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+      fs.rmSync(symEscapeDir, { recursive: true, force: true });
+    }
+
+    // private/ subtree must NOT re-anchor AND must be strictly rejected (403) even via direct relative/absolute paths (image & code)
+    const privateDir = path.join(RUN_ASSETS_DIR, safeRunId, 'private');
+    fs.mkdirSync(privateDir, { recursive: true });
+    const privatePng = path.join(privateDir, 'auth.png');
+    const privateTxt = path.join(privateDir, 'secret.txt');
+    fs.writeFileSync(privatePng, pngMagic);
+    fs.writeFileSync(privateTxt, 'top-secret-token', 'utf8');
+    const privateTruncatedRes = await fetch(
+      `${baseUrl}/api/runs/${safeRunId}/local-image?path=${encodeURIComponent(
+        `D:\\old-portable\\.data\\run-assets\\${safeRunId}\\private\\auth.png`
+      )}`
+    );
+    assert.equal(privateTruncatedRes.status, 404, 'private/ subtree must not re-anchor');
+
+    for (const directPrivateHref of ['private/auth.png', privatePng]) {
+      const directRes = await fetch(
+        `${baseUrl}/api/runs/${safeRunId}/local-image?path=${encodeURIComponent(directPrivateHref)}`
+      );
+      assert.equal(directRes.status, 403, `direct private image "${directPrivateHref}" must return 403`);
+    }
+    for (const directPrivateCode of ['private/secret.txt', privateTxt]) {
+      const codeCheck = resolveAllowedRunLocalFile({
+        runId: safeRunId,
+        worktreePath: dirPrimary,
+        rawHref: directPrivateCode,
+        kind: 'code',
+      });
+      assert.equal(codeCheck.ok, false, `direct private code "${directPrivateCode}" must be denied`);
+      if (!codeCheck.ok) {
+        assert.equal(codeCheck.status, 403);
+      }
+    }
+
+    // Windows NTFS Alternate Data Stream (ADS) colon suffix must be rejected in code mode
+    if (process.platform === 'win32') {
+      const adsCheck = resolveAllowedRunLocalFile({
+        runId: safeRunId,
+        worktreePath: dirPrimary,
+        rawHref: `${path.join(dirPrimary, 'README.md')}:secret`,
+        kind: 'code',
+      });
+      assert.equal(adsCheck.ok, false, 'Windows ADS colon syntax must be rejected');
+      if (!adsCheck.ok) {
+        assert.equal(adsCheck.status, 400);
+      }
+    }
+
+    // Relative paths landing inside blockedRoots (both with `..` and nested blocked subdir) must NEVER re-anchor
+    const blockedParent = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-blocked-reanchor-'));
+    try {
+      const goodWs = path.join(blockedParent, 'good');
+      const blockedSibling = path.join(blockedParent, 'blocked');
+      const blockedNested = path.join(goodWs, 'blocked-child');
+      fs.mkdirSync(goodWs, { recursive: true });
+      fs.mkdirSync(blockedSibling, { recursive: true });
+      fs.mkdirSync(blockedNested, { recursive: true });
+
+      const relTraverseBlocked = resolveAllowedRunLocalFile({
+        runId: safeRunId,
+        worktreePath: goodWs,
+        blockedRoots: [blockedSibling],
+        rawHref: `..\\blocked\\old\\run-assets\\${safeRunId}\\screenshots\\01-system-log.png`,
+        kind: 'image',
+      });
+      assert.equal(relTraverseBlocked.ok, false, 'relative traversal into blocked root must not re-anchor');
+
+      const relNestedBlocked = resolveAllowedRunLocalFile({
+        runId: safeRunId,
+        worktreePath: goodWs,
+        blockedRoots: [blockedNested],
+        rawHref: `blocked-child\\old\\run-assets\\${safeRunId}\\screenshots\\01-system-log.png`,
+        kind: 'image',
+      });
+      assert.equal(relNestedBlocked.ok, false, 'relative path under nested blocked subdir must not re-anchor');
+    } finally {
+      fs.rmSync(blockedParent, { recursive: true, force: true });
+    }
+
+    // Existing outside-root file whose path literally contains `run-assets/<safeRunId>/screenshots/...` MUST return 403 (never re-anchor!)
+    const outsideShadowBase = path.resolve(process.cwd(), 'server', 'dist', `.tmp-outside-reanchor-${process.pid}`);
+    const relShadowToTmp = path.relative(
+      normalizePathForCompare(os.tmpdir()),
+      normalizePathForCompare(outsideShadowBase)
+    );
+    const isShadowOutsideTmp = relShadowToTmp.startsWith('..') || path.isAbsolute(relShadowToTmp);
+    if (isShadowOutsideTmp) {
+      try {
+        const outsideShadowPng = path.join(
+          outsideShadowBase,
+          'run-assets',
+          safeRunId,
+          'screenshots',
+          '01-system-log.png'
+        );
+        fs.mkdirSync(path.dirname(outsideShadowPng), { recursive: true });
+        fs.writeFileSync(outsideShadowPng, pngMagic);
+
+        const outsideShadowRes = await fetch(
+          `${baseUrl}/api/runs/${safeRunId}/local-image?path=${encodeURIComponent(outsideShadowPng)}`
+        );
+        assert.equal(
+          outsideShadowRes.status,
+          403,
+          'existing outside-root file matching run-assets/<runId>/screenshots/... must stay 403 without re-anchoring'
+        );
+
+        const shadowRunRecord = getRunById(safeRunId);
+        const shadowListed = listRunScreenshots(
+          shadowRunRecord,
+          [
+            {
+              id: 99,
+              run_id: safeRunId,
+              seq: 99,
+              kind: 'message',
+              title: 'reply',
+              content: `[outside](${outsideShadowPng})`,
+              meta: '',
+              created_at: Date.now(),
+            },
+          ],
+          dirPrimary,
+          { reportEventSeq: 99 }
+        );
+        assert.equal(
+          shadowListed.some((s) => s.source === 'referenced'),
+          false,
+          'existing outside-root file must not be marked referenced via re-anchoring'
+        );
+        const shadowEmbed = readEmbeddableRunScreenshots(shadowRunRecord, [outsideShadowPng], dirPrimary);
+        assert.equal(shadowEmbed.images.length, 0, 'existing outside-root file must be rejected from embedding');
+      } finally {
+        fs.rmSync(outsideShadowBase, { recursive: true, force: true });
+      }
+    }
+
+    // listRunScreenshots & readEmbeddableRunScreenshots recognize truncated prefix, screenshots/<file>, and bare <file>,
+    // while still blocking re-anchored images/ & private/ and foreign runIds!
+    const safeRunRecord = getRunById(safeRunId);
+    const inputImagesDir = path.join(RUN_ASSETS_DIR, safeRunId, 'images');
+    fs.mkdirSync(inputImagesDir, { recursive: true });
+    fs.writeFileSync(path.join(inputImagesDir, 'input-ref.png'), pngMagic);
+
+    const listedFromTruncated = listRunScreenshots(
+      safeRunRecord,
+      [
+        {
+          id: 1,
+          run_id: safeRunId,
+          seq: 10,
+          kind: 'message',
+          title: 'reply',
+          content: `| 场景 | 截图 |\n|---|---|\n| 1 | [查看截图](${truncatedPrefixHref}) |`,
+          meta: '',
+          created_at: Date.now(),
+        },
+      ],
+      dirPrimary,
+      { reportEventSeq: 10 }
+    );
+    assert.equal(listedFromTruncated.length, 1);
+    assert.equal(listedFromTruncated[0].source, 'referenced');
+    assert.equal(listedFromTruncated[0].name, '01-system-log.png');
+
+    const listedFromRelative = listRunScreenshots(
+      safeRunRecord,
+      [
+        {
+          id: 2,
+          run_id: safeRunId,
+          seq: 11,
+          kind: 'message',
+          title: 'reply',
+          content:
+            "[查看截图](screenshots/01-system-log.png '截图\\说明') [括号标题](screenshots\\01-system-log.png (截图\\说明))",
+          meta: '',
+          created_at: Date.now(),
+        },
+      ],
+      dirPrimary,
+      { reportEventSeq: 11 }
+    );
+    assert.equal(listedFromRelative.length, 1);
+    assert.equal(listedFromRelative[0].source, 'referenced');
+
+    const listedFromParenTitleOnly = listRunScreenshots(
+      safeRunRecord,
+      [
+        {
+          id: 3,
+          run_id: safeRunId,
+          seq: 12,
+          kind: 'message',
+          title: 'reply',
+          content: '[括号标题](screenshots\\01-system-log.png (截图\\说明))',
+          meta: '',
+          created_at: Date.now(),
+        },
+      ],
+      dirPrimary,
+      { reportEventSeq: 12 }
+    );
+    assert.equal(listedFromParenTitleOnly.length, 1);
+    assert.equal(listedFromParenTitleOnly[0].source, 'referenced');
+    assert.equal(listedFromParenTitleOnly[0].name, '01-system-log.png');
+    const embedFromParenTitle = readEmbeddableRunScreenshots(
+      safeRunRecord,
+      [listedFromParenTitleOnly[0].path],
+      dirPrimary
+    );
+    assert.equal(embedFromParenTitle.images.length, 1);
+
+    const listedFromSingleQuoteTitleOnly = listRunScreenshots(
+      safeRunRecord,
+      [
+        {
+          id: 4,
+          run_id: safeRunId,
+          seq: 13,
+          kind: 'message',
+          title: 'reply',
+          content: "[单引号标题](screenshots\\01-system-log.png '截图\\说明')",
+          meta: '',
+          created_at: Date.now(),
+        },
+      ],
+      dirPrimary,
+      { reportEventSeq: 13 }
+    );
+    assert.equal(listedFromSingleQuoteTitleOnly.length, 1);
+    assert.equal(listedFromSingleQuoteTitleOnly[0].source, 'referenced');
+    const embedFromSingleQuote = readEmbeddableRunScreenshots(
+      safeRunRecord,
+      [listedFromSingleQuoteTitleOnly[0].path],
+      dirPrimary
+    );
+    assert.equal(embedFromSingleQuote.images.length, 1);
+
+    const embedOk = readEmbeddableRunScreenshots(
+      safeRunRecord,
+      [truncatedPrefixHref, 'screenshots/01-system-log.png', '01-system-log.png'],
+      dirPrimary
+    );
+    assert.equal(embedOk.images.length, 1, 'deduplicated across truncated, screenshots/rel, and bare filename');
+    assert.equal(embedOk.skipped.length, 0);
+
+    const embedBlocked = readEmbeddableRunScreenshots(
+      safeRunRecord,
+      [
+        `D:\\old-portable\\.data\\run-assets\\${safeRunId}\\images\\input-ref.png`,
+        `D:\\old-portable\\.data\\run-assets\\${safeRunId}\\private\\auth.png`,
+        `D:\\old-portable\\.data\\run-assets\\${foreignRunId}\\screenshots\\01-system-log.png`,
+        `..\\blocked\\old\\run-assets\\${safeRunId}\\screenshots\\01-system-log.png`,
+      ],
+      dirPrimary
+    );
+    assert.equal(embedBlocked.images.length, 0, 're-anchored images/, private/, foreign runId, and relative traversal must be blocked from bug embedding');
+    assert.equal(embedBlocked.skipped.length, 4);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

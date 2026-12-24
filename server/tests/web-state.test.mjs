@@ -1709,3 +1709,74 @@ test('P1-06: resolveEffectiveReviewExecutionMode honors user click > async saved
     'verify'
   );
 });
+
+test('normalizeWindowsMarkdownLinkPaths normalizes drive, relative, UNC, parenthesized, and titled paths while preserving URLs and code', async () => {
+  const { normalizeWindowsMarkdownLinkPaths } = await tsImport(
+    '../../web/src/utils/markdownLinks.ts',
+    import.meta.url
+  );
+
+  // 1. Windows drive path with dot-prefixed segments
+  assert.equal(
+    normalizeWindowsMarkdownLinkPaths('[查看截图](D:\\app\\.data\\run-assets\\r1\\screenshots\\a_b.png)'),
+    '[查看截图](D:/app/.data/run-assets/r1/screenshots/a_b.png)'
+  );
+
+  // 2. Relative `.data\...` and `screenshots\...` paths
+  assert.equal(
+    normalizeWindowsMarkdownLinkPaths('[查看](.data\\run-assets\\r1\\screenshots\\a.png) 和 ![图](screenshots\\shot_1.png)'),
+    '[查看](.data/run-assets/r1/screenshots/a.png) 和 ![图](screenshots/shot_1.png)'
+  );
+
+  // 3. Relative `.\` and `..\` paths
+  assert.equal(
+    normalizeWindowsMarkdownLinkPaths('[a](.\\screenshots\\foo.png) [b](..\\shots\\bar.png)'),
+    '[a](./screenshots/foo.png) [b](../shots/bar.png)'
+  );
+
+  // 4. UNC path
+  assert.equal(
+    normalizeWindowsMarkdownLinkPaths('[共享截图](\\\\server\\share\\screenshots\\a.png)'),
+    '[共享截图](//server/share/screenshots/a.png)'
+  );
+
+  // 5. Path containing balanced parentheses
+  assert.equal(
+    normalizeWindowsMarkdownLinkPaths('[查看截图](D:\\old\\.data\\run-assets\\r1\\screenshots\\shot(1).png)'),
+    '[查看截图](D:/old/.data/run-assets/r1/screenshots/shot(1).png)'
+  );
+
+  // 6. Standard quoted & parenthesized titles preserved verbatim (including backslashes inside titles)
+  assert.equal(
+    normalizeWindowsMarkdownLinkPaths('[查看截图](screenshots\\foo.png "截图 \\"标题\\"")'),
+    '[查看截图](screenshots/foo.png "截图 \\"标题\\"")'
+  );
+  assert.equal(
+    normalizeWindowsMarkdownLinkPaths("[查看](screenshots\\foo.png '截图\\说明')"),
+    "[查看](screenshots/foo.png '截图\\说明')"
+  );
+  assert.equal(
+    normalizeWindowsMarkdownLinkPaths('[查看](screenshots\\foo.png (截图\\说明))'),
+    '[查看](screenshots/foo.png (截图\\说明))'
+  );
+
+  // 7. Angle-bracket destination with quoted and parenthesized titles
+  assert.equal(
+    normalizeWindowsMarkdownLinkPaths('[查看](<D:\\old\\.data\\run-assets\\r1\\my shot.png> "标题")'),
+    '[查看](<D:/old/.data/run-assets/r1/my shot.png> "标题")'
+  );
+  assert.equal(
+    normalizeWindowsMarkdownLinkPaths('[查看](<D:\\old\\.data\\run-assets\\r1\\my shot.png> (标题))'),
+    '[查看](<D:/old/.data/run-assets/r1/my shot.png> (标题))'
+  );
+
+  // 8. https:// URLs, inline code spans, and fenced code blocks stay untouched
+  const preserved = [
+    '[官网](https://example.com/a\\b)',
+    '行内代码 `[查看](D:\\app\\.data\\a.png)` 不变',
+    '```md',
+    '[代码块](D:\\app\\.data\\a.png)',
+    '```',
+  ].join('\n');
+  assert.equal(normalizeWindowsMarkdownLinkPaths(preserved), preserved);
+});

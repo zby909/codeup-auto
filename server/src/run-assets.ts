@@ -381,3 +381,61 @@ export function hasUnsafeRunScreenshotsDir(runId: string): boolean {
   }
   return false;
 }
+
+/**
+ * Extracts a safe relative subpath inside THIS run's managed `run-assets/<runId>/` directory
+ * when a Markdown link or historical record references a path containing `run-assets/<runId>/...`
+ * (or `.data/<runId>/screenshots/...`) whose outer directory prefix was truncated/typo'd by an LLM
+ * or invalidated after moving/renaming the portable install directory.
+ *
+ * Security invariants:
+ * - Strictly requires `runId` to match `SAFE_RUN_ID_RE` and match THIS exact runId segment.
+ * - Never matches another run's ID or `private/` subtree.
+ * - Rejects empty tail, `..` traversal, Windows drive/ADS (`:`), or NUL bytes.
+ */
+export function extractSameRunAssetsRelativeSubpath(rawFilePath: string, runId: string): string | null {
+  if (!rawFilePath || !runId || !SAFE_RUN_ID_RE.test(runId)) return null;
+  if (rawFilePath.includes('\0')) return null;
+
+  const segments = rawFilePath.replace(/\\/g, '/').split('/').filter(Boolean);
+  if (segments.length < 3) return null;
+  // Reject parent traversal anywhere in the raw path (both before and after the run-assets marker)
+  if (segments.some((seg) => seg === '..')) return null;
+
+  const isWin = process.platform === 'win32';
+  const expectedRunId = isWin ? runId.toLowerCase() : runId;
+
+  let tailStartIdx = -1;
+  for (let i = 0; i <= segments.length - 3; i += 1) {
+    const segParent = isWin ? segments[i].toLowerCase() : segments[i];
+    const segRun = isWin ? segments[i + 1].toLowerCase() : segments[i + 1];
+    if (segParent === 'run-assets' && segRun === expectedRunId) {
+      tailStartIdx = i + 2;
+    }
+  }
+
+  // Fallback for truncated `.data/<runId>/screenshots/...` (strictly scoped to `screenshots/`)
+  if (tailStartIdx < 0 && segments.length >= 4) {
+    for (let i = 0; i <= segments.length - 4; i += 1) {
+      const segParent = isWin ? segments[i].toLowerCase() : segments[i];
+      const segRun = isWin ? segments[i + 1].toLowerCase() : segments[i + 1];
+      const segSub = isWin ? segments[i + 2].toLowerCase() : segments[i + 2];
+      if (segParent === '.data' && segRun === expectedRunId && segSub === 'screenshots') {
+        tailStartIdx = i + 2;
+      }
+    }
+  }
+
+  if (tailStartIdx < 0) return null;
+
+  const tail = segments.slice(tailStartIdx);
+  const cleanTail: string[] = [];
+  for (const seg of tail) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..' || seg.includes(':') || seg.includes('\0')) return null;
+    cleanTail.push(seg);
+  }
+  if (cleanTail.length === 0) return null;
+  if (cleanTail[0].toLowerCase() === 'private') return null;
+  return cleanTail.join('/');
+}

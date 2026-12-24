@@ -12,7 +12,9 @@ import {
 } from '../config.js';
 import {
   areAllSegmentsNonSymlinkDirs,
+  extractSameRunAssetsRelativeSubpath,
   getVerifiedRunAssetsDir,
+  getVerifiedRunScreenshotsDir,
   isLexicalPathInsideRoot,
   isPathInsideRoot,
 } from '../run-assets.js';
@@ -322,6 +324,11 @@ export function parseLocalFileHref(raw: string): ParsedLocalFileHref | null {
 
   s = s.trim();
   if (!s) return null;
+  // Reject Windows NTFS Alternate Data Streams (any colon outside the drive prefix `X:`)
+  if (process.platform === 'win32') {
+    const colonTarget = /^[A-Za-z]:/.test(s) ? s.slice(2) : s;
+    if (colonTarget.includes(':')) return null;
+  }
   return { filePath: s, line, col };
 }
 
@@ -362,6 +369,7 @@ export function resolveAllowedRunLocalFile(opts: {
   }
 
   const verifiedRunAssetsDir = getVerifiedRunAssetsDir(opts.runId);
+  const verifiedRunScreenshotsDir = getVerifiedRunScreenshotsDir(opts.runId);
   const resolvedRunAssetsRoot = path.resolve(RUN_ASSETS_DIR);
   const resolvedWorktreesRoot = path.resolve(WORKTREES_DIR);
   const blockedRoots = (opts.blockedRoots || []).filter(Boolean);
@@ -407,14 +415,26 @@ export function resolveAllowedRunLocalFile(opts: {
   const homeDir = os.homedir();
   const baseRoots = Array.from(
     new Set(
-      [
-        ...explicitWorkspaceRoots,
-        verifiedRunAssetsDir || '',
-        UPLOADS_DIR,
-        os.tmpdir(),
-        process.env.TEMP || '',
-        process.env.TMP || '',
-      ].filter((p) => Boolean(p && fs.existsSync(p)))
+      (opts.kind === 'image'
+        ? [
+            verifiedRunAssetsDir || '',
+            verifiedRunScreenshotsDir || '',
+            ...explicitWorkspaceRoots,
+            UPLOADS_DIR,
+            os.tmpdir(),
+            process.env.TEMP || '',
+            process.env.TMP || '',
+          ]
+        : [
+            ...explicitWorkspaceRoots,
+            verifiedRunAssetsDir || '',
+            verifiedRunScreenshotsDir || '',
+            UPLOADS_DIR,
+            os.tmpdir(),
+            process.env.TEMP || '',
+            process.env.TMP || '',
+          ]
+      ).filter((p) => Boolean(p && fs.existsSync(p)))
     )
   );
 
@@ -473,20 +493,20 @@ export function resolveAllowedRunLocalFile(opts: {
   let sawExistingOutsideRoot = false;
   let priorityDenyError = '';
 
-  for (const cand of candidates) {
-    if (!fs.existsSync(cand)) continue;
+  const evaluateCandidate = (cand: string): boolean => {
+    if (!fs.existsSync(cand)) return false;
     let realPath = '';
     try {
       realPath = fs.realpathSync(cand);
     } catch {
-      continue;
+      return false;
     }
     const resolvedCand = path.resolve(cand);
 
     // Priority deny 1: explicitly blocked workspace / container paths can NEVER be re-authorized by generic roots (e.g. os.tmpdir())
     if (isBlockedPath(resolvedCand, realPath)) {
       priorityDenyError = '安全限制：目标所在工作区未通过归属或安全校验，已拒绝访问';
-      continue;
+      return false;
     }
 
     // Priority deny 2: any path touching managed RUN_ASSETS_DIR MUST pass strict non-symlink verification for THIS run
@@ -500,10 +520,19 @@ export function resolveAllowedRunLocalFile(opts: {
         isPathInsideRoot(realPath, verifiedRunAssetsDir!);
       if (!parentSafe) {
         priorityDenyError = '安全限制：受管会话资产目录校验未通过或路径越界，已拒绝访问';
-        continue;
+        return false;
+      }
+      const relFromRunAssets = path.relative(
+        normalizePathForCompare(verifiedRunAssetsDir!),
+        normalizePathForCompare(realPath)
+      );
+      const firstRunAssetSeg = relFromRunAssets.split(/[\\/]/)[0]?.toLowerCase() || '';
+      if (firstRunAssetSeg === 'private') {
+        priorityDenyError = '安全限制：会话私有目录文件禁止直接访问';
+        return false;
       }
       matchedRealPath = realPath;
-      break;
+      return true;
     }
 
     // Priority deny 3: any path touching managed WORKTREES_DIR MUST belong to THIS run's explicitly validated workspaces
@@ -516,19 +545,49 @@ export function resolveAllowedRunLocalFile(opts: {
       );
       if (!insideExplicitWs) {
         priorityDenyError = '安全限制：目标受管工作区不属于当前会话或未通过归属校验，已拒绝访问';
-        continue;
+        return false;
       }
       matchedRealPath = realPath;
-      break;
+      return true;
     }
 
     const insideAllowed = allowedRoots.some((root) => isRealPathInsideRoot(realPath, root));
     if (!insideAllowed) {
       sawExistingOutsideRoot = true;
-      continue;
+      return false;
     }
     matchedRealPath = realPath;
-    break;
+    return true;
+  };
+
+  for (const cand of candidates) {
+    if (evaluateCandidate(cand)) break;
+  }
+
+  // Safe same-run re-anchoring fallback: if the literal path does not exist (and no security deny
+  // or outside-root hit occurred), recover paths whose outer install prefix was truncated/typo'd
+  // by an LLM or invalidated after moving the portable directory (e.g. `.../run-assets/<runId>/screenshots/a.png`).
+  if (!matchedRealPath && !priorityDenyError && !sawExistingOutsideRoot && verifiedRunAssetsDir) {
+    const resolvedLiteral = isAbs ? path.resolve(parsed.filePath) : '';
+    const anyCandidateHitsBlocked = candidates.some((cand) => isBlockedPath(path.resolve(cand)));
+    const literalInsideManagedOrBlocked =
+      anyCandidateHitsBlocked ||
+      (Boolean(resolvedLiteral) &&
+        (isLexicalPathInsideRoot(resolvedLiteral, resolvedRunAssetsRoot) ||
+          isLexicalPathInsideRoot(resolvedLiteral, resolvedWorktreesRoot) ||
+          isBlockedPath(resolvedLiteral)));
+    if (!literalInsideManagedOrBlocked) {
+      const reanchoredRel = extractSameRunAssetsRelativeSubpath(parsed.filePath, opts.runId);
+      if (reanchoredRel) {
+        const reanchoredCandidates = [path.resolve(verifiedRunAssetsDir, reanchoredRel)];
+        if (!reanchoredRel.includes('/') && verifiedRunScreenshotsDir) {
+          reanchoredCandidates.push(path.resolve(verifiedRunScreenshotsDir, reanchoredRel));
+        }
+        for (const cand of reanchoredCandidates) {
+          if (evaluateCandidate(cand)) break;
+        }
+      }
+    }
   }
 
   if (!matchedRealPath) {
