@@ -437,6 +437,570 @@ test('Storage GC preserves uploads referenced ONLY by unsynced run drafts and re
   assert.equal(fs.existsSync(draftDoc), false);
 });
 
+test('v0.6.4: PATCH /context atomic multi-tab deltas & base_user_notes 409 conflict, batch sanitizeRunsForClient, and run-assets screenshots preservation', async () => {
+  createUploadImage('mt-x.png');
+  createUploadImage('mt-y.png');
+  createUploadImage('mt-z.png');
+  createUploadAttachment('mt-doc1.md', 'doc1.md', 'one', true);
+  createUploadAttachment('mt-doc2.md', 'doc2.md', 'two', true);
+
+  const run = makeRun('mt-delta-run', {
+    repo_id: 'repo-bound-1',
+    status: 'completed',
+    user_notes: 'initial text',
+    user_images: JSON.stringify([{ filename: 'mt-x.png', name: 'x.png', size: 6, url: '/api/uploads/mt-x.png' }]),
+    user_attachments: '[]',
+  });
+
+  const { server, baseUrl } = await startTestServer();
+  try {
+    // 1. Two tabs concurrently append different images via `add_images` -> both preserved losslessly!
+    const [rTabA, rTabB] = await Promise.all([
+      fetch(`${baseUrl}/api/runs/${run.id}/context`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ add_images: [{ filename: 'mt-y.png', name: 'y.png' }] }),
+      }),
+      fetch(`${baseUrl}/api/runs/${run.id}/context`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ add_images: [{ filename: 'mt-z.png', name: 'z.png' }] }),
+      }),
+    ]);
+    assert.equal(rTabA.status, 200);
+    assert.equal(rTabB.status, 200);
+    const afterImgs = streamHub.sanitizeRunForClient(db.getRunById(run.id));
+    assert.deepEqual(
+      afterImgs.user_images.map((i) => i.filename).sort(),
+      ['mt-x.png', 'mt-y.png', 'mt-z.png'],
+      'concurrent add_images must never silently overwrite each other'
+    );
+
+    // 2. Atomic remove_image_filenames & add/remove attachments
+    const rRm = await fetch(`${baseUrl}/api/runs/${run.id}/context`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        remove_image_filenames: ['mt-x.png'],
+        add_attachments: [{ filename: 'mt-doc1.md' }, { filename: 'mt-doc2.md' }],
+      }),
+    });
+    assert.equal(rRm.status, 200);
+    const dRm = await rRm.json();
+    assert.deepEqual(
+      dRm.run.user_images.map((i) => i.filename).sort(),
+      ['mt-y.png', 'mt-z.png']
+    );
+    assert.deepEqual(
+      dRm.run.user_attachments.map((a) => a.filename).sort(),
+      ['mt-doc1.md', 'mt-doc2.md']
+    );
+
+    // 3. Text edit with matching base_user_notes succeeds even after image/attachment bumps
+    const rNotesB = await fetch(`${baseUrl}/api/runs/${run.id}/context`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_notes: 'Tab B edit', base_user_notes: 'initial text' }),
+    });
+    assert.equal(rNotesB.status, 200);
+
+    // 4. Stale Tab A text edit with outdated base_user_notes returns 409 conflict + latest run without clobbering Tab B
+    const rNotesA = await fetch(`${baseUrl}/api/runs/${run.id}/context`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_notes: 'Tab A edit', base_user_notes: 'initial text' }),
+    });
+    assert.equal(rNotesA.status, 409);
+    const dConflict = await rNotesA.json();
+    assert.equal(dConflict.conflict, true);
+    assert.equal(dConflict.run.user_notes, 'Tab B edit');
+    assert.equal(db.getRunById(run.id).user_notes, 'Tab B edit');
+
+    // 5. Batch sanitizeRunsForClient matches single sanitizeRunForClient
+    const batch = streamHub.sanitizeRunsForClient([db.getRunById(run.id)]);
+    assert.equal(batch.length, 1);
+    assert.deepEqual(batch[0], streamHub.sanitizeRunForClient(db.getRunById(run.id)));
+
+    // 6. Default Storage Cleanup preserves run-assets/<runId>/screenshots/ for active SQLite runs while pruning ephemeral children
+    const assetDir = path.join(config.RUN_ASSETS_DIR, run.id);
+    const shotsDir = path.join(assetDir, 'screenshots');
+    const tempImgsDir = path.join(assetDir, 'images');
+    fs.mkdirSync(shotsDir, { recursive: true });
+    fs.mkdirSync(tempImgsDir, { recursive: true });
+    const proofPng = path.join(shotsDir, '01-proof.png');
+    const tempPng = path.join(tempImgsDir, 'user-t1.png');
+    fs.writeFileSync(proofPng, Buffer.from([1, 2, 3, 4]));
+    fs.writeFileSync(tempPng, Buffer.from([5, 6, 7, 8]));
+
+    const cleanRes = await storageService.cleanupStorage({ runAssets: true });
+    assert.equal(cleanRes.removedRunAssets, 1);
+    assert.equal(fs.existsSync(tempPng), false, 'ephemeral run temp images should be pruned');
+    assert.equal(fs.existsSync(proofPng), true, 'run verification screenshots MUST be preserved while run exists');
+
+    // After deleting the run and aging past grace period, orphaned screenshots dir IS reclaimed
+    db.deleteRunRecord(run.id);
+    const oldTime = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    fs.utimesSync(assetDir, oldTime, oldTime);
+    const cleanAfterDel = await storageService.cleanupStorage({ runAssets: true });
+    assert.equal(cleanAfterDel.removedRunAssets, 1);
+    assert.equal(fs.existsSync(assetDir), false, 'orphaned run-assets dir should be cleaned after run deletion');
+
+    // 7. V064-01 (P0): Symlink / Windows Junction at `run-assets/<runId>` MUST NEVER be traversed or deleted!
+    const externalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-ext-victim-'));
+    const victimFile = path.join(externalDir, 'precious-data.txt');
+    fs.writeFileSync(victimFile, 'DO NOT DELETE ME', 'utf8');
+    const symlinkRun = makeRun('sym-asset-run', {
+      repo_id: 'repo-bound-1',
+      status: 'completed',
+    });
+    const symlinkAssetPath = path.join(config.RUN_ASSETS_DIR, symlinkRun.id);
+    fs.mkdirSync(config.RUN_ASSETS_DIR, { recursive: true });
+    fs.symlinkSync(externalDir, symlinkAssetPath, process.platform === 'win32' ? 'junction' : 'dir');
+    try {
+      const cleanSym = await storageService.cleanupStorage({ runAssets: true });
+      assert.equal(cleanSym.removedRunAssets, 0);
+      assert.equal(
+        fs.existsSync(victimFile),
+        true,
+        'external files behind a run-assets junction/symlink MUST NEVER be deleted'
+      );
+      assert.equal(fs.readFileSync(victimFile, 'utf8'), 'DO NOT DELETE ME');
+
+      // R2-01a: `cleanupRunDiskAssets` on a junctioned `<runId>` MUST NEVER traverse or delete external target!
+      contextSync.cleanupRunDiskAssets(symlinkRun.id);
+      assert.equal(fs.existsSync(victimFile), true, 'cleanupRunDiskAssets must NOT delete external target behind junction');
+
+      // Also verify an orphaned symlinked directory aged past 30-min grace period is NEVER followed or deleted
+      db.deleteRunRecord(symlinkRun.id);
+      try {
+        fs.utimesSync(externalDir, oldTime, oldTime);
+      } catch {
+        // ignore if OS disallows utimes on temp dir
+      }
+      const cleanOrphanSym = await storageService.cleanupStorage({ runAssets: true });
+      assert.equal(cleanOrphanSym.removedRunAssets, 0);
+      assert.equal(fs.lstatSync(symlinkAssetPath).isSymbolicLink(), true, 'orphan junction link itself stays untouched');
+      assert.equal(fs.existsSync(victimFile), true, 'orphaned junction/symlink target MUST stay untouched');
+    } finally {
+      try {
+        fs.unlinkSync(symlinkAssetPath);
+      } catch {
+        // ignore
+      }
+      fs.rmSync(externalDir, { recursive: true, force: true });
+    }
+
+    // 7b. R2-01b: Non-directory top-level orphan file in `run-assets/` aged past grace period MUST be protected
+    const strayTopFile = path.join(config.RUN_ASSETS_DIR, 'stray-note.txt');
+    fs.writeFileSync(strayTopFile, 'keep top-level non-dir file', 'utf8');
+    fs.utimesSync(strayTopFile, oldTime, oldTime);
+    try {
+      const scanStray = await storageService.getStorageOverview();
+      assert.equal(scanStray.runAssets.cleanableCount, 0, 'non-directory top-level run-assets entry must be protected');
+      assert.ok(scanStray.runAssets.protectedCount >= 1);
+      const cleanStray = await storageService.cleanupStorage({ runAssets: true });
+      assert.equal(cleanStray.removedRunAssets, 0);
+      assert.equal(fs.existsSync(strayTopFile), true, 'non-directory top-level file must NOT be deleted');
+    } finally {
+      try {
+        fs.unlinkSync(strayTopFile);
+      } catch {
+        // ignore
+      }
+    }
+
+    // 7c. R2-01c: Symlinked / Junctioned `RUN_ASSETS_DIR` ROOT ITSELF must block BOTH
+    //     `sweepStaleRunnerTempFiles()` AND `cleanupRunDiskAssets()` from deleting external subdirs!
+    const rootVictimBase = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-root-victim-'));
+    const rootFakeData = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-root-data-'));
+    const rootVictimRunDir = path.join(rootVictimBase, 'victim-run-1');
+    fs.mkdirSync(rootVictimRunDir, { recursive: true });
+    const rootVictimPrompt = path.join(rootVictimRunDir, 'pi-prompt-999.md');
+    const rootVictimData = path.join(rootVictimRunDir, 'precious.txt');
+    fs.writeFileSync(rootVictimPrompt, 'do not sweep outside root', 'utf8');
+    fs.writeFileSync(rootVictimData, 'do not delete outside root', 'utf8');
+    const linkedAssetsRoot = path.join(rootFakeData, 'run-assets');
+    // Pre-write valid .data-owner.json so child process boots cleanly and actually exercises cleanupRunDiskAssets()
+    const childDbPath = path.join(rootFakeData, 'workbench.db');
+    fs.writeFileSync(
+      path.join(rootFakeData, '.data-owner.json'),
+      JSON.stringify({ dbPath: childDbPath, createdAt: Date.now() }),
+      'utf8'
+    );
+    fs.symlinkSync(rootVictimBase, linkedAssetsRoot, process.platform === 'win32' ? 'junction' : 'dir');
+    try {
+      const sweepRes = contextSync.sweepStaleRunnerTempFiles(linkedAssetsRoot);
+      assert.equal(sweepRes.removed, 0, 'sweepStaleRunnerTempFiles must refuse symlinked/junctioned assetsRoot');
+      assert.equal(fs.existsSync(rootVictimPrompt), true, 'external temp file behind root junction must remain intact');
+
+      const distContextSyncUrl = pathToFileURL(path.join(distDir, 'runners/context-sync.js')).href;
+      execFileSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `const cs = await import(${JSON.stringify(distContextSyncUrl)}); cs.cleanupRunDiskAssets('victim-run-1');`,
+        ],
+        {
+          env: { ...process.env, CODEUP_DATA_DIR: rootFakeData, CODEUP_DB_PATH: childDbPath },
+          stdio: 'pipe',
+        }
+      );
+      assert.equal(
+        fs.existsSync(rootVictimData),
+        true,
+        'cleanupRunDiskAssets must NEVER delete external subdir when RUN_ASSETS_DIR root itself is a junction/symlink'
+      );
+    } finally {
+      try {
+        fs.unlinkSync(linkedAssetsRoot);
+      } catch {
+        // ignore
+      }
+      fs.rmSync(rootVictimBase, { recursive: true, force: true });
+      fs.rmSync(rootFakeData, { recursive: true, force: true });
+    }
+
+    // 7d. R3-01 (P0): Symlinked / Junctioned `PI_SESSIONS_DIR` & `UPLOADS_DIR` roots MUST NEVER traverse or delete external files!
+    const piExtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-pi-victim-'));
+    const upExtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-up-victim-'));
+    const batchFakeData = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-batch-roots-'));
+    const old26h = new Date(Date.now() - 26 * 60 * 60 * 1000);
+    const piVictimFile = path.join(piExtDir, 'stranger-session.jsonl');
+    const upVictimFile = path.join(upExtDir, 'stranger-upload.png');
+    fs.writeFileSync(piVictimFile, '{"keep":true}\n', 'utf8');
+    fs.writeFileSync(upVictimFile, Buffer.from([1, 2, 3, 4]));
+    fs.utimesSync(piVictimFile, old26h, old26h);
+    fs.utimesSync(upVictimFile, old26h, old26h);
+    const batchDbPath = path.join(batchFakeData, 'workbench.db');
+    fs.writeFileSync(
+      path.join(batchFakeData, '.data-owner.json'),
+      JSON.stringify({ dbPath: batchDbPath, createdAt: Date.now() }),
+      'utf8'
+    );
+    const linkedPiRoot = path.join(batchFakeData, 'pi-sessions');
+    const linkedUpRoot = path.join(batchFakeData, 'uploads');
+    fs.symlinkSync(piExtDir, linkedPiRoot, process.platform === 'win32' ? 'junction' : 'dir');
+    fs.symlinkSync(upExtDir, linkedUpRoot, process.platform === 'win32' ? 'junction' : 'dir');
+    try {
+      const distStorageUrl = pathToFileURL(path.join(distDir, 'storage/service.js')).href;
+      const out = execFileSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `const s = await import(${JSON.stringify(distStorageUrl)});
+           const ov = await s.getStorageOverview();
+           const res = await s.cleanupStorage({ piSessions: true, uploads: true });
+           console.log(JSON.stringify({ ovPi: ov.piSessions.count, ovUp: ov.uploads.count, res }));`,
+        ],
+        {
+          env: { ...process.env, CODEUP_DATA_DIR: batchFakeData, CODEUP_DB_PATH: batchDbPath },
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }
+      );
+      const parsed = JSON.parse(out.trim().split(/\r?\n/).pop());
+      assert.equal(parsed.ovPi, 0, 'junctioned PI_SESSIONS_DIR must scan 0 entries');
+      assert.equal(parsed.ovUp, 0, 'junctioned UPLOADS_DIR must scan 0 entries');
+      assert.equal(parsed.res.removedPiSessions, 0);
+      assert.equal(parsed.res.removedUploads, 0);
+      assert.ok(parsed.res.warnings.some((w) => /Pi 会话根目录/.test(w)));
+      assert.ok(parsed.res.warnings.some((w) => /上传素材根目录/.test(w)));
+      assert.equal(fs.existsSync(piVictimFile), true, 'external file behind PI_SESSIONS_DIR junction MUST remain intact');
+      assert.equal(fs.existsSync(upVictimFile), true, 'external file behind UPLOADS_DIR junction MUST remain intact');
+    } finally {
+      try {
+        fs.unlinkSync(linkedPiRoot);
+      } catch {
+        // ignore
+      }
+      try {
+        fs.unlinkSync(linkedUpRoot);
+      } catch {
+        // ignore
+      }
+      fs.rmSync(piExtDir, { recursive: true, force: true });
+      fs.rmSync(upExtDir, { recursive: true, force: true });
+      fs.rmSync(batchFakeData, { recursive: true, force: true });
+    }
+
+    // 7e. R3-02 (P1): Runtime asset writes (`copyUserImagesWithTracking` / `copyUserAttachmentsWithTracking`)
+    //     MUST reject symlinked/junctioned `images/` or `attachments/` subdirectories BEFORE writing!
+    const writeVictimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-write-victim-'));
+    const safeWriteRunId = `run-write-guard-${Date.now()}`;
+    const safeWriteRunDir = path.join(config.RUN_ASSETS_DIR, safeWriteRunId);
+    fs.mkdirSync(safeWriteRunDir, { recursive: true });
+    const linkedImgSubdir = path.join(safeWriteRunDir, 'images');
+    const linkedAttSubdir = path.join(safeWriteRunDir, 'attachments');
+    fs.symlinkSync(writeVictimDir, linkedImgSubdir, process.platform === 'win32' ? 'junction' : 'dir');
+    fs.symlinkSync(writeVictimDir, linkedAttSubdir, process.platform === 'win32' ? 'junction' : 'dir');
+    try {
+      const dummyImg = 'guard-img-test.png';
+      createUploadImage(dummyImg);
+      assert.throws(
+        () => contextSync.copyUserImagesWithTracking([dummyImg], safeWriteRunId, 't1'),
+        /安全拦截/
+      );
+      const dummyAtt = 'guard-att-test.md';
+      createUploadAttachment(dummyAtt, 'spec.md', '# guard');
+      assert.throws(
+        () => contextSync.copyUserAttachmentsWithTracking([dummyAtt], safeWriteRunId, 't1'),
+        /安全拦截/
+      );
+      assert.deepEqual(
+        fs.readdirSync(writeVictimDir),
+        [],
+        'no files may be written into external target behind symlinked images/attachments subdirs'
+      );
+    } finally {
+      try {
+        fs.unlinkSync(linkedImgSubdir);
+      } catch {
+        // ignore
+      }
+      try {
+        fs.unlinkSync(linkedAttSubdir);
+      } catch {
+        // ignore
+      }
+      fs.rmSync(safeWriteRunDir, { recursive: true, force: true });
+      fs.rmSync(writeVictimDir, { recursive: true, force: true });
+    }
+
+    // 7f. R4-01 (P0): Single-file `uploadsRouter` endpoints (GET / preview / POST image / POST file / DELETE)
+    //     MUST live-verify `UPLOADS_DIR` (both on startup-junction AND after runtime swap with ZERO stale cache!)
+    const upRouteExtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-uproute-victim-'));
+    const upRouteData = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-uproute-data-'));
+    const extPngPath = path.join(upRouteExtDir, 'stranger-pic.png');
+    const extMdPath = path.join(upRouteExtDir, 'stranger-doc.md');
+    fs.writeFileSync(extPngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]));
+    fs.writeFileSync(extMdPath, '# external secret doc', 'utf8');
+    const upRouteDbPath = path.join(upRouteData, 'workbench.db');
+    fs.writeFileSync(
+      path.join(upRouteData, '.data-owner.json'),
+      JSON.stringify({ dbPath: upRouteDbPath, createdAt: Date.now() }),
+      'utf8'
+    );
+    const upRouteDir = path.join(upRouteData, 'uploads');
+    fs.mkdirSync(upRouteDir, { recursive: true });
+    fs.writeFileSync(path.join(upRouteDir, 'legit-first.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    try {
+      const distUploadsRouterUrl = pathToFileURL(path.join(distDir, 'routes/uploads.js')).href;
+      const distSupplementsUrl = pathToFileURL(path.join(distDir, 'uploads/supplements.js')).href;
+      const script = `
+        import fs from 'node:fs';
+        import path from 'node:path';
+        import http from 'node:http';
+        import express from 'express';
+        const { uploadsRouter } = await import(${JSON.stringify(distUploadsRouterUrl)});
+        const sup = await import(${JSON.stringify(distSupplementsUrl)});
+        const app = express();
+        app.use(express.json({ limit: '5mb' }));
+        app.use('/api/uploads', uploadsRouter);
+        app.use((err, _req, res, _next) => {
+          res.status(err?.status || 500).json({ error: err?.message || 'err' });
+        });
+        const srv = http.createServer(app);
+        await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+        const base = 'http://127.0.0.1:' + srv.address().port;
+        try {
+          // 1) Warm up with legit real UPLOADS_DIR (proving no stale cache survives runtime swap!)
+          const beforeOk = Boolean(sup.resolveSafeImageUploadPath('legit-first.png'));
+          // 2) Replace UPLOADS_DIR at runtime with a Junction pointing to external victim dir
+          const uploadsDir = ${JSON.stringify(upRouteDir)};
+          const extDir = ${JSON.stringify(upRouteExtDir)};
+          fs.rmSync(uploadsDir, { recursive: true, force: true });
+          fs.symlinkSync(extDir, uploadsDir, process.platform === 'win32' ? 'junction' : 'dir');
+          const rGet = await fetch(base + '/api/uploads/stranger-pic.png');
+          const rPrev = await fetch(base + '/api/uploads/file/stranger-doc.md/preview');
+          const rDel = await fetch(base + '/api/uploads/stranger-pic.png', { method: 'DELETE' });
+          const rPostImg = await fetch(base + '/api/uploads/image', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ dataUrl: 'data:image/png;base64,iVBORw0KGgo=', name: 'x.png' }),
+          });
+          const rPostFile = await fetch(base + '/api/uploads/file', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: 'a.md', dataBase64: Buffer.from('# hi').toString('base64') }),
+          });
+          console.log(JSON.stringify({
+            beforeOk,
+            getStatus: rGet.status,
+            prevStatus: rPrev.status,
+            delStatus: rDel.status,
+            postImgStatus: rPostImg.status,
+            postFileStatus: rPostFile.status,
+          }));
+        } finally {
+          await new Promise((r) => srv.close(r));
+        }
+      `;
+      const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+        cwd: path.resolve(distDir, '..'),
+        env: { ...process.env, CODEUP_DATA_DIR: upRouteData, CODEUP_DB_PATH: upRouteDbPath },
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const r = JSON.parse(out.trim().split(/\r?\n/).pop());
+      assert.equal(r.beforeOk, true, 'real UPLOADS_DIR must work before swap');
+      assert.equal(r.getStatus, 403, 'GET behind swapped UPLOADS_DIR junction must return 403');
+      assert.equal(r.prevStatus, 404, 'preview behind swapped UPLOADS_DIR junction must return 404');
+      assert.equal(r.delStatus, 403, 'DELETE behind swapped UPLOADS_DIR junction must return 403');
+      assert.equal(r.postImgStatus, 403, 'POST /image behind swapped UPLOADS_DIR junction must return 403');
+      assert.equal(r.postFileStatus, 403, 'POST /file behind swapped UPLOADS_DIR junction must return 403');
+      assert.equal(fs.existsSync(extPngPath), true, 'external PNG behind UPLOADS_DIR junction must NEVER be deleted');
+      assert.equal(fs.readFileSync(extMdPath, 'utf8'), '# external secret doc');
+      assert.deepEqual(
+        fs.readdirSync(upRouteExtDir).sort(),
+        ['stranger-doc.md', 'stranger-pic.png'],
+        'external dir contents must remain completely unchanged'
+      );
+    } finally {
+      try {
+        fs.unlinkSync(upRouteDir);
+      } catch {
+        // ignore
+      }
+      fs.rmSync(upRouteExtDir, { recursive: true, force: true });
+      fs.rmSync(upRouteData, { recursive: true, force: true });
+    }
+
+    // 7g. R4-02 (P1): Final target file symlink / non-regular-file collision inside valid run-assets dir MUST be blocked!
+    const runAssetsMod = await import(pathToFileURL(path.join(distDir, 'run-assets.js')).href);
+    const workspacesMod = await import(pathToFileURL(path.join(distDir, 'runners/workspaces.js')).href);
+    const fileVictimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-file-victim-'));
+    const fileVictimTarget = path.join(fileVictimDir, 'protected-external.txt');
+    fs.writeFileSync(fileVictimTarget, 'ORIGINAL_EXTERNAL_CONTENT', 'utf8');
+    const finalFileRunId = `run-final-file-guard-${Date.now()}`;
+    const verifiedRunDir = runAssetsMod.ensureVerifiedRunAssetsSubdir(finalFileRunId);
+    const verifiedImgDir = runAssetsMod.ensureVerifiedRunAssetsSubdir(finalFileRunId, 'images');
+    const makeCollisionLink = (linkPath) => {
+      try {
+        fs.symlinkSync(fileVictimTarget, linkPath, 'file');
+      } catch {
+        // Windows non-elevated fallback: directory junction is still a real symlink (`lstat.isSymbolicLink() === true`)
+        fs.symlinkSync(fileVictimDir, linkPath, 'junction');
+      }
+    };
+    const wsLinkPath = path.join(verifiedRunDir, 'workspace.code-workspace');
+    const piPromptLinkPath = path.join(verifiedRunDir, 'pi-prompt-1.md');
+    const agyPlanLinkPath = path.join(verifiedRunDir, 'agy-plan-settings.json');
+    const imgDestLinkPath = path.join(verifiedImgDir, 't1-1-guard-img-test.png');
+    makeCollisionLink(wsLinkPath);
+    makeCollisionLink(piPromptLinkPath);
+    makeCollisionLink(agyPlanLinkPath);
+    makeCollisionLink(imgDestLinkPath);
+    try {
+      const dummyImg2 = 'guard-img-test.png';
+      createUploadImage(dummyImg2);
+      assert.throws(
+        () => runAssetsMod.writeVerifiedRunAssetFile(verifiedRunDir, 'pi-prompt-1.md', 'overwrite'),
+        /安全拦截/
+      );
+      assert.throws(
+        () => runAssetsMod.writeVerifiedRunAssetFile(verifiedRunDir, 'agy-plan-settings.json', '{}'),
+        /安全拦截/
+      );
+      assert.throws(
+        () => contextSync.copyUserImagesWithTracking([dummyImg2], finalFileRunId, 't1'),
+        /安全拦截/
+      );
+      const fakeWsRun = makeRun(finalFileRunId, {
+        repo_id: 'repo-bound-1',
+        worktree_path: verifiedRunDir,
+        status: 'waiting_review',
+      });
+      assert.throws(() => workspacesMod.generateRunVsCodeWorkspaceFile(fakeWsRun), /安全拦截/);
+      assert.equal(
+        fs.readFileSync(fileVictimTarget, 'utf8'),
+        'ORIGINAL_EXTERNAL_CONTENT',
+        'external file behind target symlink MUST NEVER be overwritten'
+      );
+    } finally {
+      for (const lp of [wsLinkPath, piPromptLinkPath, agyPlanLinkPath, imgDestLinkPath]) {
+        try {
+          fs.unlinkSync(lp);
+        } catch {
+          // ignore
+        }
+      }
+      fs.rmSync(verifiedRunDir, { recursive: true, force: true });
+      fs.rmSync(fileVictimDir, { recursive: true, force: true });
+    }
+
+    // 7h. R5-02 + P2-22: Codex / Pi async read & REAL delayed-retry unlink MUST live-verify managed dir on EVERY retry!
+    const detectMod = await import(pathToFileURL(path.join(distDir, 'runners/detect.js')).href);
+    const asyncExtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-r502-victim-'));
+    const asyncExtCodexFile = path.join(asyncExtDir, 'codex-last-1-999.txt');
+    fs.writeFileSync(asyncExtCodexFile, 'EXTERNAL_SECRET_FILE', 'utf8');
+    const r502RunId = `run-r502-async-${Date.now()}`;
+    const r502RunDir = runAssetsMod.ensureVerifiedRunAssetsSubdir(r502RunId);
+    const codexFname = 'codex-last-1-999.txt';
+    const legitCodexPath = runAssetsMod.prepareVerifiedRunAssetFilePath(r502RunId, codexFname);
+    fs.writeFileSync(legitCodexPath, 'legit codex summary', 'utf8');
+    assert.equal(runAssetsMod.readVerifiedRunAssetText(r502RunId, codexFname), 'legit codex summary');
+    try {
+      // P2-22: Attempt 1 passes verification on REAL dir, hits transient EBUSY (scheduling delayed retry!),
+      // then run dir is swapped to a Junction BEFORE the delayed retry fires!
+      let verifyCalls = 0;
+      let unlinkCalls = 0;
+      const firstResult = detectMod.removeFileWithRetry(legitCodexPath, {
+        scheduleRetries: true,
+        retryDelaysMs: [15],
+        verifyBeforeUnlink: () => {
+          verifyCalls += 1;
+          return runAssetsMod.resolveVerifiedRunAssetFilePath(r502RunId, codexFname);
+        },
+        unlinkFn: () => {
+          unlinkCalls += 1;
+          throw Object.assign(new Error('simulated Windows file lock'), { code: 'EBUSY' });
+        },
+      });
+      assert.equal(firstResult, false, 'attempt 1 EBUSY must return false and schedule delayed retry');
+      assert.equal(verifyCalls, 1);
+      assert.equal(unlinkCalls, 1);
+
+      // Swap parent run dir to a Junction pointing to external dir BEFORE the 15ms retry timer fires!
+      fs.rmSync(r502RunDir, { recursive: true, force: true });
+      fs.symlinkSync(asyncExtDir, r502RunDir, process.platform === 'win32' ? 'junction' : 'dir');
+
+      assert.equal(
+        runAssetsMod.readVerifiedRunAssetText(r502RunId, codexFname),
+        null,
+        'R5-02: readVerifiedRunAssetText MUST refuse to read file when run dir was swapped to Junction'
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(
+        verifyCalls,
+        2,
+        'P2-22: delayed retry timer MUST actually fire and re-invoke verifyBeforeUnlink'
+      );
+      assert.equal(
+        unlinkCalls,
+        1,
+        'P2-22: attempt 2 verification returned null, so unlinkFn MUST NOT be called again'
+      );
+      assert.equal(
+        fs.existsSync(asyncExtCodexFile),
+        true,
+        'R5-02: removeFileWithRetry delayed retry MUST NEVER delete external file behind swapped Junction'
+      );
+      assert.equal(fs.readFileSync(asyncExtCodexFile, 'utf8'), 'EXTERNAL_SECRET_FILE');
+    } finally {
+      try {
+        fs.unlinkSync(r502RunDir);
+      } catch {
+        // ignore
+      }
+      fs.rmSync(asyncExtDir, { recursive: true, force: true });
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('Legacy v0.6.2 -> v0.6.3 atomic DB migration pins run supplements & text baseline and stays idempotent on restart', () => {
   const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-legacy-v062-'));
   try {

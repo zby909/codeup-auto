@@ -105,18 +105,36 @@ export function UpdateModal({
   }, [open]);
 
   const sawServerDownRef = useRef(false);
+  const initialServerPidRef = useRef<number | null>(null);
+  const pollInFlightRef = useRef(false);
   const updateInfoRef = useRef(updateInfo);
   updateInfoRef.current = updateInfo;
   const updateJobRef = useRef(updateJob);
   updateJobRef.current = updateJob;
 
-  // Reset transient reconnecting lock whenever modal closes
+  // Capture initial backend PID when modal opens so fast restarts (between 1s poll ticks)
+  // are still detected reliably via PID change on `/api/health`.
   useEffect(() => {
     if (!open) {
       sawServerDownRef.current = false;
+      initialServerPidRef.current = null;
+      pollInFlightRef.current = false;
       setReconnecting(false);
       setReconnectTimedOut(false);
+      return;
     }
+    let cancelled = false;
+    void api
+      .healthCheck()
+      .then((h) => {
+        if (!cancelled && typeof h.pid === 'number') {
+          initialServerPidRef.current = h.pid;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [open]);
 
   // Refresh version metadata once manual-restart update transitions to completed (not cancelled by phase change)
@@ -145,7 +163,7 @@ export function UpdateModal({
     let statusFailCount = 0;
 
     const timer = setInterval(() => {
-      if (cancelled) return;
+      if (cancelled || pollInFlightRef.current) return;
       const curPhase = updateJobRef.current?.phase;
       if (curPhase === 'restarting' || sawServerDownRef.current) {
         setReconnecting(true);
@@ -158,35 +176,79 @@ export function UpdateModal({
           setLocalError('等待服务重启超时（已超过 60 秒）。请检查工作台后端窗口是否仍在运行，或手动刷新页面重试。');
           return;
         }
+        pollInFlightRef.current = true;
         void api
           .healthCheck()
-          .then(() => {
+          .then((h) => {
             if (cancelled) return;
-            // Wait until the server actually dropped and came back (or >= 5s fallback if restart completed between ticks)
-            if (sawServerDownRef.current || restartAttempts >= 5) {
+            const pidChanged =
+              initialServerPidRef.current !== null &&
+              typeof h.pid === 'number' &&
+              h.pid !== initialServerPidRef.current;
+            // When initial PID is known, require a REAL PID change (prevent transient network blips from
+            // prematurely reloading the same un-restarted backend); fall back only if PID wasn't captured.
+            const confirmedRestart =
+              initialServerPidRef.current !== null
+                ? pidChanged
+                : sawServerDownRef.current || restartAttempts >= 5;
+            if (confirmedRestart) {
               clearInterval(timer);
               sawServerDownRef.current = false;
               setReconnecting(false);
               window.location.reload();
+            } else if (curPhase !== 'restarting' && sawServerDownRef.current) {
+              // Backend answered with the SAME PID after a transient poll error -> recover back to status polling
+              sawServerDownRef.current = false;
+              statusFailCount = 0;
+              setReconnecting(false);
             }
           })
           .catch(() => {
             sawServerDownRef.current = true;
+          })
+          .finally(() => {
+            pollInFlightRef.current = false;
           });
         return;
       }
 
+      pollInFlightRef.current = true;
       void api
         .getUpdateStatus()
-        .then((res) => {
+        .then(async (res) => {
           if (cancelled) return;
           statusFailCount = 0;
           if (sawServerDownRef.current) {
-            clearInterval(timer);
-            sawServerDownRef.current = false;
-            setReconnecting(false);
-            window.location.reload();
-            return;
+            const h = await api.healthCheck().catch(() => null);
+            if (cancelled) return;
+            const pidChanged =
+              initialServerPidRef.current !== null &&
+              typeof h?.pid === 'number' &&
+              h.pid !== initialServerPidRef.current;
+            if (pidChanged || initialServerPidRef.current === null) {
+              clearInterval(timer);
+              sawServerDownRef.current = false;
+              setReconnecting(false);
+              window.location.reload();
+              return;
+            }
+          }
+          // If a busy update phase suddenly jumped to `idle`, the backend may have completed a fast
+          // restart between poll ticks (new process starts with `phase: 'idle'`). Verify via PID!
+          if (res.job.phase === 'idle' && curPhase && BUSY_PHASES.includes(curPhase)) {
+            const h = await api.healthCheck().catch(() => null);
+            if (cancelled) return;
+            if (
+              initialServerPidRef.current !== null &&
+              typeof h?.pid === 'number' &&
+              h.pid !== initialServerPidRef.current
+            ) {
+              clearInterval(timer);
+              sawServerDownRef.current = false;
+              setReconnecting(false);
+              window.location.reload();
+              return;
+            }
           }
           onUpdateState(updateInfoRef.current, res.job);
           if (res.job.phase === 'completed' || res.job.phase === 'failed') {
@@ -201,6 +263,9 @@ export function UpdateModal({
             sawServerDownRef.current = true;
             setReconnecting(true);
           }
+        })
+        .finally(() => {
+          pollInFlightRef.current = false;
         });
     }, 1000);
 
@@ -239,6 +304,12 @@ export function UpdateModal({
     setReconnecting(false);
     setReconnectTimedOut(false);
     try {
+      if (initialServerPidRef.current === null) {
+        const h = await api.healthCheck().catch(() => null);
+        if (typeof h?.pid === 'number') {
+          initialServerPidRef.current = h.pid;
+        }
+      }
       const res = await api.applyUpdate();
       onUpdateState(updateInfo, res.job);
     } catch (e) {
@@ -534,10 +605,11 @@ export function UpdateModal({
               disabled={
                 !updateInfo?.configured ||
                 Boolean(updateInfo.error) ||
+                Boolean(updateInfo.isDowngradeTarget) ||
                 starting ||
                 isBusy ||
                 activeRunCount > 0 ||
-                (!updateInfo.hasUpdate && updateJob?.phase !== 'failed')
+                !updateInfo.hasUpdate
               }
               onClick={() => void handleApply()}
               className="btn-jdix-primary px-4 py-1.5 text-xs"

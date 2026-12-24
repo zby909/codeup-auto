@@ -208,6 +208,9 @@ const RunComposer = memo(function RunComposer({
   const [sending, setSending] = useState<
     'send' | 'queue' | 'steer' | 'interject' | 'interject_interrupt' | null
   >(null);
+  const sendTokenRef = useRef(0);
+  const actionTokenRef = useRef(0);
+  const queueActionTokenRef = useRef(0);
   const [busyQueueId, setBusyQueueId] = useState<string | null>(null);
   const [aborting, setAborting] = useState(false);
   const [resumingCross, setResumingCross] = useState(false);
@@ -233,18 +236,25 @@ const RunComposer = memo(function RunComposer({
     };
   }, []);
 
-  // Isolate unsent follow-up drafts per run.id across run switches AND tab/component unmounts
+  // Isolate unsent follow-up drafts per run.id across run switches AND reset transient busy locks
   useEffect(() => {
     if (activeDraftRunIdRef.current !== run.id) {
       saveComposerDraft(activeDraftRunIdRef.current, latestDraftRef.current);
       activeDraftRunIdRef.current = run.id;
+      sendTokenRef.current += 1;
+      actionTokenRef.current += 1;
+      queueActionTokenRef.current += 1;
       const saved = composerDraftsByRun.get(run.id);
       const nextText = saved?.text || '';
       const nextImages = saved?.images || [];
       latestDraftRef.current = { text: nextText, images: nextImages };
       setFollowup(nextText);
       setFollowupImages(nextImages);
+      setSending(null);
       setBusyQueueId(null);
+      setAborting(false);
+      setResumingCross(false);
+      setRecreatingWorktree(false);
       setErr('');
     }
   }, [run.id]);
@@ -354,16 +364,20 @@ const RunComposer = memo(function RunComposer({
 
   const handleAbort = async () => {
     if (aborting) return;
+    const reqRunId = run.id;
+    const myActionToken = ++actionTokenRef.current;
     setAborting(true);
     setErr('');
     try {
       await onAbort();
     } catch (e) {
-      if (isMountedRef.current) {
+      if (isMountedRef.current && activeDraftRunIdRef.current === reqRunId) {
         setErr(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (isMountedRef.current) setAborting(false);
+      if (isMountedRef.current && actionTokenRef.current === myActionToken) {
+        setAborting(false);
+      }
     }
   };
   const willSwitchRunner = nextRunner !== run.runner;
@@ -390,6 +404,7 @@ const RunComposer = memo(function RunComposer({
     }
     const reqRunId = run.id;
     const sentVersion = draftVersionRef.current;
+    const mySendToken = ++sendTokenRef.current;
     setSending(interruptCurrent ? 'interject_interrupt' : 'interject');
     setErr('');
     try {
@@ -401,13 +416,17 @@ const RunComposer = memo(function RunComposer({
       if (activeDraftRunIdRef.current !== reqRunId || draftVersionRef.current === sentVersion) {
         clearComposerDraft(reqRunId);
       }
-      onAfterSend();
+      if (activeDraftRunIdRef.current === reqRunId) {
+        onAfterSend();
+      }
     } catch (e) {
       if (activeDraftRunIdRef.current === reqRunId) {
         setErr(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      setSending(null);
+      if (isMountedRef.current && sendTokenRef.current === mySendToken) {
+        setSending(null);
+      }
     }
   };
 
@@ -502,6 +521,7 @@ const RunComposer = memo(function RunComposer({
     if (!payload) return;
     const reqRunId = run.id;
     const sentVersion = draftVersionRef.current;
+    const mySendToken = ++sendTokenRef.current;
     setSending('send');
     setErr('');
     try {
@@ -520,7 +540,7 @@ const RunComposer = memo(function RunComposer({
         setErr(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (activeDraftRunIdRef.current === reqRunId) {
+      if (isMountedRef.current && sendTokenRef.current === mySendToken) {
         setSending(null);
       }
     }
@@ -532,6 +552,7 @@ const RunComposer = memo(function RunComposer({
     if (!payload) return;
     const reqRunId = run.id;
     const sentVersion = draftVersionRef.current;
+    const mySendToken = ++sendTokenRef.current;
     setSending('queue');
     setErr('');
     try {
@@ -548,7 +569,7 @@ const RunComposer = memo(function RunComposer({
         setErr(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (activeDraftRunIdRef.current === reqRunId) {
+      if (isMountedRef.current && sendTokenRef.current === mySendToken) {
         setSending(null);
       }
     }
@@ -560,6 +581,7 @@ const RunComposer = memo(function RunComposer({
     if (!payload) return;
     const reqRunId = run.id;
     const sentVersion = draftVersionRef.current;
+    const mySendToken = ++sendTokenRef.current;
     setSending('steer');
     setErr('');
     try {
@@ -582,7 +604,7 @@ const RunComposer = memo(function RunComposer({
         setErr(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (activeDraftRunIdRef.current === reqRunId) {
+      if (isMountedRef.current && sendTokenRef.current === mySendToken) {
         setSending(null);
       }
     }
@@ -591,19 +613,28 @@ const RunComposer = memo(function RunComposer({
   const handleRunQueuedItemNow = async (itemId: string) => {
     if (!onRunQueuedNow || !run) return;
     const reqRunId = run.id;
+    const myQueueToken = ++queueActionTokenRef.current;
     setBusyQueueId(itemId);
     setErr('');
     try {
       await onRunQueuedNow(itemId);
-      if (activeDraftRunIdRef.current === reqRunId) {
+      if (
+        isMountedRef.current &&
+        activeDraftRunIdRef.current === reqRunId &&
+        queueActionTokenRef.current === myQueueToken
+      ) {
         onAfterSend();
       }
     } catch (e) {
-      if (activeDraftRunIdRef.current === reqRunId) {
+      if (
+        isMountedRef.current &&
+        activeDraftRunIdRef.current === reqRunId &&
+        queueActionTokenRef.current === myQueueToken
+      ) {
         setErr(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (activeDraftRunIdRef.current === reqRunId) {
+      if (isMountedRef.current && queueActionTokenRef.current === myQueueToken) {
         setBusyQueueId(null);
       }
     }
@@ -612,6 +643,7 @@ const RunComposer = memo(function RunComposer({
   const handleEditQueuedItem = async (item: QueuedFollowupItem) => {
     if (!onRemoveQueued || !run) return;
     const reqRunId = run.id;
+    const myQueueToken = ++queueActionTokenRef.current;
     setBusyQueueId(item.id);
     setErr('');
     try {
@@ -641,6 +673,7 @@ const RunComposer = memo(function RunComposer({
         });
         return;
       }
+      // Always restore the already-removed queued message/images into the active run's draft so nothing is lost
       draftVersionRef.current += 1;
       setFollowup((prev) => (prev.trim() ? `${removed.message}\n${prev}` : removed.message));
       if (removed.userImageFiles && removed.userImageFiles.length > 0) {
@@ -660,26 +693,33 @@ const RunComposer = memo(function RunComposer({
           return [...restored, ...prev];
         });
       }
-      if (
-        removed.mode ||
-        removed.runner ||
-        removed.model !== undefined ||
-        removed.effort !== undefined ||
-        removed.permissionMode
-      ) {
-        userTouchedConfigRef.current = true;
+      // Only overwrite composer config (mode/runner/model/effort/perm) when this action token is still current
+      if (queueActionTokenRef.current === myQueueToken) {
+        if (
+          removed.mode ||
+          removed.runner ||
+          removed.model !== undefined ||
+          removed.effort !== undefined ||
+          removed.permissionMode
+        ) {
+          userTouchedConfigRef.current = true;
+        }
+        if (removed.mode) setNextMode(removed.mode);
+        if (removed.runner) setNextRunner(removed.runner);
+        if (removed.model !== undefined) setNextModel(removed.model);
+        if (removed.effort !== undefined) setNextEffort(removed.effort);
+        if (removed.permissionMode) setNextPerm(removed.permissionMode);
       }
-      if (removed.mode) setNextMode(removed.mode);
-      if (removed.runner) setNextRunner(removed.runner);
-      if (removed.model !== undefined) setNextModel(removed.model);
-      if (removed.effort !== undefined) setNextEffort(removed.effort);
-      if (removed.permissionMode) setNextPerm(removed.permissionMode);
     } catch (e) {
-      if (activeDraftRunIdRef.current === reqRunId) {
+      if (
+        isMountedRef.current &&
+        activeDraftRunIdRef.current === reqRunId &&
+        queueActionTokenRef.current === myQueueToken
+      ) {
         setErr(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (activeDraftRunIdRef.current === reqRunId) {
+      if (isMountedRef.current && queueActionTokenRef.current === myQueueToken) {
         setBusyQueueId(null);
       }
     }
@@ -688,16 +728,21 @@ const RunComposer = memo(function RunComposer({
   const handleDeleteQueuedItem = async (itemId: string) => {
     if (!onRemoveQueued || !run) return;
     const reqRunId = run.id;
+    const myQueueToken = ++queueActionTokenRef.current;
     setBusyQueueId(itemId);
     setErr('');
     try {
       await onRemoveQueued(itemId);
     } catch (e) {
-      if (activeDraftRunIdRef.current === reqRunId) {
+      if (
+        isMountedRef.current &&
+        activeDraftRunIdRef.current === reqRunId &&
+        queueActionTokenRef.current === myQueueToken
+      ) {
         setErr(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      if (activeDraftRunIdRef.current === reqRunId) {
+      if (isMountedRef.current && queueActionTokenRef.current === myQueueToken) {
         setBusyQueueId(null);
       }
     }
@@ -839,6 +884,7 @@ const RunComposer = memo(function RunComposer({
                     disabled={recreatingWorktree || Boolean(sending)}
                     onClick={async () => {
                       const reqRunId = run.id;
+                      const myActionToken = ++actionTokenRef.current;
                       setRecreatingWorktree(true);
                       setErr('');
                       try {
@@ -851,7 +897,9 @@ const RunComposer = memo(function RunComposer({
                           setErr(e instanceof Error ? e.message : String(e));
                         }
                       } finally {
-                        setRecreatingWorktree(false);
+                        if (isMountedRef.current && actionTokenRef.current === myActionToken) {
+                          setRecreatingWorktree(false);
+                        }
                       }
                     }}
                     className="btn-primary px-3.5 py-1.5 text-xs shrink-0"
@@ -903,15 +951,23 @@ const RunComposer = memo(function RunComposer({
                     type="button"
                     disabled={resumingCross || Boolean(sending)}
                     onClick={async () => {
+                      const reqRunId = run.id;
+                      const myActionToken = ++actionTokenRef.current;
                       setResumingCross(true);
                       setErr('');
                       try {
                         await onResumeCrossReview();
-                        onAfterSend();
+                        if (activeDraftRunIdRef.current === reqRunId) {
+                          onAfterSend();
+                        }
                       } catch (e) {
-                        setErr(e instanceof Error ? e.message : String(e));
+                        if (activeDraftRunIdRef.current === reqRunId) {
+                          setErr(e instanceof Error ? e.message : String(e));
+                        }
                       } finally {
-                        setResumingCross(false);
+                        if (isMountedRef.current && actionTokenRef.current === myActionToken) {
+                          setResumingCross(false);
+                        }
                       }
                     }}
                     className="btn-primary px-3 py-1.5 text-xs shrink-0"
@@ -1832,8 +1888,9 @@ export const RunStreamPane = memo(function RunStreamPane({
     return '';
   }, [streamingDelta?.label, run?.status, events]);
 
+  // Compute lightbox gallery lazily ONLY while the lightbox is actually open (0ms cost during streaming!)
   const lightboxItems = useMemo<LightboxImageItem[]>(() => {
-    if (!run?.id) return [];
+    if (!previewImg || !run?.id) return [];
     const items: LightboxImageItem[] = [];
     const seen = new Set<string>();
     const pushUnique = (src: string, caption?: string) => {
@@ -1863,7 +1920,7 @@ export const RunStreamPane = memo(function RunStreamPane({
       }
     }
     return items;
-  }, [run?.id, events, streamingText]);
+  }, [previewImg, run?.id, events, streamingText]);
 
   const wasCrossInterrupted = useMemo(() => {
     if (!run || (run.status !== 'aborted' && run.status !== 'failed')) return false;
@@ -2524,21 +2581,22 @@ export const RunStreamPane = memo(function RunStreamPane({
 
       {/* Persisted Filed Bugs Traceability Bar (current run + historical workitem bugs) */}
       {(() => {
-        const currentBugIds = new Set(runBugs.map((b) => b.bug_id));
+        const ownRunBugs = run?.id ? runBugs.filter((b) => b.run_id === run.id) : [];
+        const currentBugIds = new Set(ownRunBugs.map((b) => b.bug_id));
         const historicalBugs = workitemBugs.filter((b) => !currentBugIds.has(b.bug_id));
-        if (runBugs.length === 0 && historicalBugs.length === 0) return null;
+        if (ownRunBugs.length === 0 && historicalBugs.length === 0) return null;
         return (
           <div
             data-testid="run-filed-bugs-bar"
             className="px-2.5 md:px-4 py-1.5 border-b border-[#E4E4E7] bg-[#FAFAFA] flex items-center gap-2 flex-wrap text-[11px] shrink-0"
           >
-            {runBugs.length > 0 && (
+            {ownRunBugs.length > 0 && (
               <div className="flex items-center gap-1.5 flex-wrap">
                 <span className="inline-flex items-center gap-1 text-rose-700 font-medium shrink-0">
                   <Bug className="w-3 h-3" />
-                  <span>本次已提 ({runBugs.length})</span>
+                  <span>本次已提 ({ownRunBugs.length})</span>
                 </span>
-                {runBugs.map((b) => (
+                {ownRunBugs.map((b) => (
                   <a
                     key={`${b.run_id}-${b.bug_id}`}
                     href={b.web_url || '#'}
@@ -2557,7 +2615,7 @@ export const RunStreamPane = memo(function RunStreamPane({
             {historicalBugs.length > 0 && (
               <div className="flex items-center gap-1.5 flex-wrap">
                 <span className="text-[#71717A] font-medium shrink-0">
-                  {runBugs.length > 0 ? '· 历史已提' : '历史已提缺陷'} ({historicalBugs.length})
+                  {ownRunBugs.length > 0 ? '· 历史已提' : '历史已提缺陷'} ({historicalBugs.length})
                 </span>
                 {historicalBugs.slice(0, 5).map((b) => (
                   <a
@@ -2596,6 +2654,21 @@ export const RunStreamPane = memo(function RunStreamPane({
         <div
           ref={scrollContainerRef}
           onScroll={handleScroll}
+          onTouchStart={() => {
+            // Immediately yield programmatic scroll guard so mobile touch swipe-up never gets yanked back
+            programmaticScrollUntilRef.current = 0;
+          }}
+          onLoadCapture={(e) => {
+            if (!visible || !autoScrollRef.current) return;
+            const target = e.target as HTMLElement | null;
+            if (target?.tagName === 'IMG') {
+              const el = scrollContainerRef.current;
+              if (el && el.scrollHeight > 0) {
+                programmaticScrollUntilRef.current = Date.now() + 120;
+                el.scrollTop = el.scrollHeight;
+              }
+            }
+          }}
           onWheel={(e) => {
             if (e.deltaY < 0) {
               programmaticScrollUntilRef.current = 0;

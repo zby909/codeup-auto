@@ -68,7 +68,12 @@ import {
   steeredAbortHandles,
   steeringRuns,
 } from './runtime-state.js';
-import { broadcastToRun, recordAndEmit, updateAndBroadcastRun } from './stream-hub.js';
+import {
+  broadcastStreamDelta,
+  broadcastToRun,
+  recordAndEmit,
+  updateAndBroadcastRun,
+} from './stream-hub.js';
 import type { PermissionMode, RunMode, RunnerType, RunningHandle } from './types.js';
 import {
   getEffectiveWorkspacePath,
@@ -561,6 +566,34 @@ async function launchCrossReviewLoop(
   let updated!: RunRecord;
   let aborted = false;
   let resteerRequested = false;
+  const crossAbortController = new AbortController();
+  const raceCrossAbort = <T,>(promise: Promise<T>, fallback: T): Promise<T> => {
+    if (aborted || crossAbortController.signal.aborted) {
+      promise.catch(() => {});
+      return Promise.resolve(fallback);
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        cleanup();
+        resolve(fallback);
+      };
+      const cleanup = () => {
+        crossAbortController.signal.removeEventListener('abort', onAbort);
+      };
+      crossAbortController.signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (val) => {
+          cleanup();
+          resolve(val);
+        },
+        (err) => {
+          cleanup();
+          if (aborted || crossAbortController.signal.aborted) resolve(fallback);
+          else reject(err);
+        }
+      );
+    });
+  };
   let currentChild: RunningHandle | null = null;
   let resolveLoopDone!: (r: { exitCode: number; summary: string; error?: string }) => void;
   let compositeHandle!: RunningHandle;
@@ -761,6 +794,7 @@ async function launchCrossReviewLoop(
       abort: () => {
         aborted = true;
         resteerRequested = false;
+        crossAbortController.abort();
         currentChild?.abort();
       },
       done: loopDone,
@@ -1086,7 +1120,7 @@ async function launchCrossReviewLoop(
             if (t.actualModel) actualModel = t.actualModel;
           },
           onStreamDelta: (chunk) => {
-            broadcastToRun(existing.id, 'stream_delta', {
+            broadcastStreamDelta(existing.id, {
               ...chunk,
               actor: cfg.actor,
               runner: cfg.runner,
@@ -1101,7 +1135,7 @@ async function launchCrossReviewLoop(
         currentChild = handle;
         const res = await handle.done;
         currentChild = null;
-        broadcastToRun(existing.id, 'stream_delta', { done: true, crossSessionId });
+        broadcastStreamDelta(existing.id, { done: true, crossSessionId });
 
         let readonlyViolationMsg = '';
         if (isCoderWriteStep) {
@@ -1166,8 +1200,11 @@ async function launchCrossReviewLoop(
       const [workitem, repo] = await Promise.all([
         isUncommittedScope
           ? Promise.resolve(null)
-          : resolveTaskWorkitemDetail(existing.workitem_id, { includeActivities: false }).catch(
-              () => null
+          : raceCrossAbort(
+              resolveTaskWorkitemDetail(existing.workitem_id, { includeActivities: false }).catch(
+                () => null
+              ),
+              null
             ),
         Promise.resolve(getRepoById(existing.repo_id) || null),
       ]);
@@ -1201,11 +1238,34 @@ async function launchCrossReviewLoop(
       const yunxiaoReviewImagePaths =
         !isUncommittedScope && workitem
           ? (
-              await saveWorkitemImagesWithTracking(workitem, existing.id, {
-                prefix: `xr-yx-${crossSessionId.slice(-4)}`,
-              }).catch(() => ({ paths: [] as string[] }))
+              await raceCrossAbort(
+                saveWorkitemImagesWithTracking(workitem, existing.id, {
+                  prefix: `xr-yx-${crossSessionId.slice(-4)}`,
+                }).catch((err) => {
+                  const status = (err as { status?: number })?.status;
+                  if (status === 403 || status === 409) throw err;
+                  return { paths: [] as string[] };
+                }),
+                { paths: [] as string[] }
+              )
             ).paths
           : [];
+      if (aborted) {
+        if (!steeredAbortHandles.has(compositeHandle)) {
+          recordAndEmit(existing.id, {
+            kind: 'done',
+            title: '双 AI 交叉验证已中止',
+            content: '用户手动中止了双 AI 交叉验证（已保存断点，可一键续跑）',
+            meta: { isCrossDialogue: true, crossSessionId },
+          });
+          persistCheckpoint(
+            { status: 'interrupted', interruptedReason: '用户手动中止了双 AI 交叉验证' },
+            { status: 'aborted', error_message: '' }
+          );
+        }
+        resolveLoopDone({ exitCode: 130, summary: lastSummary });
+        return;
+      }
       const userReviewImagePaths =
         reviewImageFilenames.length > 0
           ? copyUserImagesForRun(

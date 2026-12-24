@@ -216,7 +216,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   onSaveReviewPrefsRef.current = onSaveReviewPrefs;
   const hydratedHistoryRunRef = useRef<string>('');
 
-  // Flush any pending review prompt edit on unmount or workitem switch so rapid navigation never drops text
+  // Flush any pending review prompt edit on unmount, workitem switch, OR run switch so rapid switching never reverts text
   useEffect(() => {
     return () => {
       if (reviewPromptTimerRef.current) {
@@ -229,7 +229,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         onSaveReviewPrefsRef.current(wid, { review_custom_prompt: val });
       }
     };
-  }, [workitem.id]);
+  }, [workitem.id, run?.id]);
 
   const [commitMsg, setCommitMsg] = useState('');
   const [commentBody, setCommentBody] = useState('');
@@ -560,7 +560,11 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
             ? 'loop-2'
             : 'until-pass'
       );
-      setReviewCustomPrompt(workitemPrefs?.review_custom_prompt || '');
+      setReviewCustomPrompt(
+        pendingReviewPromptRef.current?.wid === workitem.id
+          ? pendingReviewPromptRef.current.val
+          : workitemPrefs?.review_custom_prompt || ''
+      );
       setReviewScope(crossCheckpoint?.reviewScope === 'uncommitted' ? 'uncommitted' : 'full');
     } else {
       setDiff(null);
@@ -687,22 +691,13 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   }, [deliveryKey, activeBranchName, activeWorktreePath, activeBaseBranch, activeRepoId, loadRepoBranches]);
 
   // Hydrate & live-subscribe per-workspace delivery action states (commit/push/merge/MR) + run-global Yunxiao state
+  // NOTE: Diff reloads are driven strictly by `diffRefreshSeq` (via `onRunUpdated()`) when `visible === true`,
+  // avoiding duplicate back-to-back `getRunDiff` + `getRunDiffs` requests on every commit/push/merge/cleanup.
   useEffect(() => {
     setDeliveryState(getRunDeliveryState(deliveryKey));
     if (!deliveryKey || !run?.id) return;
-    const curRunId = run.id;
-    const curWsId = effectiveWorkspaceId;
-    const shouldFetchSummaries = isMultiWorkspace;
     return subscribeRunDeliveryState(deliveryKey, (next, prev) => {
       setDeliveryState(next);
-      if (
-        (prev.submitting === 'commit' ||
-          prev.submitting === 'push' ||
-          prev.submitting === 'isolate-deps') &&
-        next.submitting === null
-      ) {
-        void loadDiff(curRunId, curWsId || undefined, shouldFetchSummaries);
-      }
       if (
         prev.submitting === 'merge' &&
         next.submitting === null &&
@@ -713,9 +708,6 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           setRecentMergeTargets(loadRecentMergeTargets(activeRepoId));
           void loadRepoBranches(activeRepoId, false);
         }
-        if (shouldFetchSummaries) {
-          void loadDiff(curRunId, curWsId || undefined, true);
-        }
       }
       if (prev.submitting === 'cleanup' && next.submitting === null && next.feedback?.type === 'ok') {
         // P1-09: Immediately clear cached diff, summaries & aggregated fingerprint so stale PASS is invalidated!
@@ -724,12 +716,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         setAggregatedDiffFingerprint('');
         setAggregatedFpStatus('idle');
         loadedDiffKeyRef.current = '';
-        if (shouldFetchSummaries) {
-          void loadDiff(curRunId, curWsId || undefined, true);
-        }
       }
     });
-  }, [deliveryKey, run?.id, effectiveWorkspaceId, isMultiWorkspace, activeRepoId, loadDiff, loadRepoBranches]);
+  }, [deliveryKey, run?.id, activeRepoId, loadRepoBranches]);
 
   useEffect(() => {
     setYunxiaoState(getRunDeliveryState(yunxiaoKey));

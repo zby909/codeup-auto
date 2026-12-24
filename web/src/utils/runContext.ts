@@ -1,9 +1,20 @@
-import type { RunRecord, UploadedAttachment, UploadedImage, WorkitemDetail } from '../types';
+import type {
+  QueuedFollowupItem,
+  RunRecord,
+  UploadedAttachment,
+  UploadedImage,
+  WorkitemDetail,
+} from '../types';
 
 export interface RunContextPatch {
   user_notes?: string;
+  base_user_notes?: string;
   user_images?: UploadedImage[];
+  add_images?: UploadedImage[];
+  remove_image_filenames?: string[];
   user_attachments?: UploadedAttachment[];
+  add_attachments?: UploadedAttachment[];
+  remove_attachment_filenames?: string[];
 }
 
 export interface RunSupplementsDraft {
@@ -99,6 +110,130 @@ function normalizeRunDto(run: RunRecord): RunRecord {
   };
 }
 
+function mergeUploadDeltaLists<T extends { filename: string }>(
+  prevAdds: T[] | undefined,
+  prevRemoves: string[] | undefined,
+  nextAdds: T[] | undefined,
+  nextRemoves: string[] | undefined
+): { adds?: T[]; removes?: string[] } {
+  const removeSet = new Set<string>(prevRemoves || []);
+  const addMap = new Map<string, T>();
+  for (const item of prevAdds || []) {
+    addMap.set(item.filename, item);
+  }
+  for (const fn of nextRemoves || []) {
+    addMap.delete(fn);
+    removeSet.add(fn);
+  }
+  for (const item of nextAdds || []) {
+    removeSet.delete(item.filename);
+    addMap.set(item.filename, item);
+  }
+  const adds = Array.from(addMap.values());
+  const removes = Array.from(removeSet);
+  return {
+    ...(adds.length > 0 ? { adds } : {}),
+    ...(removes.length > 0 ? { removes } : {}),
+  };
+}
+
+function applyUploadDeltaToList<T extends { filename: string }>(
+  base: T[],
+  adds?: T[],
+  removes?: string[]
+): T[] {
+  const removeSet = new Set(removes || []);
+  const out: T[] = [];
+  const seen = new Set<string>();
+  for (const item of base) {
+    if (removeSet.has(item.filename) || seen.has(item.filename)) continue;
+    seen.add(item.filename);
+    out.push(item);
+  }
+  for (const item of adds || []) {
+    if (removeSet.has(item.filename) || seen.has(item.filename)) continue;
+    seen.add(item.filename);
+    out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Algebraic merger for queued `RunContextPatch` mutations on the same run:
+ * - Preserves the original `base_user_notes` across sequential keystrokes before server confirmation.
+ * - Composes `add_images`/`remove_image_filenames` and `add_attachments`/`remove_attachment_filenames`
+ *   losslessly so concurrent tabs never overwrite each other's uploads or removals.
+ */
+export function mergeRunContextPatches(
+  prev: RunContextPatch | undefined,
+  next: RunContextPatch
+): RunContextPatch {
+  if (!prev) return { ...next };
+  const merged: RunContextPatch = {};
+
+  if (next.user_notes !== undefined) {
+    merged.user_notes = next.user_notes;
+    if (prev.base_user_notes !== undefined) {
+      merged.base_user_notes = prev.base_user_notes;
+    } else if (next.base_user_notes !== undefined) {
+      merged.base_user_notes = next.base_user_notes;
+    }
+  } else if (prev.user_notes !== undefined) {
+    merged.user_notes = prev.user_notes;
+    if (prev.base_user_notes !== undefined) {
+      merged.base_user_notes = prev.base_user_notes;
+    }
+  }
+
+  if (next.user_images !== undefined) {
+    merged.user_images = next.user_images;
+  } else if (prev.user_images !== undefined) {
+    merged.user_images = applyUploadDeltaToList(
+      prev.user_images,
+      next.add_images,
+      next.remove_image_filenames
+    );
+  } else {
+    const imgDelta = mergeUploadDeltaLists(
+      prev.add_images,
+      prev.remove_image_filenames,
+      next.add_images,
+      next.remove_image_filenames
+    );
+    if (imgDelta.adds) merged.add_images = imgDelta.adds;
+    if (imgDelta.removes) merged.remove_image_filenames = imgDelta.removes;
+  }
+
+  if (next.user_attachments !== undefined) {
+    merged.user_attachments = next.user_attachments;
+  } else if (prev.user_attachments !== undefined) {
+    merged.user_attachments = applyUploadDeltaToList(
+      prev.user_attachments,
+      next.add_attachments,
+      next.remove_attachment_filenames
+    );
+  } else {
+    const attDelta = mergeUploadDeltaLists(
+      prev.add_attachments,
+      prev.remove_attachment_filenames,
+      next.add_attachments,
+      next.remove_attachment_filenames
+    );
+    if (attDelta.adds) merged.add_attachments = attDelta.adds;
+    if (attDelta.removes) merged.remove_attachment_filenames = attDelta.removes;
+  }
+
+  return merged;
+}
+
+export function stripNotesFromRunContextPatch(
+  patch: RunContextPatch | undefined
+): RunContextPatch | undefined {
+  if (!patch) return undefined;
+  const { user_notes: _n, base_user_notes: _b, ...rest } = patch;
+  return Object.keys(rest).length > 0 ? rest : undefined;
+}
+
 /**
  * Pure display overlay: applies unconfirmed local optimistic edits (`writer.unsaved(id)`)
  * onto a confirmed server `RunRecord` WITHOUT altering `context_revision` or polluting the
@@ -110,14 +245,55 @@ export function applyUnsavedRunContext(
 ): RunRecord {
   if (!unsavedPatch) return confirmedRun;
   const hasNotes = unsavedPatch.user_notes !== undefined;
-  const hasImages = unsavedPatch.user_images !== undefined;
-  const hasAttachments = unsavedPatch.user_attachments !== undefined;
-  if (!hasNotes && !hasImages && !hasAttachments) return confirmedRun;
+  const hasImagesReplace = unsavedPatch.user_images !== undefined;
+  const hasImagesDelta = Boolean(
+    (unsavedPatch.add_images && unsavedPatch.add_images.length > 0) ||
+      (unsavedPatch.remove_image_filenames && unsavedPatch.remove_image_filenames.length > 0)
+  );
+  const hasAttachmentsReplace = unsavedPatch.user_attachments !== undefined;
+  const hasAttachmentsDelta = Boolean(
+    (unsavedPatch.add_attachments && unsavedPatch.add_attachments.length > 0) ||
+      (unsavedPatch.remove_attachment_filenames &&
+        unsavedPatch.remove_attachment_filenames.length > 0)
+  );
+  if (
+    !hasNotes &&
+    !hasImagesReplace &&
+    !hasImagesDelta &&
+    !hasAttachmentsReplace &&
+    !hasAttachmentsDelta
+  ) {
+    return confirmedRun;
+  }
+  const baseImgs = Array.isArray(confirmedRun.user_images) ? confirmedRun.user_images : [];
+  const baseAtts = Array.isArray(confirmedRun.user_attachments)
+    ? confirmedRun.user_attachments
+    : [];
   return {
     ...confirmedRun,
     ...(hasNotes ? { user_notes: unsavedPatch.user_notes! } : {}),
-    ...(hasImages ? { user_images: unsavedPatch.user_images! } : {}),
-    ...(hasAttachments ? { user_attachments: unsavedPatch.user_attachments! } : {}),
+    ...(hasImagesReplace
+      ? { user_images: unsavedPatch.user_images! }
+      : hasImagesDelta
+        ? {
+            user_images: applyUploadDeltaToList(
+              baseImgs,
+              unsavedPatch.add_images,
+              unsavedPatch.remove_image_filenames
+            ),
+          }
+        : {}),
+    ...(hasAttachmentsReplace
+      ? { user_attachments: unsavedPatch.user_attachments! }
+      : hasAttachmentsDelta
+        ? {
+            user_attachments: applyUploadDeltaToList(
+              baseAtts,
+              unsavedPatch.add_attachments,
+              unsavedPatch.remove_attachment_filenames
+            ),
+          }
+        : {}),
   };
 }
 
@@ -495,4 +671,40 @@ export function extractRunSupplementsDraft(run: RunRecord | null | undefined): R
     userImages: Array.isArray(run.user_images) ? run.user_images : [],
     userAttachments: Array.isArray(run.user_attachments) ? run.user_attachments : [],
   };
+}
+
+export interface QueueSnapshotRef {
+  runId: string;
+  queue: QueuedFollowupItem[];
+}
+
+function sameQueueOrder(a: QueuedFollowupItem[], b: QueuedFollowupItem[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].id !== b[i].id) return false;
+  }
+  return true;
+}
+
+/**
+ * Reconcile a queue mutation's HTTP response against any newer SSE `queue_update` snapshot that
+ * arrived while the HTTP request was in flight (e.g., an auto-dispatched follow-up already consumed
+ * via SSE before the enqueue HTTP response returned).
+ */
+export function reconcileQueueMutationResponse(params: {
+  runId: string;
+  responseQueue: QueuedFollowupItem[];
+  snapshotBeforeRequest: QueueSnapshotRef | null;
+  latestSnapshot: QueueSnapshotRef | null;
+}): { queue: QueuedFollowupItem[]; shouldResync: boolean } {
+  const { runId, responseQueue, snapshotBeforeRequest, latestSnapshot } = params;
+  if (
+    latestSnapshot &&
+    latestSnapshot.runId === runId &&
+    latestSnapshot !== snapshotBeforeRequest &&
+    !sameQueueOrder(latestSnapshot.queue, responseQueue)
+  ) {
+    return { queue: latestSnapshot.queue, shouldResync: true };
+  }
+  return { queue: responseQueue, shouldResync: false };
 }

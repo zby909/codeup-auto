@@ -95,7 +95,7 @@ export {
   type OrphanMergeCleanupResult,
   type TemporaryMergeWorktreePhase,
 } from './merge-state.js';
-export { cleanupOrphanMergeWorktrees } from './merge-worktree.js';
+export { cleanupOrphanMergeWorktrees, queryRemoteRefExact } from './merge-worktree.js';
 export { mergeBranchesLocal } from './merge.js';
 export {
   openFileInEditor,

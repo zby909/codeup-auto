@@ -36,6 +36,7 @@ import {
   mergeBranchesLocal,
   openFileInEditor,
   openWorktreeExternally,
+  queryRemoteRefExact,
   removeEmptyManagedContainerDir,
   resolveAllowedRunLocalFile,
   revertWorktreeFile,
@@ -45,10 +46,16 @@ import {
 import { generateDeliveryDraft } from '../llm/openai.js';
 import { validateOptionalCliArg } from '../runners/context-sync.js';
 import { broadcastRunQueue, hasQueuedFollowups } from '../runners/queue-store.js';
-import { sanitizeRunForClient, updateAndBroadcastRunContext } from '../runners/stream-hub.js';
+import {
+  sanitizeRunForClient,
+  sanitizeRunsForClient,
+  updateAndBroadcastRunContextAtomic,
+} from '../runners/stream-hub.js';
 import {
   normalizeUploadAttachmentsInput,
   normalizeUploadImagesInput,
+  SAFE_ATTACHMENT_UPLOAD_RE,
+  SAFE_IMAGE_UPLOAD_RE,
 } from '../uploads/supplements.js';
 import {
   acquirePendingRepoMerge,
@@ -56,6 +63,7 @@ import {
   acquireRunControlLock,
   acquireWorkspaceWriteLock,
   acquireWorkspaceWriteLocks,
+  beginExternalWrite,
   isRepoCommonMergeActive,
   isRepoMergeActive,
   isServerShuttingDown,
@@ -111,7 +119,11 @@ import {
 import { collectMultiWorkspaceDiff } from '../runners/cross-review.js';
 import { tryBatchCleanupWorktree } from '../storage/service.js';
 import { assertUpdateIdle } from '../updater/service.js';
-import { createCodeupChangeRequest } from '../yunxiao/client.js';
+import {
+  createCodeupChangeRequest,
+  doesOriginMatchCodeupRepoTarget,
+  getCodeupRepositoryIdentity,
+} from '../yunxiao/client.js';
 import { isTestcaseWorkitemId } from '../yunxiao/testhub.js';
 import {
   getVerifiedRunScreenshotsDir,
@@ -149,7 +161,7 @@ function parseStrictPermissionMode(raw: unknown): PermissionMode | undefined {
 runsRouter.get('/', (req, res) => {
   const workitemId = typeof req.query.workitemId === 'string' ? req.query.workitemId : undefined;
   res.json({
-    runs: listRuns(workitemId).map(sanitizeRunForClient),
+    runs: sanitizeRunsForClient(listRuns(workitemId)),
     activeRunIds: getActiveRunIds(),
   });
 });
@@ -974,6 +986,17 @@ runsRouter.post('/:id/commit-push', async (req, res, next) => {
         return;
       }
       const wsPath = getEffectiveWorkspacePath(ws);
+      // Guard ALL Git workspaces (both worktree and direct) against concurrent common-dir merges
+      if (
+        isRepoCommonMergeActive(wsPath) ||
+        (repo?.local_path && isRepoCommonMergeActive(repo.local_path)) ||
+        (ws.workspace_mode === 'direct' && isRepoMergeActive(wsPath))
+      ) {
+        res.status(409).json({
+          error: '主仓库当前正在执行本地分支合并，请等待合并完成后再提交/推送',
+        });
+        return;
+      }
       if (ws.workspace_mode === 'direct') {
         const busyDirect = hasActiveDirectRunOnRepo(ws.repo_id, run.id);
         if (busyDirect) {
@@ -982,17 +1005,16 @@ runsRouter.post('/:id/commit-push', async (req, res, next) => {
           });
           return;
         }
-        if (isRepoMergeActive(wsPath)) {
-          res.status(409).json({
-            error: '主仓库当前正在执行本地分支合并，请等待合并完成后再提交/推送',
-          });
-          return;
-        }
       }
 
-      const releaseCommitLock = acquireWorkspaceWriteLock(wsPath, '提交与推送');
+      const releaseSharedMeta = acquireRepoSharedMetaOp(
+        wsPath,
+        push ? '提交与推送' : '本地提交'
+      );
+      let releaseCommitLock: (() => void) | null = null;
       let result;
       try {
+        releaseCommitLock = acquireWorkspaceWriteLock(wsPath, '提交与推送');
         await assertWorktreeBranchMatch(wsPath, ws.branch_name, {
           requireWritable: true,
           actionLabel: push ? '提交与推送' : '本地提交',
@@ -1007,7 +1029,8 @@ runsRouter.post('/:id/commit-push', async (req, res, next) => {
           repo
         );
       } finally {
-        releaseCommitLock();
+        releaseCommitLock?.();
+        releaseSharedMeta();
       }
       // Persist any legacy event-reconstructed cross-review checkpoint to SQLite BEFORE appending
       // delivery events (both local-only commit and push), so a crash or reverse-scan never drops it.
@@ -1017,7 +1040,9 @@ runsRouter.post('/:id/commit-push', async (req, res, next) => {
           updateAndBroadcastRun(run.id, { cross_state: JSON.stringify(legacyCp) });
         }
       }
-      const deliveredHeadOid = push ? await getGitHeadOid(wsPath).catch(() => '') : '';
+      const deliveredHeadOid = push
+        ? result.pushedHeadSha || (await getGitHeadOid(wsPath).catch(() => ''))
+        : '';
       updateRunWorkspace(run.id, ws.id, {
         delivery_status: push ? 'pushed' : 'local_committed',
         delivered_head_oid: deliveredHeadOid,
@@ -1296,6 +1321,7 @@ runsRouter.post('/:id/merge-local', async (req, res, next) => {
 
 runsRouter.post('/:id/create-mr', async (req, res, next) => {
   try {
+    assertUpdateIdle();
     const initialRun = getRunById(req.params.id);
     if (!initialRun) {
       res.status(404).json({ error: '未找到执行记录' });
@@ -1303,6 +1329,7 @@ runsRouter.post('/:id/create-mr', async (req, res, next) => {
     }
     const rawWsId = parseOptionalWorkspaceId(req.body?.workspaceId) || '';
     const releaseControl = acquireRunControlLock(initialRun.id, '创建合并请求');
+    const releaseExternalWrite = beginExternalWrite();
     try {
       const run = getRunById(initialRun.id);
       if (!run) {
@@ -1377,7 +1404,7 @@ runsRouter.post('/:id/create-mr', async (req, res, next) => {
       const stillIdle = !isRunActive(run.id) && latestRun.status !== 'running' && latestRun.status !== 'queued';
       const legacyCp = !latestRun.cross_state ? getResumableCrossCheckpoint(latestRun) : null;
       const isTaskBranchMr = Boolean(ws.branch_name) && sourceBranch === ws.branch_name;
-      let mrDeliveredHeadOid = ws.delivered_head_oid || '';
+      let verifiedMrRemoteSha = '';
       if (isTaskBranchMr) {
         const wsPathForHead = getEffectiveWorkspacePath(ws);
         const gitProbeDir =
@@ -1386,32 +1413,95 @@ runsRouter.post('/:id/create-mr', async (req, res, next) => {
             : repo?.local_path && fs.existsSync(repo.local_path)
               ? repo.local_path
               : '';
-        // P1-07 & BE-P1-1: Record the remote source branch OID (NOT an unpushed local HEAD);
-        // preserve existing delivered_head_oid unless a fresh non-empty remote OID is resolved.
-        if (gitProbeDir) {
-          const remoteRefRes = await runGit(
+        // Prefer the real commit SHA returned by Codeup MR API; otherwise query LIVE `origin` via
+        // `git ls-remote` ONLY when the effective `origin` URL (after Git insteadOf expansion) is
+        // structurally matched to the exact Codeup repository (host + full path).
+        if (mr.sourceCommitSha) {
+          verifiedMrRemoteSha = mr.sourceCommitSha;
+        } else if (gitProbeDir) {
+          // Use `git remote get-url origin` so Git `url.<base>.insteadOf` rewrites are resolved faithfully
+          const originUrlRes = await runGit(
             gitProbeDir,
-            ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${sourceBranch}`],
-            6_000
+            ['remote', 'get-url', 'origin'],
+            4_000
           ).catch(() => null);
-          if (remoteRefRes && remoteRefRes.exitCode === 0 && remoteRefRes.stdout.trim()) {
-            mrDeliveredHeadOid = remoteRefRes.stdout.trim();
+          const rawOrigin = originUrlRes?.exitCode === 0 ? originUrlRes.stdout.trim() : '';
+          if (rawOrigin) {
+            const rawMrObj =
+              mr.raw && typeof mr.raw === 'object' ? (mr.raw as Record<string, unknown>) : null;
+            const rawRepoObj =
+              rawMrObj?.repository && typeof rawMrObj.repository === 'object'
+                ? (rawMrObj.repository as Record<string, unknown>)
+                : null;
+            const trustedRepoUrls: string[] = [];
+            for (const candidate of [
+              rawMrObj?.httpUrlToRepo,
+              rawMrObj?.sshUrlToRepo,
+              rawRepoObj?.httpUrlToRepo,
+              rawRepoObj?.sshUrlToRepo,
+              rawRepoObj?.webUrl,
+            ]) {
+              if (typeof candidate === 'string' && candidate.trim()) {
+                trustedRepoUrls.push(candidate.trim());
+              }
+            }
+            const trustedPathWithNamespace = String(
+              rawMrObj?.pathWithNamespace || rawRepoObj?.pathWithNamespace || ''
+            ).trim();
+
+            let originMatchesTargetRepo = doesOriginMatchCodeupRepoTarget({
+              originUrl: rawOrigin,
+              codeupRepoId,
+              mrWebUrl: mr.webUrl,
+              trustedRepoUrls,
+              trustedPathWithNamespace,
+            });
+            // For numeric Codeup repo IDs where `mr.webUrl` didn't already confirm the match,
+            // fetch authoritative repository metadata from Codeup API; if unavailable, fail closed.
+            if (!originMatchesTargetRepo && !codeupRepoId.includes('/')) {
+              const repoMeta = await getCodeupRepositoryIdentity(codeupRepoId).catch(() => null);
+              if (repoMeta) {
+                originMatchesTargetRepo = doesOriginMatchCodeupRepoTarget({
+                  originUrl: rawOrigin,
+                  codeupRepoId,
+                  mrWebUrl: mr.webUrl,
+                  trustedRepoUrls: [...trustedRepoUrls, ...repoMeta.urls],
+                  trustedPathWithNamespace: trustedPathWithNamespace || repoMeta.pathWithNamespace,
+                });
+              }
+            }
+            if (originMatchesTargetRepo) {
+              const remoteProbe = await queryRemoteRefExact(
+                gitProbeDir,
+                `refs/heads/${sourceBranch}`,
+                12_000
+              ).catch(() => null);
+              if (remoteProbe?.state === 'exists' && remoteProbe.sha) {
+                verifiedMrRemoteSha = remoteProbe.sha;
+              }
+            }
           }
         }
+        // Fail closed persistently: NEVER inherit a stale pre-existing `ws.delivered_head_oid` when
+        // the live MR source commit SHA could not be verified, so subsequent deliveries in other
+        // workspaces cannot falsely auto-complete the whole run.
         updateRunWorkspace(run.id, ws.id, {
           mr_url: mr.webUrl,
           delivery_status: 'mr_created',
-          delivered_head_oid: mrDeliveredHeadOid,
+          delivered_head_oid: verifiedMrRemoteSha || '',
         });
       }
       const refreshedRun = getRunById(run.id) || latestRun;
+      // Only allow auto-completing the run when the live remote SHA of the MR source branch was actually verified.
       const shouldComplete =
         isTaskBranchMr &&
+        Boolean(verifiedMrRemoteSha) &&
         stillIdle &&
         (await computeShouldAutoCompleteRun(refreshedRun, {
           workspaceId: ws.id,
           status: 'mr_created',
-          deliveredHeadOid: mrDeliveredHeadOid,
+          deliveredHeadOid: verifiedMrRemoteSha,
+          remoteVerified: true,
         }));
       updateAndBroadcastRun(run.id, {
         ...(isTaskBranchMr && ws.role === 'primary' ? { mr_url: mr.webUrl } : {}),
@@ -1427,6 +1517,7 @@ runsRouter.post('/:id/create-mr', async (req, res, next) => {
       });
       res.json({ mr, workspaceId: ws.id, repoName: ws.repo_name });
     } finally {
+      releaseExternalWrite();
       releaseControl();
     }
   } catch (err) {
@@ -2175,11 +2266,7 @@ runsRouter.patch('/:id/context', (req, res) => {
     return;
   }
   const body = (req.body || {}) as Record<string, unknown>;
-  const patch: {
-    user_notes?: string;
-    user_images?: string;
-    user_attachments?: string;
-  } = {};
+  const patch: Parameters<typeof updateAndBroadcastRunContextAtomic>[1] = {};
 
   if (Object.prototype.hasOwnProperty.call(body, 'user_notes')) {
     if (typeof body.user_notes !== 'string') {
@@ -2187,6 +2274,21 @@ runsRouter.patch('/:id/context', (req, res) => {
       return;
     }
     patch.user_notes = body.user_notes;
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'base_user_notes')) {
+    if (typeof body.base_user_notes !== 'string') {
+      res.status(400).json({ error: 'base_user_notes 必须是字符串' });
+      return;
+    }
+    patch.base_user_notes = body.base_user_notes;
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'expected_context_revision')) {
+    const rev = Number(body.expected_context_revision);
+    if (!Number.isInteger(rev) || rev < 0) {
+      res.status(400).json({ error: 'expected_context_revision 必须是非负整数' });
+      return;
+    }
+    patch.expected_context_revision = rev;
   }
   if (Object.prototype.hasOwnProperty.call(body, 'user_images')) {
     try {
@@ -2197,6 +2299,29 @@ runsRouter.patch('/:id/context', (req, res) => {
       return;
     }
   }
+  if (Object.prototype.hasOwnProperty.call(body, 'add_images')) {
+    try {
+      patch.add_images = normalizeUploadImagesInput(body.add_images, { strict: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'remove_image_filenames')) {
+    if (!Array.isArray(body.remove_image_filenames)) {
+      res.status(400).json({ error: 'remove_image_filenames 必须是字符串数组' });
+      return;
+    }
+    const clean: string[] = [];
+    for (const item of body.remove_image_filenames) {
+      if (typeof item !== 'string' || !SAFE_IMAGE_UPLOAD_RE.test(item.trim())) {
+        res.status(400).json({ error: 'remove_image_filenames 包含非法图片文件名' });
+        return;
+      }
+      clean.push(item.trim());
+    }
+    patch.remove_image_filenames = clean;
+  }
   if (Object.prototype.hasOwnProperty.call(body, 'user_attachments')) {
     try {
       const normalized = normalizeUploadAttachmentsInput(body.user_attachments, { strict: true });
@@ -2206,24 +2331,59 @@ runsRouter.patch('/:id/context', (req, res) => {
       return;
     }
   }
+  if (Object.prototype.hasOwnProperty.call(body, 'add_attachments')) {
+    try {
+      patch.add_attachments = normalizeUploadAttachmentsInput(body.add_attachments, { strict: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'remove_attachment_filenames')) {
+    if (!Array.isArray(body.remove_attachment_filenames)) {
+      res.status(400).json({ error: 'remove_attachment_filenames 必须是字符串数组' });
+      return;
+    }
+    const clean: string[] = [];
+    for (const item of body.remove_attachment_filenames) {
+      if (typeof item !== 'string' || !SAFE_ATTACHMENT_UPLOAD_RE.test(item.trim())) {
+        res.status(400).json({ error: 'remove_attachment_filenames 包含非法附件文件名' });
+        return;
+      }
+      clean.push(item.trim());
+    }
+    patch.remove_attachment_filenames = clean;
+  }
 
-  if (
-    patch.user_notes === undefined &&
-    patch.user_images === undefined &&
-    patch.user_attachments === undefined
-  ) {
-    res.status(400).json({ error: '请至少提供 user_notes、user_images 或 user_attachments 中的一项' });
+  const hasMutation =
+    patch.user_notes !== undefined ||
+    patch.user_images !== undefined ||
+    (patch.add_images && patch.add_images.length > 0) ||
+    (patch.remove_image_filenames && patch.remove_image_filenames.length > 0) ||
+    patch.user_attachments !== undefined ||
+    (patch.add_attachments && patch.add_attachments.length > 0) ||
+    (patch.remove_attachment_filenames && patch.remove_attachment_filenames.length > 0);
+  if (!hasMutation) {
+    res.status(400).json({ error: '请至少提供一项有效的会话补充变更' });
     return;
   }
 
-  const updated = updateAndBroadcastRunContext(run.id, patch);
-  if (!updated) {
+  const result = updateAndBroadcastRunContextAtomic(run.id, patch);
+  if (result.status === 'not_found') {
     res.status(404).json({ error: '未找到执行记录' });
+    return;
+  }
+  if (result.status === 'conflict') {
+    res.status(409).json({
+      error: '该会话补充已被其他窗口修改，已保留你当前的本地编辑内容，请核对后再保存',
+      conflict: true,
+      run: sanitizeRunForClient(result.run),
+    });
     return;
   }
   res.json({
     ok: true,
-    run: sanitizeRunForClient(updated),
+    run: sanitizeRunForClient(result.run),
   });
 });
 

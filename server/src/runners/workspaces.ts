@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { ensureVerifiedRunAssetsSubdir, writeVerifiedRunAssetFile } from '../run-assets.js';
 import {
   normalizeBranchName,
   normalizePathForCompare,
@@ -1082,16 +1083,15 @@ export function generateRunVsCodeWorkspaceFile(run: RunRecord): string {
     throw Object.assign(new Error('当前会话没有可打开的有效工作目录'), { status: 400 });
   }
 
-  const assetsDir = path.join(RUN_ASSETS_DIR, run.id);
-  fs.mkdirSync(assetsDir, { recursive: true });
-  const wsFile = path.join(assetsDir, 'workspace.code-workspace');
+  const assetsDir = ensureVerifiedRunAssetsSubdir(run.id);
   const settings: Record<string, unknown> =
     Object.keys(readonlyPatterns).length > 0
       ? { 'files.readonlyInclude': readonlyPatterns }
       : {};
   const content = JSON.stringify({ folders, settings }, null, 2);
-  fs.writeFileSync(wsFile, `${content}\n`, 'utf8');
-  return wsFile;
+  return writeVerifiedRunAssetFile(assetsDir, 'workspace.code-workspace', `${content}\n`, {
+    mode: 'replace',
+  });
 }
 
 /**
@@ -1128,6 +1128,7 @@ export async function computeShouldAutoCompleteRun(
     workspaceId: string;
     status: RunWorkspaceDeliveryStatus;
     deliveredHeadOid: string;
+    remoteVerified?: boolean;
   }
 ): Promise<boolean> {
   const writableGit = getWritableGitRunWorkspaces(run);
@@ -1178,7 +1179,11 @@ export async function computeShouldAutoCompleteRun(
         if (liveHead !== effectiveDeliveredOid) {
           return false;
         }
+        const justVerifiedLiveRemote = Boolean(
+          justDelivered && justDelivered.workspaceId === ws.id && justDelivered.remoteVerified
+        );
         if (
+          !justVerifiedLiveRemote &&
           (effectiveStatus === 'pushed' || effectiveStatus === 'mr_created') &&
           ws.branch_name
         ) {

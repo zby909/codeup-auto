@@ -3,9 +3,12 @@ import {
   appendRunEvent,
   getRunById,
   listRunWorkspaces,
+  listRunWorkspacesForRunIds,
   updateRunContextRecord,
+  updateRunContextRecordAtomic,
   updateRunRecord,
   type ClientRunWorkspace,
+  type RunContextAtomicPatch,
   type RunEventRecord,
   type RunRecord,
   type RunWorkspaceRecord,
@@ -195,11 +198,45 @@ function createSseClientEntry(
   return entry;
 }
 
+interface CoalescedStreamDeltaEntry {
+  timer: ReturnType<typeof setTimeout> | null;
+  pendingPayload: unknown;
+  hasPending: boolean;
+}
+
+const STREAM_DELTA_COALESCE_MS = 80;
+const coalescedDeltas = new Map<string, CoalescedStreamDeltaEntry>();
+
+function cancelCoalescedDeltasForRun(runId: string): void {
+  const prefix = `${runId}\0`;
+  for (const [key, state] of coalescedDeltas) {
+    if (!key.startsWith(prefix)) continue;
+    if (state.timer) clearTimeout(state.timer);
+    coalescedDeltas.delete(key);
+  }
+}
+
+function cancelAllCoalescedDeltas(): void {
+  for (const state of coalescedDeltas.values()) {
+    if (state.timer) clearTimeout(state.timer);
+  }
+  coalescedDeltas.clear();
+}
+
 export function broadcastToRun(runId: string, eventName: string, payload: unknown): void {
+  if (eventName === 'event' || eventName === 'run_status') {
+    cancelCoalescedDeltasForRun(runId);
+  }
+  const set = subscribers.get(runId);
+  const hasRunSubs = Boolean(set && set.size > 0);
+  const hasGlobalSubs = eventName === 'run_status' && globalSubscribers.size > 0;
+  // Skip JSON serialization entirely when nobody is subscribed to this frame
+  if (!hasRunSubs && !hasGlobalSubs) {
+    return;
+  }
   const data = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
   const bytes = Buffer.byteLength(data, 'utf8');
-  const set = subscribers.get(runId);
-  if (set) {
+  if (set && hasRunSubs) {
     for (const entry of Array.from(set)) {
       entry.send(eventName, data, bytes);
     }
@@ -207,11 +244,95 @@ export function broadcastToRun(runId: string, eventName: string, payload: unknow
       subscribers.delete(runId);
     }
   }
-  if (eventName === 'run_status') {
+  if (hasGlobalSubs) {
     for (const entry of Array.from(globalSubscribers)) {
       entry.send(eventName, data, bytes);
     }
   }
+}
+
+/**
+ * Coalesced stream_delta emitter for live runner output:
+ * - Skips all work when 0 subscribers are connected to `runId`.
+ * - Sends the leading chunk immediately for 0ms TTFT, then coalesces intermediate cumulative
+ *   snapshots within ~80ms to avoid O(N²) JSON serialization & SSE bandwidth on long reports.
+ * - Immediately cancels timers and flushes `done: true` frames.
+ */
+export function broadcastStreamDelta(
+  runId: string,
+  payload: { stepKey?: string; text?: string; done?: boolean; [k: string]: unknown }
+): void {
+  const set = subscribers.get(runId);
+  if (!set || set.size === 0) {
+    cancelCoalescedDeltasForRun(runId);
+    return;
+  }
+  const stepKey = typeof payload.stepKey === 'string' ? payload.stepKey : '__default__';
+  const mapKey = `${runId}\0${stepKey}`;
+  if (payload.done) {
+    const existing = coalescedDeltas.get(mapKey);
+    if (existing?.timer) clearTimeout(existing.timer);
+    coalescedDeltas.delete(mapKey);
+    broadcastToRun(runId, 'stream_delta', payload);
+    return;
+  }
+  const existing = coalescedDeltas.get(mapKey);
+  if (existing && existing.timer) {
+    existing.pendingPayload = payload;
+    existing.hasPending = true;
+    return;
+  }
+  // Leading edge: emit immediately, then arm cooldown window
+  broadcastToRun(runId, 'stream_delta', payload);
+  const entry: CoalescedStreamDeltaEntry = {
+    timer: null,
+    pendingPayload: null,
+    hasPending: false,
+  };
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    if (entry.hasPending) {
+      const nextPayload = entry.pendingPayload;
+      entry.pendingPayload = null;
+      entry.hasPending = false;
+      coalescedDeltas.delete(mapKey);
+      if ((subscribers.get(runId)?.size || 0) > 0) {
+        broadcastToRun(runId, 'stream_delta', nextPayload);
+      }
+    } else {
+      coalescedDeltas.delete(mapKey);
+    }
+  }, STREAM_DELTA_COALESCE_MS);
+  entry.timer.unref?.();
+  coalescedDeltas.set(mapKey, entry);
+}
+
+/**
+ * Immediately close every active per-run and global SSE stream so graceful server shutdown /
+ * restart never waits on open browser EventSource connections (avoiding EADDRINUSE races).
+ */
+export function closeAllSseStreams(): void {
+  cancelAllCoalescedDeltas();
+  const closeEntry = (entry: SseClientEntry) => {
+    entry.cleanup();
+    try {
+      if (!entry.res.writableEnded && !entry.res.destroyed) {
+        entry.res.end();
+      }
+    } catch {
+      // ignore end error on broken socket
+    }
+  };
+  for (const set of Array.from(subscribers.values())) {
+    for (const entry of Array.from(set)) {
+      closeEntry(entry);
+    }
+  }
+  subscribers.clear();
+  for (const entry of Array.from(globalSubscribers)) {
+    closeEntry(entry);
+  }
+  globalSubscribers.clear();
 }
 
 export function subscribeRunStream(
@@ -231,6 +352,7 @@ export function subscribeRunStream(
       current?.delete(target);
       if (current && current.size === 0) {
         subscribers.delete(runId);
+        cancelCoalescedDeltasForRun(runId);
       }
     },
     opts
@@ -291,12 +413,10 @@ export type ClientRunRecord = Omit<
   workspaces?: ClientRunWorkspace[];
 };
 
-/**
- * Strip internal repository fingerprint metadata (`repo_common_dir`) before exposing RunRecord
- * over HTTP REST or SSE so legacy pre-upgrade rows containing raw remote URLs can never leak.
- * Hydrates normalized per-run supplements (`user_images`, `user_attachments`) and sanitized `workspaces`.
- */
-export function sanitizeRunForClient(run: RunRecord): ClientRunRecord {
+function sanitizeRunForClientWithWorkspaces(
+  run: RunRecord,
+  rows: RunWorkspaceRecord[]
+): ClientRunRecord {
   const {
     repo_common_dir: _omit,
     user_images: _rawImgs,
@@ -304,7 +424,6 @@ export function sanitizeRunForClient(run: RunRecord): ClientRunRecord {
     ...safe
   } = run;
   const supplements = resolveRunSupplements(run);
-  const rows = listRunWorkspaces(run.id);
   const clientRun: ClientRunRecord = {
     ...safe,
     user_images: supplements.userImages,
@@ -317,6 +436,25 @@ export function sanitizeRunForClient(run: RunRecord): ClientRunRecord {
     clientRun.workspaces = rows.map(sanitizeRunWorkspaceForClient);
   }
   return clientRun;
+}
+
+/**
+ * Strip internal repository fingerprint metadata (`repo_common_dir`) before exposing RunRecord
+ * over HTTP REST or SSE so legacy pre-upgrade rows containing raw remote URLs can never leak.
+ * Hydrates normalized per-run supplements (`user_images`, `user_attachments`) and sanitized `workspaces`.
+ */
+export function sanitizeRunForClient(run: RunRecord): ClientRunRecord {
+  return sanitizeRunForClientWithWorkspaces(run, listRunWorkspaces(run.id));
+}
+
+/**
+ * Batch version of `sanitizeRunForClient` that loads `run_workspaces` in one SQLite query
+ * instead of N+1 per-run queries on list endpoints.
+ */
+export function sanitizeRunsForClient(runs: RunRecord[]): ClientRunRecord[] {
+  if (runs.length === 0) return [];
+  const wsMap = listRunWorkspacesForRunIds(runs.map((r) => r.id));
+  return runs.map((run) => sanitizeRunForClientWithWorkspaces(run, wsMap.get(run.id) || []));
 }
 
 export function updateAndBroadcastRun(
@@ -344,4 +482,18 @@ export function updateAndBroadcastRunContext(
     broadcastToRun(runId, 'run_status', sanitizeRunForClient(updated));
   }
   return updated;
+}
+
+export function updateAndBroadcastRunContextAtomic(
+  runId: string,
+  patch: RunContextAtomicPatch
+):
+  | { status: 'ok'; run: RunRecord }
+  | { status: 'not_found' }
+  | { status: 'conflict'; run: RunRecord } {
+  const res = updateRunContextRecordAtomic(runId, patch);
+  if (res.status === 'ok') {
+    broadcastToRun(runId, 'run_status', sanitizeRunForClient(res.run));
+  }
+  return res;
 }

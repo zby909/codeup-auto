@@ -194,9 +194,15 @@ export function killChildProcessTree(child: ChildProcess): void {
   const pid = child.pid;
   try {
     if (process.platform === 'win32' && pid) {
+      const killerEnv: NodeJS.ProcessEnv = {};
+      for (const [k, v] of Object.entries(process.env)) {
+        if (/^(?:github_token|gh_token)$/i.test(k)) continue;
+        killerEnv[k] = v;
+      }
       const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
         stdio: 'ignore',
         windowsHide: true,
+        env: killerEnv,
       });
       killer.on('error', () => {
         // ignore
@@ -238,11 +244,31 @@ const DEFAULT_UNLINK_RETRY_DELAYS_MS = [150, 500, 1500];
  */
 export function removeFileWithRetry(
   filePath: string,
-  opts?: { scheduleRetries?: boolean; retryDelaysMs?: number[] }
+  opts?: {
+    scheduleRetries?: boolean;
+    retryDelaysMs?: number[];
+    /**
+     * Optional live safety verifier invoked right BEFORE every unlink attempt (initial and delayed retries).
+     * Return a verified real file path to unlink, or `null` to stop safely without unlinking (e.g. if the
+     * file is already gone, parent directory was swapped to a junction, or target became a symlink).
+     */
+    verifyBeforeUnlink?: () => string | null;
+    /** Optional test-only unlink implementation injection (defaults to `fs.unlinkSync`). */
+    unlinkFn?: (targetPath: string) => void;
+  }
 ): boolean {
+  const doUnlink = opts?.unlinkFn || fs.unlinkSync;
   const tryUnlink = (): { done: boolean; retryable: boolean } => {
+    let targetPath = filePath;
+    if (opts?.verifyBeforeUnlink) {
+      const verified = opts.verifyBeforeUnlink();
+      if (!verified) {
+        return { done: true, retryable: false };
+      }
+      targetPath = verified;
+    }
     try {
-      fs.unlinkSync(filePath);
+      doUnlink(targetPath);
       return { done: true, retryable: false };
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;

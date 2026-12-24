@@ -259,12 +259,10 @@ function CodeBlock({
   const lang = className?.replace(/^language-/, '') || '';
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextSafe(text);
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // ignore clipboard errors
     }
   };
 

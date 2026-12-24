@@ -514,11 +514,28 @@ export function getPendingRunStartCount(): number {
   return pendingRunStarts.size;
 }
 
+const activeExternalWrites = new Set<symbol>();
+
+export function beginExternalWrite(): () => void {
+  const token = Symbol('external-write');
+  activeExternalWrites.add(token);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeExternalWrites.delete(token);
+  };
+}
+
+export function getActiveExternalWriteCount(): number {
+  return activeExternalWrites.size;
+}
+
 export function getActiveWriteOperationCount(): number {
   const keys = new Set<string>(activeWorkspaceWriteLocks.keys());
   for (const k of activeRepoMerges) keys.add(k);
   for (const entry of pendingRepoMergeStarts.values()) {
     keys.add(entry.physKey || `repo:${entry.repoId}`);
   }
-  return keys.size;
+  return keys.size + activeExternalWrites.size;
 }

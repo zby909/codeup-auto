@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { RUN_ASSETS_DIR } from '../config.js';
+import { ensureVerifiedRunAssetsSubdir, writeVerifiedRunAssetFile } from '../run-assets.js';
 import {
   commitRecreatedWorkspaces,
   countRunUserEvents,
@@ -124,6 +124,7 @@ import {
   type PendingRunGuard,
 } from './runtime-state.js';
 import {
+  broadcastStreamDelta,
   broadcastToRun,
   recordAndEmit,
   sanitizeRunForClient,
@@ -207,6 +208,34 @@ const drainingQueueRuns = new Set<string>();
  *   (e.g. WORKTREE_DIRTY or merge active) or wait timeout never leaves a surviving row stuck in `running`.
  * - `manual`: transition DB to `aborted`.
  */
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal, fallback: T): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.resolve(fallback);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
+      resolve(fallback);
+    };
+    const cleanup = () => {
+      signal.removeEventListener('abort', onAbort);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        cleanup();
+        resolve(val);
+      },
+      (err) => {
+        cleanup();
+        if (signal.aborted) resolve(fallback);
+        else reject(err);
+      }
+    );
+  });
+}
+
 function finalizePendingAbort(
   runId: string,
   pending: PendingRunGuard,
@@ -601,7 +630,13 @@ export async function startNewTaskRun(input: {
     const prefsEditedDuringStart = Boolean(
       latestPrefsBeforeWrite && latestPrefsBeforeWrite.updated_at > prevPrefsUpdatedAt
     );
-    if (!prefsEditedDuringStart) {
+    const rawRetestOfRunId = (input.retestOfRunId || '').trim();
+    const isRetestLaunch = Boolean(
+      rawRetestOfRunId && getRunById(rawRetestOfRunId)?.workitem_id === workitem.id
+    );
+    // Retesting a historical run must NOT overwrite the task's current normal launch preferences
+    // or global last-used settings (e.g. newer repo/model/permission choices).
+    if (!prefsEditedDuringStart && !isRetestLaunch) {
       upsertWorkitemPrefs(workitem.id, {
         repo_id: effectiveRepoId,
         base_branch: baseBranch,
@@ -720,8 +755,7 @@ export async function startNewTaskRun(input: {
       let boundBranch = '';
       const requireWritable = input.mode === 'execute' && permissionMode !== 'readonly';
       if (isScratchRun) {
-        const scratchDir = path.join(RUN_ASSETS_DIR, runId, 'workspace');
-        fs.mkdirSync(scratchDir, { recursive: true });
+        const scratchDir = ensureVerifiedRunAssetsSubdir(runId, 'workspace');
         targetDir = scratchDir;
         boundBranch = '';
         updateAndBroadcastRun(runId, {
@@ -1132,7 +1166,11 @@ export async function startNewTaskRun(input: {
         });
       }
 
-      const yunxiaoImgRes = await saveWorkitemImagesWithTracking(workitem, runId);
+      const yunxiaoImgRes = await raceWithAbort(
+        saveWorkitemImagesWithTracking(workitem, runId),
+        pending.signal,
+        { paths: [], downloadedFileIds: [], skippedOverflowIds: [] }
+      );
       const yunxiaoImagePaths = yunxiaoImgRes.paths;
       if (pending.isAborted()) {
         finalizePendingAbort(runId, pending, '任务初始化期间已中止');
@@ -1484,6 +1522,12 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
     pending = createPendingHandle(existing.id);
 
     const { branchMismatchWarning } = await validateContinuePreconditions(existing, input);
+    if (pending.isAborted()) {
+      const manuallyAborted = pending.getAbortReason() === 'manual';
+      finalizePendingAbort(existing.id, pending, '启动前检查期间已中止');
+      input.finishQueueDispatch?.(manuallyAborted ? 'delivered' : 'retry');
+      return getRunById(existing.id) || existing;
+    }
 
     const nextRunner = input.runner || existing.runner;
     const switchingRunner = nextRunner !== existing.runner;
@@ -1684,27 +1728,31 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       turn = (async () => {
         try {
           const writableGitWorkspaces = getWritableGitRunWorkspaces(capturedExisting);
-          const [workitem, diffsByWs] = await Promise.all([
-            capturedExisting.workitem_id.startsWith('local-') ||
-            capturedExisting.workitem_id.startsWith('mock-')
-              ? getWorkitemDetail(capturedExisting.workitem_id).catch(() => null)
-              : fetchLatestYunxiaoWorkitemQuiet(capturedExisting.workitem_id),
-            writableGitWorkspaces.length > 0
-              ? Promise.all(
-                  writableGitWorkspaces.map(async (ws) => {
-                    const wtPath = getEffectiveWorkspacePath(ws);
-                    const d = wtPath
-                      ? await getWorktreeDiff(wtPath, ws.base_branch || 'develop').catch(() => null)
-                      : null;
-                    return { ws, diff: d };
-                  })
-                )
-              : isNonGitContinue
-                ? Promise.resolve([])
-                : getWorktreeDiff(capturedExisting.worktree_path, capturedExisting.base_branch)
-                    .then((d) => [{ ws: null as RunWorkspaceRecord | null, diff: d }])
-                    .catch(() => []),
-          ]);
+          const [workitem, diffsByWs] = await raceWithAbort(
+            Promise.all([
+              capturedExisting.workitem_id.startsWith('local-') ||
+              capturedExisting.workitem_id.startsWith('mock-')
+                ? getWorkitemDetail(capturedExisting.workitem_id).catch(() => null)
+                : fetchLatestYunxiaoWorkitemQuiet(capturedExisting.workitem_id),
+              writableGitWorkspaces.length > 0
+                ? Promise.all(
+                    writableGitWorkspaces.map(async (ws) => {
+                      const wtPath = getEffectiveWorkspacePath(ws);
+                      const d = wtPath
+                        ? await getWorktreeDiff(wtPath, ws.base_branch || 'develop').catch(() => null)
+                        : null;
+                      return { ws, diff: d };
+                    })
+                  )
+                : isNonGitContinue
+                  ? Promise.resolve([])
+                  : getWorktreeDiff(capturedExisting.worktree_path, capturedExisting.base_branch)
+                      .then((d) => [{ ws: null as RunWorkspaceRecord | null, diff: d }])
+                      .catch(() => []),
+            ]),
+            capturedPending.signal,
+            [null, []] as [YunxiaoWorkitemDetail | null, Array<{ ws: RunWorkspaceRecord | null; diff: Awaited<ReturnType<typeof getWorktreeDiff>> | null }>]
+          );
           if (capturedPending.isAborted()) {
             finalizePendingAbort(capturedExisting.id, capturedPending, '跨引擎交接期间已中止');
             return;
@@ -1714,10 +1762,14 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             ? getTestEnvProfileById(capturedExisting.test_env_id) || null
             : null;
           const handoffYunxiaoImgRes = workitem
-            ? await saveWorkitemImagesWithTracking(workitem, capturedExisting.id, {
-                prefix: `yx-handoff-t${turnIndex}`,
-                maxCount: 8,
-              })
+            ? await raceWithAbort(
+                saveWorkitemImagesWithTracking(workitem, capturedExisting.id, {
+                  prefix: `yx-handoff-t${turnIndex}`,
+                  maxCount: 8,
+                }),
+                capturedPending.signal,
+                { paths: [], downloadedFileIds: [], skippedOverflowIds: [] }
+              )
             : { paths: [], downloadedFileIds: [], skippedOverflowIds: [] };
           if (capturedPending.isAborted()) {
             finalizePendingAbort(capturedExisting.id, capturedPending, '跨引擎交接期间已中止');
@@ -1792,12 +1844,16 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
           let previousSummaryFilePath: string | undefined;
           if (fullPrevSummary.length > 12_000) {
             try {
-              const handoffDir = path.join(RUN_ASSETS_DIR, capturedExisting.id);
-              fs.mkdirSync(handoffDir, { recursive: true });
-              const outFile = path.join(handoffDir, `handoff-prev-reply-t${turnIndex}.md`);
-              fs.writeFileSync(outFile, fullPrevSummary, 'utf8');
-              previousSummaryFilePath = outFile;
-            } catch {
+              const handoffDir = ensureVerifiedRunAssetsSubdir(capturedExisting.id);
+              previousSummaryFilePath = writeVerifiedRunAssetFile(
+                handoffDir,
+                `handoff-prev-reply-t${turnIndex}.md`,
+                fullPrevSummary,
+                { mode: 'replace' }
+              );
+            } catch (err) {
+              const status = (err as { status?: number })?.status;
+              if (status === 403 || status === 409) throw err;
               // non-fatal: inline truncation notice still applies
             }
           }
@@ -1910,7 +1966,11 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       const capturedPending = pending;
       turn = (async () => {
         try {
-          const latestWorkitem = await fetchLatestYunxiaoWorkitemQuiet(capturedExisting.workitem_id);
+          const latestWorkitem = await raceWithAbort(
+            fetchLatestYunxiaoWorkitemQuiet(capturedExisting.workitem_id),
+            capturedPending.signal,
+            null
+          );
           if (capturedPending.isAborted()) {
             finalizePendingAbort(capturedExisting.id, capturedPending, '用户中止');
             return;
@@ -1922,11 +1982,15 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
           let yxDownloadedImgPaths: string[] = [];
           let yxHandledFileIds: string[] = [];
           if (latestWorkitem && yxDelta && yxDelta.newImageRefs.length > 0) {
-            const dlRes = await saveWorkitemImageRefsForRun(
-              latestWorkitem.id,
-              yxDelta.newImageRefs,
-              capturedExisting.id,
-              { prefix: `yx-t${turnIndex}`, maxCount: 8 }
+            const dlRes = await raceWithAbort(
+              saveWorkitemImageRefsForRun(
+                latestWorkitem.id,
+                yxDelta.newImageRefs,
+                capturedExisting.id,
+                { prefix: `yx-t${turnIndex}`, maxCount: 8 }
+              ),
+              capturedPending.signal,
+              { paths: [], downloadedFileIds: [], skippedOverflowIds: [] }
             );
             yxDownloadedImgPaths = dlRes.paths;
             yxHandledFileIds = [...dlRes.downloadedFileIds, ...dlRes.skippedOverflowIds];
@@ -2399,7 +2463,7 @@ async function executeTurn(opts: {
           }
         },
         onStreamDelta: (chunk) => {
-          broadcastToRun(opts.runId, 'stream_delta', chunk);
+          broadcastStreamDelta(opts.runId, chunk);
         },
       });
     } catch (err: unknown) {

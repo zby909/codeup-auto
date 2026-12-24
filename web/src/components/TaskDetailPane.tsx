@@ -49,11 +49,14 @@ interface TaskDetailPaneProps {
   userImages: UploadedImage[];
   userAttachments: UploadedAttachment[];
   hasPendingContextSync?: boolean;
+  notesConflict?: { localNotes: string; serverNotes: string } | null;
   quickPromptPresets?: QuickPromptPreset[];
   flushPendingNotesRef?: MutableRefObject<(() => void) | null>;
   onTrackScopeUpload?: (scopeKey: string, promise: Promise<void>) => void;
   onManageQuickPrompts?: () => void;
-  onUserNotesChange: (scopeKey: string, v: string) => void;
+  onUserNotesChange: (scopeKey: string, v: string, baseUserNotes?: string) => void;
+  onUpdateConflictLocalNotes?: (scopeKey: string, localNotes: string) => void;
+  onResolveNotesConflict?: (scopeKey: string, action: 'keep_local' | 'use_server') => void;
   onAddUserImages: (scopeKey: string, imgs: UploadedImage[]) => void;
   onRemoveUserImage: (scopeKey: string, filename: string) => void;
   onAddUserAttachments: (scopeKey: string, files: UploadedAttachment[]) => void;
@@ -1006,11 +1009,14 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   userImages,
   userAttachments,
   hasPendingContextSync = false,
+  notesConflict = null,
   quickPromptPresets,
   flushPendingNotesRef,
   onTrackScopeUpload,
   onManageQuickPrompts,
   onUserNotesChange,
+  onUpdateConflictLocalNotes,
+  onResolveNotesConflict,
   onAddUserImages,
   onRemoveUserImage,
   onAddUserAttachments,
@@ -1023,12 +1029,38 @@ export const TaskDetailPane = memo(function TaskDetailPane({
 }: TaskDetailPaneProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [showAllPresets, setShowAllPresets] = useState(false);
+
+  // Close narrow/mobile Command Deck drawer when switching workitems or leaving Tab 01
+  useEffect(() => {
+    setDrawerOpen(false);
+  }, [detail.id]);
+
+  useEffect(() => {
+    if (!visible) setDrawerOpen(false);
+  }, [visible]);
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setDrawerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [drawerOpen]);
   const descAnchorRef = useRef<HTMLDivElement>(null);
   const attAnchorRef = useRef<HTMLDivElement>(null);
   const commentAnchorRef = useRef<HTMLDivElement>(null);
   const [notesDraft, setNotesDraft] = useState(userNotes);
   const notesSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingNotesRef = useRef<{ scopeKey: string; val: string } | null>(null);
+  const pendingNotesRef = useRef<{ scopeKey: string; val: string; baseUserNotes: string } | null>(
+    null
+  );
+  const notesDraftRef = useRef(notesDraft);
+  notesDraftRef.current = notesDraft;
+  const notesConflictRef = useRef(notesConflict);
+  notesConflictRef.current = notesConflict;
   const activeScopeKeyRef = useRef(contextScopeKey);
   activeScopeKeyRef.current = contextScopeKey;
   const visibleRef = useRef(visible);
@@ -1036,6 +1068,8 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   const previewDocSeqRef = useRef(0);
   const onUserNotesChangeRef = useRef(onUserNotesChange);
   onUserNotesChangeRef.current = onUserNotesChange;
+  const onUpdateConflictLocalNotesRef = useRef(onUpdateConflictLocalNotes);
+  onUpdateConflictLocalNotesRef.current = onUpdateConflictLocalNotes;
   const onAddUserImagesRef = useRef(onAddUserImages);
   onAddUserImagesRef.current = onAddUserImages;
   const onAddUserAttachmentsRef = useRef(onAddUserAttachments);
@@ -1109,10 +1143,10 @@ export const TaskDetailPane = memo(function TaskDetailPane({
       notesSyncTimerRef.current = null;
     }
     if (pendingNotesRef.current) {
-      const { scopeKey, val } = pendingNotesRef.current;
+      const { scopeKey, val, baseUserNotes } = pendingNotesRef.current;
       pendingNotesRef.current = null;
       if (scopeKey && !scopeKey.startsWith('loading:')) {
-        onUserNotesChangeRef.current(scopeKey, val);
+        onUserNotesChangeRef.current(scopeKey, val, baseUserNotes);
       }
     }
   }, []);
@@ -1127,11 +1161,29 @@ export const TaskDetailPane = memo(function TaskDetailPane({
     };
   }, [flushPendingNotesRef, commitPendingNotesSync]);
 
-  // Sync draft when switching scope or when parent hydrates notes (without overwriting active pending edits for the same scope)
+  // Sync draft when switching scope or when parent hydrates notes (NEVER overwrite active pending edits or unresolved conflict draft!)
   useEffect(() => {
+    if (notesConflict) {
+      if (pendingNotesRef.current?.scopeKey === contextScopeKey) {
+        // Promote newer keystrokes typed during the 400ms debounce while an earlier save hit 409
+        const newerVal = pendingNotesRef.current.val;
+        if (notesSyncTimerRef.current) {
+          clearTimeout(notesSyncTimerRef.current);
+          notesSyncTimerRef.current = null;
+        }
+        pendingNotesRef.current = null;
+        setNotesDraft(newerVal);
+        if (newerVal !== notesConflict.localNotes) {
+          onUpdateConflictLocalNotesRef.current?.(contextScopeKey, newerVal);
+        }
+        return;
+      }
+      setNotesDraft(notesConflict.localNotes);
+      return;
+    }
     if (pendingNotesRef.current?.scopeKey === contextScopeKey) return;
     setNotesDraft(userNotes);
-  }, [contextScopeKey, userNotes]);
+  }, [contextScopeKey, userNotes, notesConflict]);
 
   // Reset left-side reading scroll and image lightbox ONLY when switching workitems (keep reading position when switching AI sessions)
   useEffect(() => {
@@ -1187,21 +1239,41 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   const flushNotes = (val: string, immediate = false) => {
     const scopeKey = contextScopeKey;
     if (!scopeKey || scopeKey.startsWith('loading:')) return;
+    // While an explicit multi-tab text conflict is unresolved, keep local edits strictly in conflict buffer
+    // and NEVER auto-write until the user explicitly chooses "保留我的草稿并保存" or "采用云端最新内容".
+    if (notesConflictRef.current) {
+      if (notesSyncTimerRef.current) {
+        clearTimeout(notesSyncTimerRef.current);
+        notesSyncTimerRef.current = null;
+      }
+      pendingNotesRef.current = null;
+      onUpdateConflictLocalNotes?.(scopeKey, val);
+      return;
+    }
+    // Capture the exact pre-edit text visible to the user when starting an edit burst and preserve it
+    // across the entire 400ms debounce so a concurrent SSE update from another tab NEVER advances the baseline!
+    const capturedBase =
+      pendingNotesRef.current?.scopeKey === scopeKey
+        ? pendingNotesRef.current.baseUserNotes
+        : notesDraftRef.current;
     if (notesSyncTimerRef.current) {
       clearTimeout(notesSyncTimerRef.current);
       notesSyncTimerRef.current = null;
     }
     if (immediate) {
       pendingNotesRef.current = null;
-      onUserNotesChange(scopeKey, val);
+      onUserNotesChange(scopeKey, val, capturedBase);
     } else {
-      pendingNotesRef.current = { scopeKey, val };
+      pendingNotesRef.current = { scopeKey, val, baseUserNotes: capturedBase };
       notesSyncTimerRef.current = setTimeout(() => {
         notesSyncTimerRef.current = null;
-        if (pendingNotesRef.current?.scopeKey === scopeKey) {
+        const pending = pendingNotesRef.current;
+        if (pending?.scopeKey === scopeKey) {
           pendingNotesRef.current = null;
+          onUserNotesChangeRef.current(scopeKey, pending.val, pending.baseUserNotes);
+        } else {
+          onUserNotesChangeRef.current(scopeKey, val, capturedBase);
         }
-        onUserNotesChangeRef.current(scopeKey, val);
       }, 400);
     }
   };
@@ -1439,6 +1511,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
       {/* Narrow Backdrop when Command Deck Drawer is open (<900px workspace width) */}
       {drawerOpen && (
         <div
+          data-codeup-overlay="true"
           className="@[900px]:hidden absolute inset-0 z-20 bg-black/25"
           onClick={() => setDrawerOpen(false)}
         />
@@ -1539,13 +1612,54 @@ export const TaskDetailPane = memo(function TaskDetailPane({
               </div>
             </div>
 
+            {notesConflict && (
+              <div
+                data-testid="run-notes-conflict-banner"
+                className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 space-y-2 text-[11px] text-amber-950"
+              >
+                <div className="flex items-start gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                  <div className="min-w-0 leading-relaxed">
+                    <div className="font-semibold">另一窗口已更新本会话补充文字</div>
+                    <div className="text-amber-800/90">
+                      为防止静默覆盖，已暂存你当前的本地草稿；图片与附件仍可正常增删。
+                    </div>
+                  </div>
+                </div>
+                <div className="rounded border border-amber-200/80 bg-white/80 px-2 py-1.5 text-[10.5px] text-[#3F3F46] max-h-20 overflow-y-auto whitespace-pre-wrap break-words">
+                  <span className="font-medium text-amber-900">云端最新内容：</span>
+                  {notesConflict.serverNotes.trim() ? (
+                    notesConflict.serverNotes
+                  ) : (
+                    <span className="italic text-[#71717A]">（另一窗口已清空文字）</span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => onResolveNotesConflict?.(contextScopeKey, 'keep_local')}
+                    className="px-2 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white font-medium transition cursor-pointer"
+                  >
+                    保留我的草稿并保存
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onResolveNotesConflict?.(contextScopeKey, 'use_server')}
+                    className="px-2 py-1 rounded-md border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-medium transition cursor-pointer"
+                  >
+                    采用云端最新内容
+                  </button>
+                </div>
+              </div>
+            )}
+
             <textarea
               value={notesDraft}
               disabled={isScopeLoading}
               onChange={(e) => {
                 const val = e.target.value;
-                setNotesDraft(val);
                 flushNotes(val, false);
+                setNotesDraft(val);
               }}
               onBlur={() => {
                 if (pendingNotesRef.current?.scopeKey === contextScopeKey) {
@@ -1637,8 +1751,8 @@ export const TaskDetailPane = memo(function TaskDetailPane({
                   <button
                     type="button"
                     onClick={() => {
-                      setNotesDraft('');
                       flushNotes('', true);
+                      setNotesDraft('');
                     }}
                     className="inline-flex items-center gap-1 text-[11px] hover:underline cursor-pointer"
                     style={{ color: 'var(--ink-muted)' }}
@@ -1663,8 +1777,8 @@ export const TaskDetailPane = memo(function TaskDetailPane({
                     onClick={() => {
                       if (isScopeLoading) return;
                       const { next } = togglePresetInText(notesDraft, preset.text);
-                      setNotesDraft(next);
                       flushNotes(next, true);
+                      setNotesDraft(next);
                     }}
                     className="px-2 py-0.5 rounded-md text-[11px] transition cursor-pointer"
                     style={

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { normalizePathForCompare, UPLOADS_DIR } from '../config.js';
+import { getVerifiedManagedDirRoot } from '../run-assets.js';
 
 export const SAFE_IMAGE_UPLOAD_RE = /^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|gif|webp)$/i;
 export const SAFE_ATTACHMENT_UPLOAD_RE =
@@ -30,13 +31,18 @@ export interface ResolvedRunSupplements {
   attachmentFilenames: string[];
 }
 
+/**
+ * Live-verifies (never cached!) that `UPLOADS_DIR` is a real non-symlink directory and that
+ * `fullPath` is a regular non-symlink file directly inside that verified root.
+ */
 export function isManagedRegularUploadFile(fullPath: string): boolean {
   try {
+    const verifiedRoot = getVerifiedManagedDirRoot(UPLOADS_DIR, '上传素材目录');
+    if (!verifiedRoot) return false;
     const st = fs.lstatSync(fullPath);
     if (st.isSymbolicLink() || !st.isFile()) return false;
-    const parentNorm = normalizePathForCompare(path.dirname(fullPath));
-    const uploadsNorm = normalizePathForCompare(UPLOADS_DIR);
-    return parentNorm === uploadsNorm;
+    const realFile = fs.realpathSync(fullPath);
+    return normalizePathForCompare(path.dirname(realFile)) === normalizePathForCompare(verifiedRoot);
   } catch {
     return false;
   }
@@ -45,7 +51,9 @@ export function isManagedRegularUploadFile(fullPath: string): boolean {
 export function resolveSafeImageUploadPath(filename: string): string | null {
   const clean = filename.trim();
   if (!SAFE_IMAGE_UPLOAD_RE.test(clean)) return null;
-  const full = path.join(UPLOADS_DIR, clean);
+  const verifiedRoot = getVerifiedManagedDirRoot(UPLOADS_DIR, '上传素材目录');
+  if (!verifiedRoot) return null;
+  const full = path.join(verifiedRoot, clean);
   if (!isManagedRegularUploadFile(full)) return null;
   return full;
 }
@@ -53,7 +61,9 @@ export function resolveSafeImageUploadPath(filename: string): string | null {
 export function resolveSafeAttachmentUploadPath(filename: string): string | null {
   const clean = filename.trim();
   if (!SAFE_ATTACHMENT_UPLOAD_RE.test(clean)) return null;
-  const full = path.join(UPLOADS_DIR, clean);
+  const verifiedRoot = getVerifiedManagedDirRoot(UPLOADS_DIR, '上传素材目录');
+  if (!verifiedRoot) return null;
+  const full = path.join(verifiedRoot, clean);
   if (!isManagedRegularUploadFile(full)) return null;
   return full;
 }

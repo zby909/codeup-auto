@@ -1379,3 +1379,259 @@ test('multi-tab PATCH/SSE race, server verdict_revision 3-axis join, cross-tab f
   assert.equal(extractRunSupplementsDraft(scopeReloaded.run).userNotes, 'v2 reloaded');
   assert.notEqual(rev1Active.user_notes, extractRunSupplementsDraft(scopeReloaded.run).userNotes);
 });
+
+test('v0.6.4 frontend state: lossless delta patch merge, V064-02 explicit non-overwriting 409 conflict flow, queue SSE-vs-HTTP reconciliation, and manual screenshot rescan', async () => {
+  const {
+    applyUnsavedRunContext,
+    mergeRunContextPatches,
+    reconcileQueueMutationResponse,
+    stripNotesFromRunContextPatch,
+  } = await tsImport('../../web/src/utils/runContext.ts', import.meta.url);
+  const { reconcileRescannedBugScreenshots } = await tsImport(
+    '../../web/src/utils/runListSync.ts',
+    import.meta.url
+  );
+
+  // 1. mergeRunContextPatches preserves original base_user_notes & composes add/remove image deltas cleanly
+  const imgX = { filename: 'x.png', name: 'x.png', size: 10, url: '/api/uploads/x.png' };
+  const imgY = { filename: 'y.png', name: 'y.png', size: 10, url: '/api/uploads/y.png' };
+  const imgZ = { filename: 'z.png', name: 'z.png', size: 10, url: '/api/uploads/z.png' };
+  let merged = mergeRunContextPatches(undefined, { user_notes: 'draft 1', base_user_notes: 'orig' });
+  merged = mergeRunContextPatches(merged, { user_notes: 'draft 2', base_user_notes: 'draft 1' });
+  assert.equal(merged.base_user_notes, 'orig', 'original server baseline must survive sequential edits');
+  merged = mergeRunContextPatches(merged, { add_images: [imgY] });
+  merged = mergeRunContextPatches(merged, { remove_image_filenames: ['x.png'], add_images: [imgZ] });
+  merged = mergeRunContextPatches(merged, { remove_image_filenames: ['y.png'] });
+  assert.deepEqual(merged.add_images?.map((i) => i.filename), ['z.png']);
+  assert.deepEqual(merged.remove_image_filenames?.sort(), ['x.png', 'y.png']);
+
+  const overlaid = applyUnsavedRunContext(
+    { id: 'r1', user_notes: 'orig', user_images: [imgX], user_attachments: [], updated_at: 1, created_at: 1 },
+    merged
+  );
+  assert.equal(overlaid.user_notes, 'draft 2');
+  assert.deepEqual(overlaid.user_images.map((i) => i.filename), ['z.png']);
+
+  // 2. V064-02 (Path A & Path B):
+  //    - During debounce, SSE updates server cache to 'server B', yet original pre-edit baseline ('orig')
+  //      is preserved and sent -> server rejects with HTTP 409!
+  //    - On 409 conflict, conflicting `user_notes` is stripped into explicit conflict state BEFORE applying
+  //      server latest; subsequent unrelated image upload (`add_images`) + `flush()` succeeds WITHOUT
+  //      auto-overwriting 'server B'! Only explicit user 'keep_local' resolution overwrites.
+  let serverNotes = 'server B';
+  const sentPatches = [];
+  const conflicts = {};
+  let appliedServerRun = null;
+
+  const conflictWriter = createPatchWriter(
+    async (_id, patch) => {
+      sentPatches.push({ ...patch });
+      if (
+        patch.user_notes !== undefined &&
+        patch.base_user_notes !== undefined &&
+        patch.base_user_notes !== serverNotes
+      ) {
+        const err = new Error('conflict');
+        err.status = 409;
+        err.data = { conflict: true, run: { id: 'r1', user_notes: serverNotes } };
+        throw err;
+      }
+      if (patch.user_notes !== undefined) {
+        serverNotes = patch.user_notes;
+      }
+      return { ok: true, run: { id: 'r1', user_notes: serverNotes } };
+    },
+    {
+      mergePatches: mergeRunContextPatches,
+      onError: (id, error, failedPatch, newerPending) => {
+        if (error?.status === 409 && error?.data?.conflict && error?.data?.run) {
+          const latestRun = error.data.run;
+          conflicts[id] = {
+            localNotes: newerPending?.user_notes ?? failedPatch.user_notes ?? '',
+            serverNotes: latestRun.user_notes || '',
+          };
+          const failedNonText = stripNotesFromRunContextPatch(failedPatch);
+          const newerNonText = stripNotesFromRunContextPatch(newerPending);
+          const replacePending =
+            failedNonText && newerNonText
+              ? mergeRunContextPatches(failedNonText, newerNonText)
+              : newerNonText || failedNonText;
+          return {
+            replacePending,
+            afterReplace: () => {
+              // At this moment, unsaved(id) MUST already be stripped of conflicting text
+              assert.equal(conflictWriter.unsaved(id).user_notes, undefined);
+              appliedServerRun = latestRun;
+            },
+          };
+        }
+        return undefined;
+      },
+    }
+  );
+
+  // Debounce captured base='orig' BEFORE SSE arrived with 'server B' -> triggers 409!
+  await assert.rejects(
+    conflictWriter.write('r1', { user_notes: 'local A', base_user_notes: 'orig' }),
+    /conflict/
+  );
+  assert.equal(serverNotes, 'server B', '409 conflict must NEVER overwrite server text');
+  assert.deepEqual(conflicts.r1, { localNotes: 'local A', serverNotes: 'server B' });
+  assert.equal(appliedServerRun?.user_notes, 'server B');
+  assert.deepEqual(conflictWriter.unsaved('r1'), {}, 'conflicting notes must NOT linger in auto-retry queue');
+
+  // Unrelated image upload + flush AFTER 409 MUST save image cleanly WITHOUT rewriting conflicting text!
+  await conflictWriter.write('r1', { add_images: [imgY] });
+  await conflictWriter.flush('r1');
+  assert.equal(serverNotes, 'server B', 'unrelated image upload/flush after 409 must NOT overwrite server text');
+  assert.equal(sentPatches.length, 2);
+  assert.equal(sentPatches[1].user_notes, undefined);
+  assert.deepEqual(sentPatches[1].add_images?.map((i) => i.filename), ['y.png']);
+
+  // Explicit user confirmation ("保留我的草稿并保存") clears conflict and writes with latest server baseline
+  const chosenLocal = conflicts.r1.localNotes;
+  const latestBase = conflicts.r1.serverNotes;
+  delete conflicts.r1;
+  await conflictWriter.write('r1', { user_notes: chosenLocal, base_user_notes: latestBase });
+  assert.equal(serverNotes, 'local A');
+
+  // 2b. R2-06: Image delta queued BEFORE an in-flight text PATCH returns 409 MUST persist independently
+  //     (even if user later chooses "采用云端最新内容" and refreshes without further edits!)
+  let serverNotes2 = 'server B2';
+  const serverImages2 = [];
+  let releaseFirstTextPatch;
+  const firstTextStarted = new Promise((resolve) => {
+    releaseFirstTextPatch = resolve;
+  });
+  let unblockFirstText;
+  const firstTextGate = new Promise((resolve) => {
+    unblockFirstText = resolve;
+  });
+  let callIdx = 0;
+  const bgErrors = [];
+  const sentPatches2 = [];
+
+  const pre409Writer = createPatchWriter(
+    async (_id, patch) => {
+      callIdx += 1;
+      sentPatches2.push({ ...patch });
+      if (callIdx === 1) {
+        releaseFirstTextPatch();
+        await firstTextGate;
+        const err = new Error('conflict');
+        err.status = 409;
+        err.data = { conflict: true, run: { id: 'r2', user_notes: serverNotes2 } };
+        throw err;
+      }
+      if (patch.user_notes !== undefined) {
+        serverNotes2 = patch.user_notes;
+      }
+      for (const img of patch.add_images || []) {
+        serverImages2.push(img.filename);
+      }
+      return { ok: true, run: { id: 'r2', user_notes: serverNotes2 } };
+    },
+    {
+      mergePatches: mergeRunContextPatches,
+      onError: (_id, error, failedPatch, newerPending) => {
+        if (error?.status === 409 && error?.data?.conflict && error?.data?.run) {
+          const failedNonText = stripNotesFromRunContextPatch(failedPatch);
+          const newerNonText = stripNotesFromRunContextPatch(newerPending);
+          const replacePending =
+            failedNonText && newerNonText
+              ? mergeRunContextPatches(failedNonText, newerNonText)
+              : newerNonText || failedNonText;
+          return {
+            replacePending,
+            retryReplacedPending: Boolean(replacePending),
+          };
+        }
+        return undefined;
+      },
+      onBackgroundError: (_id, err) => {
+        bgErrors.push(err);
+      },
+    }
+  );
+
+  // T1: start text PATCH
+  const pText = pre409Writer.write('r2', { user_notes: 'local A2', base_user_notes: 'orig2' });
+  await firstTextStarted;
+  // T2: before text PATCH settles, image upload completes and enqueues into writer
+  const pImg = pre409Writer.write('r2', { add_images: [imgZ] });
+  // T3: text PATCH resolves with 409
+  unblockFirstText();
+  await assert.rejects(pText, /conflict/);
+  await assert.rejects(pImg, /conflict/);
+  // T4: wait a tick for microtask background flush of non-text delta
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(bgErrors.length, 0);
+  assert.equal(serverNotes2, 'server B2', 'server text must NOT be overwritten');
+  assert.deepEqual(
+    serverImages2,
+    ['z.png'],
+    'R2-06: image queued BEFORE 409 MUST persist independently without waiting for user to keep local text'
+  );
+  assert.equal(sentPatches2.length, 2);
+  assert.equal(sentPatches2[1].user_notes, undefined);
+  assert.deepEqual(pre409Writer.unsaved('r2'), {});
+
+  // 2c. P2-13: Generic writer caps automatic background retries (default 1) so repeated onError
+  //     returning `retryReplacedPending: true` NEVER causes an infinite loop and invokes onBackgroundError once.
+  let cappedCalls = 0;
+  const cappedBgErrors = [];
+  const cappedWriter = createPatchWriter(
+    async () => {
+      cappedCalls += 1;
+      throw new Error(`always-fail-${cappedCalls}`);
+    },
+    {
+      mergePatches: mergeRunContextPatches,
+      onError: (_id, _err, failed) => ({
+        replacePending: failed,
+        retryReplacedPending: true,
+      }),
+      onBackgroundError: (_id, err) => {
+        cappedBgErrors.push(err);
+      },
+    }
+  );
+  await assert.rejects(cappedWriter.write('r-cap', { add_images: [imgX] }), /always-fail-1/);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(cappedCalls, 2, 'must perform 1 initial attempt + at most 1 automatic background retry');
+  assert.equal(cappedBgErrors.length, 1, 'onBackgroundError fires once on background retry failure');
+
+  // 3. Queue HTTP vs SSE race: stale HTTP response [A] arriving after SSE drained to [] keeps [] and requests resync
+  const snapBefore = { runId: 'r1', queue: [] };
+  const snapLatest = { runId: 'r1', queue: [] }; // distinct object ref from newer SSE queue_update
+  const rec = reconcileQueueMutationResponse({
+    runId: 'r1',
+    responseQueue: [{ id: 'q-A', message: 'already consumed', createdAt: 1 }],
+    snapshotBeforeRequest: snapBefore,
+    latestSnapshot: snapLatest,
+  });
+  assert.deepEqual(rec.queue, []);
+  assert.equal(rec.shouldResync, true);
+
+  // 4. Manual screenshot rescan preserves user exclusion, leaves new shots unchecked, and flags modified files
+  const prevShots = [
+    { name: 'a.png', path: '/s/a.png', size: 100, mtime: 1000, previewUrl: '/1', canEmbedBase64: true },
+    { name: 'b.png', path: '/s/b.png', size: 100, mtime: 1000, previewUrl: '/2', canEmbedBase64: true },
+    { name: 'gone.png', path: '/s/gone.png', size: 100, mtime: 1000, previewUrl: '/3', canEmbedBase64: true },
+  ];
+  // User manually unchecked b.png, kept a.png and gone.png
+  const nextShots = [
+    { name: 'a.png', path: '/s/a.png', size: 220, mtime: 2000, previewUrl: '/1', canEmbedBase64: true },
+    { name: 'b.png', path: '/s/b.png', size: 100, mtime: 1000, previewUrl: '/2', canEmbedBase64: true },
+    { name: 'new.png', path: '/s/new.png', size: 150, mtime: 3000, previewUrl: '/4', canEmbedBase64: true },
+  ];
+  const rescan = reconcileRescannedBugScreenshots({
+    prevScreenshots: prevShots,
+    prevSelectedPaths: ['/s/a.png', '/s/gone.png'],
+    nextScreenshots: nextShots,
+  });
+  assert.deepEqual(rescan.nextSelectedPaths, ['/s/a.png'], 'excluded b.png & new.png must NOT be auto-checked');
+  assert.equal(rescan.newShotsCount, 1);
+  assert.equal(rescan.removedSelectedCount, 1);
+  assert.deepEqual(rescan.changedSelectedNames, ['a.png']);
+});

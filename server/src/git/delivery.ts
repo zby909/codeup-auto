@@ -108,7 +108,13 @@ export async function commitAndPushWorktree(
   commitMessage: string,
   shouldPush: boolean,
   branchRules?: BranchProtectionRules
-): Promise<{ committed: boolean; pushed: boolean; commitHash: string; output: string }> {
+): Promise<{
+  committed: boolean;
+  pushed: boolean;
+  commitHash: string;
+  pushedHeadSha?: string;
+  output: string;
+}> {
   const requestedBranch = normalizeBranchName(branchName);
   if (requestedBranch && isProtectedBranch(requestedBranch, branchRules)) {
     throw new Error(`禁止向受保护分支 "${requestedBranch}" 提交或推送`);
@@ -313,6 +319,7 @@ export async function commitAndPushWorktree(
   let commitHash = revRes.stdout.trim();
 
   let pushed = false;
+  let pushedHeadSha: string | undefined;
   if (shouldPush) {
     const branchRef = `refs/heads/${actualBranch}`;
     // Sync remote branch before pushing so direct-mode shared branches (e.g. develop behind origin/develop)
@@ -520,6 +527,7 @@ export async function commitAndPushWorktree(
       );
     }
     pushed = true;
+    pushedHeadSha = headForPushSha;
     const shortPushRes = await runGit(worktreePath, ['rev-parse', '--short', headForPushSha], 5_000);
     commitHash =
       (!shortPushRes.executionError && shortPushRes.exitCode === 0 && shortPushRes.stdout.trim()) ||
@@ -534,6 +542,7 @@ export async function commitAndPushWorktree(
     committed,
     pushed,
     commitHash,
+    ...(pushedHeadSha ? { pushedHeadSha } : {}),
     output: redactSecretsInGitText(logs.filter(Boolean).join('\n')),
   };
 }

@@ -66,15 +66,37 @@ export function areAllSegmentsNonSymlinkDirs(rootDir: string, targetDir: string)
 }
 
 /**
- * Verifies `RUN_ASSETS_DIR` exists as a real non-symlink directory and returns its realpath.
+ * Verifies an existing managed root directory is a real non-symlink directory and returns its realpath.
  */
-export function getVerifiedRunAssetsRoot(): string | null {
+export function getVerifiedManagedDirRoot(dirPath: string, label = '受管目录'): string | null {
+  if (!dirPath) return null;
   try {
-    if (!assertNonSymlinkDirectoryIfExists(RUN_ASSETS_DIR, '受管资产根目录')) return null;
-    return fs.realpathSync(RUN_ASSETS_DIR);
+    if (!assertNonSymlinkDirectoryIfExists(dirPath, label)) return null;
+    return fs.realpathSync(dirPath);
   } catch {
     return null;
   }
+}
+
+/**
+ * Ensures a managed directory exists as a real non-symlink directory and returns its realpath.
+ */
+export function ensureVerifiedManagedDir(dirPath: string, label = '受管目录'): string {
+  if (!dirPath) {
+    throw Object.assign(new Error(`无效的${label}路径`), { status: 400 });
+  }
+  if (!assertNonSymlinkDirectoryIfExists(dirPath, label)) {
+    fs.mkdirSync(dirPath, { recursive: true });
+    assertNonSymlinkDirectoryIfExists(dirPath, label);
+  }
+  return fs.realpathSync(dirPath);
+}
+
+/**
+ * Verifies `RUN_ASSETS_DIR` exists as a real non-symlink directory and returns its realpath.
+ */
+export function getVerifiedRunAssetsRoot(): string | null {
+  return getVerifiedManagedDirRoot(RUN_ASSETS_DIR, '受管资产根目录');
 }
 
 /**
@@ -114,39 +136,235 @@ export function getVerifiedRunScreenshotsDir(runId: string): string | null {
   }
 }
 
+const SAFE_ASSET_SUBDIR_RE = /^[a-zA-Z0-9._-]+$/;
+
 /**
- * Layer-by-layer symlink-safe creation and verification of `RUN_ASSETS_DIR/<runId>/screenshots`.
- * Rejects invalid runId, symlinks/junctions, non-directory collisions, or path escape.
+ * Layer-by-layer symlink-safe creation and verification of `RUN_ASSETS_DIR/<runId>[/<subSegments...>]`.
+ * Rejects invalid runId, unsafe subdir names, symlinks/junctions at any layer, non-directory collisions,
+ * or path escape. Single source of truth for ALL runtime writes into `RUN_ASSETS_DIR`.
  */
-export function ensureRunScreenshotsDir(runId: string): string {
+export function ensureVerifiedRunAssetsSubdir(runId: string, ...subSegments: string[]): string {
   if (!runId || !SAFE_RUN_ID_RE.test(runId)) {
-    throw Object.assign(new Error(`无效的会话 ID，拒绝创建截图产物目录：${runId || '(空)'}`), {
+    throw Object.assign(new Error(`无效的会话 ID，拒绝创建受管资产目录：${runId || '(空)'}`), {
       status: 400,
     });
   }
-  if (!assertNonSymlinkDirectoryIfExists(RUN_ASSETS_DIR, '受管资产根目录')) {
-    fs.mkdirSync(RUN_ASSETS_DIR, { recursive: true });
-    assertNonSymlinkDirectoryIfExists(RUN_ASSETS_DIR, '受管资产根目录');
-  }
+  const realRoot = ensureVerifiedManagedDir(RUN_ASSETS_DIR, '受管资产根目录');
   const runDir = path.join(RUN_ASSETS_DIR, runId);
   if (!assertNonSymlinkDirectoryIfExists(runDir, '会话资产目录')) {
     fs.mkdirSync(runDir);
     assertNonSymlinkDirectoryIfExists(runDir, '会话资产目录');
   }
-  const shotsDir = path.join(runDir, 'screenshots');
-  if (!assertNonSymlinkDirectoryIfExists(shotsDir, '会话截图目录')) {
-    fs.mkdirSync(shotsDir);
-    assertNonSymlinkDirectoryIfExists(shotsDir, '会话截图目录');
-  }
-  const realRoot = fs.realpathSync(RUN_ASSETS_DIR);
   const realRunDir = fs.realpathSync(runDir);
-  const realShotsDir = fs.realpathSync(shotsDir);
-  if (!isPathInsideRoot(realRunDir, realRoot) || !isPathInsideRoot(realShotsDir, realRunDir)) {
-    throw Object.assign(new Error(`安全拦截：会话截图目录真实路径越界（${shotsDir}）`), {
+  if (!isPathInsideRoot(realRunDir, realRoot) || realRunDir === realRoot) {
+    throw Object.assign(new Error(`安全拦截：会话资产目录真实路径越界（${runDir}）`), {
       status: 403,
     });
   }
-  return realShotsDir;
+  let curPath = runDir;
+  let realParent = realRunDir;
+  for (const seg of subSegments) {
+    if (!seg || seg === '.' || seg === '..' || !SAFE_ASSET_SUBDIR_RE.test(seg)) {
+      throw Object.assign(new Error(`无效的会话资产子目录名：${seg || '(空)'}`), { status: 400 });
+    }
+    curPath = path.join(curPath, seg);
+    const label = `会话资产子目录(${seg})`;
+    if (!assertNonSymlinkDirectoryIfExists(curPath, label)) {
+      fs.mkdirSync(curPath);
+      assertNonSymlinkDirectoryIfExists(curPath, label);
+    }
+    const realCur = fs.realpathSync(curPath);
+    if (!isPathInsideRoot(realCur, realParent) || realCur === realParent) {
+      throw Object.assign(new Error(`安全拦截：${label}真实路径越界（${curPath}）`), {
+        status: 403,
+      });
+    }
+    realParent = realCur;
+  }
+  return realParent;
+}
+
+/**
+ * Layer-by-layer symlink-safe creation and verification of `RUN_ASSETS_DIR/<runId>/screenshots`.
+ * Rejects invalid runId, symlinks/junctions, non-directory collisions, or path escape.
+ */
+export function ensureRunScreenshotsDir(runId: string): string {
+  return ensureVerifiedRunAssetsSubdir(runId, 'screenshots');
+}
+
+/**
+ * Safely writes a file inside an ALREADY-verified real non-symlink directory:
+ * - Validates `filename` is a single basename (no separators or traversal).
+ * - Rejects symlinked parent directory or any existing symlink / non-regular target file.
+ * - `'exclusive'` mode writes with `flag: 'wx'`.
+ * - `'replace'` mode writes to a sibling `wx` temp file and atomically renames after re-verifying
+ *   the target is not a symlink, so existing symlinks can NEVER be followed on write.
+ */
+export function writeVerifiedRunAssetFile(
+  dirPath: string,
+  filename: string,
+  content: string | Buffer,
+  opts?: { mode?: 'exclusive' | 'replace' }
+): string {
+  if (!filename || filename === '.' || filename === '..' || /[\\/]/.test(filename)) {
+    throw Object.assign(new Error(`非法资产文件名：${filename || '(空)'}`), { status: 400 });
+  }
+  const realDir = getVerifiedManagedDirRoot(dirPath, '受管资产目录');
+  if (!realDir) {
+    throw Object.assign(new Error(`安全拦截：目标资产目录校验失败（${dirPath}）`), { status: 403 });
+  }
+  const targetPath = path.join(realDir, filename);
+  const assertTargetSafeIfExists = () => {
+    try {
+      const st = fs.lstatSync(targetPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw Object.assign(
+          new Error(`安全拦截：目标资产文件不能是符号链接或非普通文件（${filename}）`),
+          { status: 403 }
+        );
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+      throw err;
+    }
+  };
+
+  assertTargetSafeIfExists();
+
+  if (opts?.mode === 'exclusive') {
+    if (typeof content === 'string') {
+      fs.writeFileSync(targetPath, content, { encoding: 'utf8', flag: 'wx' });
+    } else {
+      fs.writeFileSync(targetPath, content, { flag: 'wx' });
+    }
+    return targetPath;
+  }
+
+  const tmpName = `.codeup-tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const tmpPath = path.join(realDir, tmpName);
+  try {
+    if (typeof content === 'string') {
+      fs.writeFileSync(tmpPath, content, { encoding: 'utf8', flag: 'wx' });
+    } else {
+      fs.writeFileSync(tmpPath, content, { flag: 'wx' });
+    }
+    assertTargetSafeIfExists();
+    fs.renameSync(tmpPath, targetPath);
+    return targetPath;
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+/**
+ * Safely copies a verified regular source file into an already-verified run-asset directory
+ * via atomic sibling temp write + rename (never follows an existing symlink at the destination).
+ */
+export function copyFileToVerifiedRunAsset(
+  srcPath: string,
+  dirPath: string,
+  filename: string
+): string {
+  const srcStat = fs.lstatSync(srcPath);
+  if (srcStat.isSymbolicLink() || !srcStat.isFile()) {
+    throw Object.assign(new Error(`安全拦截：拒绝复制符号链接或非普通文件（${path.basename(srcPath)}）`), {
+      status: 403,
+    });
+  }
+  const buf = fs.readFileSync(srcPath);
+  return writeVerifiedRunAssetFile(dirPath, filename, buf, { mode: 'replace' });
+}
+
+/**
+ * Live-verifies `RUN_ASSETS_DIR/<runId>[/<subSegments...>]/<filename>` is a regular non-symlink
+ * file strictly contained under real non-symlink managed directories. Returns realpath or `null`.
+ */
+export function resolveVerifiedRunAssetFilePath(
+  runId: string,
+  filename: string,
+  ...subSegments: string[]
+): string | null {
+  if (!runId || !SAFE_RUN_ID_RE.test(runId)) return null;
+  if (!filename || filename === '.' || filename === '..' || /[\\/]/.test(filename)) return null;
+  const realRunDir = getVerifiedRunAssetsDir(runId);
+  if (!realRunDir) return null;
+  let curDir = realRunDir;
+  for (const seg of subSegments) {
+    if (!seg || seg === '.' || seg === '..' || !SAFE_ASSET_SUBDIR_RE.test(seg)) return null;
+    const nextDir = path.join(curDir, seg);
+    if (!isNonSymlinkDirectory(nextDir)) return null;
+    let realNext = '';
+    try {
+      realNext = fs.realpathSync(nextDir);
+    } catch {
+      return null;
+    }
+    if (!isPathInsideRoot(realNext, curDir) || realNext === curDir) return null;
+    curDir = realNext;
+  }
+  const target = path.join(curDir, filename);
+  try {
+    const st = fs.lstatSync(target);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const realFile = fs.realpathSync(target);
+    if (!isPathInsideRoot(realFile, curDir) || realFile === curDir) return null;
+    if (normalizePathForCompare(path.dirname(realFile)) !== normalizePathForCompare(curDir)) {
+      return null;
+    }
+    return realFile;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Live-verifies and reads a UTF-8 text file inside `RUN_ASSETS_DIR/<runId>[/<subSegments...>]`.
+ * Returns `null` if the file does not exist or fails symlink/containment verification.
+ */
+export function readVerifiedRunAssetText(
+  runId: string,
+  filename: string,
+  ...subSegments: string[]
+): string | null {
+  const safePath = resolveVerifiedRunAssetFilePath(runId, filename, ...subSegments);
+  if (!safePath) return null;
+  try {
+    return fs.readFileSync(safePath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Ensures `RUN_ASSETS_DIR/<runId>` is a verified real directory and asserts `<filename>` does
+ * NOT already exist as a symlink or non-regular file (safe pre-check before passing an output
+ * path to an external CLI such as Codex `-o`).
+ */
+export function prepareVerifiedRunAssetFilePath(runId: string, filename: string): string {
+  if (!filename || filename === '.' || filename === '..' || /[\\/]/.test(filename)) {
+    throw Object.assign(new Error(`非法资产文件名：${filename || '(空)'}`), { status: 400 });
+  }
+  const realDir = ensureVerifiedRunAssetsSubdir(runId);
+  const target = path.join(realDir, filename);
+  try {
+    const st = fs.lstatSync(target);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw Object.assign(
+        new Error(`安全拦截：目标资产文件不能是符号链接或非普通文件（${filename}）`),
+        { status: 403 }
+      );
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+  return target;
 }
 
 export function hasUnsafeRunScreenshotsDir(runId: string): boolean {

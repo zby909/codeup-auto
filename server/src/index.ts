@@ -21,6 +21,7 @@ import { uploadsRouter } from './routes/uploads.js';
 import { yunxiaoRouter } from './routes/yunxiao.js';
 import { sweepStaleRunnerTempFiles } from './runners/context-sync.js';
 import { abortAllActiveRuns, getActiveRunIds } from './runners/manager.js';
+import { closeAllSseStreams } from './runners/stream-hub.js';
 import {
   getActiveWriteOperationCount,
   getPendingRunStartCount,
@@ -448,6 +449,12 @@ function handleShutdown(signal: string, exitCode = 0): void {
     process.exit(exitCode);
   };
   let closed = false;
+  // Close active SSE streams immediately so browser tabs don't hold the server open for 1.5s+
+  try {
+    closeAllSseStreams();
+  } catch {
+    // ignore
+  }
   server.close(() => {
     closed = true;
   });

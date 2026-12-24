@@ -9,6 +9,12 @@ import {
   WORKTREES_DIR,
 } from '../config.js';
 import {
+  getVerifiedManagedDirRoot,
+  getVerifiedRunAssetsDir,
+  getVerifiedRunAssetsRoot,
+  isPathInsideRoot,
+} from '../run-assets.js';
+import {
   clearRunWorkspaceWorktreePathIfMatches,
   getDbPath,
   getDbStats,
@@ -439,6 +445,18 @@ function isRunProtected(run: RunRecord, activeSet: Set<string>): boolean {
   return false;
 }
 
+function isEphemeralRunAssetChildName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower === 'images' ||
+    lower === 'attachments' ||
+    lower === 'private' ||
+    lower === 'workspace.code-workspace' ||
+    /^pi-prompt-.*\.md$/i.test(name) ||
+    /^codex-last-.*\.txt$/i.test(name)
+  );
+}
+
 function isRunAssetProtected(run: RunRecord, activeSet: Set<string>): boolean {
   // Independent testcase scratch workspaces live inside `run-assets/<runId>/workspace`;
   // protect them (and their screenshots) until the user explicitly deletes the run record.
@@ -744,6 +762,8 @@ interface ScannedEntry {
   bytes: number;
   protected: boolean;
   runId?: string;
+  cleanableBytes?: number;
+  preserveScreenshotsOnly?: boolean;
 }
 
 async function scanStorageInternals() {
@@ -1045,17 +1065,28 @@ async function scanStorageInternals() {
     }
   }
 
-  // 2. Pi sessions
+  // 2. Pi sessions (never traverse symlinked/junctioned PI_SESSIONS_DIR root or symlinked entries)
   const piSessions: ScannedEntry[] = [];
-  if (fs.existsSync(PI_SESSIONS_DIR)) {
+  const verifiedPiRoot = getVerifiedManagedDirRoot(PI_SESSIONS_DIR, 'Pi 会话目录');
+  if (verifiedPiRoot) {
     let entries: fs.Dirent[] = [];
     try {
-      entries = await fs.promises.readdir(PI_SESSIONS_DIR, { withFileTypes: true });
+      entries = await fs.promises.readdir(verifiedPiRoot, { withFileTypes: true });
     } catch {
       entries = [];
     }
     for (const ent of entries) {
-      const fullPath = path.join(PI_SESSIONS_DIR, ent.name);
+      const fullPath = path.join(verifiedPiRoot, ent.name);
+      let entryStat: fs.Stats | null = null;
+      try {
+        entryStat = await fs.promises.lstat(fullPath);
+      } catch {
+        continue;
+      }
+      if (ent.isSymbolicLink() || entryStat.isSymbolicLink()) {
+        piSessions.push({ fullPath, name: ent.name, bytes: 0, protected: true });
+        continue;
+      }
       const bytes = await calcEntryBytesSafe(fullPath);
       let isProtected = false;
       const rid = extractPiSessionRunId(ent.name);
@@ -1063,74 +1094,121 @@ async function scanStorageInternals() {
         if (protectedRunIds.has(rid)) {
           isProtected = true;
         }
-      } else {
-        try {
-          const st = await fs.promises.lstat(fullPath);
-          if (now - st.mtimeMs < PI_UNKNOWN_GRACE_MS) {
-            isProtected = true;
-          }
-        } catch {
-          isProtected = true;
-        }
+      } else if (now - entryStat.mtimeMs < PI_UNKNOWN_GRACE_MS) {
+        isProtected = true;
       }
       piSessions.push({ fullPath, name: ent.name, bytes, protected: isProtected, runId: rid || undefined });
     }
   }
 
-  // 3. Uploads
+  // 3. Uploads (never traverse symlinked/junctioned UPLOADS_DIR root or symlinked/non-file entries)
   const referencedUploads = collectReferencedUploadFilenames(runs);
   const uploads: ScannedEntry[] = [];
-  if (fs.existsSync(UPLOADS_DIR)) {
+  const verifiedUploadsRoot = getVerifiedManagedDirRoot(UPLOADS_DIR, '上传素材目录');
+  if (verifiedUploadsRoot) {
     let entries: fs.Dirent[] = [];
     try {
-      entries = await fs.promises.readdir(UPLOADS_DIR, { withFileTypes: true });
+      entries = await fs.promises.readdir(verifiedUploadsRoot, { withFileTypes: true });
     } catch {
       entries = [];
     }
     for (const ent of entries) {
-      if (!ent.isFile()) continue;
-      const fullPath = path.join(UPLOADS_DIR, ent.name);
-      const baseName = getBaseUploadFilename(ent.name);
-      let mtimeMs = now;
-      let bytes = 0;
+      const fullPath = path.join(verifiedUploadsRoot, ent.name);
+      let st: fs.Stats | null = null;
       try {
-        const st = await fs.promises.lstat(fullPath);
-        mtimeMs = st.mtimeMs;
-        bytes = st.size;
+        st = await fs.promises.lstat(fullPath);
       } catch {
         continue;
       }
+      if (ent.isSymbolicLink() || st.isSymbolicLink() || !st.isFile()) {
+        continue;
+      }
+      const baseName = getBaseUploadFilename(ent.name);
       const isProtected =
-        referencedUploads.has(normUploadKey(baseName)) || now - mtimeMs < UPLOAD_GRACE_MS;
-      uploads.push({ fullPath, name: ent.name, bytes, protected: isProtected });
+        referencedUploads.has(normUploadKey(baseName)) || now - st.mtimeMs < UPLOAD_GRACE_MS;
+      uploads.push({ fullPath, name: ent.name, bytes: st.size, protected: isProtected });
     }
   }
 
-  // 4. Run assets
+  // 4. Run assets (never traverse symlinked/junctioned RUN_ASSETS_DIR root or `<runId>` entries)
   const runAssets: ScannedEntry[] = [];
-  if (fs.existsSync(RUN_ASSETS_DIR)) {
+  const verifiedRunAssetsRoot = getVerifiedRunAssetsRoot();
+  if (verifiedRunAssetsRoot) {
     let entries: fs.Dirent[] = [];
     try {
-      entries = await fs.promises.readdir(RUN_ASSETS_DIR, { withFileTypes: true });
+      entries = await fs.promises.readdir(verifiedRunAssetsRoot, { withFileTypes: true });
     } catch {
       entries = [];
     }
     for (const ent of entries) {
-      const fullPath = path.join(RUN_ASSETS_DIR, ent.name);
+      const fullPath = path.join(verifiedRunAssetsRoot, ent.name);
+      let entryStat: fs.Stats | null = null;
+      try {
+        entryStat = await fs.promises.lstat(fullPath);
+      } catch {
+        continue;
+      }
+      // Strictly protect symlinks / Windows Junctions AND any non-directory top-level files so cleanup
+      // ONLY ever touches real `<runId>` asset directories strictly contained inside RUN_ASSETS_DIR.
+      if (ent.isSymbolicLink() || entryStat.isSymbolicLink() || !entryStat.isDirectory()) {
+        runAssets.push({
+          fullPath,
+          name: ent.name,
+          bytes: ent.isSymbolicLink() || entryStat.isSymbolicLink() ? 0 : entryStat.size,
+          protected: true,
+          runId: ent.name,
+        });
+        continue;
+      }
       const bytes = await calcEntryBytesSafe(fullPath);
       const run = runById.get(ent.name);
       let isProtected = false;
+      let cleanableBytesOverride: number | undefined;
+      let preserveScreenshotsOnly = false;
       if (run) {
         isProtected = isRunAssetProtected(run, activeSet);
+        if (!isProtected) {
+          const verifiedRunDir = entryStat.isDirectory() ? getVerifiedRunAssetsDir(ent.name) : null;
+          if (!verifiedRunDir) {
+            isProtected = true;
+          } else {
+            // While the RunRecord still exists in SQLite, ONLY prune explicit ephemeral temp children
+            // (preserving `screenshots/`, `workspace/`, and any future persistent asset dirs).
+            let children: fs.Dirent[] = [];
+            try {
+              children = await fs.promises.readdir(verifiedRunDir, { withFileTypes: true });
+            } catch {
+              children = [];
+            }
+            preserveScreenshotsOnly = true;
+            let ephemeralBytes = 0;
+            let ephemeralCount = 0;
+            for (const c of children) {
+              if (c.isSymbolicLink() || !isEphemeralRunAssetChildName(c.name)) continue;
+              ephemeralCount += 1;
+              ephemeralBytes += await calcEntryBytesSafe(path.join(verifiedRunDir, c.name));
+            }
+            if (ephemeralCount === 0) {
+              isProtected = true;
+            } else {
+              cleanableBytesOverride = ephemeralBytes;
+            }
+          }
+        }
       } else {
-        try {
-          const st = await fs.promises.lstat(fullPath);
-          if (now - st.mtimeMs < UPLOAD_GRACE_MS) isProtected = true;
-        } catch {
-          isProtected = false;
+        if (now - entryStat.mtimeMs < UPLOAD_GRACE_MS) {
+          isProtected = true;
         }
       }
-      runAssets.push({ fullPath, name: ent.name, bytes, protected: isProtected, runId: ent.name });
+      runAssets.push({
+        fullPath,
+        name: ent.name,
+        bytes,
+        protected: isProtected,
+        runId: ent.name,
+        ...(cleanableBytesOverride !== undefined ? { cleanableBytes: cleanableBytesOverride } : {}),
+        ...(preserveScreenshotsOnly ? { preserveScreenshotsOnly: true } : {}),
+      });
     }
   }
 
@@ -1160,7 +1238,9 @@ async function scanStorageInternals() {
   };
 }
 
-function summarizeCategory(items: Array<{ bytes: number; protected: boolean }>): StorageCategoryStats {
+function summarizeCategory(
+  items: Array<{ bytes: number; protected: boolean; cleanableBytes?: number }>
+): StorageCategoryStats {
   let bytes = 0;
   let cleanableBytes = 0;
   let cleanableCount = 0;
@@ -1170,7 +1250,7 @@ function summarizeCategory(items: Array<{ bytes: number; protected: boolean }>):
     if (item.protected) {
       protectedCount++;
     } else {
-      cleanableBytes += item.bytes;
+      cleanableBytes += item.cleanableBytes ?? item.bytes;
       cleanableCount++;
     }
   }
@@ -1316,51 +1396,192 @@ export async function cleanupStorage(
     return forRunAssets ? isRunAssetProtected(latest, activeSet) : isRunProtected(latest, activeSet);
   };
 
+  const pathExistsOrIsSymlink = (p: string): boolean => {
+    try {
+      fs.lstatSync(p);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   if (options.piSessions) {
-    for (const item of scanned.piSessions) {
-      if (item.protected) continue;
-      if (isRunStillProtectedNow(item.runId)) continue;
-      try {
-        fs.rmSync(item.fullPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 });
-        removedPiSessions++;
-        if (item.runId) {
-          const latest = getRunById(item.runId);
-          if (latest && latest.runner === 'pi' && latest.session_id) {
-            updateRunRecord(latest.id, { session_id: '' });
-          }
+    const verifiedPiRootNow = getVerifiedManagedDirRoot(PI_SESSIONS_DIR, 'Pi 会话目录');
+    if (!verifiedPiRootNow) {
+      if (pathExistsOrIsSymlink(PI_SESSIONS_DIR)) {
+        warnings.push('安全拦截：Pi 会话根目录校验失败（可能为符号链接或目录联接），已跳过 Pi 会话清理');
+      }
+    } else {
+      for (const item of scanned.piSessions) {
+        if (item.protected) continue;
+        if (isRunStillProtectedNow(item.runId)) continue;
+        let liveStat: fs.Stats;
+        try {
+          liveStat = fs.lstatSync(item.fullPath);
+        } catch {
+          continue;
         }
-      } catch {
-        warnings.push(`跳过占用中的 Pi 会话文件：${item.name}`);
+        if (liveStat.isSymbolicLink() || (!liveStat.isFile() && !liveStat.isDirectory())) {
+          warnings.push(`安全拦截：跳过符号链接或非法类型 Pi 会话路径：${item.name}`);
+          continue;
+        }
+        try {
+          const realEntry = fs.realpathSync(item.fullPath);
+          if (!isPathInsideRoot(realEntry, verifiedPiRootNow) || realEntry === verifiedPiRootNow) {
+            warnings.push(`安全拦截：拒绝删除越界 Pi 会话路径：${item.name}`);
+            continue;
+          }
+          fs.rmSync(realEntry, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 });
+          removedPiSessions++;
+          if (item.runId) {
+            const latest = getRunById(item.runId);
+            if (latest && latest.runner === 'pi' && latest.session_id) {
+              updateRunRecord(latest.id, { session_id: '' });
+            }
+          }
+        } catch {
+          warnings.push(`跳过占用中的 Pi 会话文件：${item.name}`);
+        }
       }
     }
   }
 
   if (options.uploads) {
-    for (const item of scanned.uploads) {
-      if (item.protected) continue;
-      // Synchronously re-check all 4 reference tables right before unlink to close scan-to-delete races
-      const baseName = getBaseUploadFilename(item.name);
-      if (isUploadFilenameReferenced(baseName)) {
-        continue;
+    const verifiedUploadsRootNow = getVerifiedManagedDirRoot(UPLOADS_DIR, '上传素材目录');
+    if (!verifiedUploadsRootNow) {
+      if (pathExistsOrIsSymlink(UPLOADS_DIR)) {
+        warnings.push('安全拦截：上传素材根目录校验失败（可能为符号链接或目录联接），已跳过上传素材清理');
       }
-      try {
-        fs.unlinkSync(item.fullPath);
-        removedUploads++;
-      } catch {
-        warnings.push(`跳过无法删除的上传文件：${item.name}`);
+    } else {
+      for (const item of scanned.uploads) {
+        if (item.protected) continue;
+        // Synchronously re-check all 4 reference tables right before unlink to close scan-to-delete races
+        const baseName = getBaseUploadFilename(item.name);
+        if (isUploadFilenameReferenced(baseName)) {
+          continue;
+        }
+        let liveStat: fs.Stats;
+        try {
+          liveStat = fs.lstatSync(item.fullPath);
+        } catch {
+          continue;
+        }
+        if (liveStat.isSymbolicLink() || !liveStat.isFile()) {
+          warnings.push(`安全拦截：跳过符号链接或非文件上传路径：${item.name}`);
+          continue;
+        }
+        try {
+          const realFile = fs.realpathSync(item.fullPath);
+          if (!isPathInsideRoot(realFile, verifiedUploadsRootNow) || realFile === verifiedUploadsRootNow) {
+            warnings.push(`安全拦截：拒绝删除越界上传文件：${item.name}`);
+            continue;
+          }
+          fs.unlinkSync(realFile);
+          removedUploads++;
+        } catch {
+          warnings.push(`跳过无法删除的上传文件：${item.name}`);
+        }
       }
     }
   }
 
   if (options.runAssets) {
-    for (const item of scanned.runAssets) {
-      if (item.protected) continue;
-      if (isRunStillProtectedNow(item.runId, true)) continue;
-      try {
-        fs.rmSync(item.fullPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 });
-        removedRunAssets++;
-      } catch {
-        warnings.push(`跳过占用中的临时素材目录：${item.name}`);
+    const verifiedRootNow = getVerifiedRunAssetsRoot();
+    if (!verifiedRootNow) {
+      if (pathExistsOrIsSymlink(RUN_ASSETS_DIR)) {
+        warnings.push('安全拦截：受管任务素材根目录校验失败（可能为符号链接），已跳过临时素材清理');
+      }
+    } else {
+      for (const item of scanned.runAssets) {
+        if (item.protected) continue;
+        if (isRunStillProtectedNow(item.runId, true)) continue;
+        // Re-verify target right before deletion so a symlink/junction swapped in after scan can NEVER be traversed
+        let liveStat: fs.Stats;
+        try {
+          liveStat = fs.lstatSync(item.fullPath);
+        } catch {
+          continue;
+        }
+        if (liveStat.isSymbolicLink() || !liveStat.isDirectory()) {
+          warnings.push(`安全拦截：跳过符号链接或非目录资产路径：${item.name}`);
+          continue;
+        }
+        const runStillExists = Boolean(item.runId && getRunById(item.runId));
+        try {
+          if (runStillExists) {
+            const verifiedRunDir = getVerifiedRunAssetsDir(item.runId!);
+            if (!verifiedRunDir) {
+              warnings.push(`安全拦截：会话资产目录校验失败，已跳过：${item.name}`);
+              continue;
+            }
+            // Preserve `screenshots/`, `workspace/`, and any non-ephemeral entries while the RunRecord exists;
+            // ONLY prune verified, non-symlink entries in the explicit ephemeral temp allowlist.
+            let children: fs.Dirent[] = [];
+            try {
+              children = fs.readdirSync(verifiedRunDir, { withFileTypes: true });
+            } catch {
+              children = [];
+            }
+            let removedAnyChild = false;
+            for (const child of children) {
+              if (!isEphemeralRunAssetChildName(child.name)) continue;
+              const childFull = path.join(verifiedRunDir, child.name);
+              let childStat: fs.Stats;
+              try {
+                childStat = fs.lstatSync(childFull);
+              } catch {
+                continue;
+              }
+              if (child.isSymbolicLink() || childStat.isSymbolicLink()) {
+                warnings.push(`安全拦截：跳过符号链接临时子项：${item.name}/${child.name}`);
+                continue;
+              }
+              const realChild = fs.realpathSync(childFull);
+              if (!isPathInsideRoot(realChild, verifiedRunDir) || realChild === verifiedRunDir) {
+                warnings.push(`安全拦截：拒绝删除越界资产子项：${item.name}/${child.name}`);
+                continue;
+              }
+              fs.rmSync(realChild, {
+                recursive: true,
+                force: true,
+                maxRetries: 3,
+                retryDelay: 80,
+              });
+              removedAnyChild = true;
+            }
+            let remainingChildren = 0;
+            try {
+              remainingChildren = fs.readdirSync(verifiedRunDir).length;
+            } catch {
+              remainingChildren = 1;
+            }
+            if (remainingChildren === 0) {
+              try {
+                fs.rmdirSync(verifiedRunDir);
+              } catch {
+                // non-empty or already gone
+              }
+            }
+            if (removedAnyChild || remainingChildren === 0) {
+              removedRunAssets++;
+            }
+          } else {
+            const realEntry = fs.realpathSync(item.fullPath);
+            if (!isPathInsideRoot(realEntry, verifiedRootNow) || realEntry === verifiedRootNow) {
+              warnings.push(`安全拦截：拒绝删除越界孤儿资产目录：${item.name}`);
+              continue;
+            }
+            fs.rmSync(realEntry, {
+              recursive: true,
+              force: true,
+              maxRetries: 3,
+              retryDelay: 80,
+            });
+            removedRunAssets++;
+          }
+        } catch {
+          warnings.push(`跳过占用中的临时素材目录：${item.name}`);
+        }
       }
     }
   }

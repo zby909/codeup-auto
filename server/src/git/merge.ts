@@ -477,17 +477,30 @@ async function hasIgnoredCollisionWithTarget(
   sourceSha: string,
   baselineSha: string
 ): Promise<boolean> {
-  const [addedRes, ignoredRes, icRes] = await Promise.all([
+  const [addedRes, icRes] = await Promise.all([
     runGit(sourceWtPath, ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=A', sourceSha, baselineSha], 10_000),
-    runGit(sourceWtPath, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z'], 10_000),
     runGit(sourceWtPath, ['config', '--get', '--bool', 'core.ignorecase'], 5_000),
   ]);
-  if (addedRes.executionError || addedRes.exitCode !== 0 || ignoredRes.executionError || ignoredRes.exitCode !== 0) {
+  if (addedRes.executionError || addedRes.exitCode !== 0) {
     // Fail safe: skip auto-rebase if collision check cannot be completed
     return true;
   }
-  const addedRaw = addedRes.stdout.split('\0').filter(Boolean);
+  const addedRaw = addedRes.stdout
+    .split('\0')
+    .map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, ''))
+    .filter(Boolean);
   if (addedRaw.length === 0) return false;
+
+  // Use `--directory` so giant ignored dirs like `node_modules/` never stall or time out `git ls-files`.
+  const ignoredRes = await runGit(
+    sourceWtPath,
+    ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'],
+    10_000
+  );
+  if (ignoredRes.executionError || ignoredRes.exitCode !== 0) {
+    return true;
+  }
+
   const ignoreCase =
     process.platform === 'win32' ||
     (icRes.exitCode === 0 && icRes.stdout.trim().toLowerCase() === 'true');
@@ -495,17 +508,62 @@ async function hasIgnoredCollisionWithTarget(
     const posix = p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
     return ignoreCase ? posix.toLowerCase() : posix;
   };
-  const addedList = addedRaw.map(norm).filter(Boolean);
-  const addedSet = new Set(addedList);
+
+  // Direct targeted filesystem check for each file added on target: catches collisions inside any
+  // collapsed ignored directory (e.g. `local/config.json` or `dist/foo.js`) and file-vs-dir ancestors in O(|added|).
+  for (const relAdded of addedRaw) {
+    const parts = relAdded.split('/').filter(Boolean);
+    for (let i = 0; i < parts.length; i++) {
+      const subPath = path.join(sourceWtPath, ...parts.slice(0, i + 1));
+      try {
+        const st = fs.lstatSync(subPath);
+        if (i === parts.length - 1) {
+          // Exact target file (or symlink/dir at that path) already exists untracked/ignored in worktree
+          return true;
+        }
+        if (!st.isDirectory() || st.isSymbolicLink()) {
+          // Ancestor path is a file or symlink where target needs a directory
+          return true;
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT') break;
+        if (code === 'ENOTDIR') return true;
+        return true; // fail closed on unexpected fs error
+      }
+    }
+  }
+
+  const addedSet = new Set<string>();
+  const addedStrictAncestors = new Set<string>();
+  for (const rawAdded of addedRaw) {
+    const a = norm(rawAdded);
+    if (!a) continue;
+    addedSet.add(a);
+    let slashIdx = a.indexOf('/');
+    while (slashIdx > 0) {
+      addedStrictAncestors.add(a.slice(0, slashIdx));
+      slashIdx = a.indexOf('/', slashIdx + 1);
+    }
+  }
   for (const rawIgn of ignoredRes.stdout.split('\0').filter(Boolean)) {
+    const isDirHint = rawIgn.endsWith('/') || rawIgn.endsWith('\\');
     const ign = norm(rawIgn);
     if (!ign) continue;
     if (addedSet.has(ign)) return true;
-    // Detect file/directory ancestor-descendant collisions (e.g. local/config.json vs local)
-    for (const added of addedList) {
-      if (ign.startsWith(`${added}/`) || added.startsWith(`${ign}/`)) {
-        return true;
-      }
+    // Check in O(depth) whether `ign` sits underneath any newly added file path (`local/a` vs added `local`)
+    let slashIdx = ign.indexOf('/');
+    while (slashIdx > 0) {
+      if (addedSet.has(ign.slice(0, slashIdx))) return true;
+      slashIdx = ign.indexOf('/', slashIdx + 1);
+    }
+    // Check in O(1) whether any newly added file sits underneath this ignored non-dir entry
+    // (or case-insensitive dir on non-Windows)
+    if (
+      (!isDirHint || (ignoreCase && process.platform !== 'win32')) &&
+      addedStrictAncestors.has(ign)
+    ) {
+      return true;
     }
   }
   return false;

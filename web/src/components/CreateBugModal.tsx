@@ -48,6 +48,7 @@ import {
   MAX_BUG_EMBED_IMAGES,
   MAX_BUG_TOTAL_EMBED_BYTES,
   pickInitialBugScreenshots,
+  reconcileRescannedBugScreenshots,
 } from '../utils/runListSync';
 import { formatBytes } from '../utils/format';
 import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
@@ -199,7 +200,13 @@ export function CreateBugModal({
   const [screenshotsDir, setScreenshotsDir] = useState('');
   const [openDir, setOpenDir] = useState('');
   const [loadingShots, setLoadingShots] = useState(false);
+  const [shotsErr, setShotsErr] = useState('');
+  const [shotsNotice, setShotsNotice] = useState('');
   const [selectedShotPaths, setSelectedShotPaths] = useState<string[]>([]);
+  const screenshotsRef = useRef<RunScreenshotItem[]>([]);
+  screenshotsRef.current = screenshots;
+  const selectedShotPathsRef = useRef<string[]>([]);
+  selectedShotPathsRef.current = selectedShotPaths;
   const [previewState, setPreviewState] = useState<{ src: string; index?: number } | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
@@ -238,33 +245,65 @@ export function CreateBugModal({
   }, [submitting, onClose]);
 
   const loadScreenshots = useCallback(
-    (targetRunId: string, seqOverride?: number) => {
+    (targetRunId: string, seqOverride?: number, mode: 'initial' | 'rescan' = 'initial') => {
       const sSeq = ++shotsSeqRef.current;
       const openSession = modalSessionRef.current;
       setLoadingShots(true);
+      setShotsErr('');
+      if (mode === 'initial') {
+        setShotsNotice('');
+      }
       void api
         .listRunScreenshots(targetRunId, { reportEventSeq: seqOverride })
         .then((res) => {
           if (sSeq !== shotsSeqRef.current || openSession !== modalSessionRef.current) return;
           const list = res.screenshots || [];
+          const prevList = screenshotsRef.current;
+          const prevSelected = selectedShotPathsRef.current;
           setScreenshots(list);
           setWorktreePath(res.worktreePath || run?.worktree_path || '');
           setScreenshotsDir(res.screenshotsDir || '');
           setOpenDir(res.openDir || '');
-          setSelectedShotPaths(
-            pickInitialBugScreenshots(list, {
-              isScratchRun,
-              hasReportEventSeq: typeof seqOverride === 'number',
-            })
-          );
+          if (mode === 'rescan') {
+            const reconciled = reconcileRescannedBugScreenshots({
+              prevScreenshots: prevList,
+              prevSelectedPaths: prevSelected,
+              nextScreenshots: list,
+            });
+            setSelectedShotPaths(reconciled.nextSelectedPaths);
+            const parts: string[] = [];
+            if (reconciled.newShotsCount > 0) {
+              parts.push(`新发现 ${reconciled.newShotsCount} 张截图（默认未勾选）`);
+            }
+            if (reconciled.removedSelectedCount > 0) {
+              parts.push(`已移除 ${reconciled.removedSelectedCount} 张失效或超限已选截图`);
+            }
+            if (reconciled.changedSelectedNames.length > 0) {
+              parts.push(
+                `以下已选截图在磁盘上已更新，请重新确认预览：${reconciled.changedSelectedNames.join('、')}`
+              );
+            }
+            setShotsNotice(parts.length > 0 ? parts.join('；') : '重新扫描完成，已保留你的勾选结果。');
+          } else {
+            setSelectedShotPaths(
+              pickInitialBugScreenshots(list, {
+                isScratchRun,
+                hasReportEventSeq: typeof seqOverride === 'number',
+              })
+            );
+          }
         })
-        .catch(() => {
+        .catch((err) => {
           if (sSeq !== shotsSeqRef.current || openSession !== modalSessionRef.current) return;
-          setScreenshots([]);
-          setWorktreePath(run?.worktree_path || '');
-          setScreenshotsDir('');
-          setOpenDir('');
-          setSelectedShotPaths([]);
+          const msg = err instanceof Error ? err.message : String(err);
+          setShotsErr(`扫描测试目录截图失败：${msg}`);
+          if (mode === 'initial') {
+            setScreenshots([]);
+            setWorktreePath(run?.worktree_path || '');
+            setScreenshotsDir('');
+            setOpenDir('');
+            setSelectedShotPaths([]);
+          }
         })
         .finally(() => {
           if (sSeq === shotsSeqRef.current && openSession === modalSessionRef.current) {
@@ -410,7 +449,7 @@ export function CreateBugModal({
     }
 
     if (run?.id) {
-      loadScreenshots(run.id, reportEventSeq);
+      loadScreenshots(run.id, reportEventSeq, 'initial');
     } else {
       setLoadingShots(false);
     }
@@ -1709,9 +1748,9 @@ export function CreateBugModal({
                       <button
                         type="button"
                         disabled={loadingShots}
-                        onClick={() => loadScreenshots(run.id, reportEventSeq)}
+                        onClick={() => loadScreenshots(run.id, reportEventSeq, 'rescan')}
                         className="inline-flex items-center gap-1 text-[#52525B] hover:text-[#111113] cursor-pointer disabled:opacity-40"
-                        title="重新扫描当前测试目录截图"
+                        title="重新扫描当前测试目录截图（保留已有人工勾选）"
                       >
                         <RefreshCw className={`w-3 h-3 ${loadingShots ? 'animate-spin' : ''}`} />
                         <span>重新扫描</span>
@@ -1719,6 +1758,33 @@ export function CreateBugModal({
                     )}
                   </div>
                 </div>
+
+                {shotsErr && (
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-md px-2.5 py-1.5">
+                    <span className="break-words">{shotsErr}</span>
+                    {run?.id && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          loadScreenshots(
+                            run.id,
+                            reportEventSeq,
+                            screenshots.length > 0 ? 'rescan' : 'initial'
+                          )
+                        }
+                        className="shrink-0 font-medium text-rose-800 underline cursor-pointer"
+                      >
+                        重试
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {shotsNotice && !shotsErr && (
+                  <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
+                    {shotsNotice}
+                  </div>
+                )}
 
                 {typeof reportEventSeq === 'number' &&
                   screenshots.length > 0 &&

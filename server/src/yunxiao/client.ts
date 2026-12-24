@@ -3,7 +3,8 @@ import dns from 'node:dns';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { readLocalYunxiaoToken, RUN_ASSETS_DIR } from '../config.js';
+import { readLocalYunxiaoToken } from '../config.js';
+import { ensureVerifiedRunAssetsSubdir, writeVerifiedRunAssetFile } from '../run-assets.js';
 import { markdownToSimpleYunxiaoHtml } from '../testing/service.js';
 import {
   getSettings,
@@ -1739,8 +1740,7 @@ export async function saveWorkitemImageRefsForRun(
 
   const maxCount = options?.maxCount ?? 8;
   const prefix = options?.prefix ? `${options.prefix}-` : '';
-  const dir = path.join(RUN_ASSETS_DIR, runId, 'images');
-  fs.mkdirSync(dir, { recursive: true });
+  const dir = ensureVerifiedRunAssetsSubdir(runId, 'images');
 
   const savedPaths: string[] = [];
   const downloadedFileIds: string[] = [];
@@ -1755,11 +1755,16 @@ export async function saveWorkitemImageRefsForRun(
     try {
       const downloaded = await downloadWorkitemFile(workitemId, fileId);
       const safeName = `${prefix}${idx}-${(downloaded.fileName || name).replace(/[^a-zA-Z0-9._-]+/g, '_')}`;
-      const outPath = path.join(dir, safeName);
-      fs.writeFileSync(outPath, downloaded.buffer);
+      // Re-verify managed assets directory right before writing (closing the async download gap!)
+      const verifiedDir = ensureVerifiedRunAssetsSubdir(runId, 'images');
+      const outPath = writeVerifiedRunAssetFile(verifiedDir, safeName, downloaded.buffer, {
+        mode: 'replace',
+      });
       savedPaths.push(outPath);
       downloadedFileIds.push(fileId);
-    } catch {
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status === 403 || status === 409) throw err;
       // non-fatal if one image fails
     }
   }
@@ -1821,6 +1826,172 @@ export async function postWorkitemComment(workitemId: string, content: string): 
   }
 }
 
+export interface NormalizedGitRemoteIdentity {
+  host: string;
+  repoPath: string;
+}
+
+export function parseGitRemoteIdentity(rawUrl: string): NormalizedGitRemoteIdentity | null {
+  const s = (rawUrl || '').trim();
+  if (!s) return null;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      const host = u.hostname.toLowerCase();
+      let decodedPath = u.pathname;
+      try {
+        decodedPath = decodeURIComponent(u.pathname);
+      } catch {
+        // keep raw pathname if malformed percent-encoding
+      }
+      const repoPath = decodedPath
+        .replace(/\\/g, '/')
+        .replace(/^\/+|\/+$/g, '')
+        .replace(/\.git$/i, '')
+        .toLowerCase();
+      if (!host || !repoPath) return null;
+      return { host, repoPath };
+    } catch {
+      return null;
+    }
+  }
+  // SCP-style SSH URL: [user@]host:org/repo(.git)
+  const scpMatch = s.match(/^(?:[^@\s/]+@)?([a-z0-9.-]+):(.+)$/i);
+  if (scpMatch) {
+    const host = scpMatch[1].toLowerCase();
+    const repoPath = scpMatch[2]
+      .replace(/\\/g, '/')
+      .replace(/^\/+|\/+$/g, '')
+      .replace(/\.git$/i, '')
+      .toLowerCase();
+    if (!host || !repoPath) return null;
+    return { host, repoPath };
+  }
+  return null;
+}
+
+export function extractCodeupRepoIdentityFromMrWebUrl(
+  webUrl: string
+): NormalizedGitRemoteIdentity | null {
+  const s = (webUrl || '').trim();
+  if (!/^https?:\/\//i.test(s)) return null;
+  try {
+    const u = new URL(s);
+    const host = u.hostname.toLowerCase();
+    let decodedPath = u.pathname;
+    try {
+      decodedPath = decodeURIComponent(u.pathname);
+    } catch {
+      // keep raw
+    }
+    const m = decodedPath.match(/^\/(.+?)\/(?:change|merge_requests)\/\d+(?:\/.*)?$/i);
+    if (!m?.[1]) return null;
+    const repoPath = m[1]
+      .replace(/\\/g, '/')
+      .replace(/^\/+|\/+$/g, '')
+      .replace(/\.git$/i, '')
+      .toLowerCase();
+    if (!host || !repoPath) return null;
+    return { host, repoPath };
+  } catch {
+    return null;
+  }
+}
+
+function isOfficialCodeupHost(host: string): boolean {
+  const h = (host || '').trim().toLowerCase();
+  return h === 'codeup.aliyun.com' || h.endsWith('.codeup.aliyun.com');
+}
+
+/**
+ * Strictly verifies whether local `origin` URL belongs to the exact Codeup repository
+ * where a Change Request was created.
+ * - NEVER trusts numeric repo ID string equality without trusted remote URL metadata.
+ * - Requires BOTH normalized host AND exact full repository path match (never `.endsWith()`).
+ */
+export function doesOriginMatchCodeupRepoTarget(input: {
+  originUrl: string;
+  codeupRepoId: string;
+  mrWebUrl?: string;
+  trustedRepoUrls?: string[];
+  trustedPathWithNamespace?: string;
+}): boolean {
+  const origin = parseGitRemoteIdentity(input.originUrl);
+  if (!origin) return false;
+
+  const expected: NormalizedGitRemoteIdentity[] = [];
+  for (const rawUrl of input.trustedRepoUrls || []) {
+    const parsed = parseGitRemoteIdentity(rawUrl);
+    if (parsed) expected.push(parsed);
+  }
+  const fromMr = input.mrWebUrl ? extractCodeupRepoIdentityFromMrWebUrl(input.mrWebUrl) : null;
+  if (fromMr) expected.push(fromMr);
+
+  const trustedPath = (input.trustedPathWithNamespace || '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\.git$/i, '')
+    .toLowerCase();
+  if (trustedPath) {
+    const hostHint = fromMr?.host || expected[0]?.host || 'codeup.aliyun.com';
+    expected.push({ host: hostHint, repoPath: trustedPath });
+  }
+
+  if (expected.length > 0) {
+    return expected.some(
+      (exp) => origin.host === exp.host && origin.repoPath === exp.repoPath
+    );
+  }
+
+  // Fallback for path-based codeupRepoId ONLY when host is official Codeup AND full path matches exactly
+  const rawId = (input.codeupRepoId || '').trim();
+  if (rawId.includes('/')) {
+    const normTarget = rawId
+      .replace(/\\/g, '/')
+      .replace(/^\/+|\/+$/g, '')
+      .replace(/\.git$/i, '')
+      .toLowerCase();
+    return Boolean(normTarget) && isOfficialCodeupHost(origin.host) && origin.repoPath === normTarget;
+  }
+
+  // Numeric repository ID without trusted remote URL proof -> fail closed
+  return false;
+}
+
+export async function getCodeupRepositoryIdentity(codeupRepoId: string): Promise<{
+  urls: string[];
+  pathWithNamespace: string;
+} | null> {
+  const trimmed = (codeupRepoId || '').trim();
+  if (!trimmed) return null;
+  try {
+    const id = await getIdentity();
+    if (id.mode === 'mock') return null;
+    const { data } = await yunxiaoFetch<Record<string, unknown>>(
+      'GET',
+      `/oapi/v1/codeup/organizations/${encodeURIComponent(id.orgId)}/repositories/${encodeURIComponent(trimmed)}`
+    );
+    if (!data || typeof data !== 'object') return null;
+    const urls = [
+      data.httpUrlToRepo,
+      data.http_url_to_repo,
+      data.sshUrlToRepo,
+      data.ssh_url_to_repo,
+      data.webUrl,
+      data.web_url,
+    ]
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      .map((v) => v.trim());
+    const pathWithNamespace = String(
+      data.pathWithNamespace || data.path_with_namespace || ''
+    ).trim();
+    if (urls.length === 0 && !pathWithNamespace) return null;
+    return { urls, pathWithNamespace };
+  } catch {
+    return null;
+  }
+}
+
 export async function createCodeupChangeRequest(input: {
   codeupRepoId: string;
   sourceBranch: string;
@@ -1828,7 +1999,7 @@ export async function createCodeupChangeRequest(input: {
   title: string;
   description: string;
   workitemId?: string;
-}): Promise<{ webUrl: string; localId?: number; raw: unknown }> {
+}): Promise<{ webUrl: string; localId?: number; sourceCommitSha?: string; raw: unknown }> {
   const id = await getIdentity();
   if (id.mode === 'mock') {
     throw new Error('演示模式无法在 Codeup 创建真实 MR');
@@ -1859,9 +2030,20 @@ export async function createCodeupChangeRequest(input: {
       `/oapi/v1/codeup/organizations/${encodeURIComponent(id.orgId)}/repositories/${encodedRepo}/changeRequests`,
       body
     );
+    const rawCommitCandidate =
+      data?.sourceCommitId ??
+      data?.sourceCommitSha ??
+      data?.headCommitId ??
+      data?.latestCommitId;
+    const sourceCommitSha =
+      typeof rawCommitCandidate === 'string' &&
+      /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(rawCommitCandidate.trim())
+        ? rawCommitCandidate.trim()
+        : undefined;
     return {
       webUrl: String(data?.webUrl || data?.detailUrl || ''),
       localId: typeof data?.localId === 'number' ? data.localId : undefined,
+      ...(sourceCommitSha ? { sourceCommitSha } : {}),
       raw: data,
     };
   } catch (err: unknown) {

@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR, normalizePathForCompare, WORKTREES_DIR } from '../config.js';
-import { runGit, writeJsonFileAtomic } from './exec.js';
+import { isNonSymlinkDirectory } from '../run-assets.js';
+import { runGit, writeJsonFileAtomic, type GitCommandResult } from './exec.js';
+import { resolveSafeWorktreeCandidatePath } from './worktree-path-guard.js';
 
 export const SKIP_IGNORED_DIR_NAMES = new Set([
   '.git',
@@ -66,13 +68,36 @@ function readWorktreeRegistry(): Record<string, WorktreeRegistryEntry> {
   return {};
 }
 
-function writeWorktreeRegistry(reg: Record<string, WorktreeRegistryEntry>): void {
+function sleepSyncBrief(ms: number): void {
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(WORKTREE_REGISTRY_FILE, JSON.stringify(reg, null, 2), 'utf8');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
   } catch {
-    // non-fatal
+    // ignore
   }
+}
+
+function writeWorktreeRegistry(reg: Record<string, WorktreeRegistryEntry>): boolean {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      writeJsonFileAtomic(WORKTREE_REGISTRY_FILE, reg);
+      return true;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (attempt < 3 && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
+        sleepSyncBrief(30 * (attempt + 1));
+        continue;
+      }
+      break;
+    }
+  }
+  console.warn(
+    `[codeup-auto] Failed to persist worktree registry (${WORKTREE_REGISTRY_FILE}):`,
+    lastErr instanceof Error ? lastErr.message : String(lastErr)
+  );
+  return false;
 }
 
 export function getWorktreeRegistryEntry(worktreePath: string): WorktreeRegistryEntry | null {
@@ -81,25 +106,31 @@ export function getWorktreeRegistryEntry(worktreePath: string): WorktreeRegistry
   return reg[normalizePathForCompare(worktreePath)] || null;
 }
 
-export function recordWorktreeRegistryEntry(worktreePath: string, entry: WorktreeRegistryEntry): void {
+export function recordWorktreeRegistryEntry(
+  worktreePath: string,
+  entry: WorktreeRegistryEntry
+): boolean {
   const reg = readWorktreeRegistry();
   reg[normalizePathForCompare(worktreePath)] = entry;
-  writeWorktreeRegistry(reg);
+  return writeWorktreeRegistry(reg);
 }
 
-export function deleteWorktreeRegistryEntry(worktreePath: string): void {
+export function deleteWorktreeRegistryEntry(worktreePath: string): boolean {
   const reg = readWorktreeRegistry();
   const key = normalizePathForCompare(worktreePath);
   if (reg[key]) {
     delete reg[key];
-    writeWorktreeRegistry(reg);
+    return writeWorktreeRegistry(reg);
   }
+  return true;
 }
 
 export async function hasLocalIgnoredChanges(worktreePath: string): Promise<boolean> {
   const entry = getWorktreeRegistryEntry(worktreePath);
   if (!entry) return false;
   const baselineMap = entry.copiedIgnoredBaseline || {};
+  const hasBaseline = (relKey: string): boolean =>
+    Object.prototype.hasOwnProperty.call(baselineMap, relKey);
   for (const [relPosix, baseline] of Object.entries(baselineMap)) {
     const full = path.join(worktreePath, relPosix);
     try {
@@ -113,26 +144,116 @@ export async function hasLocalIgnoredChanges(worktreePath: string): Promise<bool
       return true;
     }
   }
-  // Also detect newly created non-cache local ignored files (including new files placed inside an
-  // already-ignored directory like `local/only-here.json`) by omitting `--directory`.
+  // Query ignored entries with `--directory` so giant cache/dependency directories like `node_modules/`
+  // are skipped in O(1) instead of walking tens of thousands of files and timing out (>10s).
+  // Then inspect any remaining non-cache ignored directories in Node with strict depth/entry bounds.
   const ignoredRes = await runGit(
     worktreePath,
-    ['ls-files', '--others', '--ignored', '--exclude-standard', '-z'],
+    ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'],
     10_000
   );
-  if (ignoredRes.exitCode !== 0) return true;
-  const linkedPrefixes = (entry.linkedNodeModules || []).map((r) => `${r.replace(/\/+$/, '')}/`);
-  const linkedSet = new Set(entry.linkedNodeModules || []);
-  const entries = ignoredRes.stdout
-    .split('\0')
-    .map((s) => s.trim().replace(/\\/g, '/').replace(/\/+$/, ''))
+  if (ignoredRes.executionError || ignoredRes.exitCode !== 0) return true;
+  const linkedRoots = (entry.linkedNodeModules || [])
+    .map((r) => r.replace(/\\/g, '/').replace(/\/+$/, ''))
     .filter(Boolean);
-  for (const rel of entries) {
-    if (linkedSet.has(rel) || linkedPrefixes.some((p) => rel.startsWith(p))) continue;
+  // Classify recorded `linkedNodeModules` entries strictly by live disk state:
+  // - `'active_link'`: path is STILL a real symlink/junction -> safe to skip
+  // - `'replaced_non_link'`: path was replaced by an ordinary file OR ordinary directory -> MUST protect
+  //   conservatively BEFORE `SKIP_IGNORED_DIR_NAMES` can ignore it!
+  // - `'none'`: not a recorded linkedNodeModules path
+  const linkedRootStateCache = new Map<string, 'active_link' | 'replaced_non_link'>();
+  const getLinkedRootState = (rootRel: string): 'active_link' | 'replaced_non_link' => {
+    const cached = linkedRootStateCache.get(rootRel);
+    if (cached !== undefined) return cached;
+    let state: 'active_link' | 'replaced_non_link' = 'replaced_non_link';
+    try {
+      state = fs.lstatSync(path.join(worktreePath, rootRel)).isSymbolicLink()
+        ? 'active_link'
+        : 'replaced_non_link';
+    } catch {
+      state = 'replaced_non_link';
+    }
+    linkedRootStateCache.set(rootRel, state);
+    return state;
+  };
+  const classifyLinkedPath = (rel: string): 'none' | 'active_link' | 'replaced_non_link' => {
+    for (const rootRel of linkedRoots) {
+      if (rel === rootRel || rel.startsWith(`${rootRel}/`)) {
+        return getLinkedRootState(rootRel);
+      }
+    }
+    return 'none';
+  };
+  const hasSkippedDirSegment = (rel: string, isDir: boolean) => {
     const parts = rel.split('/');
-    if (parts.some((p) => SKIP_IGNORED_DIR_NAMES.has(p.toLowerCase()))) continue;
+    // Only directory segments participate in SKIP_IGNORED_DIR_NAMES; an ordinary file named e.g. `build` or `tmp` MUST NOT be skipped!
+    const dirParts = isDir ? parts : parts.slice(0, -1);
+    return dirParts.some((p) => SKIP_IGNORED_DIR_NAMES.has(p.toLowerCase()));
+  };
+
+  const MAX_IGNORED_WALK_DEPTH = 16;
+  const MAX_IGNORED_WALK_ENTRIES = 5_000;
+  let walkedEntries = 0;
+
+  const inspectIgnoredDir = (relDir: string, depth: number): boolean => {
+    if (depth > MAX_IGNORED_WALK_DEPTH) return true; // fail closed
+    const fullDir = path.join(worktreePath, relDir);
+    let children: fs.Dirent[];
+    try {
+      children = fs.readdirSync(fullDir, { withFileTypes: true });
+    } catch {
+      return true; // fail closed
+    }
+    for (const child of children) {
+      walkedEntries += 1;
+      if (walkedEntries > MAX_IGNORED_WALK_ENTRIES) return true; // fail closed
+      const childRel = `${relDir}/${child.name}`;
+      const linkedState = classifyLinkedPath(childRel);
+      if (linkedState === 'active_link') continue;
+      if (linkedState === 'replaced_non_link') return true;
+      if (child.isSymbolicLink()) {
+        if (!hasBaseline(childRel)) return true;
+        continue;
+      }
+      if (child.isDirectory()) {
+        if (SKIP_IGNORED_DIR_NAMES.has(child.name.toLowerCase())) continue;
+        if (inspectIgnoredDir(childRel, depth + 1)) return true;
+        continue;
+      }
+      if (isSkippedIgnoredFile(child.name)) continue;
+      if (!hasBaseline(childRel)) return true;
+    }
+    return false;
+  };
+
+  const rawEntries = ignoredRes.stdout.split('\0').filter(Boolean);
+  for (const raw of rawEntries) {
+    const isDirHint = raw.endsWith('/') || raw.endsWith('\\');
+    // Preserve exact Git `-z` filename (do NOT call `.trim()`, which could drop significant leading/trailing spaces)
+    const rel = raw.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (!rel) continue;
+    const linkedState = classifyLinkedPath(rel);
+    if (linkedState === 'active_link') continue;
+    if (linkedState === 'replaced_non_link') return true;
+
+    let isDir = isDirHint;
+    if (!isDir) {
+      try {
+        const st = fs.lstatSync(path.join(worktreePath, rel));
+        isDir = st.isDirectory() && !st.isSymbolicLink();
+      } catch {
+        return true;
+      }
+    }
+
+    if (hasSkippedDirSegment(rel, isDir)) continue;
+
+    if (isDir) {
+      if (inspectIgnoredDir(rel, 1)) return true;
+      continue;
+    }
     if (isSkippedIgnoredFile(path.posix.basename(rel))) continue;
-    if (baselineMap[rel]) continue;
+    if (hasBaseline(rel)) continue;
     return true;
   }
   return false;
@@ -140,32 +261,51 @@ export async function hasLocalIgnoredChanges(worktreePath: string): Promise<bool
 
 /**
  * Unlinks ONLY the exact untracked `node_modules` symlinks/junctions that Codeup Auto itself
- * mounted when creating this worktree — NEVER touches git-tracked symlinks or user symlinks.
+ * mounted when creating this worktree — NEVER touches git-tracked symlinks, user symlinks,
+ * paths behind intermediate directory junctions, or targets swapped during async Git checks.
  */
 export async function unlinkRecordedWorktreeNodeModules(
   worktreePath: string,
   recordedRelPaths: string[],
-  expectedRepoLocalPath?: string
+  expectedRepoLocalPath?: string,
+  options?: {
+    /** Optional test-only Git runner injection (defaults to `runGit`). */
+    runGitFn?: (cwd: string, args: string[], timeoutMs?: number) => Promise<GitCommandResult>;
+  }
 ): Promise<void> {
-  if (!expectedRepoLocalPath) return;
+  if (!expectedRepoLocalPath || !worktreePath || !isNonSymlinkDirectory(worktreePath)) return;
+  const gitExec = options?.runGitFn || runGit;
+  const verifyLinkOwnedByRepo = (safe: { normRel: string; fullPath: string }): boolean => {
+    const st = fs.lstatSync(safe.fullPath);
+    if (!st.isSymbolicLink()) return false;
+    const expectedTarget = normalizePathForCompare(path.join(expectedRepoLocalPath, safe.normRel));
+    let actualTarget = '';
+    try {
+      actualTarget = normalizePathForCompare(fs.realpathSync(safe.fullPath));
+    } catch {
+      const rawLink = fs.readlinkSync(safe.fullPath).replace(/^\\\\\?\\/, '');
+      actualTarget = normalizePathForCompare(path.resolve(path.dirname(safe.fullPath), rawLink));
+    }
+    return Boolean(actualTarget && actualTarget === expectedTarget);
+  };
+
   for (const rel of recordedRelPaths) {
     if (!rel) continue;
-    const full = path.join(worktreePath, rel);
+    const safeBefore = resolveSafeWorktreeCandidatePath(worktreePath, rel);
+    if (!safeBefore) continue;
     try {
-      const st = fs.lstatSync(full);
-      if (!st.isSymbolicLink()) continue;
-      const expectedTarget = normalizePathForCompare(path.join(expectedRepoLocalPath, rel));
-      let actualTarget = '';
-      try {
-        actualTarget = normalizePathForCompare(fs.realpathSync(full));
-      } catch {
-        const rawLink = fs.readlinkSync(full).replace(/^\\\\\?\\/, '');
-        actualTarget = normalizePathForCompare(path.resolve(path.dirname(full), rawLink));
-      }
-      if (!actualTarget || actualTarget !== expectedTarget) continue; // Preserve link if user replaced target
-      const tracked = await runGit(worktreePath, ['ls-files', '-z', '--', `:(literal)${rel}`], 5_000);
-      if (tracked.exitCode !== 0 || tracked.stdout.length > 0) continue; // Fail-closed: only unlink when Git succeeds AND explicitly reports untracked
-      fs.unlinkSync(full);
+      if (!verifyLinkOwnedByRepo(safeBefore)) continue; // Preserve link if user replaced target or type
+      const tracked = await gitExec(
+        worktreePath,
+        ['ls-files', '-z', '--', `:(literal)${safeBefore.normRel}`],
+        5_000
+      );
+      // Fail-closed: only unlink when Git succeeds without executionError AND explicitly reports untracked
+      if (tracked.executionError || tracked.exitCode !== 0 || tracked.stdout.length > 0) continue;
+      // Re-verify ALL intermediate parent dirs, symlink type, and target ownership AFTER awaiting Git
+      const safeAfter = resolveSafeWorktreeCandidatePath(worktreePath, safeBefore.normRel);
+      if (!safeAfter || !verifyLinkOwnedByRepo(safeAfter)) continue;
+      fs.unlinkSync(safeAfter.fullPath);
     } catch {
       // ignore individual unlink errors
     }

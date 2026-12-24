@@ -204,7 +204,33 @@ async function freeListeningPort({ PORT: port, DATA_DIR, DB_PATH, normalizePathF
     }
   }
 
-  sleepSync(450);
+  // Wait for the previous workbench process to finish releasing the port and SQLite DB lock
+  const isPidAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return err && err.code === 'EPERM';
+    }
+  };
+  const stopDeadline = Date.now() + 5_000;
+  const killEscalateAt = Date.now() + 3_000;
+  let escalatedKill = false;
+  while (Date.now() < stopDeadline) {
+    const stillAlive = targetPids.filter(isPidAlive);
+    if (stillAlive.length === 0) break;
+    if (!isWin && !escalatedKill && Date.now() >= killEscalateAt) {
+      escalatedKill = true;
+      for (const pid of stillAlive) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }
+    sleepSync(100);
+  }
 }
 
 async function main() {

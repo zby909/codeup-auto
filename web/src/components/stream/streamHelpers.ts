@@ -61,8 +61,10 @@ const HARMLESS_STDERR_CONTENT_RE =
   /http:\s*TLS handshake error from 127\.0\.0\.1|client sent an HTTP request to an HTTPS server|Warning:\s*No project session found with id|creating a new session with that id/i;
 
 export function isToolErrorEvent(ev: RunEventRecord): boolean {
-  const m = parseMeta(ev.meta);
-  if (m.isToolError === true || m.isStderr === true) return true;
+  if (ev.meta && (ev.meta.includes('isToolError') || ev.meta.includes('isStderr'))) {
+    const m = parseMeta(ev.meta);
+    if (m.isToolError === true || m.isStderr === true) return true;
+  }
   if (ev.kind === 'error' && TOOL_ERROR_TITLE_RE.test((ev.title || '').trim())) {
     return true;
   }

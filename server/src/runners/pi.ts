@@ -2,7 +2,13 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PI_SESSIONS_DIR, RUN_ASSETS_DIR } from '../config.js';
+import { PI_SESSIONS_DIR } from '../config.js';
+import {
+  ensureVerifiedManagedDir,
+  ensureVerifiedRunAssetsSubdir,
+  resolveVerifiedRunAssetFilePath,
+  writeVerifiedRunAssetFile,
+} from '../run-assets.js';
 import {
   killChildProcessTree,
   removeFileWithRetry,
@@ -338,15 +344,19 @@ export function extractPiMessageEndError(msg: Record<string, unknown>): {
 
 export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   const isWin = process.platform === 'win32';
-  const assetsDir = path.join(RUN_ASSETS_DIR, params.runId);
-  fs.mkdirSync(assetsDir, { recursive: true });
-  fs.mkdirSync(PI_SESSIONS_DIR, { recursive: true });
+  const assetsDir = ensureVerifiedRunAssetsSubdir(params.runId);
+  ensureVerifiedManagedDir(PI_SESSIONS_DIR, 'Pi 会话目录');
 
-  // Write prompt to file so Windows shell never hits escaping or 8KB arg limits
-  const promptFile = path.join(assetsDir, `pi-prompt-${params.turnIndex}.md`);
-  fs.writeFileSync(promptFile, params.prompt, 'utf8');
+  // Write prompt safely via atomic temp + symlink guard so Windows shell never hits escaping or 8KB arg limits
+  const promptFilename = `pi-prompt-${params.turnIndex}.md`;
+  const promptFile = writeVerifiedRunAssetFile(assetsDir, promptFilename, params.prompt, {
+    mode: 'replace',
+  });
   const cleanupPromptFile = (scheduleRetries = true) => {
-    removeFileWithRetry(promptFile, { scheduleRetries });
+    removeFileWithRetry(promptFile, {
+      scheduleRetries,
+      verifyBeforeUnlink: () => resolveVerifiedRunAssetFilePath(params.runId, promptFilename),
+    });
   };
   const redact = params.redactText || ((s: string) => s);
 
@@ -426,6 +436,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   let aborted = false;
   let terminalError = '';
   let streamingAcc = '';
+  let hasOpenStreamDelta = false;
   let turnInputTokens = 0;
   let turnOutputTokens = 0;
   let turnCacheReadTokens = 0;
@@ -475,6 +486,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
           : undefined;
       if (ame?.type === 'text_delta' && typeof ame.delta === 'string') {
         streamingAcc += ame.delta;
+        hasOpenStreamDelta = true;
         params.onStreamDelta?.({ stepKey: `pi-${params.turnIndex}`, text: streamingAcc, done: false });
       }
       return;
@@ -486,6 +498,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
       const msg = rawMsg as Record<string, unknown>;
       if (msg.role !== 'assistant') return;
       streamingAcc = '';
+      hasOpenStreamDelta = false;
       params.onStreamDelta?.({ stepKey: `pi-${params.turnIndex}`, text: '', done: true });
 
       const endState = extractPiMessageEndError(msg);
@@ -646,6 +659,11 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
     child.on('close', (code) => {
       cleanupPromptFile(true);
       if (buffer.trim()) safeHandleJsonLine(buffer);
+      if (hasOpenStreamDelta) {
+        hasOpenStreamDelta = false;
+        streamingAcc = '';
+        params.onStreamDelta?.({ stepKey: `pi-${params.turnIndex}`, text: '', done: true });
+      }
       if (stderrBuf.trim()) flushStderrLines(true);
       const exitCode = code ?? 1;
       if (aborted) {
@@ -663,6 +681,11 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
 
     child.on('error', (err) => {
       cleanupPromptFile(true);
+      if (hasOpenStreamDelta) {
+        hasOpenStreamDelta = false;
+        streamingAcc = '';
+        params.onStreamDelta?.({ stepKey: `pi-${params.turnIndex}`, text: '', done: true });
+      }
       resolve({ exitCode: 1, summary: lastSummary, error: err.message });
     });
   });

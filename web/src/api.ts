@@ -72,8 +72,9 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     const errBody = data as { error?: string; code?: string } | null;
     const errMsg = errBody?.error || `请求失败 (${res.status})`;
-    const err = new Error(errMsg) as Error & { status?: number; code?: string };
+    const err = new Error(errMsg) as Error & { status?: number; code?: string; data?: unknown };
     err.status = res.status;
+    err.data = data;
     if (errBody?.code) err.code = errBody.code;
     throw err;
   }
@@ -396,8 +397,14 @@ export const api = {
     runId: string,
     payload: {
       user_notes?: string;
+      base_user_notes?: string;
       user_images?: UploadedImage[];
+      add_images?: UploadedImage[];
+      remove_image_filenames?: string[];
       user_attachments?: UploadedAttachment[];
+      add_attachments?: UploadedAttachment[];
+      remove_attachment_filenames?: string[];
+      expected_context_revision?: number;
     }
   ) =>
     request<{ ok: boolean; run: RunRecord }>(
@@ -805,5 +812,13 @@ export const api = {
     request<{ job: UpdateJobState }>('/api/updater/apply', {
       method: 'POST',
     }),
-  healthCheck: () => request<{ ok: boolean; time: string }>('/api/health'),
+  healthCheck: () =>
+    request<{
+      ok: boolean;
+      pid?: number;
+      activeRunCount?: number;
+      activeWriteOps?: number;
+      updating?: boolean;
+      time: string;
+    }>('/api/health'),
 };

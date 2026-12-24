@@ -17,17 +17,60 @@ ensureDataDirs();
 
 const { buildCodexExecArgs } = await import('../dist/runners/codex.js');
 const { sweepStaleRunnerTempFiles } = await import('../dist/runners/context-sync.js');
-const { broadcastToRun, sanitizeRunForClient, subscribeRunStream } = await import(
-  '../dist/runners/stream-hub.js'
+const {
+  broadcastStreamDelta,
+  broadcastToRun,
+  closeAllSseStreams,
+  sanitizeRunForClient,
+  subscribeRunStream,
+} = await import('../dist/runners/stream-hub.js');
+const { createAgyStreamProcessor } = await import('../dist/runners/agy.js');
+const { beginExternalWrite, getActiveWriteOperationCount } = await import(
+  '../dist/runners/runtime-state.js'
 );
+const {
+  getWorktreeRegistryEntry,
+  hasLocalIgnoredChanges,
+  recordWorktreeRegistryEntry,
+  unlinkRecordedWorktreeNodeModules,
+} = await import('../dist/git/worktree-registry.js');
 const { removeFileWithRetry } = await import('../dist/runners/detect.js');
 const {
   assertSafeAttachmentTargetUrl,
   clearYunxiaoCache,
+  doesOriginMatchCodeupRepoTarget,
   fetchSafeYunxiaoAttachment,
   isPrivateOrReservedIp,
 } = await import('../dist/yunxiao/client.js');
-const { streamResponseToFileWithCap } = await import('../dist/updater/service.js');
+const {
+  compareSemver,
+  computePendingRetryAllowsUpdate,
+  createLineBufferedLogSink,
+  getUpdateJobState,
+  getUpdaterChildEnv,
+  httpGetText,
+  isStrictPackageSemver,
+  isUpdateInProgress,
+  isValidSemver,
+  parseStrictGithubRemoteRepo,
+  readPendingUpdateMarker,
+  redactGithubToken,
+  resolveCoherentUpdateTarget,
+  startApplyUpdate,
+  streamResponseToFileWithCap,
+  validateUpdateApplyEligibility,
+  verifyExtractedPackageVersion,
+  verifyGitCommitPackageVersion,
+  verifyGitOriginMatchesTargetRepo,
+} = await import('../dist/updater/service.js');
+const {
+  findLinkedNodeModulesInWorktree,
+  findReplacedHistoricalLinkedPaths,
+  isolateWorktreeNodeModules,
+  resolveSafeWorktreeCandidatePath,
+} = await import('../dist/git/deps.js');
+const { computeShouldAutoCompleteRun } = await import('../dist/runners/workspaces.js');
+const { replaceRunWorkspaces } = await import('../dist/db/index.js');
 const { resolveAttachmentMeta } = await import('../dist/routes/uploads.js');
 const { runsRouter } = await import('../dist/routes/runs.js');
 const { settingsRouter } = await import('../dist/routes/settings.js');
@@ -1296,8 +1339,9 @@ test('R4-T03 & R4-T04: DELETE /api/runs/:id dirty 409 and delayed delete-abort r
     assert.equal(getRunQueue(runId).length, 1);
     assert.equal(countRunUserEvents(runId), 0);
 
-    // R4-T04: While parked at the barrier, abortAndWaitRun(..., 0, 'delete') deterministically times out
-    // with exited === false; releasing the barrier afterwards MUST still clear activeHandles and set DB to 'aborted'.
+    // R4-T04 + v0.6.4 pre-spawn abort improvement:
+    // While parked at a slow Yunxiao HTTP barrier, `abortAndWaitRun(..., 200, 'delete')` now breaks out
+    // immediately via `raceWithAbort` (`exited === true`) and transitions DB to 'aborted' without stalling!
     const runId2 = `r4deltimeout${now}`;
     createRunRecord({
       ...surviving,
@@ -1313,17 +1357,13 @@ test('R4-T03 & R4-T04: DELETE /api/runs/:id dirty 409 and delayed delete-abort r
       runner: 'codex',
     });
     await barrier.waitForParked(2);
-    const stopRes = await abortAndWaitRun(runId2, 0, 'delete');
+    const stopRes = await abortAndWaitRun(runId2, 200, 'delete');
     assert.equal(stopRes.aborted, true);
-    assert.equal(stopRes.exited, false);
-    // Now allow the delayed pending turn to finish its async pre-spawn step
-    barrier.release();
-    const deadline = Date.now() + 2_000;
-    while ((activeHandles.has(runId2) || getRunById(runId2)?.status === 'running') && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 15));
-    }
+    assert.equal(stopRes.exited, true, 'pre-spawn Yunxiao wait must abort promptly without timing out');
     assert.equal(activeHandles.has(runId2), false);
     assert.equal(getRunById(runId2)?.status, 'aborted');
+    // Release the orphaned barrier request so server closes cleanly
+    barrier.release();
   } finally {
     await new Promise((r) => server.close(r));
     await barrier.close();
@@ -1495,4 +1535,1091 @@ test('R4-T05/T07/T08/T09: SHA-pinned push sets upstream, preserves diverged loca
     commitAndPushWorktree(unbornDir, 'feat/unborn-init', 'feat: noop', true),
     (err) => err?.status === 409 && /推送前拉取远程/.test(err.message)
   );
+});
+
+test('v0.6.4 hardening: --directory ignored check skips node_modules & catches nested files, external write blocks update, stream_delta coalescing & closeAllSseStreams, agy flushOpenStreams', async () => {
+  // 1) hasLocalIgnoredChanges with `--directory` skips node_modules and still detects nested ignored files
+  const wtDir = fs.mkdtempSync(path.join(tmpDataDir, 'ign-dir-wt-'));
+  git(wtDir, ['init', '-b', 'main']);
+  git(wtDir, ['config', 'user.email', 'test@example.com']);
+  git(wtDir, ['config', 'user.name', 'Test']);
+  fs.writeFileSync(path.join(wtDir, '.gitignore'), 'node_modules/\nlocal/\n', 'utf8');
+  git(wtDir, ['add', '.gitignore']);
+  git(wtDir, ['commit', '-m', 'chore: init']);
+
+  fs.mkdirSync(path.join(wtDir, 'node_modules', 'pkg'), { recursive: true });
+  fs.writeFileSync(path.join(wtDir, 'node_modules', 'pkg', 'index.js'), 'module.exports = 1;\n', 'utf8');
+  fs.mkdirSync(path.join(wtDir, 'local'), { recursive: true });
+  const baseLocal = path.join(wtDir, 'local', 'base.json');
+  const baseBuf = Buffer.from('{"ok":true}');
+  fs.writeFileSync(baseLocal, baseBuf);
+  const { createHash } = await import('node:crypto');
+  const baseSha = createHash('sha256').update(baseBuf).digest('hex');
+
+  recordWorktreeRegistryEntry(wtDir, {
+    runId: 'run-ign-test',
+    repoCommonDir: resolveGitCommonDirSync(wtDir) || wtDir,
+    linkedNodeModules: [],
+    copiedIgnoredBaseline: { 'local/base.json': { size: baseBuf.length, sha256: baseSha } },
+    createdAt: Date.now(),
+  });
+  assert.equal(
+    await hasLocalIgnoredChanges(wtDir),
+    false,
+    'node_modules/ and unchanged baseline local/base.json must NOT trigger dirty ignored changes'
+  );
+  fs.writeFileSync(path.join(wtDir, 'local', 'only-here.json'), '{"new":1}', 'utf8');
+  assert.equal(
+    await hasLocalIgnoredChanges(wtDir),
+    true,
+    'new non-cache file inside collapsed ignored directory local/ MUST be detected'
+  );
+
+  // V064-03 + R2-07: Ordinary ignored FILE named `build` MUST NOT be skipped;
+  // replaced historical `linkedNodeModules` path and prototype keys (`constructor`) MUST NOT bypass check!
+  fs.unlinkSync(path.join(wtDir, 'local', 'only-here.json'));
+  fs.writeFileSync(
+    path.join(wtDir, '.gitignore'),
+    'node_modules/\nlocal/\nbuild\nconstructor\n leading-space.txt\napps/web/node_modules\n',
+    'utf8'
+  );
+  git(wtDir, ['add', '.gitignore']);
+  git(wtDir, ['commit', '-m', 'chore: ignore build/constructor/space/linked files']);
+  fs.writeFileSync(path.join(wtDir, 'build'), 'my custom local build script\n', 'utf8');
+  assert.equal(
+    await hasLocalIgnoredChanges(wtDir),
+    true,
+    'ordinary ignored file named `build` must NOT be mistaken for a skipped cache directory'
+  );
+  fs.unlinkSync(path.join(wtDir, 'build'));
+  assert.equal(await hasLocalIgnoredChanges(wtDir), false);
+
+  // R2-07a: prototype key filename `constructor` must NOT match inherited Object.prototype.constructor!
+  fs.writeFileSync(path.join(wtDir, 'constructor'), 'not a baseline entry\n', 'utf8');
+  assert.equal(
+    await hasLocalIgnoredChanges(wtDir),
+    true,
+    'ignored file named `constructor` must NOT be bypassed via prototype lookup'
+  );
+  fs.unlinkSync(path.join(wtDir, 'constructor'));
+  assert.equal(await hasLocalIgnoredChanges(wtDir), false);
+
+  // R2-07b: leading space filename preserved without `.trim()` corruption
+  fs.writeFileSync(path.join(wtDir, ' leading-space.txt'), 'keep me\n', 'utf8');
+  assert.equal(
+    await hasLocalIgnoredChanges(wtDir),
+    true,
+    'ignored file with leading space must NOT be corrupted by .trim()'
+  );
+  fs.unlinkSync(path.join(wtDir, ' leading-space.txt'));
+  assert.equal(await hasLocalIgnoredChanges(wtDir), false);
+
+  // R2-07c + R3-06: historical `linkedNodeModules` entry replaced on disk by an ordinary FILE
+  // OR by an ordinary DIRECTORY containing local files MUST BOTH be detected (never skipped by SKIP_IGNORED_DIR_NAMES)!
+  recordWorktreeRegistryEntry(wtDir, {
+    runId: 'run-ign-test',
+    repoCommonDir: resolveGitCommonDirSync(wtDir) || wtDir,
+    linkedNodeModules: ['apps/web/node_modules'],
+    copiedIgnoredBaseline: { 'local/base.json': { size: baseBuf.length, sha256: baseSha } },
+    createdAt: Date.now(),
+  });
+  fs.mkdirSync(path.join(wtDir, 'apps', 'web'), { recursive: true });
+  fs.writeFileSync(path.join(wtDir, 'apps', 'web', 'node_modules'), 'now a real local file\n', 'utf8');
+  assert.equal(
+    await hasLocalIgnoredChanges(wtDir),
+    true,
+    'historical linkedNodeModules path replaced by an ordinary file MUST NOT be skipped'
+  );
+  fs.unlinkSync(path.join(wtDir, 'apps', 'web', 'node_modules'));
+  assert.equal(await hasLocalIgnoredChanges(wtDir), false);
+
+  fs.mkdirSync(path.join(wtDir, 'apps', 'web', 'node_modules'), { recursive: true });
+  fs.writeFileSync(
+    path.join(wtDir, 'apps', 'web', 'node_modules', 'local-secret.txt'),
+    'do not lose local dir replacing linkedNodeModules\n',
+    'utf8'
+  );
+  assert.equal(
+    await hasLocalIgnoredChanges(wtDir),
+    true,
+    'R3-06: historical linkedNodeModules replaced by an ordinary directory MUST NOT be skipped by SKIP_IGNORED_DIR_NAMES'
+  );
+  fs.rmSync(path.join(wtDir, 'apps', 'web', 'node_modules'), { recursive: true, force: true });
+  assert.equal(await hasLocalIgnoredChanges(wtDir), false);
+
+  // R4-04 + R5-03 + R5-04:
+  // 1) R5-04: Default install path (WITHOUT skipInstall) MUST abort BEFORE unlinking or running npm ci
+  //    when any historical `linkedNodeModules` entry has been replaced by an ordinary dir/file!
+  // 2) R4-04: `skipInstall: true` unlinks real symlinks while preserving replaced ordinary dir in registry.
+  // 3) R5-03: Intermediate directory Junction (`apps/` -> external dir), Git timeout, and mid-await target
+  //    swap MUST ALL fail closed without unlinking outside or ordinary files!
+  const isoMainRepo = fs.mkdtempSync(path.join(tmpDataDir, 'iso-main-'));
+  const isoExternalApps = fs.mkdtempSync(path.join(tmpDataDir, 'iso-ext-apps-'));
+  fs.mkdirSync(path.join(isoMainRepo, 'node_modules', 'dep'), { recursive: true });
+  fs.writeFileSync(path.join(isoMainRepo, 'node_modules', 'dep', 'index.js'), 'module.exports=1;', 'utf8');
+  fs.mkdirSync(path.join(isoExternalApps, 'web'), { recursive: true });
+  const extTargetSym = path.join(isoExternalApps, 'web', 'node_modules');
+  fs.symlinkSync(
+    path.join(isoMainRepo, 'node_modules'),
+    extTargetSym,
+    process.platform === 'win32' ? 'junction' : 'dir'
+  );
+
+  const isoWt = path.join(WORKTREES_DIR, `iso-wt-${Date.now()}`);
+  fs.mkdirSync(isoWt, { recursive: true });
+  git(isoWt, ['init', '-b', 'feat/iso-r4']);
+  git(isoWt, ['config', 'user.email', 'test@example.com']);
+  git(isoWt, ['config', 'user.name', 'Test']);
+  fs.writeFileSync(path.join(isoWt, '.gitignore'), 'node_modules/\napps/\npackages/\n', 'utf8');
+  fs.writeFileSync(path.join(isoWt, 'package.json'), JSON.stringify({ name: 'iso-test', version: '1.0.0' }), 'utf8');
+  fs.writeFileSync(path.join(isoWt, 'package-lock.json'), JSON.stringify({ name: 'iso-test', lockfileVersion: 3 }), 'utf8');
+  git(isoWt, ['add', '.gitignore', 'package.json', 'package-lock.json']);
+  git(isoWt, ['commit', '-m', 'chore: init iso']);
+  fs.symlinkSync(
+    path.join(isoMainRepo, 'node_modules'),
+    path.join(isoWt, 'node_modules'),
+    process.platform === 'win32' ? 'junction' : 'dir'
+  );
+  // R5-03a: `apps` is an intermediate Junction pointing outside the worktree!
+  fs.symlinkSync(
+    isoExternalApps,
+    path.join(isoWt, 'apps'),
+    process.platform === 'win32' ? 'junction' : 'dir'
+  );
+  // Replaced ordinary directory under real `packages/ui/node_modules`
+  fs.mkdirSync(path.join(isoWt, 'packages', 'ui', 'node_modules'), { recursive: true });
+  const preciousLocalFile = path.join(isoWt, 'packages', 'ui', 'node_modules', 'user-local.txt');
+  fs.writeFileSync(preciousLocalFile, 'must remain protected after isolate', 'utf8');
+  recordWorktreeRegistryEntry(isoWt, {
+    runId: 'run-iso-r4',
+    repoCommonDir: resolveGitCommonDirSync(isoWt) || isoWt,
+    linkedNodeModules: ['node_modules', 'apps/web/node_modules', 'packages/ui/node_modules'],
+    copiedIgnoredBaseline: {},
+    createdAt: Date.now(),
+  });
+
+  // R5-03a assertion: findLinkedNodeModulesInWorktree MUST ignore candidate behind junctioned `apps/`
+  assert.deepEqual(
+    findLinkedNodeModulesInWorktree(isoWt),
+    ['node_modules'],
+    'R5-03: intermediate directory Junction must block candidate collection outside worktree'
+  );
+  assert.deepEqual(
+    findReplacedHistoricalLinkedPaths(isoWt),
+    ['packages/ui/node_modules'],
+    'R5-04: findReplacedHistoricalLinkedPaths detects replaced ordinary dir'
+  );
+
+  // R5-04 assertion: Default install path (WITHOUT skipInstall) MUST abort BEFORE unlinking or running npm ci!
+  await assert.rejects(
+    isolateWorktreeNodeModules(isoWt, isoMainRepo),
+    /安全拦截.*历史挂载目录已被替换为普通本地目录或文件/
+  );
+  assert.equal(fs.lstatSync(path.join(isoWt, 'node_modules')).isSymbolicLink(), true, 'root symlink untouched on preflight block');
+  assert.equal(fs.existsSync(preciousLocalFile), true, 'replaced dir local file untouched on preflight block');
+
+  // R5-03b assertion: Git execution timeout MUST fail closed without unlinking `node_modules`!
+  await assert.rejects(
+    isolateWorktreeNodeModules(isoWt, isoMainRepo, {
+      skipInstall: true,
+      runGitFn: async () => ({
+        stdout: '',
+        stderr: 'timed out',
+        exitCode: -1,
+        timedOut: true,
+        executionError: 'timeout',
+      }),
+    }),
+    /安全拦截.*Git 追踪状态异常/
+  );
+  assert.equal(fs.lstatSync(path.join(isoWt, 'node_modules')).isSymbolicLink(), true, 'R5-03: git timeout must NOT unlink symlink');
+
+  // R5-03c assertion: Target swapped from symlink to ordinary file DURING `await runGitFn()` MUST NOT be unlinked!
+  fs.mkdirSync(path.join(isoWt, 'web'), { recursive: true });
+  const swapLinkPath = path.join(isoWt, 'web', 'node_modules');
+  fs.symlinkSync(
+    path.join(isoMainRepo, 'node_modules'),
+    swapLinkPath,
+    process.platform === 'win32' ? 'junction' : 'dir'
+  );
+  await isolateWorktreeNodeModules(isoWt, isoMainRepo, {
+    skipInstall: true,
+    runGitFn: async (_cwd, args) => {
+      if (args.some((a) => a.includes('web/node_modules'))) {
+        // Simulate target replaced by regular file mid-await
+        fs.unlinkSync(swapLinkPath);
+        fs.writeFileSync(swapLinkPath, 'swapped regular file', 'utf8');
+      }
+      return { stdout: '', stderr: 'not tracked', exitCode: 1 };
+    },
+  });
+  assert.equal(
+    fs.readFileSync(swapLinkPath, 'utf8'),
+    'swapped regular file',
+    'R5-03: file swapped in during await runGit MUST NOT be unlinked'
+  );
+  assert.equal(
+    fs.lstatSync(extTargetSym).isSymbolicLink(),
+    true,
+    'R5-03: symlink behind intermediate junctioned apps/ MUST stay completely untouched'
+  );
+  assert.equal(
+    await hasLocalIgnoredChanges(isoWt),
+    true,
+    'R4-04: replaced ordinary packages/ui/node_modules dir MUST remain protected after isolateWorktreeNodeModules'
+  );
+  // P2-23: resolveSafeWorktreeCandidatePath MUST reject raw absolute, UNC, drive-letter, and traversal inputs
+  for (const badRel of [
+    '/node_modules',
+    '\\node_modules',
+    '\\\\server\\share\\node_modules',
+    'C:\\node_modules',
+    'C:node_modules',
+    '../node_modules',
+    'a/../node_modules',
+    '',
+  ]) {
+    assert.equal(
+      resolveSafeWorktreeCandidatePath(isoWt, badRel),
+      null,
+      `P2-23: raw unsafe path (${JSON.stringify(badRel)}) must be rejected`
+    );
+  }
+
+  // R6-01 (P1): Default install mode MUST abort with installCalls === 0 if a symlink is swapped to
+  // an ordinary dir DURING `await runGitFn()` OR if an already-unlinked path reappears during a
+  // second mountpoint's async Git check!
+  const r601Wt = path.join(WORKTREES_DIR, `iso-r601-${Date.now()}`);
+  fs.mkdirSync(r601Wt, { recursive: true });
+  git(r601Wt, ['init', '-b', 'feat/iso-r601']);
+  git(r601Wt, ['config', 'user.email', 'test@example.com']);
+  git(r601Wt, ['config', 'user.name', 'Test']);
+  fs.writeFileSync(path.join(r601Wt, '.gitignore'), 'node_modules/\nweb/node_modules/\n', 'utf8');
+  fs.writeFileSync(path.join(r601Wt, 'package.json'), JSON.stringify({ name: 'r601-test', version: '1.0.0' }), 'utf8');
+  fs.writeFileSync(path.join(r601Wt, 'package-lock.json'), JSON.stringify({ name: 'r601-test', lockfileVersion: 3 }), 'utf8');
+  git(r601Wt, ['add', '.gitignore', 'package.json', 'package-lock.json']);
+  git(r601Wt, ['commit', '-m', 'chore: init r601']);
+  const r601RootNm = path.join(r601Wt, 'node_modules');
+  fs.symlinkSync(
+    path.join(isoMainRepo, 'node_modules'),
+    r601RootNm,
+    process.platform === 'win32' ? 'junction' : 'dir'
+  );
+  recordWorktreeRegistryEntry(r601Wt, {
+    runId: 'run-r601',
+    repoCommonDir: resolveGitCommonDirSync(r601Wt) || r601Wt,
+    linkedNodeModules: ['node_modules'],
+    copiedIgnoredBaseline: {},
+    createdAt: Date.now(),
+  });
+  let r601InstallCalls = 0;
+  const r601InstallSpy = async () => {
+    r601InstallCalls += 1;
+    return { packageManager: 'npm', command: 'npm ci', durationMs: 1, output: '' };
+  };
+  // Case A: root `node_modules` swapped to ordinary dir during `await runGitFn` in default install mode
+  await assert.rejects(
+    isolateWorktreeNodeModules(r601Wt, isoMainRepo, {
+      installFn: r601InstallSpy,
+      runGitFn: async () => {
+        fs.unlinkSync(r601RootNm);
+        fs.mkdirSync(r601RootNm, { recursive: true });
+        fs.writeFileSync(path.join(r601RootNm, 'async-precious.txt'), 'KEEP_ASYNC', 'utf8');
+        return { stdout: '', stderr: 'not tracked', exitCode: 1 };
+      },
+    }),
+    /安全拦截.*异步检查期间检测到/
+  );
+  assert.equal(r601InstallCalls, 0, 'R6-01 Case A: installFn MUST NOT be called when async swap occurs');
+  assert.equal(fs.readFileSync(path.join(r601RootNm, 'async-precious.txt'), 'utf8'), 'KEEP_ASYNC');
+  assert.ok(
+    getWorktreeRegistryEntry(r601Wt)?.linkedNodeModules.includes('node_modules'),
+    'R6-01 Case A: historical record must remain intact after abort'
+  );
+
+  // Case B: Multi-mountpoint — root `node_modules` unlinks first, THEN during `web/node_modules` Git check
+  // an external process re-creates `node_modules` as an ordinary dir! Final pre-install check MUST abort!
+  fs.rmSync(r601RootNm, { recursive: true, force: true });
+  fs.mkdirSync(path.join(r601Wt, 'web'), { recursive: true });
+  const r601WebNm = path.join(r601Wt, 'web', 'node_modules');
+  fs.symlinkSync(
+    path.join(isoMainRepo, 'node_modules'),
+    r601RootNm,
+    process.platform === 'win32' ? 'junction' : 'dir'
+  );
+  fs.symlinkSync(
+    path.join(isoMainRepo, 'node_modules'),
+    r601WebNm,
+    process.platform === 'win32' ? 'junction' : 'dir'
+  );
+  recordWorktreeRegistryEntry(r601Wt, {
+    runId: 'run-r601-b',
+    repoCommonDir: resolveGitCommonDirSync(r601Wt) || r601Wt,
+    linkedNodeModules: ['node_modules', 'web/node_modules'],
+    copiedIgnoredBaseline: {},
+    createdAt: Date.now(),
+  });
+  await assert.rejects(
+    isolateWorktreeNodeModules(r601Wt, isoMainRepo, {
+      installFn: r601InstallSpy,
+      runGitFn: async (_cwd, args) => {
+        if (args.some((a) => a.includes('web/node_modules'))) {
+          fs.mkdirSync(r601RootNm, { recursive: true });
+          fs.writeFileSync(path.join(r601RootNm, 'recreated-precious.txt'), 'KEEP_RECREATED', 'utf8');
+        }
+        return { stdout: '', stderr: 'not tracked', exitCode: 1 };
+      },
+    }),
+    /安全拦截.*安装前最终复验/
+  );
+  assert.equal(r601InstallCalls, 0, 'R6-01 Case B: installFn MUST NOT be called when unlinked path reappears');
+  assert.equal(fs.readFileSync(path.join(r601RootNm, 'recreated-precious.txt'), 'utf8'), 'KEEP_RECREATED');
+  assert.ok(
+    getWorktreeRegistryEntry(r601Wt)?.linkedNodeModules.includes('node_modules'),
+    'R6-01 Case B: re-created path MUST remain in registry for future protection'
+  );
+  fs.rmSync(r601Wt, { recursive: true, force: true });
+
+  // R6-02 (P1): Shared cleanup helper `unlinkRecordedWorktreeNodeModules()` MUST reject intermediate
+  // directory Junctions AND re-verify symlink type & target ownership AFTER `await runGitFn()`!
+  const r602Main = fs.mkdtempSync(path.join(tmpDataDir, 'r602-main-'));
+  const r602ExtApps = fs.mkdtempSync(path.join(tmpDataDir, 'r602-ext-apps-'));
+  const r602Wt = path.join(WORKTREES_DIR, `r602-wt-${Date.now()}`);
+  fs.mkdirSync(path.join(r602Main, 'apps', 'web', 'node_modules'), { recursive: true });
+  fs.mkdirSync(path.join(r602Main, 'web', 'node_modules'), { recursive: true });
+  fs.mkdirSync(path.join(r602ExtApps, 'web'), { recursive: true });
+  const r602ExtSym = path.join(r602ExtApps, 'web', 'node_modules');
+  fs.symlinkSync(
+    path.join(r602Main, 'apps', 'web', 'node_modules'),
+    r602ExtSym,
+    process.platform === 'win32' ? 'junction' : 'dir'
+  );
+  fs.mkdirSync(path.join(r602Wt, 'web'), { recursive: true });
+  // Intermediate Junction `apps/` pointing outside the worktree
+  fs.symlinkSync(r602ExtApps, path.join(r602Wt, 'apps'), process.platform === 'win32' ? 'junction' : 'dir');
+  // Legit symlink `web/node_modules` that will be swapped to a regular file DURING `await runGitFn`
+  const r602WebNm = path.join(r602Wt, 'web', 'node_modules');
+  fs.symlinkSync(
+    path.join(r602Main, 'web', 'node_modules'),
+    r602WebNm,
+    process.platform === 'win32' ? 'junction' : 'dir'
+  );
+  await unlinkRecordedWorktreeNodeModules(
+    r602Wt,
+    ['apps/web/node_modules', 'web/node_modules'],
+    r602Main,
+    {
+      runGitFn: async (_cwd, args) => {
+        if (args.some((a) => a.includes('web/node_modules'))) {
+          fs.unlinkSync(r602WebNm);
+          fs.writeFileSync(r602WebNm, 'SWAPPED_CLEANUP_FILE', 'utf8');
+        }
+        return { stdout: '', stderr: '', exitCode: 0 };
+      },
+    }
+  );
+  assert.equal(
+    fs.lstatSync(r602ExtSym).isSymbolicLink(),
+    true,
+    'R6-02: unlinkRecordedWorktreeNodeModules MUST NOT traverse intermediate Junction to unlink external symlink'
+  );
+  assert.equal(
+    fs.readFileSync(r602WebNm, 'utf8'),
+    'SWAPPED_CLEANUP_FILE',
+    'R6-02: unlinkRecordedWorktreeNodeModules MUST NOT unlink regular file swapped in during await runGit'
+  );
+  try {
+    fs.unlinkSync(path.join(r602Wt, 'apps'));
+  } catch {
+    // ignore
+  }
+  try {
+    fs.unlinkSync(r602ExtSym);
+  } catch {
+    // ignore
+  }
+  fs.rmSync(r602Wt, { recursive: true, force: true });
+  fs.rmSync(r602ExtApps, { recursive: true, force: true });
+  fs.rmSync(r602Main, { recursive: true, force: true });
+
+  try {
+    fs.unlinkSync(path.join(isoWt, 'apps'));
+  } catch {
+    // ignore
+  }
+  try {
+    fs.unlinkSync(extTargetSym);
+  } catch {
+    // ignore
+  }
+  fs.rmSync(isoWt, { recursive: true, force: true });
+  fs.rmSync(isoExternalApps, { recursive: true, force: true });
+  fs.rmSync(isoMainRepo, { recursive: true, force: true });
+
+  // 2) beginExternalWrite increments activeWriteOps and blocks startApplyUpdate with 409
+  const baseWriteOps = getActiveWriteOperationCount();
+  const releaseExt = beginExternalWrite();
+  assert.equal(getActiveWriteOperationCount(), baseWriteOps + 1);
+  await assert.rejects(startApplyUpdate(), (err) => err?.status === 409);
+  releaseExt();
+  releaseExt(); // idempotent
+  assert.equal(getActiveWriteOperationCount(), baseWriteOps);
+
+  // 3) broadcastStreamDelta coalesces rapid chunks, delivers latest after cooldown, flushes done:true, and closeAllSseStreams ends responses
+  class MiniSseRes extends EventEmitter {
+    constructor() {
+      super();
+      this.chunks = [];
+      this.writableEnded = false;
+      this.destroyed = false;
+    }
+    write(chunk) {
+      this.chunks.push(chunk);
+      return true;
+    }
+    end() {
+      this.writableEnded = true;
+      this.emit('close');
+    }
+  }
+  const sseRes = new MiniSseRes();
+  subscribeRunStream('run-coalesce', sseRes);
+  for (let i = 1; i <= 20; i++) {
+    broadcastStreamDelta('run-coalesce', { stepKey: 's1', text: `chunk-${i}`, done: false });
+  }
+  assert.equal(sseRes.chunks.length, 1, 'leading delta sent immediately, subsequent burst coalesced');
+  assert.ok(sseRes.chunks[0].includes('chunk-1'));
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(sseRes.chunks.length, 2, 'coalesced trailing delta delivered after cooldown');
+  assert.ok(sseRes.chunks[1].includes('chunk-20'));
+  broadcastStreamDelta('run-coalesce', { stepKey: 's1', text: '', done: true });
+  assert.equal(sseRes.chunks.length, 3, 'done:true flushes immediately');
+  assert.ok(sseRes.chunks[2].includes('"done":true'));
+  closeAllSseStreams();
+  assert.equal(sseRes.writableEnded, true, 'closeAllSseStreams ends active SSE responses cleanly');
+
+  // 4) createAgyStreamProcessor.flushOpenStreams flushes unfinished streaming steps with done:true
+  const agyDeltas = [];
+  const proc = createAgyStreamProcessor({
+    startedAt: Date.now(),
+    concreteModel: 'test',
+    effectiveEffort: 'low',
+    onSessionId: () => {},
+    onEvent: () => {},
+    onStreamDelta: (d) => agyDeltas.push(d),
+    onSummary: () => {},
+  });
+  proc.handleLine(
+    JSON.stringify({
+      event: 'step_update',
+      step_update: { step_index: 3, step_type: 'agent_response', state: 'IN_PROGRESS', text_delta: 'partial' },
+    })
+  );
+  proc.flushOpenStreams();
+  assert.equal(agyDeltas.length, 2);
+  assert.deepEqual(agyDeltas[1], { stepKey: 'agy-3', text: '', done: true });
+
+  // 5) V064-04: Dual-workspace MR unverified (empty delivered_head_oid) blocks auto-complete even when B pushes;
+  //    freshly live-verified MR (remoteVerified: true) succeeds even if local tracking ref lags!
+  const mrRepoA = fs.mkdtempSync(path.join(tmpDataDir, 'mr-ws-a-'));
+  const mrRepoB = fs.mkdtempSync(path.join(tmpDataDir, 'mr-ws-b-'));
+  for (const dir of [mrRepoA, mrRepoB]) {
+    git(dir, ['init', '-b', 'feat/mr-test']);
+    git(dir, ['config', 'user.email', 'test@example.com']);
+    git(dir, ['config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(dir, 'file.txt'), 'v1\n', 'utf8');
+    git(dir, ['add', '.']);
+    git(dir, ['commit', '-m', 'feat: initial']);
+  }
+  const headA = git(mrRepoA, ['rev-parse', 'HEAD']);
+  const headB = git(mrRepoB, ['rev-parse', 'HEAD']);
+  const mrRunId = `run-mr-verify-${Date.now()}`;
+  const mrRun = createRunRecord({
+    id: mrRunId,
+    workitem_id: 'wi-mr-verify',
+    workitem_serial: 'MR-1',
+    workitem_subject: 'Dual workspace MR verification',
+    workitem_type: 'Task',
+    repo_id: 'repo-a',
+    runner: 'codex',
+    model: '',
+    effort: '',
+    actual_model: '',
+    actual_effort: '',
+    last_usage: '{}',
+    permission_mode: 'workspace',
+    workspace_mode: 'worktree',
+    mode: 'execute',
+    status: 'waiting_review',
+    branch_name: 'feat/mr-test',
+    base_branch: 'develop',
+    worktree_path: mrRepoA,
+    session_id: '',
+    user_notes: '',
+    summary: '',
+    error_message: '',
+    mr_url: '',
+    created_at: Date.now(),
+    updated_at: Date.now(),
+  });
+  replaceRunWorkspaces(mrRunId, [
+    {
+      id: 'ws-a',
+      run_id: mrRunId,
+      repo_id: 'repo-a',
+      repo_name: 'repo-a',
+      source_path: mrRepoA,
+      is_git: true,
+      role: 'primary',
+      access: 'write',
+      workspace_mode: 'worktree',
+      worktree_path: mrRepoA,
+      branch_name: 'feat/mr-test',
+      base_branch: 'develop',
+      repo_common_dir: '',
+      mr_url: 'https://codeup.example/mr/1',
+      delivery_status: 'mr_created',
+      delivered_head_oid: '', // unverified MR cleared stale delivered_head_oid!
+      sort_order: 0,
+      created_at: Date.now(),
+    },
+    {
+      id: 'ws-b',
+      run_id: mrRunId,
+      repo_id: 'repo-b',
+      repo_name: 'repo-b',
+      source_path: mrRepoB,
+      is_git: true,
+      role: 'linked',
+      access: 'write',
+      workspace_mode: 'worktree',
+      worktree_path: mrRepoB,
+      branch_name: 'feat/mr-test',
+      base_branch: 'develop',
+      repo_common_dir: '',
+      mr_url: '',
+      delivery_status: 'pushed',
+      delivered_head_oid: headB,
+      sort_order: 1,
+      created_at: Date.now(),
+    },
+  ]);
+  assert.equal(
+    await computeShouldAutoCompleteRun(mrRun, {
+      workspaceId: 'ws-b',
+      status: 'pushed',
+      deliveredHeadOid: headB,
+    }),
+    false,
+    'unverified MR on workspace A (empty delivered_head_oid) MUST block whole-run auto-complete when B pushes'
+  );
+  // Create a stale local tracking ref on A pointing to an older commit, then verify remoteVerified: true still completes
+  fs.writeFileSync(path.join(mrRepoA, 'file.txt'), 'v2\n', 'utf8');
+  git(mrRepoA, ['add', '.']);
+  git(mrRepoA, ['commit', '-m', 'feat: second']);
+  const headA2 = git(mrRepoA, ['rev-parse', 'HEAD']);
+  git(mrRepoA, ['update-ref', 'refs/remotes/origin/feat/mr-test', headA]);
+  assert.equal(
+    await computeShouldAutoCompleteRun(mrRun, {
+      workspaceId: 'ws-a',
+      status: 'mr_created',
+      deliveredHeadOid: headA2,
+      remoteVerified: true,
+    }),
+    true,
+    'freshly live-verified MR SHA matching HEAD must not be falsely blocked by stale local tracking ref'
+  );
+
+  // R2-05: Strict Codeup origin identity verification (host + full path; numeric IDs fail closed without URL proof)
+  assert.equal(
+    doesOriginMatchCodeupRepoTarget({
+      originUrl: 'git@codeup.aliyun.com:org/repo-b.git',
+      codeupRepoId: '123456',
+    }),
+    false,
+    'numeric Codeup repo ID with NO trusted URL metadata MUST fail closed'
+  );
+  assert.equal(
+    doesOriginMatchCodeupRepoTarget({
+      originUrl: 'git@codeup.aliyun.com:org/repo-b.git',
+      codeupRepoId: '123456',
+      mrWebUrl: 'https://codeup.aliyun.com/org/repo-a/change/42',
+    }),
+    false,
+    'numeric Codeup repo ID whose MR webUrl points to repo-a MUST reject local origin repo-b'
+  );
+  assert.equal(
+    doesOriginMatchCodeupRepoTarget({
+      originUrl: 'git@codeup.aliyun.com:org/repo-a.git',
+      codeupRepoId: '123456',
+      mrWebUrl: 'https://codeup.aliyun.com/org/repo-a/change/42',
+    }),
+    true,
+    'numeric Codeup repo ID matching MR webUrl host + exact repoPath MUST verify cleanly'
+  );
+  assert.equal(
+    doesOriginMatchCodeupRepoTarget({
+      originUrl: 'https://github.com/team/project.git',
+      codeupRepoId: 'team/project',
+    }),
+    false,
+    'path-based Codeup repo ID MUST reject matching path on non-Codeup host (github.com)'
+  );
+  assert.equal(
+    doesOriginMatchCodeupRepoTarget({
+      originUrl: 'https://codeup.aliyun.com/other-org/team/project.git',
+      codeupRepoId: 'team/project',
+    }),
+    false,
+    'path-based Codeup repo ID MUST reject suffix-only path match under another org'
+  );
+  assert.equal(
+    doesOriginMatchCodeupRepoTarget({
+      originUrl: 'https://codeup.aliyun.com/org/team/project.git',
+      codeupRepoId: 'org/team/project',
+    }),
+    true,
+    'exact Codeup host + full path match MUST pass'
+  );
+
+  // 6) V064-05 + R2-02 + R2-03: Coherent atomic update target, strict SHA/version pairing & server apply admission
+  const sha062 = '2'.repeat(40);
+  const sha064 = '4'.repeat(40);
+  const sha256Zip = 'a'.repeat(64);
+  assert.throws(
+    () =>
+      resolveCoherentUpdateTarget({
+        currentVersion: '0.6.3',
+        rawBranchPkgVersion: '0.6.4',
+        manifest: {
+          version: '0.6.2',
+          commitSha: sha062,
+          assetName: 'codeup-auto-v0.6.2.zip',
+          sha256: sha256Zip,
+        },
+        commitApiErrorMessage: 'HTTP 403 Forbidden',
+      }),
+    /为防止版本错配或降级已暂停更新/
+  );
+  // R2-03a: Even when manifestVer > currentVersion (0.6.1 -> 0.6.2), floating rawBranchPkgVersion (0.6.4) > manifestVer MUST halt
+  assert.throws(
+    () =>
+      resolveCoherentUpdateTarget({
+        currentVersion: '0.6.1',
+        rawBranchPkgVersion: '0.6.4',
+        manifest: {
+          version: '0.6.2',
+          commitSha: sha062,
+          assetName: 'codeup-auto-v0.6.2.zip',
+          sha256: sha256Zip,
+        },
+        commitApiErrorMessage: 'HTTP 403 Forbidden',
+      }),
+    /为防止版本错配或降级已暂停更新/
+  );
+  // R2-03b + R3-03: Invalid non-40-char commitApiSha MUST throw immediately EVEN WHEN a valid manifest exists!
+  assert.throws(
+    () =>
+      resolveCoherentUpdateTarget({
+        currentVersion: '0.6.3',
+        commitApiSha: 'not-a-valid-40-char-sha',
+        pinnedPkgVersion: '0.6.4',
+        manifest: {
+          version: '0.6.4',
+          commitSha: sha064,
+          assetName: 'codeup-auto-v0.6.4.zip',
+          sha256: sha256Zip,
+        },
+      }),
+    /提交 SHA 格式无效/
+  );
+  // R2-03c: Fixed commitApiSha when pinnedPkgVersion fails MUST NEVER fall back to floating rawBranchPkgVersion
+  assert.throws(
+    () =>
+      resolveCoherentUpdateTarget({
+        currentVersion: '0.6.3',
+        commitApiSha: sha064,
+        pinnedPkgVersion: '',
+        rawBranchPkgVersion: '0.6.5',
+        manifest: null,
+      }),
+    /为防止版本与提交错配已暂停更新/
+  );
+  // Without newer rawBranchPkgVersion, older manifest is flagged as downgrade and keeps its own version
+  const olderTarget = resolveCoherentUpdateTarget({
+    currentVersion: '0.6.3',
+    manifest: {
+      version: '0.6.2',
+      commitSha: sha062,
+      assetName: 'codeup-auto-v0.6.2.zip',
+      sha256: sha256Zip,
+    },
+    commitApiErrorMessage: 'HTTP 403 Forbidden',
+  });
+  assert.equal(olderTarget.latestVersion, '0.6.2');
+  assert.equal(olderTarget.isDowngradeTarget, true);
+  // Missing SHA even when rawBranchPkgVersion exists MUST throw (never silently report up-to-date)
+  assert.throws(
+    () =>
+      resolveCoherentUpdateTarget({
+        currentVersion: '0.6.3',
+        rawBranchPkgVersion: '0.6.4',
+        manifest: null,
+        commitApiErrorMessage: 'HTTP 403 rate limit exceeded',
+      }),
+    /匿名限流/
+  );
+  // Matching SHA + matching version enables prebuiltReady cleanly
+  const coherent = resolveCoherentUpdateTarget({
+    currentVersion: '0.6.3',
+    lsRemoteSha: sha064,
+    pinnedPkgVersion: '0.6.4',
+    manifest: {
+      version: '0.6.4',
+      commitSha: sha064,
+      assetName: 'codeup-auto-v0.6.4.zip',
+      sha256: sha256Zip,
+    },
+  });
+  assert.equal(coherent.latestCommit, sha064);
+  assert.equal(coherent.latestVersion, '0.6.4');
+  assert.equal(coherent.prebuiltReady, true);
+  assert.equal(coherent.isDowngradeTarget, false);
+
+  // R2-02: Server-side apply admission gate rejects downgrade targets, invalid SHAs, and no-op up-to-date targets
+  const baseCheckObj = {
+    configured: true,
+    githubRepo: 'zby909/codeup-auto',
+    branch: 'main',
+    repoUrl: 'https://github.com/zby909/codeup-auto',
+    releasesUrl: 'https://github.com/zby909/codeup-auto/releases',
+    installMode: 'archive',
+    canAutoRestart: true,
+    prebuiltReady: true,
+    prebuiltUrl: 'https://example.invalid/a.zip',
+    prebuiltSha256: sha256Zip,
+    prebuiltSizeBytes: 1024,
+    currentVersion: '0.6.3',
+    currentCommit: '3'.repeat(40),
+    currentCommitShort: '3333333',
+    latestVersion: '0.6.4',
+    latestCommit: sha064,
+    latestCommitShort: '4444444',
+    latestCommitDate: '',
+    latestCommitMessage: '',
+    hasUpdate: true,
+    isDowngradeTarget: false,
+    aheadCount: 0,
+    behindCount: 1,
+    commits: [],
+    checkedAt: Date.now(),
+  };
+  assert.doesNotThrow(() => validateUpdateApplyEligibility(baseCheckObj));
+  assert.throws(
+    () =>
+      validateUpdateApplyEligibility({
+        ...baseCheckObj,
+        latestVersion: '0.6.2',
+        latestCommit: sha062,
+        isDowngradeTarget: true,
+        hasUpdate: true, // even if forced by stale pending flag, MUST reject!
+      }),
+    (err) => err?.status === 409 && /拒绝执行降级更新/.test(err.message)
+  );
+  assert.throws(
+    () =>
+      validateUpdateApplyEligibility({
+        ...baseCheckObj,
+        hasUpdate: false,
+      }),
+    (err) => err?.status === 409 && /已是最新版本/.test(err.message)
+  );
+  assert.throws(
+    () =>
+      validateUpdateApplyEligibility({
+        ...baseCheckObj,
+        latestCommit: 'short',
+      }),
+    (err) => err?.status === 409 && /40 位目标提交 SHA/.test(err.message)
+  );
+
+  // R2-02b: verifyExtractedPackageVersion refuses downgrade and version mismatch before overwriting ROOT_DIR
+  const fakeExtractDir = fs.mkdtempSync(path.join(tmpDataDir, 'extract-ver-'));
+  fs.writeFileSync(path.join(fakeExtractDir, 'package.json'), JSON.stringify({ version: '0.6.2' }), 'utf8');
+  assert.throws(
+    () => verifyExtractedPackageVersion(fakeExtractDir, '0.6.4', '0.6.3'),
+    /低于当前版本/
+  );
+  fs.writeFileSync(path.join(fakeExtractDir, 'package.json'), JSON.stringify({ version: '0.6.4' }), 'utf8');
+  assert.throws(
+    () => verifyExtractedPackageVersion(fakeExtractDir, '0.6.5', '0.6.3'),
+    /与预期目标版本.*不一致/
+  );
+  assert.doesNotThrow(() => verifyExtractedPackageVersion(fakeExtractDir, '0.6.4', '0.6.3'));
+
+  // R3-04: Strict pending marker parsing & retry eligibility (corrupted / missing / invalid / mismatched SHA never force same-version updates)
+  const badPendingPath = path.join(tmpDataDir, 'corrupt-pending.json');
+  fs.writeFileSync(badPendingPath, '{not valid json', 'utf8');
+  assert.equal(readPendingUpdateMarker(badPendingPath), null, 'corrupted pending marker MUST return null');
+  assert.equal(
+    computePendingRetryAllowsUpdate({
+      pendingMarker: {},
+      currentVersion: '0.6.3',
+      latestVersion: '0.6.3',
+      latestCommit: sha064,
+      isDowngradeTarget: false,
+    }),
+    false,
+    'empty pending marker must NOT force same-version update'
+  );
+  assert.equal(
+    computePendingRetryAllowsUpdate({
+      pendingMarker: { targetCommit: 'invalid-sha' },
+      currentVersion: '0.6.3',
+      latestVersion: '0.6.3',
+      latestCommit: sha064,
+      isDowngradeTarget: false,
+    }),
+    false,
+    'invalid targetCommit must NOT force same-version update'
+  );
+  assert.equal(
+    computePendingRetryAllowsUpdate({
+      pendingMarker: { targetCommit: sha062 },
+      currentVersion: '0.6.3',
+      latestVersion: '0.6.3',
+      latestCommit: sha064,
+      isDowngradeTarget: false,
+    }),
+    false,
+    'mismatched targetCommit must NOT force same-version update'
+  );
+  assert.equal(
+    computePendingRetryAllowsUpdate({
+      pendingMarker: { targetCommit: sha064, targetVersion: '0.6.3' },
+      currentVersion: '0.6.3',
+      latestVersion: '0.6.3',
+      latestCommit: sha064,
+      isDowngradeTarget: false,
+    }),
+    true,
+    'exact matching same-version pending commit recovery MUST be allowed'
+  );
+  assert.equal(
+    computePendingRetryAllowsUpdate({
+      pendingMarker: { targetCommit: sha062, targetVersion: '0.6.2' },
+      currentVersion: '0.6.3',
+      latestVersion: '0.6.2',
+      latestCommit: sha062,
+      isDowngradeTarget: true,
+    }),
+    false,
+    'downgrade target MUST NEVER be allowed by pending marker'
+  );
+  // P2-14: present targetVersion with wrong value, empty/blank string, or non-string MUST be rejected
+  assert.equal(
+    computePendingRetryAllowsUpdate({
+      pendingMarker: { targetCommit: sha064, targetVersion: '0.6.9' },
+      currentVersion: '0.6.3',
+      latestVersion: '0.6.3',
+      latestCommit: sha064,
+      isDowngradeTarget: false,
+    }),
+    false,
+    'mismatched targetVersion must be rejected'
+  );
+  for (const badVer of ['', '   ', 123, null]) {
+    assert.equal(
+      computePendingRetryAllowsUpdate({
+        pendingMarker: { targetCommit: sha064, targetVersion: badVer },
+        currentVersion: '0.6.3',
+        latestVersion: '0.6.3',
+        latestCommit: sha064,
+        isDowngradeTarget: false,
+      }),
+      false,
+      `present invalid targetVersion (${JSON.stringify(badVer)}) must be rejected`
+    );
+  }
+
+  // R3-05 + R4-03 + P2-20: Exact raw-syntax GitHub origin parser & pre-merge Git commit verification
+  assert.equal(parseStrictGithubRemoteRepo('zby909/codeup-auto'), '', 'bare shorthand rejected for git origin');
+  assert.equal(parseStrictGithubRemoteRepo('http://github.com/zby909/codeup-auto.git'), '', 'HTTP rejected');
+  assert.equal(parseStrictGithubRemoteRepo('https://github.com:443/zby909/codeup-auto.git'), '', 'explicit :443 port on HTTPS rejected');
+  assert.equal(parseStrictGithubRemoteRepo('https://github.com:8443/zby909/codeup-auto.git'), '', 'non-standard HTTPS port rejected');
+  assert.equal(parseStrictGithubRemoteRepo('https://user@github.com/zby909/codeup-auto.git'), '', 'HTTPS userinfo rejected');
+  assert.equal(parseStrictGithubRemoteRepo('https://github.com/zby909/codeup-auto.git?x=1'), '', 'query string rejected');
+  assert.equal(parseStrictGithubRemoteRepo('ssh://other@github.com/zby909/codeup-auto.git'), '', 'non-git SSH user rejected');
+  assert.equal(parseStrictGithubRemoteRepo('ssh://GIT@github.com/zby909/codeup-auto.git'), '', 'uppercase GIT SSH user rejected');
+  assert.equal(parseStrictGithubRemoteRepo('ssh://git@github.com:2222/zby909/codeup-auto.git'), '', 'non-22 SSH port rejected');
+  assert.equal(parseStrictGithubRemoteRepo('other@github.com:zby909/codeup-auto.git'), '', 'non-git SCP user rejected');
+  assert.equal(parseStrictGithubRemoteRepo('GIT@github.com:zby909/codeup-auto.git'), '', 'uppercase GIT SCP user rejected');
+  assert.equal(parseStrictGithubRemoteRepo('github.com:zby909/codeup-auto.git'), '', 'missing SCP user rejected');
+  assert.equal(parseStrictGithubRemoteRepo('https://evil-github.com/zby909/codeup-auto.git'), '', 'spoofed host rejected');
+  assert.equal(parseStrictGithubRemoteRepo('https://evil.com/github.com/zby909/codeup-auto.git'), '', 'path-embedded github.com rejected');
+  assert.equal(parseStrictGithubRemoteRepo('https://github.com/zby909/codeup-auto/extra'), '', 'extra path segment rejected');
+  assert.equal(parseStrictGithubRemoteRepo('https://github.com/./codeup-auto.git'), '', 'dot owner rejected');
+  assert.equal(parseStrictGithubRemoteRepo('https://github.com/zby909/..'), '', 'dotdot repo rejected');
+  assert.equal(parseStrictGithubRemoteRepo('https://github.com\\zby909\\codeup-auto.git'), '', 'backslash HTTPS rejected');
+  assert.equal(parseStrictGithubRemoteRepo('https://github.com/zby909\\codeup-auto.git'), '', 'mixed backslash HTTPS rejected');
+  assert.equal(parseStrictGithubRemoteRepo('git@github.com:zby909\\codeup-auto.git'), '', 'backslash SCP rejected');
+  assert.equal(parseStrictGithubRemoteRepo('https://github.com/zby909/codeup-auto.git'), 'zby909/codeup-auto');
+  assert.equal(parseStrictGithubRemoteRepo('ssh://git@github.com/zby909/codeup-auto.git'), 'zby909/codeup-auto');
+  assert.equal(parseStrictGithubRemoteRepo('ssh://git@github.com:22/zby909/codeup-auto.git'), 'zby909/codeup-auto');
+  assert.equal(parseStrictGithubRemoteRepo('git@github.com:zby909/codeup-auto.git'), 'zby909/codeup-auto');
+  assert.throws(
+    () => verifyGitOriginMatchesTargetRepo('https://evil-github.com/zby909/codeup-auto.git', 'zby909/codeup-auto'),
+    /安全拦截/
+  );
+  assert.equal(
+    verifyGitOriginMatchesTargetRepo('ssh://git@github.com/zby909/codeup-auto.git', 'zby909/codeup-auto'),
+    'zby909/codeup-auto'
+  );
+
+  const preMergeRepo = fs.mkdtempSync(path.join(tmpDataDir, 'git-premerge-ver-'));
+  git(preMergeRepo, ['init', '-b', 'main']);
+  git(preMergeRepo, ['config', 'user.email', 'test@example.com']);
+  git(preMergeRepo, ['config', 'user.name', 'Test']);
+  fs.writeFileSync(path.join(preMergeRepo, 'package.json'), JSON.stringify({ version: '0.6.3' }), 'utf8');
+  git(preMergeRepo, ['add', 'package.json']);
+  git(preMergeRepo, ['commit', '-m', 'chore: v0.6.3']);
+  const c1 = git(preMergeRepo, ['rev-parse', 'HEAD']);
+  git(preMergeRepo, ['checkout', '-b', 'candidate']);
+  fs.writeFileSync(path.join(preMergeRepo, 'package.json'), JSON.stringify({ version: '0.6.4' }), 'utf8');
+  git(preMergeRepo, ['add', 'package.json']);
+  git(preMergeRepo, ['commit', '-m', 'chore: v0.6.4']);
+  const c2 = git(preMergeRepo, ['rev-parse', 'HEAD']);
+  git(preMergeRepo, ['checkout', 'main']);
+  assert.throws(
+    () => verifyGitCommitPackageVersion(preMergeRepo, c2, '0.6.5', '0.6.3'),
+    /与预期目标版本.*不一致/
+  );
+  assert.equal(git(preMergeRepo, ['rev-parse', 'HEAD']), c1, 'HEAD must stay completely untouched after pre-merge rejection');
+  assert.doesNotThrow(() => verifyGitCommitPackageVersion(preMergeRepo, c2, '0.6.4', '0.6.3'));
+
+  // P2-11 + P2-16 + P2-19: Strict package SemVer vs tag SemVer, +build metadata equality, and BigInt numeric pre-release
+  assert.equal(isStrictPackageSemver('0.6.4'), true);
+  assert.equal(isStrictPackageSemver('v0.6.4'), false, 'package.json strict SemVer rejects leading v');
+  assert.equal(isStrictPackageSemver(' 0.6.4 '), false, 'package.json strict SemVer rejects surrounding whitespace');
+  assert.equal(isValidSemver('v0.6.4'), true, 'tag-compatible SemVer accepts leading v');
+  assert.equal(isValidSemver('0.6.4-beta.1+exp.sha.5114f85'), true);
+  assert.equal(isValidSemver('0.6.4foo'), false, 'trailing garbage must be rejected');
+  assert.equal(isValidSemver('0.6.4-01'), false, 'leading zero in numeric prerelease must be rejected');
+  assert.ok(compareSemver('0.6.4-beta', '0.6.4') < 0, 'pre-release MUST sort below final release');
+  assert.ok(compareSemver('0.6.4-alpha.2', '0.6.4-alpha.10') < 0, 'numeric pre-release identifiers compare numerically');
+  assert.equal(compareSemver('0.6.4+build.1', '0.6.4+build.99'), 0, 'SemVer +build metadata MUST NOT affect precedence');
+  assert.ok(
+    compareSemver('0.6.4-9007199254740993', '0.6.4-9007199254740992') > 0,
+    'BigInt prerelease identifiers beyond MAX_SAFE_INTEGER MUST compare accurately'
+  );
+
+  // R5-01 + P2-12 + P2-17: Deterministically inject failing checkFn (ZERO network / ZERO real ROOT_DIR side effects!)
+  let injectedCheckCalls = 0;
+  await assert.rejects(
+    startApplyUpdate({
+      checkFn: async () => {
+        injectedCheckCalls += 1;
+        throw new Error('simulated check boom');
+      },
+    }),
+    /simulated check boom/
+  );
+  assert.equal(injectedCheckCalls, 1);
+  const failedJobState = getUpdateJobState();
+  assert.equal(
+    failedJobState.phase,
+    'failed',
+    'P2-12: failed check inside startApplyUpdate() must transition phase to failed, never stuck in checking'
+  );
+  assert.ok(failedJobState.finishedAt !== null, 'finishedAt must be recorded on failed check');
+  assert.equal(isUpdateInProgress(), false, 'update must NOT remain in progress after failed check');
+
+  // 7) V064-06 + P2-09 + P2-10 + P2-15 + P2-18 + P2-24: GitHub token stripped case-insensitively from child env,
+  //    split-chunk AND single-push >8KB exact cut-boundary redaction, in-process fetch first + injected curl fallback
+  //    (ZERO real curl subprocess / ZERO network side effects!)
+  const prevGhToken = process.env.GITHUB_TOKEN;
+  const prevGhTokenAlt = process.env.GH_TOKEN;
+  const prevFetch = globalThis.fetch;
+  const fakeToken = ['ghp', 'UnitTestSuperSecretToken987654321'].join('_');
+  process.env.GITHUB_TOKEN = fakeToken;
+  process.env.GH_TOKEN = fakeToken;
+  let seenFetchAuthHeader = '';
+  let seenCurlToken = '';
+  globalThis.fetch = async (_url, init) => {
+    const hdrs = init?.headers;
+    seenFetchAuthHeader =
+      hdrs && typeof hdrs === 'object' && 'Authorization' in hdrs ? String(hdrs.Authorization) : '';
+    throw new Error(`mock fetch boom Authorization: Bearer ${fakeToken}`);
+  };
+  try {
+    // P2-09: updater child process env strips GITHUB_TOKEN & GH_TOKEN case-insensitively
+    const childEnv = getUpdaterChildEnv({ ...process.env, Github_Token: fakeToken, Gh_Token: fakeToken });
+    assert.equal(childEnv.GITHUB_TOKEN, undefined, 'GITHUB_TOKEN must be stripped from updater child env');
+    assert.equal(childEnv.GH_TOKEN, undefined, 'GH_TOKEN must be stripped from updater child env');
+    assert.equal(childEnv.Github_Token, undefined, 'mixed-case Github_Token must be stripped');
+    assert.equal(childEnv.Gh_Token, undefined, 'mixed-case Gh_Token must be stripped');
+
+    // P2-10 + P2-15 + P2-18: split-chunk token AND single-push >8192 line where actual `length - 512` lands DEAD-CENTER inside fakeToken!
+    const mid = Math.floor(fakeToken.length / 2);
+    const leftHalf = fakeToken.slice(0, mid);
+    const rightHalf = fakeToken.slice(mid);
+    const splitLines = [];
+    const splitSink = createLineBufferedLogSink((line) => splitLines.push(line), redactGithubToken);
+    splitSink.push(`prefix Authorization: Bearer ${leftHalf}`);
+    splitSink.push(`${rightHalf} suffix\n`);
+    splitSink.flush();
+    assert.equal(splitLines.length, 1);
+    assert.ok(!splitLines[0].includes(leftHalf) && !splitLines[0].includes(rightHalf));
+
+    const longLead = 'x'.repeat(8192);
+    const longTrail = 'y'.repeat(512 - mid);
+    const combinedLong = `${longLead}${fakeToken}${longTrail}`;
+    assert.ok(
+      combinedLong.length > 8192 &&
+        combinedLong.length - 512 > longLead.length &&
+        combinedLong.length - 512 < longLead.length + fakeToken.length,
+      'sanity: actual cut point (combinedLong.length - 512) MUST land strictly inside fakeToken'
+    );
+    const longLines = [];
+    const longSink = createLineBufferedLogSink((line) => longLines.push(line), redactGithubToken);
+    // Push full combinedLong in ONE call so the 8192 slice triggers directly with fakeToken straddling `length - 512`!
+    longSink.push(combinedLong);
+    longSink.flush();
+    const joinedLong = longLines.join('');
+    assert.ok(longLines.length >= 2, 'single-push >8192 line must trigger forced flush + trailing flush');
+    assert.ok(joinedLong.includes('[REDACTED]'), 'redaction marker must appear in output');
+    assert.ok(!joinedLong.includes(fakeToken), 'full token must NEVER appear');
+    assert.ok(!joinedLong.includes(leftHalf), 'left half of token must NEVER survive >8KB slicing');
+    assert.ok(!joinedLong.includes(rightHalf), 'right half of token must NEVER survive >8KB slicing');
+
+    const redacted = redactGithubToken(
+      `Command failed: curl -H "Authorization: Bearer ${fakeToken}" https://api.github.com/repos/x/y`
+    );
+    assert.ok(!redacted.includes(fakeToken), 'redactGithubToken must scrub token');
+    // P2-24: inject deterministic curlTextFn so ZERO real curl process or network call occurs
+    await assert.rejects(
+      httpGetText('https://api.github.com/repos/zby909/codeup-auto/commits/main', 'application/vnd.github+json', {
+        curlTextFn: async (_url, _accept, token) => {
+          seenCurlToken = token;
+          throw new Error(`mock curl boom Authorization: Bearer ${token}`);
+        },
+      }),
+      (err) => {
+        const msg = String(err?.message || err);
+        return !msg.includes(fakeToken) && !msg.includes('UnitTestSuperSecretToken');
+      }
+    );
+    assert.equal(
+      seenFetchAuthHeader,
+      `Bearer ${fakeToken}`,
+      'isGithubApi must pass Authorization header to in-process fetch first'
+    );
+    assert.equal(seenCurlToken, fakeToken, 'injected curl fallback receives token when fetch fails');
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevGhToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevGhToken;
+    if (prevGhTokenAlt === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = prevGhTokenAlt;
+  }
 });

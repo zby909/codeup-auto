@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { confirmDialog } from './ConfirmDialogHost';
 import { PermissionSelect } from './PermissionSelect';
 import {
   DEFAULT_QUICK_PROMPT_PRESETS,
@@ -1344,9 +1345,11 @@ interface NewRunModalProps extends LaunchConfigProps {
   initialSupplements: RunSupplementsDraft;
   importableSessionSupplements?: RunSupplementsDraft | null;
   importableLegacyPrefsSupplements?: RunSupplementsDraft | null;
+  restoredFromStash?: boolean;
   launchError?: string;
   quickPromptPresets?: QuickPromptPreset[];
   onManageQuickPrompts?: () => void;
+  onStashDraft?: (draft: RunSupplementsDraft) => void;
   onClose: () => void;
 }
 
@@ -1358,9 +1361,11 @@ export function NewRunModal(props: NewRunModalProps) {
     initialSupplements,
     importableSessionSupplements = null,
     importableLegacyPrefsSupplements = null,
+    restoredFromStash = false,
     launchError = '',
     quickPromptPresets,
     onManageQuickPrompts,
+    onStashDraft,
     onClose,
     repos,
     selectedRepoId,
@@ -1408,7 +1413,9 @@ export function NewRunModal(props: NewRunModalProps) {
   const [showAllPresets, setShowAllPresets] = useState(false);
   const [uploadingCount, setUploadingCount] = useState(0);
   const [uploadErr, setUploadErr] = useState('');
-  const [importedNotice, setImportedNotice] = useState('');
+  const [importedNotice, setImportedNotice] = useState(() =>
+    restoredFromStash ? '已恢复跳转设置前暂存的补充草稿' : ''
+  );
   const uploadingFiles = uploadingCount > 0;
   const imgInputRef = useRef<HTMLInputElement>(null);
   const docInputRef = useRef<HTMLInputElement>(null);
@@ -1421,36 +1428,84 @@ export function NewRunModal(props: NewRunModalProps) {
     };
   }, []);
 
-  const handleClose = () => {
+  const latestDraftRef = useRef<RunSupplementsDraft>({
+    userNotes: draftNotes,
+    userImages: draftImages,
+    userAttachments: draftAttachments,
+  });
+  latestDraftRef.current = {
+    userNotes: draftNotes,
+    userImages: draftImages,
+    userAttachments: draftAttachments,
+  };
+
+  const handleClose = async () => {
     if (launching) return;
+    if (uploadingFiles) {
+      const ok = await confirmDialog({
+        title: '文件仍在上传中',
+        message: '关闭弹窗将放弃尚未添加到草稿的上传结果，确定关闭吗？',
+        confirmLabel: '放弃并关闭',
+        cancelLabel: '继续等待',
+      });
+      if (!ok) return;
+    }
     onClose();
+  };
+
+  const handleJumpToSettings = async (openSettingsFn: () => void) => {
+    if (launching) return;
+    if (uploadingFiles) {
+      const ok = await confirmDialog({
+        title: '文件仍在上传中',
+        message: '现在前往设置会暂存已完成的草稿，但进行中的文件上传结果可能会丢失。确定继续吗？',
+        confirmLabel: '继续前往设置',
+        cancelLabel: '继续等待',
+      });
+      if (!ok || !mountedRef.current) return;
+    }
+    // Read latestDraftRef AFTER awaiting confirmDialog so any uploads completed while the modal was open are kept
+    onStashDraft?.(latestDraftRef.current);
+    openSettingsFn();
   };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !launching) {
+      if (e.key === 'Escape' && !launching && !uploadingFiles) {
         onClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [launching, onClose]);
+  }, [launching, uploadingFiles, onClose]);
 
   const handleMixedUpload = async (files: File[]) => {
     if (files.length === 0) return;
     setUploadingCount((c) => c + 1);
     setUploadErr('');
-    const uploadedImgs: UploadedImage[] = [];
-    const uploadedDocs: UploadedAttachment[] = [];
     try {
       for (const file of files) {
+        if (!mountedRef.current) break;
         const dataUrl = await readModalFileAsDataUrl(file);
+        if (!mountedRef.current) break;
         if (file.type.startsWith('image/')) {
           const res = await api.uploadImage(dataUrl, file.name);
-          uploadedImgs.push(res.image);
+          if (mountedRef.current) {
+            latestDraftRef.current = {
+              ...latestDraftRef.current,
+              userImages: [...latestDraftRef.current.userImages, res.image],
+            };
+            setDraftImages((prev) => [...prev, res.image]);
+          }
         } else {
           const res = await api.uploadFile(file.name, dataUrl);
-          uploadedDocs.push(res.file);
+          if (mountedRef.current) {
+            latestDraftRef.current = {
+              ...latestDraftRef.current,
+              userAttachments: [...latestDraftRef.current.userAttachments, res.file],
+            };
+            setDraftAttachments((prev) => [...prev, res.file]);
+          }
         }
       }
     } catch (e) {
@@ -1459,12 +1514,6 @@ export function NewRunModal(props: NewRunModalProps) {
       }
     } finally {
       if (mountedRef.current) {
-        if (uploadedImgs.length > 0) {
-          setDraftImages((prev) => [...prev, ...uploadedImgs]);
-        }
-        if (uploadedDocs.length > 0) {
-          setDraftAttachments((prev) => [...prev, ...uploadedDocs]);
-        }
         setUploadingCount((c) => Math.max(0, c - 1));
       }
     }
@@ -1485,7 +1534,17 @@ export function NewRunModal(props: NewRunModalProps) {
     }
   };
 
-  const handleApplyImportedDraft = (source: RunSupplementsDraft, label: string) => {
+  const handleApplyImportedDraft = async (source: RunSupplementsDraft, label: string) => {
+    const currentHasDraft = countSupplementsDraft(latestDraftRef.current) > 0;
+    if (currentHasDraft) {
+      const ok = await confirmDialog({
+        title: `替换当前补充草稿`,
+        message: `当前弹窗内已填写或上传了补充内容，确认用「${label}」替换现有草稿吗？`,
+        confirmLabel: '确认替换',
+        cancelLabel: '取消',
+      });
+      if (!ok || !mountedRef.current) return;
+    }
     setDraftNotes(source.userNotes);
     setDraftImages([...source.userImages]);
     setDraftAttachments([...source.userAttachments]);
@@ -1533,7 +1592,7 @@ export function NewRunModal(props: NewRunModalProps) {
     <div
       data-codeup-overlay="true"
       className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-0 sm:p-4"
-      onClick={handleClose}
+      onClick={() => void handleClose()}
     >
       <div
         role="dialog"
@@ -1550,7 +1609,7 @@ export function NewRunModal(props: NewRunModalProps) {
           </div>
           <button
             type="button"
-            onClick={handleClose}
+            onClick={() => void handleClose()}
             className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer shrink-0"
             title="关闭"
           >
@@ -1583,10 +1642,7 @@ export function NewRunModal(props: NewRunModalProps) {
                 {repos.length === 0 && (
                   <button
                     type="button"
-                    onClick={() => {
-                      handleClose();
-                      onOpenRepoSettings();
-                    }}
+                    onClick={() => handleJumpToSettings(onOpenRepoSettings)}
                     className="h-8 px-2.5 rounded-md border border-[#E4E4E7] bg-[#FAFAFA] hover:bg-[#F4F4F5] text-[11px] font-medium text-[#2563EB] cursor-pointer shrink-0 transition"
                   >
                     + 项目
@@ -1674,10 +1730,7 @@ export function NewRunModal(props: NewRunModalProps) {
               </select>
               <button
                 type="button"
-                onClick={() => {
-                  handleClose();
-                  onOpenTestEnvSettings();
-                }}
+                onClick={() => handleJumpToSettings(onOpenTestEnvSettings)}
                 className="h-8 px-2.5 rounded-md border border-[#E4E4E7] bg-[#FAFAFA] hover:bg-[#F4F4F5] text-[11px] font-medium text-[#52525B] hover:text-[#111113] cursor-pointer shrink-0 transition"
               >
                 管理环境
@@ -1720,7 +1773,7 @@ export function NewRunModal(props: NewRunModalProps) {
                     type="button"
                     data-testid="new-run-import-session-btn"
                     onClick={() =>
-                      handleApplyImportedDraft(importableSessionSupplements!, '当前会话补充')
+                      void handleApplyImportedDraft(importableSessionSupplements!, '当前会话补充')
                     }
                     className="text-[11px] font-medium text-[#2563EB] hover:text-[#1D4ED8] hover:underline cursor-pointer"
                   >
@@ -1732,7 +1785,7 @@ export function NewRunModal(props: NewRunModalProps) {
                     type="button"
                     data-testid="new-run-import-prefs-btn"
                     onClick={() =>
-                      handleApplyImportedDraft(importableLegacyPrefsSupplements!, '历史任务草稿')
+                      void handleApplyImportedDraft(importableLegacyPrefsSupplements!, '历史任务草稿')
                     }
                     className="text-[11px] text-[#52525B] hover:text-[#111113] hover:underline cursor-pointer"
                   >
@@ -1826,10 +1879,7 @@ export function NewRunModal(props: NewRunModalProps) {
                 {onManageQuickPrompts && (
                   <button
                     type="button"
-                    onClick={() => {
-                      handleClose();
-                      onManageQuickPrompts();
-                    }}
+                    onClick={() => handleJumpToSettings(onManageQuickPrompts)}
                     className="inline-flex items-center gap-1 text-[11px] text-[#71717A] hover:text-[#111113] hover:underline cursor-pointer"
                   >
                     <SlidersHorizontal className="w-3 h-3" />
@@ -2067,7 +2117,7 @@ export function NewRunModal(props: NewRunModalProps) {
             <button
               type="button"
               disabled={launching}
-              onClick={handleClose}
+              onClick={() => void handleClose()}
               className="hidden sm:inline-flex items-center justify-center h-8 px-3 rounded-md text-xs text-[#52525B] hover:text-[#111113] hover:bg-[#EAECEF] transition cursor-pointer disabled:opacity-50"
             >
               取消

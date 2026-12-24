@@ -78,7 +78,7 @@ interface SettingsModalProps {
   onOpenHelp: (section?: HelpGuideSection) => void;
   onOpenUpdateModal: () => void;
   onClose: () => void;
-  onSaved: (opts?: { resetYunxiaoContext?: boolean }) => Promise<void>;
+  onSaved: (opts?: { resetYunxiaoContext?: boolean; scope?: 'settings' | 'repos' | 'full' }) => Promise<void>;
   onTestEnvProfilesChange?: (next: SafeTestEnvProfile[]) => void;
   onModelsCatalogUpdated?: (catalog: RunnerModelsCatalog) => void;
   onStorageCleaned?: () => Promise<void>;
@@ -467,7 +467,7 @@ export function SettingsModal({
         release_branches: releaseBranches,
       });
       resetRepoForm();
-      await onSaved();
+      await onSaved({ scope: 'repos' });
       setMsg({ type: 'ok', text: '本地项目/目录已保存' });
     } catch (e) {
       setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
@@ -488,7 +488,7 @@ export function SettingsModal({
     try {
       await api.deleteRepo(id);
       if (editingRepoId === id) resetRepoForm();
-      await onSaved();
+      await onSaved({ scope: 'repos' });
       setMsg({ type: 'ok', text: '仓库配置已移除' });
     } catch (e) {
       setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
@@ -623,7 +623,7 @@ export function SettingsModal({
         pi_provider: '',
         pi_model: piModel,
       });
-      await onSaved();
+      await onSaved({ scope: 'settings' });
       setMsg({ type: 'ok', text: 'AI 引擎配置已保存' });
     } catch (e) {
       setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });
@@ -709,7 +709,7 @@ export function SettingsModal({
     setMsg(null);
     try {
       await api.saveSettings({ [activePresetField]: next });
-      await onSaved();
+      await onSaved({ scope: 'settings' });
       setMsg({ type: 'ok', text: okText });
       return true;
     } catch (e) {
@@ -832,7 +832,7 @@ export function SettingsModal({
       if (catalog && onModelsCatalogUpdated) {
         onModelsCatalogUpdated(catalog);
       }
-      await onSaved();
+      await onSaved({ scope: 'settings' });
       setMsg({ type: 'ok', text: '已重新检测本机 AI CLI、全局 Skills / MCP 与模型列表' });
     } catch (e) {
       setMsg({ type: 'err', text: e instanceof Error ? e.message : String(e) });

@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { normalizePathForCompare, RUN_ASSETS_DIR } from '../config.js';
+import { normalizePathForCompare } from '../config.js';
+import { ensureVerifiedRunAssetsSubdir, writeVerifiedRunAssetFile } from '../run-assets.js';
 import { killChildProcessTree, resolveCliSpawnSpec, shouldHideChildWindow } from './detect.js';
 import {
   inferEffortFromModelId,
@@ -118,6 +119,7 @@ export function createAgyStreamProcessor(opts: {
   redactText?: RunnerExecutionParams['redactText'];
 }): {
   handleLine: (line: string) => void;
+  flushOpenStreams: () => void;
   getState: () => { lastSummary: string; terminalError: string };
 } {
   let lastSummary = '';
@@ -370,6 +372,12 @@ export function createAgyStreamProcessor(opts: {
         });
       }
     },
+    flushOpenStreams: () => {
+      for (const stepIdx of Array.from(stepTextBuffers.keys())) {
+        opts.onStreamDelta?.({ stepKey: `agy-${stepIdx}`, text: '', done: true });
+      }
+      stepTextBuffers.clear();
+    },
     getState: () => ({ lastSummary, terminalError }),
   };
 }
@@ -378,8 +386,7 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
   const isWin = process.platform === 'win32';
   const startedAt = Date.now();
   const spec = resolveCliSpawnSpec('agy');
-  const assetsDir = path.join(RUN_ASSETS_DIR, params.runId);
-  fs.mkdirSync(assetsDir, { recursive: true });
+  const assetsDir = ensureVerifiedRunAssetsSubdir(params.runId);
 
   const isReadOnly = params.mode !== 'execute' || params.permissionMode === 'readonly';
 
@@ -395,8 +402,12 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
   if (!isReadOnly) {
     args.push('--dangerously-skip-permissions');
   } else {
-    const planSettingsPath = path.join(assetsDir, 'agy-plan-settings.json');
-    fs.writeFileSync(planSettingsPath, JSON.stringify(buildAgyPlanSettings(), null, 2), 'utf8');
+    const planSettingsPath = writeVerifiedRunAssetFile(
+      assetsDir,
+      'agy-plan-settings.json',
+      JSON.stringify(buildAgyPlanSettings(), null, 2),
+      { mode: 'replace' }
+    );
     args.push('--settings', planSettingsPath);
   }
 
@@ -554,6 +565,7 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
   const done = new Promise<{ exitCode: number; summary: string; error?: string }>((resolve) => {
     child.on('close', (code) => {
       if (buffer.trim()) streamProcessor.handleLine(buffer);
+      streamProcessor.flushOpenStreams();
       if (stderrBuf.trim()) flushStderrLines(true);
       const { lastSummary, terminalError } = streamProcessor.getState();
       const exitCode = code ?? 1;
@@ -595,6 +607,7 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
     });
 
     child.on('error', (err) => {
+      streamProcessor.flushOpenStreams();
       resolve({
         exitCode: 1,
         summary: streamProcessor.getState().lastSummary,

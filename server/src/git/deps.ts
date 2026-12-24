@@ -2,14 +2,18 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { WorktreeDepsMode } from '../db/index.js';
+import { isNonSymlinkDirectory } from '../run-assets.js';
 import { killChildProcessTree, resolveCliSpawnSpec, shouldHideChildWindow } from '../runners/detect.js';
-import { runGit } from './exec.js';
+import { runGit, type GitCommandResult } from './exec.js';
+import { resolveSafeWorktreeCandidatePath } from './worktree-path-guard.js';
 import {
   getWorktreeRegistryEntry,
   isManagedWorktreePath,
   recordWorktreeRegistryEntry,
   unlinkRecordedWorktreeNodeModules,
 } from './worktree-registry.js';
+
+export { resolveSafeWorktreeCandidatePath };
 
 export type NodePackageManager = 'pnpm' | 'yarn' | 'bun' | 'npm';
 
@@ -383,8 +387,61 @@ export async function installWorktreeDependencies(
   });
 }
 
+/**
+ * Strictly inspects historical/candidate `linkedNodeModules` paths for install safety:
+ * - `replaced`: path currently exists on disk as a non-symlink (ordinary file or ordinary directory)
+ * - `unverifiable`: path failed safe-candidate validation (e.g. parent junction) OR `lstatSync`
+ *   failed with a non-ENOENT OS error (fail-closed: never silently treated as missing!).
+ */
+export function inspectHistoricalLinkedPathsForInstall(
+  worktreePath: string,
+  candidateRelPaths?: string[]
+): { replaced: string[]; unverifiable: string[] } {
+  if (!worktreePath || !isNonSymlinkDirectory(worktreePath)) {
+    return { replaced: [], unverifiable: ['(worktree 根目录异常)'] };
+  }
+  const rawList =
+    candidateRelPaths !== undefined
+      ? candidateRelPaths
+      : getWorktreeRegistryEntry(worktreePath)?.linkedNodeModules || [];
+  const replaced: string[] = [];
+  const unverifiable: string[] = [];
+  const seen = new Set<string>();
+  for (const rawRel of rawList) {
+    if (!rawRel) continue;
+    const key = rawRel.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const safe = resolveSafeWorktreeCandidatePath(worktreePath, rawRel);
+    if (!safe) {
+      unverifiable.push(rawRel);
+      continue;
+    }
+    try {
+      const st = fs.lstatSync(safe.fullPath);
+      if (!st.isSymbolicLink()) {
+        replaced.push(safe.normRel);
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT') {
+        unverifiable.push(safe.normRel);
+      }
+    }
+  }
+  return { replaced, unverifiable };
+}
+
+/**
+ * Detects any historically recorded `linkedNodeModules` path that still exists on disk as a
+ * non-symlink (i.e. replaced by an ordinary file or ordinary directory) inside `worktreePath`.
+ */
+export function findReplacedHistoricalLinkedPaths(worktreePath: string): string[] {
+  return inspectHistoricalLinkedPathsForInstall(worktreePath).replaced;
+}
+
 export function findLinkedNodeModulesInWorktree(worktreePath: string): string[] {
-  if (!worktreePath || !fs.existsSync(worktreePath)) return [];
+  if (!worktreePath || !isNonSymlinkDirectory(worktreePath)) return [];
   const candidates = new Set<string>();
   const entry = getWorktreeRegistryEntry(worktreePath);
   for (const rel of entry?.linkedNodeModules || []) {
@@ -396,7 +453,7 @@ export function findLinkedNodeModulesInWorktree(worktreePath: string): string[] 
   }
   for (const container of ['apps', 'packages']) {
     const base = path.join(worktreePath, container);
-    if (!fs.existsSync(base)) continue;
+    if (!isNonSymlinkDirectory(base)) continue;
     try {
       for (const ent of fs.readdirSync(base, { withFileTypes: true })) {
         if (ent.isDirectory() && !ent.isSymbolicLink() && !ent.name.startsWith('.')) {
@@ -410,29 +467,67 @@ export function findLinkedNodeModulesInWorktree(worktreePath: string): string[] 
 
   const found: string[] = [];
   for (const rel of candidates) {
-    const full = path.join(worktreePath, rel);
+    const safe = resolveSafeWorktreeCandidatePath(worktreePath, rel);
+    if (!safe) continue;
     try {
-      const st = fs.lstatSync(full);
+      const st = fs.lstatSync(safe.fullPath);
       if (st.isSymbolicLink()) {
-        found.push(rel);
+        found.push(safe.normRel);
       }
     } catch {
       // path doesn't exist
     }
   }
-  return found.sort((a, b) => a.length - b.length);
+  return Array.from(new Set(found)).sort((a, b) => a.length - b.length);
 }
 
 export async function isolateWorktreeNodeModules(
   worktreePath: string,
   repoLocalPath?: string,
-  options?: { skipInstall?: boolean; signal?: AbortSignal }
+  options?: {
+    skipInstall?: boolean;
+    signal?: AbortSignal;
+    /** Optional test-only Git runner injection (defaults to `runGit`). */
+    runGitFn?: (cwd: string, args: string[], timeoutMs?: number) => Promise<GitCommandResult>;
+    /** Optional test-only dependency installer injection (defaults to `installWorktreeDependencies`). */
+    installFn?: (
+      worktreePath: string,
+      opts?: { signal?: AbortSignal }
+    ) => Promise<InstallWorktreeDepsResult>;
+  }
 ): Promise<{ unlinkedPaths: string[]; install: InstallWorktreeDepsResult | null }> {
   if (!isManagedWorktreePath(worktreePath, repoLocalPath)) {
     throw new Error('硬护栏拦截：仅允许对工作台托管的隔离 Worktree 执行依赖独立化操作，绝不触碰主仓库目录');
   }
-  if (!fs.existsSync(worktreePath)) {
-    throw new Error('Worktree 目录不存在，可能已被清理');
+  if (!isNonSymlinkDirectory(worktreePath)) {
+    throw new Error('Worktree 目录不存在或不是受管真实目录，已中止依赖独立化');
+  }
+
+  // Snapshot initial historical mounted paths BEFORE any async Git call or unlinking (R6-01)
+  const initialRegEntry = getWorktreeRegistryEntry(worktreePath);
+  const initialHistoricalPaths = [...(initialRegEntry?.linkedNodeModules || [])];
+
+  const assertHistoricalSafeForInstall = (pathsToCheck: string[], stageLabel: string) => {
+    const { replaced, unverifiable } = inspectHistoricalLinkedPathsForInstall(
+      worktreePath,
+      pathsToCheck
+    );
+    if (replaced.length > 0) {
+      throw new Error(
+        `安全拦截：${stageLabel}检测到历史挂载目录已被替换为普通本地目录或文件（${replaced.join('、')}），继续自动安装依赖可能会清空其中本地文件；已中止独立化并保留全部记录与原目录，请先确认或备份后再操作。`
+      );
+    }
+    if (unverifiable.length > 0) {
+      throw new Error(
+        `安全拦截：${stageLabel}无法确认历史挂载路径的安全状态（${unverifiable.join('、')}），为防止误伤本地文件已中止自动安装。`
+      );
+    }
+  };
+
+  // R5-04: Preflight ALL historically recorded `linkedNodeModules` BEFORE unlinking or running any
+  // package manager (`npm ci` / `pnpm install`)!
+  if (!options?.skipInstall) {
+    assertHistoricalSafeForInstall(initialHistoricalPaths, '');
   }
 
   const linked = findLinkedNodeModulesInWorktree(worktreePath);
@@ -451,37 +546,86 @@ export async function isolateWorktreeNodeModules(
     }
   }
 
+  const gitExec = options?.runGitFn || runGit;
   const unlinkedPaths: string[] = [];
   for (const rel of linked) {
-    const full = path.join(worktreePath, rel);
+    const safeBefore = resolveSafeWorktreeCandidatePath(worktreePath, rel);
+    if (!safeBefore) continue;
     try {
-      const st = fs.lstatSync(full);
-      if (!st.isSymbolicLink()) continue;
-      const tracked = await runGit(
+      const stBefore = fs.lstatSync(safeBefore.fullPath);
+      if (!stBefore.isSymbolicLink()) continue;
+      const tracked = await gitExec(
         worktreePath,
-        ['ls-files', '--error-unmatch', '--', `:(literal)${rel}`],
+        ['ls-files', '--error-unmatch', '--', `:(literal)${safeBefore.normRel}`],
         5_000
       );
-      if (tracked.exitCode === 0) continue;
-      fs.unlinkSync(full);
-      unlinkedPaths.push(rel);
+      if (tracked.exitCode === 0 && !tracked.executionError) continue; // Git-tracked symlink -> never unlink
+      // Fail closed on ANY Git execution error, timeout, signal, or unexpected exit code (!= 1)
+      if (tracked.executionError || tracked.exitCode !== 1) {
+        throw new Error(
+          `安全拦截：查询 ${safeBefore.normRel} 的 Git 追踪状态异常（exitCode=${tracked.exitCode}${tracked.executionError ? `, ${tracked.executionError}` : ''}），已中止解除联接`
+        );
+      }
+      // Re-verify ALL intermediate parent dirs and live symlink type AFTER awaiting Git and right BEFORE unlinkSync
+      const safeAfter = resolveSafeWorktreeCandidatePath(worktreePath, safeBefore.normRel);
+      if (!safeAfter) {
+        throw new Error(`安全拦截：${safeBefore.normRel} 的父目录校验失效，已中止解除联接`);
+      }
+      const stAfter = fs.lstatSync(safeAfter.fullPath);
+      if (!stAfter.isSymbolicLink()) {
+        if (!options?.skipInstall) {
+          // R6-01: Target changed from symlink to ordinary file/directory during async Git check!
+          // Immediately abort BEFORE automatic installation can wipe local files.
+          throw new Error(
+            `安全拦截：异步检查期间检测到 ${safeBefore.normRel} 已被替换为普通文件或目录，为防止自动安装清空本地文件已中止独立化并保留记录。`
+          );
+        }
+        continue;
+      }
+      fs.unlinkSync(safeAfter.fullPath);
+      unlinkedPaths.push(safeAfter.normRel);
     } catch (err) {
+      if (err instanceof Error && err.message.startsWith('安全拦截：')) {
+        throw err;
+      }
       throw new Error(
         `解除 ${rel} 目录联接失败（若该 Worktree 正运行 Vite / dev server，请先停止后再试）：${err instanceof Error ? err.message : String(err)}`
       );
     }
   }
 
+  // R6-01: Final re-verification across BOTH initial historical paths AND already-unlinked paths
+  // right BEFORE mutating registry or launching the package manager (closes multi-mountpoint async window!)
+  if (!options?.skipInstall) {
+    assertHistoricalSafeForInstall([...initialHistoricalPaths, ...unlinkedPaths], '安装前最终复验');
+  }
+
   const regEntry = getWorktreeRegistryEntry(worktreePath);
   if (regEntry) {
+    // Only clear a path if it is verified ENOENT on disk right now.
+    // Conservatively preserve any path that still exists on disk (including a path replaced or
+    // re-created during async Git waits) or cannot be verified cleanly (non-ENOENT lstat error / invalid path).
+    const remainingLinked = (regEntry.linkedNodeModules || []).filter((rawRel) => {
+      const safe = resolveSafeWorktreeCandidatePath(worktreePath, rawRel);
+      if (!safe) return true; // conservatively preserve unverifiable historical record
+      try {
+        fs.lstatSync(safe.fullPath);
+        // Still exists on disk (even if previously unlinked and externally re-created!) -> KEEP protected!
+        return true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        return code !== 'ENOENT'; // ENOENT -> safe to clear; any other OS error -> conservatively preserve
+      }
+    });
     recordWorktreeRegistryEntry(worktreePath, {
       ...regEntry,
-      linkedNodeModules: [],
+      linkedNodeModules: remainingLinked,
     });
   }
 
+  const runInstall = options?.installFn || installWorktreeDependencies;
   const install = options?.skipInstall
     ? null
-    : await installWorktreeDependencies(worktreePath, { signal: options?.signal });
+    : await runInstall(worktreePath, { signal: options?.signal });
   return { unlinkedPaths, install };
 }

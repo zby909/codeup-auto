@@ -956,6 +956,7 @@ export interface UpdateCheckResult {
   latestCommitDate: string;
   latestCommitMessage: string;
   hasUpdate: boolean;
+  isDowngradeTarget?: boolean;
   aheadCount: number;
   behindCount: number;
   commits: UpdateCommitItem[];

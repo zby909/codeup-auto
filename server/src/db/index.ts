@@ -1081,6 +1081,33 @@ export function listAllRunWorkspaces(): RunWorkspaceRecord[] {
   return rows.map(hydrateRunWorkspaceRow);
 }
 
+/**
+ * Batch-load `run_workspaces` for multiple runs in one SQLite `IN (...)` query to eliminate
+ * N+1 per-run lookups on list endpoints (`/api/runs`, `/api/yunxiao/workitems`, testcases).
+ */
+export function listRunWorkspacesForRunIds(runIds: string[]): Map<string, RunWorkspaceRecord[]> {
+  const map = new Map<string, RunWorkspaceRecord[]>();
+  const unique = Array.from(new Set(runIds.filter(Boolean)));
+  if (unique.length === 0) return map;
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < unique.length; i += CHUNK_SIZE) {
+    const slice = unique.slice(i, i + CHUNK_SIZE);
+    const placeholders = slice.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `SELECT * FROM run_workspaces WHERE run_id IN (${placeholders}) ORDER BY sort_order ASC, created_at ASC`
+      )
+      .all(...slice) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const ws = hydrateRunWorkspaceRow(row);
+      const list = map.get(ws.run_id);
+      if (list) list.push(ws);
+      else map.set(ws.run_id, [ws]);
+    }
+  }
+  return map;
+}
+
 export function getRunWorkspaceById(
   runId: string,
   workspaceId: string
@@ -1425,6 +1452,162 @@ function writeRunUpdateStatement(id: string, next: RunRecord): void {
   );
 }
 
+export interface RunContextAtomicPatch {
+  user_notes?: string;
+  base_user_notes?: string;
+  user_images?: string;
+  add_images?: Array<{ filename: string; name: string; size: number; url: string }>;
+  remove_image_filenames?: string[];
+  user_attachments?: string;
+  add_attachments?: Array<{
+    filename: string;
+    name: string;
+    ext: string;
+    size: number;
+    charCount: number;
+    warning?: string;
+  }>;
+  remove_attachment_filenames?: string[];
+  expected_context_revision?: number;
+}
+
+export type UpdateRunContextAtomicResult =
+  | { status: 'ok'; run: RunRecord }
+  | { status: 'not_found' }
+  | { status: 'conflict'; run: RunRecord };
+
+function parseJsonListForContextMerge(raw: string | null | undefined): Array<Record<string, unknown>> {
+  if (!raw || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: Array<Record<string, unknown>> = [];
+    for (const item of parsed) {
+      if (typeof item === 'string' && item.trim()) {
+        out.push({ filename: item.trim() });
+      } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const fn = (item as { filename?: unknown }).filename;
+        if (typeof fn === 'string' && fn.trim()) {
+          out.push(item as Record<string, unknown>);
+        }
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function applyUploadDeltaMerge<T extends { filename: string }>(
+  existingRaw: string | null | undefined,
+  fallbackRaw: string | null | undefined,
+  addItems?: T[],
+  removeFilenames?: string[]
+): string {
+  const baseList = parseJsonListForContextMerge(
+    existingRaw !== null && existingRaw !== undefined ? existingRaw : fallbackRaw
+  );
+  const removeSet = new Set((removeFilenames || []).map((f) => f.trim()).filter(Boolean));
+  const kept: Array<Record<string, unknown>> = [];
+  const seen = new Set<string>();
+  for (const item of baseList) {
+    const fn = String(item.filename || '').trim();
+    if (!fn || removeSet.has(fn) || seen.has(fn)) continue;
+    seen.add(fn);
+    kept.push(item);
+  }
+  for (const add of addItems || []) {
+    const fn = add.filename.trim();
+    if (!fn || removeSet.has(fn) || seen.has(fn)) continue;
+    seen.add(fn);
+    kept.push(add as unknown as Record<string, unknown>);
+  }
+  return JSON.stringify(kept);
+}
+
+/**
+ * Atomically updates a run's isolated supplement draft inside a SQLite `BEGIN IMMEDIATE` transaction.
+ * Supports:
+ * - Lossless multi-tab delta operations (`add_images`/`remove_image_filenames`, `add_attachments`/`remove_attachment_filenames`)
+ * - Optional optimistic concurrency check on `user_notes` via `base_user_notes` (or strict `expected_context_revision`),
+ *   returning `{ status: 'conflict', run: latest }` instead of silently overwriting concurrent text edits.
+ */
+export function updateRunContextRecordAtomic(
+  id: string,
+  patch: RunContextAtomicPatch
+): UpdateRunContextAtomicResult {
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const existing = getRunById(id);
+    if (!existing) {
+      db.exec('ROLLBACK;');
+      return { status: 'not_found' };
+    }
+    if (
+      patch.expected_context_revision !== undefined &&
+      (Number(existing.context_revision) || 0) !== patch.expected_context_revision
+    ) {
+      db.exec('ROLLBACK;');
+      return { status: 'conflict', run: existing };
+    }
+    if (
+      patch.user_notes !== undefined &&
+      patch.base_user_notes !== undefined &&
+      (existing.user_notes || '') !== patch.base_user_notes &&
+      (existing.user_notes || '') !== patch.user_notes
+    ) {
+      db.exec('ROLLBACK;');
+      return { status: 'conflict', run: existing };
+    }
+
+    let nextUserImages = existing.user_images;
+    if (patch.user_images !== undefined) {
+      nextUserImages = patch.user_images;
+    } else if (
+      (patch.add_images && patch.add_images.length > 0) ||
+      (patch.remove_image_filenames && patch.remove_image_filenames.length > 0)
+    ) {
+      nextUserImages = applyUploadDeltaMerge(
+        existing.user_images,
+        existing.synced_user_images,
+        patch.add_images,
+        patch.remove_image_filenames
+      );
+    }
+
+    let nextUserAttachments = existing.user_attachments;
+    if (patch.user_attachments !== undefined) {
+      nextUserAttachments = patch.user_attachments;
+    } else if (
+      (patch.add_attachments && patch.add_attachments.length > 0) ||
+      (patch.remove_attachment_filenames && patch.remove_attachment_filenames.length > 0)
+    ) {
+      nextUserAttachments = applyUploadDeltaMerge(
+        existing.user_attachments,
+        existing.synced_user_attachments,
+        patch.add_attachments,
+        patch.remove_attachment_filenames
+      );
+    }
+
+    const nextRevision = (Number(existing.context_revision) || 0) + 1;
+    const next: RunRecord = {
+      ...existing,
+      ...(patch.user_notes !== undefined ? { user_notes: patch.user_notes } : {}),
+      user_images: nextUserImages,
+      user_attachments: nextUserAttachments,
+      context_revision: nextRevision,
+      updated_at: existing.updated_at,
+    };
+    writeRunUpdateStatement(id, next);
+    db.exec('COMMIT;');
+    return { status: 'ok', run: next };
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+}
+
 /**
  * Atomically updates a run's isolated supplement draft (`user_notes`, `user_images`, `user_attachments`)
  * while incrementing `context_revision` and preserving `updated_at` so list sorting stays stable.
@@ -1437,29 +1620,8 @@ export function updateRunContextRecord(
     user_attachments?: string;
   }
 ): RunRecord | undefined {
-  db.exec('BEGIN IMMEDIATE;');
-  try {
-    const existing = getRunById(id);
-    if (!existing) {
-      db.exec('ROLLBACK;');
-      return undefined;
-    }
-    const nextRevision = (Number(existing.context_revision) || 0) + 1;
-    const next: RunRecord = {
-      ...existing,
-      ...(patch.user_notes !== undefined ? { user_notes: patch.user_notes } : {}),
-      ...(patch.user_images !== undefined ? { user_images: patch.user_images } : {}),
-      ...(patch.user_attachments !== undefined ? { user_attachments: patch.user_attachments } : {}),
-      context_revision: nextRevision,
-      updated_at: existing.updated_at,
-    };
-    writeRunUpdateStatement(id, next);
-    db.exec('COMMIT;');
-    return next;
-  } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
-  }
+  const res = updateRunContextRecordAtomic(id, patch);
+  return res.status === 'ok' ? res.run : undefined;
 }
 
 export function updateRunRecord(

@@ -13,6 +13,14 @@ import {
   resolveSafeImageUploadPath,
 } from '../uploads/supplements.js';
 import {
+  copyFileToVerifiedRunAsset,
+  ensureVerifiedRunAssetsSubdir,
+  getVerifiedRunAssetsDir,
+  isNonSymlinkDirectory,
+  isPathInsideRoot,
+  writeVerifiedRunAssetFile,
+} from '../run-assets.js';
+import {
   collectTestEnvSecrets,
   createRunSecretRedactor,
   ensureRunScreenshotsDir,
@@ -185,8 +193,7 @@ export function copyUserImagesWithTracking(
   if (!Array.isArray(userImageFiles) || userImageFiles.length === 0) {
     return { paths: [], copiedFilenames: [], skippedOverflow: 0 };
   }
-  const dir = path.join(RUN_ASSETS_DIR, runId, 'images');
-  fs.mkdirSync(dir, { recursive: true });
+  const dir = ensureVerifiedRunAssetsSubdir(runId, 'images');
   const copied: string[] = [];
   const copiedFilenames: string[] = [];
   let idx = 0;
@@ -200,12 +207,13 @@ export function copyUserImagesWithTracking(
     }
     idx++;
     const base = path.basename(src);
-    const dest = path.join(dir, `${turnPrefix}-${idx}-${base}`);
     try {
-      fs.copyFileSync(src, dest);
+      const dest = copyFileToVerifiedRunAsset(src, dir, `${turnPrefix}-${idx}-${base}`);
       copied.push(dest);
       copiedFilenames.push(base);
-    } catch {
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status === 403 || status === 409) throw err;
       // ignore unreadable file
     }
   }
@@ -228,8 +236,7 @@ export function copyUserAttachmentsWithTracking(
   if (!Array.isArray(userAttachmentFiles) || userAttachmentFiles.length === 0) {
     return { attachments: [], copiedFilenames: [], skippedOverflow: 0 };
   }
-  const dir = path.join(RUN_ASSETS_DIR, runId, 'attachments');
-  fs.mkdirSync(dir, { recursive: true });
+  const dir = ensureVerifiedRunAssetsSubdir(runId, 'attachments');
   const results: PromptAttachment[] = [];
   const copiedFilenames: string[] = [];
   let idx = 0;
@@ -244,16 +251,22 @@ export function copyUserAttachmentsWithTracking(
     }
     idx++;
     const safeBase = meta.originalName.replace(/[^a-zA-Z0-9._-]+/g, '_');
-    const outPath = path.join(dir, `${turnPrefix}-${idx}-${safeBase}.md`);
     try {
-      fs.writeFileSync(outPath, meta.extractedText, 'utf8');
+      const outPath = writeVerifiedRunAssetFile(
+        dir,
+        `${turnPrefix}-${idx}-${safeBase}.md`,
+        meta.extractedText,
+        { mode: 'replace' }
+      );
       results.push({
         name: meta.originalName,
         localPath: outPath,
         extractedText: meta.extractedText,
       });
       copiedFilenames.push(path.basename(cleanName));
-    } catch {
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status === 403 || status === 409) throw err;
       // ignore write failure
     }
   }
@@ -598,28 +611,36 @@ export function deriveCliWritableRootsWithScreenshots(opts: {
 
 export function cleanupRunDiskAssets(runId: string): void {
   if (!runId || !/^[a-zA-Z0-9_-]+$/.test(runId)) return;
-  const assetsDir = path.join(RUN_ASSETS_DIR, runId);
-  if (fs.existsSync(assetsDir)) {
+  // Strictly verify BOTH RUN_ASSETS_DIR root and RUN_ASSETS_DIR/<runId> are real non-symlink
+  // directories strictly contained under RUN_ASSETS_DIR before deleting anything.
+  const verifiedRunDir = getVerifiedRunAssetsDir(runId);
+  if (verifiedRunDir) {
     try {
-      fs.rmSync(assetsDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      fs.rmSync(verifiedRunDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     } catch {
       // ignore EBUSY
     }
   }
-  if (fs.existsSync(PI_SESSIONS_DIR)) {
+  if (isNonSymlinkDirectory(PI_SESSIONS_DIR)) {
     try {
-      for (const name of fs.readdirSync(PI_SESSIONS_DIR)) {
-        if (extractPiSessionRunId(name) === runId) {
-          try {
-            fs.rmSync(path.join(PI_SESSIONS_DIR, name), {
-              recursive: true,
-              force: true,
-              maxRetries: 2,
-              retryDelay: 50,
-            });
-          } catch {
-            // ignore
-          }
+      const realPiRoot = fs.realpathSync(PI_SESSIONS_DIR);
+      for (const ent of fs.readdirSync(realPiRoot, { withFileTypes: true })) {
+        if (extractPiSessionRunId(ent.name) !== runId) continue;
+        if (ent.isSymbolicLink()) continue;
+        const full = path.join(realPiRoot, ent.name);
+        try {
+          const st = fs.lstatSync(full);
+          if (st.isSymbolicLink()) continue;
+          const realEntry = fs.realpathSync(full);
+          if (!isPathInsideRoot(realEntry, realPiRoot) || realEntry === realPiRoot) continue;
+          fs.rmSync(realEntry, {
+            recursive: true,
+            force: true,
+            maxRetries: 2,
+            retryDelay: 50,
+          });
+        } catch {
+          // ignore
         }
       }
     } catch {
@@ -633,7 +654,9 @@ const STALE_RUNNER_TEMP_FILE_RE = /^(?:pi-prompt-\d+\.md|codex-last-\d+-\d+\.txt
 /**
  * Sweep leftover plaintext runner temp files (`pi-prompt-*.md`, `codex-last-*.txt`)
  * under RUN_ASSETS_DIR/<runId>/ on startup (e.g. after crash or Windows EBUSY).
- * Strictly ignores symlinks, subdirectories, screenshots, and user/Yunxiao attachments.
+ * Strictly validates that `assetsRoot` itself AND every `<runId>` subdir are real non-symlink
+ * directories strictly inside `assetsRoot`, ignoring symlinks, subdirectories, screenshots,
+ * and user/Yunxiao attachments.
  */
 export function sweepStaleRunnerTempFiles(assetsRoot = RUN_ASSETS_DIR): {
   removed: number;
@@ -641,29 +664,46 @@ export function sweepStaleRunnerTempFiles(assetsRoot = RUN_ASSETS_DIR): {
 } {
   let removed = 0;
   let failed = 0;
-  if (!assetsRoot || !fs.existsSync(assetsRoot)) return { removed, failed };
+  if (!assetsRoot || !isNonSymlinkDirectory(assetsRoot)) return { removed, failed };
+  let realAssetsRoot = '';
+  try {
+    realAssetsRoot = fs.realpathSync(assetsRoot);
+  } catch {
+    return { removed, failed };
+  }
   let runDirs: fs.Dirent[] = [];
   try {
-    runDirs = fs.readdirSync(assetsRoot, { withFileTypes: true });
+    runDirs = fs.readdirSync(realAssetsRoot, { withFileTypes: true });
   } catch {
     return { removed, failed };
   }
   for (const dirEnt of runDirs) {
     if (!dirEnt.isDirectory() || dirEnt.isSymbolicLink()) continue;
-    const runDirPath = path.join(assetsRoot, dirEnt.name);
+    const runDirPath = path.join(realAssetsRoot, dirEnt.name);
+    let realRunDir = '';
+    try {
+      const dirStat = fs.lstatSync(runDirPath);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
+      realRunDir = fs.realpathSync(runDirPath);
+      if (!isPathInsideRoot(realRunDir, realAssetsRoot) || realRunDir === realAssetsRoot) continue;
+    } catch {
+      continue;
+    }
     let entries: fs.Dirent[] = [];
     try {
-      entries = fs.readdirSync(runDirPath, { withFileTypes: true });
+      entries = fs.readdirSync(realRunDir, { withFileTypes: true });
     } catch {
       continue;
     }
     for (const ent of entries) {
       if (!STALE_RUNNER_TEMP_FILE_RE.test(ent.name)) continue;
-      const fullPath = path.join(runDirPath, ent.name);
+      const fullPath = path.join(realRunDir, ent.name);
       try {
         const st = fs.lstatSync(fullPath);
         if (st.isSymbolicLink() || !st.isFile()) continue;
-        fs.rmSync(fullPath, { force: true, maxRetries: 2, retryDelay: 50 });
+        const realFile = fs.realpathSync(fullPath);
+        if (!isPathInsideRoot(realFile, realRunDir) || realFile === realRunDir) continue;
+        fs.rmSync(realFile, { force: true, maxRetries: 2, retryDelay: 50 });
         removed++;
       } catch {
         failed++;

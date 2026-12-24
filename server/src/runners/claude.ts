@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { normalizePathForCompare, RUN_ASSETS_DIR } from '../config.js';
+import { normalizePathForCompare } from '../config.js';
+import { ensureVerifiedRunAssetsSubdir } from '../run-assets.js';
 import { killChildProcessTree, resolveCliSpawnSpec, shouldHideChildWindow } from './detect.js';
 import { readClaudeConfigDefaults } from './models.js';
 import type { RunnerExecutionParams, RunningHandle } from './types.js';
@@ -131,8 +132,7 @@ export function extractClaudeResultError(
 
 export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
   const isWin = process.platform === 'win32';
-  const assetsDir = path.join(RUN_ASSETS_DIR, params.runId);
-  fs.mkdirSync(assetsDir, { recursive: true });
+  const assetsDir = ensureVerifiedRunAssetsSubdir(params.runId);
 
   const claudeDefaults = readClaudeConfigDefaults();
   const isReadOnly = params.mode !== 'execute' || params.permissionMode === 'readonly';
@@ -228,6 +228,9 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
   let sessionReported = false;
   let streamingAcc = '';
   const seenToolIds = new Set<string>();
+  const seenAssistantBlockKeys = new Set<string>();
+  let lastAnonymousThinking = '';
+  let lastAnonymousText = '';
   const streamKey = `claude-t${params.turnIndex}`;
 
   const reportSession = (sid: unknown) => {
@@ -292,6 +295,7 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
           usage: { verified: true },
         });
       }
+      const msgId = typeof msg.id === 'string' ? msg.id.trim() : '';
       const blocks = Array.isArray(msg.content) ? msg.content : [];
       const textParts: string[] = [];
       const thinkingParts: string[] = [];
@@ -301,9 +305,21 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
         const b = rawBlock as Record<string, unknown>;
         const bType = String(b.type || '');
         if (bType === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) {
-          thinkingParts.push(b.thinking.trim());
+          const trimmedThinking = b.thinking.trim();
+          if (msgId) {
+            const key = `${msgId}:thinking:${trimmedThinking}`;
+            if (seenAssistantBlockKeys.has(key)) continue;
+            seenAssistantBlockKeys.add(key);
+          }
+          thinkingParts.push(trimmedThinking);
         } else if (bType === 'text' && typeof b.text === 'string' && b.text.trim()) {
-          textParts.push(b.text.trim());
+          const trimmedText = b.text.trim();
+          if (msgId) {
+            const key = `${msgId}:text:${trimmedText}`;
+            if (seenAssistantBlockKeys.has(key)) continue;
+            seenAssistantBlockKeys.add(key);
+          }
+          textParts.push(trimmedText);
         } else if (bType === 'tool_use') {
           const toolId = typeof b.id === 'string' ? b.id : '';
           if (toolId && seenToolIds.has(toolId)) continue;
@@ -323,24 +339,31 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
       }
 
       if (thinkingParts.length > 0) {
-        const redact = params.redactText || ((s: string) => s);
-        params.onEvent({
-          kind: 'thinking',
-          title: 'Claude Code 思考过程',
-          content: redact(thinkingParts.join('\n\n')).slice(0, 4000),
-        });
+        const joinedThinking = thinkingParts.join('\n\n');
+        if (msgId || joinedThinking !== lastAnonymousThinking) {
+          if (!msgId) lastAnonymousThinking = joinedThinking;
+          const redact = params.redactText || ((s: string) => s);
+          params.onEvent({
+            kind: 'thinking',
+            title: 'Claude Code 思考过程',
+            content: redact(joinedThinking).slice(0, 4000),
+          });
+        }
       }
       if (textParts.length > 0) {
         const text = textParts.join('\n\n');
-        lastSummary = text;
-        streamingAcc = '';
-        params.onStreamDelta?.({ stepKey: streamKey, text: '', done: true });
-        params.onSummary(text);
-        params.onEvent({
-          kind: 'message',
-          title: 'Claude Code 回复',
-          content: text,
-        });
+        if (msgId || text !== lastAnonymousText) {
+          if (!msgId) lastAnonymousText = text;
+          lastSummary = text;
+          streamingAcc = '';
+          params.onStreamDelta?.({ stepKey: streamKey, text: '', done: true });
+          params.onSummary(text);
+          params.onEvent({
+            kind: 'message',
+            title: 'Claude Code 回复',
+            content: text,
+          });
+        }
       }
       return;
     }

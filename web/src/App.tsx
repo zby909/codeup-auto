@@ -50,11 +50,14 @@ import {
   hasPendingRunContextSync,
   hasRunSupplementsClient,
   mergeConfirmedRunSnapshot,
+  mergeRunContextPatches,
   reconcileActiveRunIds,
   reconcileAllRunsSnapshot,
+  reconcileQueueMutationResponse,
   reconcileTaskDetailRuns,
   reconcileTaskRunsFromList,
   resolveDetailContextScope,
+  stripNotesFromRunContextPatch,
   upsertTaskRunList,
   type RunContextPatch,
   type RunSupplementsDraft,
@@ -754,14 +757,72 @@ export default function App() {
   const scopeUploadPromisesRef = useRef<Map<string, Set<Promise<void>>>>(new Map());
   const detailNotesFlushRef = useRef<(() => void) | null>(null);
   const applyMergedRunRef = useRef<(run: RunRecord) => RunRecord | null>(() => null);
+  const stashedNewRunDraftRef = useRef<{
+    workitemId: string;
+    draft: RunSupplementsDraft;
+    reopenOnSettingsClose: boolean;
+  } | null>(null);
+  const [runNotesConflicts, setRunNotesConflicts] = useState<
+    Record<string, { localNotes: string; serverNotes: string }>
+  >({});
+  const runNotesConflictsRef = useRef<
+    Record<string, { localNotes: string; serverNotes: string }>
+  >({});
+  runNotesConflictsRef.current = runNotesConflicts;
   const [runContextWriter] = useState(() =>
     createPatchWriter<RunContextPatch, { ok: boolean; run: RunRecord }>(
       (runId, patch) => api.updateRunContext(runId, patch),
       {
         errorLabel: '会话补充保存失败',
+        mergePatches: mergeRunContextPatches,
         // Fires strictly AFTER entry.active is cleared so multi-tab higher revisions converge cleanly
         onSaved: (_runId, res) => {
           applyMergedRunRef.current(res.run);
+        },
+        // On HTTP 409 text conflict, NEVER auto-rebase & silently overwrite on future flushes!
+        // Strip ONLY `user_notes`/`base_user_notes` into explicit conflict UI state, keep any
+        // non-conflicting image/attachment deltas in queue, and apply server latest AFTER replacing pending.
+        onError: (runId, error, failedPatch, newerPending) => {
+          const errObj = error as {
+            status?: number;
+            data?: { conflict?: boolean; run?: RunRecord };
+          };
+          if (errObj?.status === 409 && errObj?.data?.conflict && errObj?.data?.run) {
+            const latestServerRun = errObj.data.run;
+            const preservedLocalNotes =
+              newerPending?.user_notes ?? failedPatch.user_notes ?? '';
+            const nextConflict = {
+              localNotes: preservedLocalNotes,
+              serverNotes: latestServerRun.user_notes || '',
+            };
+            runNotesConflictsRef.current = {
+              ...runNotesConflictsRef.current,
+              [runId]: nextConflict,
+            };
+            setRunNotesConflicts((prev) => ({
+              ...prev,
+              [runId]: nextConflict,
+            }));
+            const failedNonText = stripNotesFromRunContextPatch(failedPatch);
+            const newerNonText = stripNotesFromRunContextPatch(newerPending);
+            const replacePending =
+              failedNonText && newerNonText
+                ? mergeRunContextPatches(failedNonText, newerNonText)
+                : newerNonText || failedNonText;
+            return {
+              replacePending,
+              retryReplacedPending: Boolean(replacePending),
+              afterReplace: () => {
+                applyMergedRunRef.current(latestServerRun);
+              },
+            };
+          }
+          return undefined;
+        },
+        onBackgroundError: (runId, error) => {
+          if (!recentlyDeletedRunIdsRef.current.has(runId)) {
+            setBannerError(error instanceof Error ? error.message : String(error));
+          }
         },
       }
     )
@@ -882,6 +943,21 @@ export default function App() {
       confirmedRunCacheRef.current.set(confirmed.id, confirmed);
       if (opts?.recordObserved) {
         runObservedSeqRef.current.set(confirmed.id, ++runLifecycleSeqRef.current);
+      }
+      // Keep any open text conflict banner's server preview synced with newer SSE snapshots
+      const existingConflict = runNotesConflictsRef.current[confirmed.id];
+      if (existingConflict && existingConflict.serverNotes !== (confirmed.user_notes || '')) {
+        const updatedConflict = {
+          ...existingConflict,
+          serverNotes: confirmed.user_notes || '',
+        };
+        runNotesConflictsRef.current = {
+          ...runNotesConflictsRef.current,
+          [confirmed.id]: updatedConflict,
+        };
+        setRunNotesConflicts((prev) =>
+          prev[confirmed.id] ? { ...prev, [confirmed.id]: updatedConflict } : prev
+        );
       }
       return applyUnsavedRunContext(confirmed, runContextWriter.unsaved(confirmed.id));
     },
@@ -2081,6 +2157,7 @@ export default function App() {
   useEffect(() => {
     latestQueueSnapshotRef.current = null;
     runEventsMetaRef.current = null;
+    setActiveRunBugs([]);
     if (!activeRunId) {
       prevStreamingRunIdRef.current = null;
       setActiveRun(null);
@@ -2397,9 +2474,26 @@ export default function App() {
   }, []);
 
   const handleSettingsSaved = useCallback(
-    async (opts?: { resetYunxiaoContext?: boolean }) => {
+    async (opts?: { resetYunxiaoContext?: boolean; scope?: 'settings' | 'repos' | 'full' }) => {
       if (opts?.resetYunxiaoContext) {
         resetYunxiaoWorkspaceContext();
+        await loadBootstrap();
+        return;
+      }
+      if (opts?.scope === 'settings') {
+        const res = await api.getSettings();
+        settingsRef.current = res.settings;
+        setSettings(res.settings);
+        setYunxiaoProfiles(res.yunxiaoProfiles || []);
+        setTestEnvProfiles(res.testEnvProfiles || []);
+        setClis(res.clis || []);
+        return;
+      }
+      if (opts?.scope === 'repos') {
+        const res = await api.listRepos(true);
+        reposRef.current = res.repos;
+        setRepos(res.repos);
+        return;
       }
       await loadBootstrap();
     },
@@ -2679,6 +2773,12 @@ export default function App() {
   const handleCloseSettings = useCallback(() => {
     setSettingsOpen(false);
     setFocusPresetsToken(0);
+    const stashed = stashedNewRunDraftRef.current;
+    if (stashed && stashed.reopenOnSettingsClose && stashed.workitemId === selectedWorkitemIdRef.current) {
+      stashed.reopenOnSettingsClose = false;
+      setNewRunModalError('');
+      setNewRunModalOpen(true);
+    }
   }, []);
   const handleManageQuickPrompts = useCallback(() => {
     setSettingsTab('ai');
@@ -2747,7 +2847,14 @@ export default function App() {
         detailNotesFlushRef.current?.();
       }
 
-      // 3. Flush serialized PATCH/PUT writers for the captured target workitem and/or run
+      // 3. Refuse to proceed if an unresolved multi-tab text conflict exists on this run (never auto-overwrite!)
+      if (runId && runNotesConflictsRef.current[runId]) {
+        throw new Error(
+          '本会话补充文字存在多窗口编辑冲突，请先在「任务简报」中选择「保留我的草稿并保存」或「采用云端最新内容」后再继续'
+        );
+      }
+
+      // 4. Flush serialized PATCH/PUT writers for the captured target workitem and/or run
       await Promise.all([
         wid ? prefsWriter.flush(wid) : Promise.resolve(),
         runId ? runContextWriter.flush(runId) : Promise.resolve(),
@@ -2848,18 +2955,26 @@ export default function App() {
         userAttachmentFiles: launchAttachments.map((a) => a.filename),
       });
       const run = syncRunSnapshotToLists(rawRun);
+      if (stashedNewRunDraftRef.current?.workitemId === launchWid) {
+        stashedNewRunDraftRef.current = null;
+      }
       if (!run) {
         setNewRunModalError('');
         return true;
       }
       if (selectedWorkitemIdRef.current === launchWid) {
+        const alreadyActiveViaSse = activeRunIdRef.current === run.id;
         setTaskRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
         setActiveRunId(run.id);
         setActiveRun(run);
-        setServerCrossCheckpoint(null);
-        setRunEvents([]);
-        setRunQueue([]);
-        setStreamingDelta(null);
+        if (!alreadyActiveViaSse) {
+          setActiveRunBugs([]);
+          setServerCrossCheckpoint(null);
+          runEventsRef.current = [];
+          setRunEvents([]);
+          setRunQueue([]);
+          setStreamingDelta(null);
+        }
         setWorkspaceTab('stream');
       }
       setNewRunModalError('');
@@ -2936,6 +3051,27 @@ export default function App() {
     [applyServerQueue, flushActiveContext, syncRunSnapshotToLists]
   );
 
+  const applyReconciledQueueResponse = useCallback(
+    (
+      reqRunId: string,
+      responseQueue: QueuedFollowupItem[],
+      snapshotBeforeRequest: { runId: string; queue: QueuedFollowupItem[] } | null
+    ) => {
+      if (activeRunIdRef.current !== reqRunId) return;
+      const reconciled = reconcileQueueMutationResponse({
+        runId: reqRunId,
+        responseQueue,
+        snapshotBeforeRequest,
+        latestSnapshot: latestQueueSnapshotRef.current,
+      });
+      applyServerQueue(reqRunId, reconciled.queue);
+      if (reconciled.shouldResync) {
+        void resyncActiveRun(reqRunId);
+      }
+    },
+    [applyServerQueue, resyncActiveRun]
+  );
+
   const handleEnqueueFollowup = useCallback(
     async (payload: {
       message: string;
@@ -2949,15 +3085,16 @@ export default function App() {
       const reqRunId = activeRunIdRef.current;
       const reqWid = selectedWorkitemIdRef.current;
       if (!reqRunId) return;
+      const queueBeforeReq = latestQueueSnapshotRef.current;
       await flushActiveContext(reqWid, reqRunId);
       const res = await api.enqueueRunFollowup(reqRunId, payload);
       const merged = res.run ? syncRunSnapshotToLists(res.run) : null;
       if (activeRunIdRef.current === reqRunId) {
-        applyServerQueue(reqRunId, res.queue);
+        applyReconciledQueueResponse(reqRunId, res.queue, queueBeforeReq);
         if (merged) setActiveRun(merged);
       }
     },
-    [applyServerQueue, flushActiveContext, syncRunSnapshotToLists]
+    [applyReconciledQueueResponse, flushActiveContext, syncRunSnapshotToLists]
   );
 
   const handleSteerRun = useCallback(
@@ -2973,15 +3110,16 @@ export default function App() {
       const reqRunId = activeRunIdRef.current;
       const reqWid = selectedWorkitemIdRef.current;
       if (!reqRunId) return;
+      const queueBeforeReq = latestQueueSnapshotRef.current;
       await flushActiveContext(reqWid, reqRunId);
       const res = await api.steerRun(reqRunId, payload);
       const merged = syncRunSnapshotToLists(res.run);
       if (activeRunIdRef.current === reqRunId) {
         if (merged) setActiveRun(merged);
-        applyServerQueue(reqRunId, res.queue);
+        applyReconciledQueueResponse(reqRunId, res.queue, queueBeforeReq);
       }
     },
-    [applyServerQueue, flushActiveContext, syncRunSnapshotToLists]
+    [applyReconciledQueueResponse, flushActiveContext, syncRunSnapshotToLists]
   );
 
   const handleRunQueuedNow = useCallback(
@@ -3008,18 +3146,7 @@ export default function App() {
         const merged = syncRunSnapshotToLists(res.run);
         if (activeRunIdRef.current === reqRunId) {
           if (merged) setActiveRun(merged);
-          const latest = latestQueueSnapshotRef.current;
-          if (latest?.runId === reqRunId && latest !== queueBeforeDispatch) {
-            // A queue push can report a launch failure or concurrent edit before the HTTP response arrives.
-            // Immediately render the newer SSE snapshot now that optimistic hiding is cleared, then resync.
-            if (latest.queue.length !== res.queue.length ||
-                latest.queue.some((item, i) => item.id !== res.queue[i].id)) {
-              applyServerQueue(reqRunId, latest.queue);
-              void resyncActiveRun(reqRunId);
-              return;
-            }
-          }
-          applyServerQueue(reqRunId, res.queue);
+          applyReconciledQueueResponse(reqRunId, res.queue, queueBeforeDispatch);
         }
       } catch (err) {
         hidden.delete(itemId);
@@ -3037,7 +3164,7 @@ export default function App() {
         throw err;
       }
     },
-    [applyServerQueue, flushActiveContext, resyncActiveRun, syncRunSnapshotToLists]
+    [applyReconciledQueueResponse, applyServerQueue, flushActiveContext, resyncActiveRun, syncRunSnapshotToLists]
   );
 
   const handleRemoveQueuedItem = useCallback(
@@ -3045,6 +3172,7 @@ export default function App() {
       const reqRunId = activeRunIdRef.current;
       if (!reqRunId) return null;
       const prevQueue = runQueueRef.current;
+      const queueBeforeReq = latestQueueSnapshotRef.current;
       let hidden = optimisticHiddenQueueIdsRef.current.get(reqRunId);
       if (!hidden) {
         hidden = new Set<string>();
@@ -3056,26 +3184,29 @@ export default function App() {
         const res = await api.removeQueuedFollowup(reqRunId, itemId);
         hidden.delete(itemId);
         if (hidden.size === 0) optimisticHiddenQueueIdsRef.current.delete(reqRunId);
-        if (activeRunIdRef.current === reqRunId) {
-          applyServerQueue(reqRunId, res.queue);
-        }
+        applyReconciledQueueResponse(reqRunId, res.queue, queueBeforeReq);
         return res.removed;
       } catch (err) {
         hidden.delete(itemId);
         if (hidden.size === 0) optimisticHiddenQueueIdsRef.current.delete(reqRunId);
         if (activeRunIdRef.current === reqRunId) {
-          applyServerQueue(reqRunId, prevQueue);
+          const latest = latestQueueSnapshotRef.current;
+          const restored =
+            latest?.runId === reqRunId && latest !== queueBeforeReq ? latest.queue : prevQueue;
+          applyServerQueue(reqRunId, restored);
+          void resyncActiveRun(reqRunId);
         }
         throw err;
       }
     },
-    [applyServerQueue]
+    [applyReconciledQueueResponse, applyServerQueue, resyncActiveRun]
   );
 
   const handleClearQueue = useCallback(async () => {
     const reqRunId = activeRunIdRef.current;
     if (!reqRunId) return;
     const prevQueue = runQueueRef.current;
+    const queueBeforeReq = latestQueueSnapshotRef.current;
     const idsToHide = prevQueue.map((it) => it.id);
     let hidden = optimisticHiddenQueueIdsRef.current.get(reqRunId);
     if (!hidden) {
@@ -3088,18 +3219,20 @@ export default function App() {
       const res = await api.clearRunQueue(reqRunId);
       for (const id of idsToHide) hidden.delete(id);
       if (hidden.size === 0) optimisticHiddenQueueIdsRef.current.delete(reqRunId);
-      if (activeRunIdRef.current === reqRunId) {
-        applyServerQueue(reqRunId, res.queue);
-      }
+      applyReconciledQueueResponse(reqRunId, res.queue, queueBeforeReq);
     } catch (e) {
       for (const id of idsToHide) hidden.delete(id);
       if (hidden.size === 0) optimisticHiddenQueueIdsRef.current.delete(reqRunId);
       if (activeRunIdRef.current === reqRunId) {
-        applyServerQueue(reqRunId, prevQueue);
+        const latest = latestQueueSnapshotRef.current;
+        const restored =
+          latest?.runId === reqRunId && latest !== queueBeforeReq ? latest.queue : prevQueue;
+        applyServerQueue(reqRunId, restored);
+        void resyncActiveRun(reqRunId);
         setBannerError(e instanceof Error ? e.message : String(e));
       }
     }
-  }, [applyServerQueue]);
+  }, [applyReconciledQueueResponse, applyServerQueue, resyncActiveRun]);
 
   const handleAbortRun = useCallback(async () => {
     const reqRunId = activeRunIdRef.current;
@@ -3177,10 +3310,29 @@ export default function App() {
           : reposRef.current.find((r) => r.id === sourceRun.repo_id);
         const isNonGit = isScratch || targetRepoObj?.is_git === false;
 
-        const sourceLinkedWorkspaces: LinkedWorkspaceDraft[] | undefined =
+        const allSourceLinked =
           !isScratch && (sourceRun.workspaces?.length || 0) > 1
-            ? sourceRun.workspaces!
-                .filter((w) => w.role === 'linked' && reposRef.current.some((r) => r.id === w.repo_id))
+            ? sourceRun.workspaces!.filter((w) => w.role === 'linked')
+            : [];
+        const missingLinked = allSourceLinked.filter(
+          (w) => !reposRef.current.some((r) => r.id === w.repo_id)
+        );
+        if (missingLinked.length > 0) {
+          const missingLabels = missingLinked
+            .map((w) => `${w.repo_name || w.repo_id}（${w.access === 'readonly' ? '只读参考' : '可写联动'}）`)
+            .join('、');
+          const confirmed = await confirmDialog({
+            title: '部分联动项目配置已删除',
+            message: `原会话包含的以下联动项目已不在当前设置中：${missingLabels}。\n\n继续复测将移除这些缺失项目并缩小工作区范围；如需保持完整联动，请先取消并在设置中重新添加目录。`,
+            confirmLabel: '移除缺失项目并继续复测',
+            cancelLabel: '取消',
+          });
+          if (!confirmed || isStaleRetest()) return;
+        }
+        const sourceLinkedWorkspaces: LinkedWorkspaceDraft[] | undefined =
+          allSourceLinked.length > 0
+            ? allSourceLinked
+                .filter((w) => reposRef.current.some((r) => r.id === w.repo_id))
                 .map((w) => ({
                   repoId: w.repo_id,
                   access: w.access,
@@ -3245,14 +3397,18 @@ export default function App() {
           activeRunIdRef.current === sourceRunId &&
           retestSeq === retestReqSeqRef.current
         ) {
+          const alreadyActiveViaSse = activeRunIdRef.current === run.id;
           setTaskRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
           setActiveRunId(run.id);
           setActiveRun(run);
-          setActiveRunBugs([]);
-          setServerCrossCheckpoint(null);
-          setRunEvents([]);
-          setRunQueue([]);
-          setStreamingDelta(null);
+          if (!alreadyActiveViaSse) {
+            setActiveRunBugs([]);
+            setServerCrossCheckpoint(null);
+            runEventsRef.current = [];
+            setRunEvents([]);
+            setRunQueue([]);
+            setStreamingDelta(null);
+          }
           setWorkspaceTab('stream');
         }
       } catch (e) {
@@ -3319,21 +3475,20 @@ export default function App() {
         taskRunsRef.current.find((r) => r.id === runId) ||
         allRunsRef.current.find((r) => r.id === runId);
       const unsaved = runContextWriter.unsaved(runId);
+      if (confirmed) {
+        const effective = applyUnsavedRunContext(confirmed, unsaved);
+        return {
+          user_notes: effective.user_notes || '',
+          user_images: Array.isArray(effective.user_images) ? effective.user_images : [],
+          user_attachments: Array.isArray(effective.user_attachments)
+            ? effective.user_attachments
+            : [],
+        };
+      }
       return {
-        user_notes:
-          unsaved.user_notes !== undefined ? unsaved.user_notes : confirmed?.user_notes || '',
-        user_images:
-          unsaved.user_images !== undefined
-            ? unsaved.user_images
-            : Array.isArray(confirmed?.user_images)
-              ? confirmed.user_images
-              : [],
-        user_attachments:
-          unsaved.user_attachments !== undefined
-            ? unsaved.user_attachments
-            : Array.isArray(confirmed?.user_attachments)
-              ? confirmed.user_attachments
-              : [],
+        user_notes: unsaved.user_notes ?? '',
+        user_images: unsaved.user_images ?? unsaved.add_images ?? [],
+        user_attachments: unsaved.user_attachments ?? unsaved.add_attachments ?? [],
       };
     },
     [runContextWriter]
@@ -3388,9 +3543,30 @@ export default function App() {
   );
 
   const handleUserNotesChange = useCallback(
-    (scopeKey: string, val: string) => {
+    (scopeKey: string, val: string, baseUserNotes?: string) => {
       if (scopeKey.startsWith('run:')) {
-        applyOptimisticRunContextPatch(scopeKey.slice(4), { user_notes: val });
+        const runId = scopeKey.slice(4);
+        if (runNotesConflictsRef.current[runId]) {
+          // While a text conflict is active, NEVER auto-save; wait for explicit user resolution
+          const nextConflict = {
+            ...runNotesConflictsRef.current[runId],
+            localNotes: val,
+          };
+          runNotesConflictsRef.current = {
+            ...runNotesConflictsRef.current,
+            [runId]: nextConflict,
+          };
+          setRunNotesConflicts((prev) => ({ ...prev, [runId]: nextConflict }));
+          return;
+        }
+        const confirmedNotes =
+          confirmedRunCacheRef.current.get(runId)?.user_notes ??
+          (activeRunRef.current?.id === runId ? activeRunRef.current.user_notes : '') ??
+          '';
+        applyOptimisticRunContextPatch(runId, {
+          user_notes: val,
+          base_user_notes: baseUserNotes !== undefined ? baseUserNotes : confirmedNotes,
+        });
         return;
       }
       if (!scopeKey.startsWith('wi:')) return;
@@ -3402,15 +3578,53 @@ export default function App() {
     [applyOptimisticRunContextPatch, persistPrefs]
   );
 
+  const handleUpdateConflictLocalNotes = useCallback((scopeKey: string, localNotes: string) => {
+    if (!scopeKey.startsWith('run:')) return;
+    const runId = scopeKey.slice(4);
+    const cur = runNotesConflictsRef.current[runId];
+    if (!cur) return;
+    const next = { ...cur, localNotes };
+    runNotesConflictsRef.current = { ...runNotesConflictsRef.current, [runId]: next };
+    setRunNotesConflicts((prev) => (prev[runId] ? { ...prev, [runId]: next } : prev));
+  }, []);
+
+  const handleResolveNotesConflict = useCallback(
+    (scopeKey: string, action: 'keep_local' | 'use_server') => {
+      if (!scopeKey.startsWith('run:')) return;
+      const runId = scopeKey.slice(4);
+      const cur = runNotesConflictsRef.current[runId];
+      if (!cur) return;
+      const nextMap = { ...runNotesConflictsRef.current };
+      delete nextMap[runId];
+      runNotesConflictsRef.current = nextMap;
+      setRunNotesConflicts(nextMap);
+      setBannerError('');
+      if (action === 'keep_local') {
+        const latestServerNotes =
+          confirmedRunCacheRef.current.get(runId)?.user_notes ?? cur.serverNotes;
+        applyOptimisticRunContextPatch(runId, {
+          user_notes: cur.localNotes,
+          base_user_notes: latestServerNotes,
+        });
+      } else if (Object.keys(runContextWriter.unsaved(runId)).length > 0) {
+        // Ensure any remaining non-text deltas (e.g. images/attachments that failed transiently) flush cleanly
+        void runContextWriter.flush(runId).catch((error) => {
+          if (!recentlyDeletedRunIdsRef.current.has(runId)) {
+            setBannerError(error instanceof Error ? error.message : String(error));
+          }
+        });
+      }
+    },
+    [applyOptimisticRunContextPatch, runContextWriter]
+  );
+
   const handleAddUserImages = useCallback(
     (scopeKey: string, imgs: UploadedImage[]) => {
       if (scopeKey.startsWith('run:')) {
         const runId = scopeKey.slice(4);
-        if (recentlyDeletedRunIdsRef.current.has(runId)) return;
-        const base = getBaseRunContext(runId);
-        const existingSet = new Set(base.user_images.map((x) => x.filename));
-        const next = [...base.user_images, ...imgs.filter((img) => !existingSet.has(img.filename))];
-        applyOptimisticRunContextPatch(runId, { user_images: next });
+        if (recentlyDeletedRunIdsRef.current.has(runId) || imgs.length === 0) return;
+        // Atomic additive delta: concurrent tabs pasting different images merge losslessly on server
+        applyOptimisticRunContextPatch(runId, { add_images: imgs });
         return;
       }
       if (!scopeKey.startsWith('wi:')) return;
@@ -3420,18 +3634,16 @@ export default function App() {
       setUserImagesMap((prev) => ({ ...prev, [wid]: next }));
       persistPrefs(wid, { user_images: next });
     },
-    [applyOptimisticRunContextPatch, getBaseRunContext, persistPrefs]
+    [applyOptimisticRunContextPatch, persistPrefs]
   );
 
   const handleRemoveUserImage = useCallback(
     (scopeKey: string, filename: string) => {
       if (scopeKey.startsWith('run:')) {
         const runId = scopeKey.slice(4);
-        if (recentlyDeletedRunIdsRef.current.has(runId)) return;
-        const base = getBaseRunContext(runId);
-        const next = base.user_images.filter((x) => x.filename !== filename);
-        // Unbind from this run only; physical cleanup is reference-checked via storage GC
-        applyOptimisticRunContextPatch(runId, { user_images: next });
+        if (recentlyDeletedRunIdsRef.current.has(runId) || !filename) return;
+        // Atomic removal delta: unbind from this run only without overwriting concurrent uploads in other tabs
+        applyOptimisticRunContextPatch(runId, { remove_image_filenames: [filename] });
         return;
       }
       if (!scopeKey.startsWith('wi:')) return;
@@ -3442,21 +3654,16 @@ export default function App() {
       // Unbind from workitem_prefs only; physical cleanup is reference-checked via storage GC so historical timeline thumbnails stay intact
       persistPrefs(wid, { user_images: next });
     },
-    [applyOptimisticRunContextPatch, getBaseRunContext, persistPrefs]
+    [applyOptimisticRunContextPatch, persistPrefs]
   );
 
   const handleAddUserAttachments = useCallback(
     (scopeKey: string, files: UploadedAttachment[]) => {
       if (scopeKey.startsWith('run:')) {
         const runId = scopeKey.slice(4);
-        if (recentlyDeletedRunIdsRef.current.has(runId)) return;
-        const base = getBaseRunContext(runId);
-        const existingSet = new Set(base.user_attachments.map((x) => x.filename));
-        const next = [
-          ...base.user_attachments,
-          ...files.filter((f) => !existingSet.has(f.filename)),
-        ];
-        applyOptimisticRunContextPatch(runId, { user_attachments: next });
+        if (recentlyDeletedRunIdsRef.current.has(runId) || files.length === 0) return;
+        // Atomic additive delta: concurrent tabs uploading different docs merge losslessly on server
+        applyOptimisticRunContextPatch(runId, { add_attachments: files });
         return;
       }
       if (!scopeKey.startsWith('wi:')) return;
@@ -3466,18 +3673,16 @@ export default function App() {
       setUserAttachmentsMap((prev) => ({ ...prev, [wid]: next }));
       persistPrefs(wid, { user_attachments: next });
     },
-    [applyOptimisticRunContextPatch, getBaseRunContext, persistPrefs]
+    [applyOptimisticRunContextPatch, persistPrefs]
   );
 
   const handleRemoveUserAttachment = useCallback(
     (scopeKey: string, filename: string) => {
       if (scopeKey.startsWith('run:')) {
         const runId = scopeKey.slice(4);
-        if (recentlyDeletedRunIdsRef.current.has(runId)) return;
-        const base = getBaseRunContext(runId);
-        const next = base.user_attachments.filter((x) => x.filename !== filename);
-        // Unbind from this run only; physical file & extracted markdown are reclaimed safely via reference-checked storage GC
-        applyOptimisticRunContextPatch(runId, { user_attachments: next });
+        if (recentlyDeletedRunIdsRef.current.has(runId) || !filename) return;
+        // Atomic removal delta: unbind from this run only without overwriting concurrent uploads in other tabs
+        applyOptimisticRunContextPatch(runId, { remove_attachment_filenames: [filename] });
         return;
       }
       if (!scopeKey.startsWith('wi:')) return;
@@ -3488,7 +3693,7 @@ export default function App() {
       // Unbind from workitem_prefs only; physical file & extracted markdown are reclaimed safely via reference-checked storage GC
       persistPrefs(wid, { user_attachments: next });
     },
-    [applyOptimisticRunContextPatch, getBaseRunContext, persistPrefs]
+    [applyOptimisticRunContextPatch, persistPrefs]
   );
 
   const handleCreateLocalTask = async (
@@ -3694,6 +3899,12 @@ export default function App() {
       clearRunComposerDraft(runId);
       clearRunDeliveryDraft(runId);
       runContextWriter.discard(runId);
+      if (runNotesConflictsRef.current[runId]) {
+        const nextConflicts = { ...runNotesConflictsRef.current };
+        delete nextConflicts[runId];
+        runNotesConflictsRef.current = nextConflicts;
+        setRunNotesConflicts(nextConflicts);
+      }
       confirmedRunCacheRef.current.delete(runId);
       runObservedSeqRef.current.delete(runId);
       scopeUploadPromisesRef.current.delete(`run:${runId}`);
@@ -4011,9 +4222,52 @@ export default function App() {
   }, []);
 
   const handleCloseNewRunModal = useCallback(() => {
+    stashedNewRunDraftRef.current = null;
     setNewRunModalError('');
     setNewRunModalOpen(false);
   }, []);
+
+  const handleStashNewRunDraft = useCallback((draft: RunSupplementsDraft) => {
+    const wid = selectedWorkitemIdRef.current;
+    if (wid) {
+      stashedNewRunDraftRef.current = {
+        workitemId: wid,
+        draft,
+        reopenOnSettingsClose: true,
+      };
+    }
+    setNewRunModalError('');
+    setNewRunModalOpen(false);
+  }, []);
+
+  // Stabilize WorkspaceHeader & RunStreamPane callbacks so 100ms streamingDelta ticks never defeat React.memo
+  const headerActionsRef = useRef({
+    changeStatus: handleStatusChange,
+    deleteRun: handleDeleteRun,
+    deleteLocalTask: handleDeleteLocalTask,
+  });
+  headerActionsRef.current = {
+    changeStatus: handleStatusChange,
+    deleteRun: handleDeleteRun,
+    deleteLocalTask: handleDeleteLocalTask,
+  };
+  const handleMobileBack = useCallback(() => setMobilePane('list'), []);
+  const handleHeaderChangeStatus = useCallback((stId: string) => {
+    void headerActionsRef.current.changeStatus(stId);
+  }, []);
+  const handleHeaderDeleteRun = useCallback((rid: string) => {
+    void headerActionsRef.current.deleteRun(rid);
+  }, []);
+  const handleHeaderDeleteLocalTask = useCallback((d: WorkitemDetail) => {
+    void headerActionsRef.current.deleteLocalTask(d);
+  }, []);
+  const handleRetryLoadRun = useCallback(() => {
+    const rid = activeRunIdRef.current;
+    if (!rid) return;
+    setRunLoadError('');
+    setLoadingActiveRun(true);
+    void resyncActiveRun(rid);
+  }, [resyncActiveRun]);
 
   // Keep memo(TopBar) completely insulated from live SSE token streaming re-renders
   const topBarActionsRef = useRef({
@@ -4438,16 +4692,16 @@ export default function App() {
                 repos={repos}
                 runEventCount={runEventsMeta?.total || runEvents.length}
                 bannerError={bannerError}
-                onMobileBack={() => setMobilePane('list')}
+                onMobileBack={handleMobileBack}
                 onChangeTab={setWorkspaceTab}
-                onChangeStatus={(stId) => void handleStatusChange(stId)}
+                onChangeStatus={handleHeaderChangeStatus}
                 onSelectRunId={setActiveRunId}
                 onOpenNewRunModal={handleOpenNewRunModal}
                 updatingStatus={updatingStatusIds.includes(detail.id)}
                 deletingRun={Boolean(activeRunId && deletingRunIds.includes(activeRunId))}
                 deletingLocalTask={Boolean(detail.isLocal && deletingTaskIds.includes(detail.id))}
-                onDeleteRun={(rid) => void handleDeleteRun(rid)}
-                onDeleteLocalTask={(d) => void handleDeleteLocalTask(d)}
+                onDeleteRun={handleHeaderDeleteRun}
+                onDeleteLocalTask={handleHeaderDeleteLocalTask}
               />
 
               {/* Tab Content (keep mounted via CSS hidden so switching 01/02/03 preserves scroll, Diff selection, & check results) */}
@@ -4650,6 +4904,11 @@ export default function App() {
                         userImages={activeSupplementDraft.userImages}
                         userAttachments={activeSupplementDraft.userAttachments}
                         hasPendingContextSync={hasPendingContextSync}
+                        notesConflict={
+                          detailContextScope.kind === 'run'
+                            ? runNotesConflicts[detailContextScope.runId] ?? null
+                            : null
+                        }
                         quickPromptPresets={
                           detail.isTestcase || selectedRepoId === SCRATCH_REPO_ID
                             ? settings?.testcase_quick_prompt_presets
@@ -4659,6 +4918,8 @@ export default function App() {
                         onTrackScopeUpload={handleTrackScopeUpload}
                         onManageQuickPrompts={handleManageQuickPrompts}
                         onUserNotesChange={handleUserNotesChange}
+                        onUpdateConflictLocalNotes={handleUpdateConflictLocalNotes}
+                        onResolveNotesConflict={handleResolveNotesConflict}
                         onAddUserImages={handleAddUserImages}
                         onRemoveUserImage={handleRemoveUserImage}
                         onAddUserAttachments={handleAddUserAttachments}
@@ -4683,26 +4944,30 @@ export default function App() {
                               }`
                         }
                         commandDeckBody={
-                          <StepOneCommandBody
-                            {...launchConfig}
-                            activeRun={selectedRunForDetail}
-                            hasPendingContextSync={hasPendingContextSync}
-                            hasPendingYunxiaoSync={yunxiaoSyncInfo.hasPending}
-                            pendingYunxiaoSyncSummary={yunxiaoSyncInfo.summary}
-                            onReturnToActiveRun={handleGoToStream}
-                            onOpenNewRunModal={handleOpenNewRunModal}
-                          />
+                          workspaceTab === 'context' ? (
+                            <StepOneCommandBody
+                              {...launchConfig}
+                              activeRun={selectedRunForDetail}
+                              hasPendingContextSync={hasPendingContextSync}
+                              hasPendingYunxiaoSync={yunxiaoSyncInfo.hasPending}
+                              pendingYunxiaoSyncSummary={yunxiaoSyncInfo.summary}
+                              onReturnToActiveRun={handleGoToStream}
+                              onOpenNewRunModal={handleOpenNewRunModal}
+                            />
+                          ) : undefined
                         }
                         commandDeckFooter={
-                          <StepOneCommandFooter
-                            {...launchConfig}
-                            activeRun={selectedRunForDetail}
-                            hasPendingContextSync={hasPendingContextSync}
-                            hasPendingYunxiaoSync={yunxiaoSyncInfo.hasPending}
-                            pendingYunxiaoSyncSummary={yunxiaoSyncInfo.summary}
-                            onReturnToActiveRun={handleGoToStream}
-                            onOpenNewRunModal={handleOpenNewRunModal}
-                          />
+                          workspaceTab === 'context' ? (
+                            <StepOneCommandFooter
+                              {...launchConfig}
+                              activeRun={selectedRunForDetail}
+                              hasPendingContextSync={hasPendingContextSync}
+                              hasPendingYunxiaoSync={yunxiaoSyncInfo.hasPending}
+                              pendingYunxiaoSyncSummary={yunxiaoSyncInfo.summary}
+                              onReturnToActiveRun={handleGoToStream}
+                              onOpenNewRunModal={handleOpenNewRunModal}
+                            />
+                          ) : undefined
                         }
                       />
                     </div>
@@ -4720,12 +4985,7 @@ export default function App() {
                         missingWorkspaceIds={activeRunMissingWorkspaceIds}
                         loadingRun={loadingActiveRun}
                         runLoadError={runLoadError}
-                        onRetryLoadRun={() => {
-                          if (!activeRunId) return;
-                          setRunLoadError('');
-                          setLoadingActiveRun(true);
-                          void resyncActiveRun(activeRunId);
-                        }}
+                        onRetryLoadRun={handleRetryLoadRun}
                         repo={activeRepo}
                         visible={workspaceTab === 'stream'}
                         events={runEvents}
@@ -4820,10 +5080,13 @@ export default function App() {
                         taskLabel={`${detail.serialNumber} · ${detail.subject}`}
                         hasExistingRuns={hasExistingRunsForTask}
                         initialSupplements={
-                          hasExistingRunsForTask
-                            ? { userNotes: '', userImages: [], userAttachments: [] }
-                            : workitemDraftSupplements
+                          stashedNewRunDraftRef.current?.workitemId === detail.id
+                            ? stashedNewRunDraftRef.current.draft
+                            : hasExistingRunsForTask
+                              ? { userNotes: '', userImages: [], userAttachments: [] }
+                              : workitemDraftSupplements
                         }
+                        restoredFromStash={stashedNewRunDraftRef.current?.workitemId === detail.id}
                         importableSessionSupplements={importableSessionSupplements}
                         importableLegacyPrefsSupplements={importableLegacyPrefsSupplements}
                         launchError={newRunModalError}
@@ -4833,6 +5096,7 @@ export default function App() {
                             : settings?.quick_prompt_presets
                         }
                         onManageQuickPrompts={handleManageQuickPrompts}
+                        onStashDraft={handleStashNewRunDraft}
                         onClose={handleCloseNewRunModal}
                       />
                     )}

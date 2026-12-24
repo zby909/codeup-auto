@@ -82,6 +82,7 @@ export interface UpdateCheckResult {
   latestCommitDate: string;
   latestCommitMessage: string;
   hasUpdate: boolean;
+  isDowngradeTarget?: boolean;
   aheadCount: number;
   behindCount: number;
   commits: UpdateCommitItem[];
@@ -187,7 +188,7 @@ export function getUpdateJobState(): UpdateJobState {
 }
 
 function appendLog(line: string): void {
-  const clean = line.trim();
+  const clean = redactGithubToken(line.trim());
   if (!clean) return;
   const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
   updateJob.logs.push(`[${ts}] ${clean}`);
@@ -238,6 +239,7 @@ function runGitSyncQuiet(args: string[]): string {
       encoding: 'utf8',
       windowsHide: true,
       timeout: 5_000,
+      env: getUpdaterChildEnv(),
     });
     if (res.status === 0 && res.stdout) {
       return res.stdout.trim();
@@ -248,13 +250,482 @@ function runGitSyncQuiet(args: string[]): string {
   return '';
 }
 
-function compareSemver(a: string, b: string): number {
-  const pa = a.replace(/^v/i, '').split('.').map((n) => Number.parseInt(n, 10) || 0);
-  const pb = b.replace(/^v/i, '').split('.').map((n) => Number.parseInt(n, 10) || 0);
-  for (let i = 0; i < Math.max(pa.length, pb.length, 3); i++) {
-    const va = pa[i] || 0;
-    const vb = pb[i] || 0;
-    if (va !== vb) return va > vb ? 1 : -1;
+async function runGitAsyncQuiet(args: string[], timeoutMs = 8_000): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync('git', args, {
+      cwd: ROOT_DIR,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: timeoutMs,
+      maxBuffer: 2 * 1024 * 1024,
+      env: getUpdaterChildEnv(),
+    });
+    return (stdout || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export interface PendingUpdateMarker {
+  startedAt?: string;
+  targetCommit?: string;
+  targetVersion?: string;
+  installMode?: string;
+}
+
+export function readPendingUpdateMarker(markerPath = UPDATE_PENDING_FILE): PendingUpdateMarker | null {
+  if (!fs.existsSync(markerPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed as PendingUpdateMarker;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pure strict pending-retry evaluator shared by `checkForUpdates()` and unit tests.
+ * - Corrupted/missing markers or markers without a valid 40-char `targetCommit` NEVER force updates.
+ * - Same-version recovery requires exact `targetCommit` match (and `targetVersion` match if recorded).
+ * - Downgrade targets are NEVER allowed.
+ */
+export function computePendingRetryAllowsUpdate(input: {
+  pendingMarker: PendingUpdateMarker | null;
+  currentVersion: string;
+  latestVersion: string;
+  latestCommit: string;
+  isDowngradeTarget: boolean;
+}): boolean {
+  const { pendingMarker, currentVersion, latestVersion, latestCommit, isDowngradeTarget } = input;
+  if (!pendingMarker || isDowngradeTarget) return false;
+  const pendingCommit =
+    typeof pendingMarker.targetCommit === 'string' ? pendingMarker.targetCommit.trim() : '';
+  if (!SHA40_RE.test(pendingCommit) || !SHA40_RE.test((latestCommit || '').trim())) {
+    return false;
+  }
+  const cmp = compareSemver(latestVersion, currentVersion);
+  if (cmp < 0) return false;
+  if (cmp > 0) return true;
+  // Same-version retry: strictly require exact commit match; if `targetVersion` property is present at all,
+  // it MUST be a non-empty string matching `latestVersion` (reject non-string / blank / mismatched values).
+  if (pendingCommit.toLowerCase() !== latestCommit.trim().toLowerCase()) {
+    return false;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(pendingMarker, 'targetVersion') &&
+    pendingMarker.targetVersion !== undefined
+  ) {
+    if (
+      typeof pendingMarker.targetVersion !== 'string' ||
+      !pendingMarker.targetVersion.trim() ||
+      pendingMarker.targetVersion.trim() !== latestVersion.trim()
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface AtomicUpdateTargetResolution {
+  latestCommit: string;
+  latestVersion: string;
+  latestCommitMessage: string;
+  latestCommitDate: string;
+  targetFromManifest: boolean;
+  prebuiltReady: boolean;
+  isDowngradeTarget: boolean;
+}
+
+const SHA40_RE = /^[0-9a-f]{40}$/i;
+
+/**
+ * Strictly parses a real GitHub Git remote URL via exact raw syntax matching BEFORE normalization:
+ * - `https://github.com/<owner>/<repo>(.git)` (HTTPS only, NO port including `:443`, NO credentials/query/hash/backslashes)
+ * - `ssh://git@github.com[:22]/<owner>/<repo>(.git)` (case-sensitive `git@`, optional `:22` only, NO password/query/hash)
+ * - `git@github.com:<owner>/<repo>(.git)` (case-sensitive `git@`)
+ * Rejects HTTP, bare `owner/repo` shorthand, spoofed hosts (`evil-github.com`), path-embedded
+ * `github.com`, any HTTPS port (`:443`/`:8443`), custom SSH ports, wrong SSH user/case, and extra segments.
+ */
+export function parseStrictGithubRemoteRepo(rawUrl?: string): string {
+  const s = (rawUrl || '').trim();
+  if (!s) return '';
+  let owner = '';
+  let repoName = '';
+  const httpsMatch = s.match(
+    /^https:\/\/github\.com\/([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+?)(?:\.git)?$/
+  );
+  if (httpsMatch) {
+    owner = httpsMatch[1];
+    repoName = httpsMatch[2];
+  } else {
+    const sshUrlMatch = s.match(
+      /^ssh:\/\/git@github\.com(?::22)?\/([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+?)(?:\.git)?$/
+    );
+    if (sshUrlMatch) {
+      owner = sshUrlMatch[1];
+      repoName = sshUrlMatch[2];
+    } else {
+      const scpMatch = s.match(
+        /^git@github\.com:([a-zA-Z0-9_.-]+)\/([a-zA-Z0-9_.-]+?)(?:\.git)?$/
+      );
+      if (scpMatch) {
+        owner = scpMatch[1];
+        repoName = scpMatch[2];
+      }
+    }
+  }
+  if (!owner || !repoName || owner === '.' || owner === '..' || repoName === '.' || repoName === '..') {
+    return '';
+  }
+  const repo = `${owner}/${repoName}`;
+  return SAFE_GITHUB_REPO_RE.test(repo) ? repo : '';
+}
+
+/**
+ * Verifies local Git `origin` strictly resolves to the expected GitHub `owner/repo` BEFORE
+ * any Git remote network call (`ls-remote` or `fetch`) is permitted.
+ */
+export function verifyGitOriginMatchesTargetRepo(
+  originUrl: string,
+  targetGithubRepo: string
+): string {
+  const originRepo = parseStrictGithubRemoteRepo(originUrl);
+  if (!originRepo || !targetGithubRepo || originRepo.toLowerCase() !== targetGithubRepo.toLowerCase()) {
+    throw new Error(
+      `安全拦截：本地 Git origin（${originRepo || '未知或非受信任 GitHub 地址'}）与更新源配置（${targetGithubRepo || '未配置'}）不一致，已中止操作。`
+    );
+  }
+  return originRepo;
+}
+
+/**
+ * Pure atomic target resolver shared by `checkForUpdates()` and unit tests.
+ * Guarantees that `(latestCommit, latestVersion, prebuiltReady)` ALWAYS come from one coherent
+ * commit/release target:
+ * - Non-empty invalid Commit API SHA throws IMMEDIATELY (never masked by Manifest fallback).
+ * - Fixed SHA targets NEVER fall back to floating branch `package.json` (must use pinned SHA
+ *   `package.json` or an exact same-SHA manifest).
+ * - Manifest fallback aborts whenever floating `rawBranchPkgVersion > manifest.version`.
+ */
+export function resolveCoherentUpdateTarget(input: {
+  currentVersion: string;
+  commitApiSha?: string;
+  commitApiMessage?: string;
+  commitApiDate?: string;
+  lsRemoteSha?: string;
+  pinnedPkgVersion?: string;
+  rawBranchPkgVersion?: string;
+  manifest?: PrebuiltReleaseManifest | null;
+  commitApiErrorMessage?: string;
+}): AtomicUpdateTargetResolution {
+  const currentVersion = (input.currentVersion || '0.0.0').trim();
+  const rawCommitApiSha = (input.commitApiSha || '').trim();
+  const commitApiSha = SHA40_RE.test(rawCommitApiSha) ? rawCommitApiSha : '';
+  // Reject malformed non-empty Commit API SHA immediately BEFORE any fallback branch (R3-03)
+  if (rawCommitApiSha && !commitApiSha) {
+    throw new Error('远端返回的提交 SHA 格式无效，无法确认更新目标');
+  }
+  const rawLsRemoteSha = (input.lsRemoteSha || '').trim();
+  const lsRemoteSha = SHA40_RE.test(rawLsRemoteSha) ? rawLsRemoteSha : '';
+  const pinnedPkgVersion = (input.pinnedPkgVersion || '').trim();
+  const rawBranchPkgVersion = (input.rawBranchPkgVersion || '').trim();
+  const parsedManifest = input.manifest || null;
+
+  let latestCommit = '';
+  let latestVersion = '';
+  let latestCommitMessage = (input.commitApiMessage || '').split(/\r?\n/, 1)[0].trim();
+  let latestCommitDate = input.commitApiDate || '';
+  let targetFromManifest = false;
+
+  const resolveFixedShaVersion = (sha: string): string => {
+    if (pinnedPkgVersion) return pinnedPkgVersion;
+    const mSha = (parsedManifest?.commitSha || '').trim();
+    const mVer = (parsedManifest?.version || '').trim();
+    if (mSha && mSha.toLowerCase() === sha.toLowerCase() && mVer) {
+      return mVer;
+    }
+    return '';
+  };
+
+  if (commitApiSha) {
+    latestCommit = commitApiSha;
+    latestVersion = resolveFixedShaVersion(latestCommit);
+    if (!latestVersion) {
+      throw new Error(
+        `无法确认目标提交 ${latestCommit.slice(0, 7)} 对应的版本号（固定提交 package.json 获取失败），为防止版本与提交错配已暂停更新，请稍后重试`
+      );
+    }
+  } else if (lsRemoteSha) {
+    latestCommit = lsRemoteSha;
+    latestVersion = resolveFixedShaVersion(latestCommit);
+    if (
+      parsedManifest &&
+      (parsedManifest.commitSha || '').trim().toLowerCase() === latestCommit.toLowerCase()
+    ) {
+      if (!latestCommitMessage && parsedManifest.commitMessage) {
+        latestCommitMessage = String(parsedManifest.commitMessage).split(/\r?\n/, 1)[0].trim();
+      }
+      if (!latestCommitDate && parsedManifest.commitDate) {
+        latestCommitDate = String(parsedManifest.commitDate);
+      }
+    }
+    if (!latestVersion) {
+      throw new Error(
+        `无法确认目标提交 ${latestCommit.slice(0, 7)} 对应的版本号（固定提交 package.json 获取失败），为防止版本与提交错配已暂停更新，请稍后重试`
+      );
+    }
+  } else if (parsedManifest) {
+    const manifestSha = (parsedManifest.commitSha || '').trim();
+    const manifestVer = (parsedManifest.version || '').trim();
+    if (SHA40_RE.test(manifestSha) && manifestVer) {
+      if (rawBranchPkgVersion && compareSemver(rawBranchPkgVersion, manifestVer) > 0) {
+        throw new Error(
+          `GitHub API 触发限流，检测到新版本 v${rawBranchPkgVersion}，但最新预编译发布清单仍为 v${manifestVer}；为防止版本错配或降级已暂停更新，请稍后重试或配置 GITHUB_TOKEN`
+        );
+      }
+      targetFromManifest = true;
+      latestCommit = manifestSha;
+      latestVersion = manifestVer;
+      latestCommitMessage = String(parsedManifest.commitMessage || '').split(/\r?\n/, 1)[0].trim();
+      latestCommitDate = String(parsedManifest.commitDate || '');
+    }
+  }
+
+  if (!latestCommit) {
+    const rawErrMsg = redactGithubToken(input.commitApiErrorMessage || '');
+    if (rawErrMsg && isRateLimitedErrorMessage(rawErrMsg)) {
+      throw new Error(
+        `GitHub API 触发匿名限流（60次/小时），且无法确认目标提交版本，请稍后重试或设置环境变量 GITHUB_TOKEN（${rawErrMsg}）`
+      );
+    }
+    throw new Error(rawErrMsg || '无法确认远端最新提交信息');
+  }
+
+  let prebuiltReady = false;
+  if (parsedManifest) {
+    const mSha = (parsedManifest.commitSha || '').trim();
+    const mHash = (parsedManifest.sha256 || '').trim().toLowerCase();
+    const mAsset = (parsedManifest.assetName || '').trim();
+    const mVer = (parsedManifest.version || '').trim();
+    const manifestVersionMatches = !mVer || mVer === latestVersion;
+    if (
+      mSha &&
+      mSha.toLowerCase() === latestCommit.toLowerCase() &&
+      manifestVersionMatches &&
+      /^[a-f0-9]{64}$/.test(mHash) &&
+      /^[a-zA-Z0-9._-]+\.zip$/.test(mAsset)
+    ) {
+      prebuiltReady = true;
+    }
+  }
+
+  return {
+    latestCommit,
+    latestVersion,
+    latestCommitMessage,
+    latestCommitDate,
+    targetFromManifest,
+    prebuiltReady,
+    isDowngradeTarget: compareSemver(latestVersion, currentVersion) < 0,
+  };
+}
+
+/**
+ * Unified server-side update admission gate shared by `startApplyUpdate()` and unit tests.
+ * Refuses unconfigured/errored checks, invalid SHAs, downgrade targets, and no-op up-to-date targets.
+ */
+export function validateUpdateApplyEligibility(check: UpdateCheckResult): void {
+  if (!check.configured) {
+    throw Object.assign(new Error('当前未配置 GitHub 更新源仓库，请先配置仓库后再试。'), {
+      status: 400,
+    });
+  }
+  if (check.error) {
+    throw Object.assign(new Error(redactGithubToken(check.error)), { status: 502 });
+  }
+  if (!check.latestCommit || !SHA40_RE.test(check.latestCommit.trim())) {
+    throw Object.assign(
+      new Error('更新校验失败：未获取到有效的 40 位目标提交 SHA，已拒绝执行更新。'),
+      { status: 409 }
+    );
+  }
+  if (
+    check.isDowngradeTarget ||
+    compareSemver(check.latestVersion || '0.0.0', check.currentVersion || '0.0.0') < 0
+  ) {
+    throw Object.assign(
+      new Error(
+        `安全拦截：拒绝执行降级更新（目标版本 v${check.latestVersion} 低于当前版本 v${check.currentVersion}）。`
+      ),
+      { status: 409 }
+    );
+  }
+  if (!check.hasUpdate) {
+    throw Object.assign(
+      new Error(`当前已是最新版本（v${check.currentVersion}），无需重复执行更新。`),
+      { status: 409 }
+    );
+  }
+}
+
+/**
+ * Verifies an extracted update package's `package.json` version matches the checked target version
+ * and never downgrades the currently installed version.
+ */
+export function verifyExtractedPackageVersion(
+  rootDir: string,
+  expectedVersion: string,
+  currentVersion: string
+): void {
+  const pkgPath = path.join(rootDir, 'package.json');
+  let extractedVersion = '';
+  try {
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+    extractedVersion = typeof parsed.version === 'string' ? parsed.version : '';
+  } catch {
+    throw new UpdaterSecurityError('更新包校验失败：无法读取或解析解压后的 package.json');
+  }
+  if (!extractedVersion || !isStrictPackageSemver(extractedVersion)) {
+    throw new UpdaterSecurityError(
+      `更新包校验失败：解压后的 package.json 版本号无效（${extractedVersion || '空'}）`
+    );
+  }
+  if (compareSemver(extractedVersion, currentVersion) < 0) {
+    throw new UpdaterSecurityError(
+      `安全拦截：更新包实际版本 v${extractedVersion} 低于当前版本 v${currentVersion}，已拒绝降级覆盖`
+    );
+  }
+  if (expectedVersion && extractedVersion !== expectedVersion.trim()) {
+    throw new UpdaterSecurityError(
+      `安全拦截：更新包实际版本 v${extractedVersion} 与预期目标版本 v${expectedVersion} 不一致，已中止覆盖`
+    );
+  }
+}
+
+/**
+ * Verifies the actual `package.json` inside a fetched Git commit BEFORE fast-forward merging,
+ * ensuring HEAD and working tree remain completely untouched on version mismatch or downgrade.
+ */
+export function verifyGitCommitPackageVersion(
+  repoDir: string,
+  commitSha: string,
+  expectedVersion: string,
+  currentVersion: string
+): void {
+  const res = spawnSync('git', ['show', `${commitSha}:package.json`], {
+    cwd: repoDir,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 5_000,
+    env: getUpdaterChildEnv(),
+  });
+  if (res.status !== 0 || !res.stdout) {
+    throw new UpdaterSecurityError(
+      `更新校验失败：无法读取目标提交 ${commitSha.slice(0, 7)} 中的 package.json，已中止合并`
+    );
+  }
+  let commitVersion = '';
+  try {
+    const parsed = JSON.parse(res.stdout) as { version?: unknown };
+    commitVersion = typeof parsed.version === 'string' ? parsed.version : '';
+  } catch {
+    throw new UpdaterSecurityError(
+      `更新校验失败：目标提交 ${commitSha.slice(0, 7)} 中的 package.json 格式无效，已中止合并`
+    );
+  }
+  if (!commitVersion || !isStrictPackageSemver(commitVersion)) {
+    throw new UpdaterSecurityError(
+      `更新校验失败：目标提交 ${commitSha.slice(0, 7)} 的 package.json 版本号无效（${commitVersion || '空'}）`
+    );
+  }
+  if (compareSemver(commitVersion, currentVersion) < 0) {
+    throw new UpdaterSecurityError(
+      `安全拦截：目标提交 ${commitSha.slice(0, 7)} 的实际版本 v${commitVersion} 低于当前版本 v${currentVersion}，已拒绝合并`
+    );
+  }
+  if (expectedVersion && commitVersion !== expectedVersion.trim()) {
+    throw new UpdaterSecurityError(
+      `安全拦截：目标提交 ${commitSha.slice(0, 7)} 的实际版本 v${commitVersion} 与预期目标版本 v${expectedVersion} 不一致，已中止合并`
+    );
+  }
+}
+
+const STRICT_RAW_SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+
+function hasValidPrereleaseIdents(preStr: string | undefined): boolean {
+  if (!preStr) return true;
+  for (const ident of preStr.split('.')) {
+    if (/^\d+$/.test(ident) && ident.length > 1 && ident.startsWith('0')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Strict SemVer 2.0.0 validation for `package.json.version`: rejects `v` prefixes and whitespace.
+ */
+export function isStrictPackageSemver(raw: string): boolean {
+  if (typeof raw !== 'string') return false;
+  const m = raw.match(STRICT_RAW_SEMVER_RE);
+  return Boolean(m && hasValidPrereleaseIdents(m[4]));
+}
+
+/**
+ * Tag-compatible SemVer 2.0.0 validation (allows optional leading `v` for Git release tags).
+ */
+export function isValidSemver(raw: string): boolean {
+  if (typeof raw !== 'string') return false;
+  const normalized = raw.trim().replace(/^v/i, '');
+  return isStrictPackageSemver(normalized);
+}
+
+function parseSemverStrict(raw: string): { core: [bigint, bigint, bigint]; prerelease: string[] } | null {
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.trim().replace(/^v/i, '');
+  const m = normalized.match(STRICT_RAW_SEMVER_RE);
+  if (!m || !hasValidPrereleaseIdents(m[4])) return null;
+  return {
+    core: [BigInt(m[1]), BigInt(m[2]), BigInt(m[3])],
+    prerelease: m[4] ? m[4].split('.') : [],
+  };
+}
+
+export function compareSemver(a: string, b: string): number {
+  const pa = parseSemverStrict(a);
+  const pb = parseSemverStrict(b);
+  if (!pa || !pb) {
+    // Fallback for malformed inputs: never equate invalid string with valid SemVer
+    if (!pa && !pb) return (a || '').trim().localeCompare((b || '').trim());
+    return pa ? 1 : -1;
+  }
+  for (let i = 0; i < 3; i++) {
+    if (pa.core[i] !== pb.core[i]) return pa.core[i] > pb.core[i] ? 1 : -1;
+  }
+  // SemVer 2.0.0: a version without pre-release has higher precedence than one with pre-release
+  if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return 0;
+  if (pa.prerelease.length === 0) return 1;
+  if (pb.prerelease.length === 0) return -1;
+  const maxPre = Math.max(pa.prerelease.length, pb.prerelease.length);
+  for (let i = 0; i < maxPre; i++) {
+    const ia = pa.prerelease[i];
+    const ib = pb.prerelease[i];
+    if (ia === undefined) return -1;
+    if (ib === undefined) return 1;
+    if (ia === ib) continue;
+    const numA = /^\d+$/.test(ia);
+    const numB = /^\d+$/.test(ib);
+    if (numA && numB) {
+      const ba = BigInt(ia);
+      const bb = BigInt(ib);
+      if (ba !== bb) return ba > bb ? 1 : -1;
+    } else if (numA !== numB) {
+      return numA ? -1 : 1;
+    } else {
+      return ia > ib ? 1 : -1;
+    }
   }
   return 0;
 }
@@ -268,58 +739,220 @@ function resolveCurlExe(): string {
   return 'curl';
 }
 
-function getProxyAwareEnv(): NodeJS.ProcessEnv {
+export function getUpdaterChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const merged: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    ...resolveSystemProxyEnv(baseEnv),
+  };
+  // Case-insensitively strip GitHub auth tokens from ALL updater child process environments
+  // (git/curl/pnpm/npm/lifecycle scripts); HTTP GitHub API auth is sent strictly via
+  // in-process fetch header or curl stdin (`-K -`).
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(merged)) {
+    if (/^(?:github_token|gh_token)$/i.test(k)) continue;
+    env[k] = v;
+  }
+  return env;
+}
+
+export function createLineBufferedLogSink(
+  onLine: (line: string) => void,
+  transformLine?: (line: string) => string
+): {
+  push: (chunk: string) => void;
+  flush: () => void;
+} {
+  let pending = '';
+  const emit = (rawLine: string) => {
+    const transformed = transformLine ? transformLine(rawLine) : rawLine;
+    const clean = transformed.trim();
+    if (clean) onLine(clean);
+  };
   return {
-    ...process.env,
-    ...resolveSystemProxyEnv(),
+    push(chunk: string) {
+      if (!chunk) return;
+      pending += chunk;
+      const lines = pending.split(/\r?\n/);
+      pending = lines.pop() ?? '';
+      for (const line of lines) {
+        emit(line);
+      }
+      // Redact BEFORE slicing unbounded single-line output so a secret spanning the 8KB boundary is never leaked!
+      if (pending.length > 8_192) {
+        const safePending = transformLine ? transformLine(pending) : pending;
+        if (safePending.length > 8_192) {
+          const flushed = safePending.slice(0, safePending.length - 512);
+          pending = safePending.slice(-512);
+          emit(flushed);
+        } else {
+          pending = safePending;
+        }
+      }
+    },
+    flush() {
+      const rest = pending;
+      pending = '';
+      if (rest) emit(rest);
+    },
   };
 }
 
-async function httpGetText(url: string, accept = 'application/vnd.github+json'): Promise<string> {
+function resolveGithubAuthToken(): string {
+  const token = (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim();
+  return token && !/[\r\n]/.test(token) ? token : '';
+}
+
+export function redactGithubToken(text: string): string {
+  if (!text) return '';
+  let out = text.replace(/(Authorization\s*:\s*Bearer\s+)[^\s"'`]+/gi, '$1[REDACTED]');
+  const token = resolveGithubAuthToken();
+  if (token) {
+    out = out.split(token).join('[REDACTED]');
+  }
+  return out;
+}
+
+function isRateLimitedErrorMessage(msg: string): boolean {
+  return /\b(?:403|429)\b|rate limit/i.test(msg);
+}
+
+function runCurlTextViaStdinConfig(
+  curl: string,
+  url: string,
+  accept: string,
+  ghToken: string
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const args = [
+      '-fsSL',
+      '--connect-timeout',
+      '10',
+      '--max-time',
+      '20',
+      '-H',
+      `Accept: ${accept}`,
+      '-H',
+      'User-Agent: codeup-auto-updater',
+    ];
+    if (ghToken) {
+      // Pass Authorization via stdin config (`-K -`) so the token NEVER appears in OS argv or error messages
+      args.push('-K', '-');
+    }
+    args.push(url);
+    const child = spawn(curl, args, {
+      windowsHide: true,
+      env: getUpdaterChildEnv(),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      killChildProcessTree(child);
+      reject(new Error('网络请求超时（curl）'));
+    }, 25_000);
+    timer.unref?.();
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      if (stdout.length < 4 * 1024 * 1024) stdout += chunk;
+    });
+    child.stderr?.on('data', (chunk: string) => {
+      if (stderr.length < 16_384) stderr += chunk;
+    });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error(redactGithubToken(err.message || 'curl 启动失败')));
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve(stdout);
+      } else {
+        reject(new Error(redactGithubToken(stderr.trim() || `curl 退出码 ${code ?? 1}`)));
+      }
+    });
+    child.stdin?.on('error', () => {
+      // ignore EPIPE if curl exits before reading stdin config
+    });
+    if (ghToken) {
+      const escapedToken = ghToken.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      child.stdin?.end(`header = "Authorization: Bearer ${escapedToken}"\n`);
+    } else {
+      child.stdin?.end();
+    }
+  });
+}
+
+async function fetchTextDirect(url: string, accept: string, ghToken: string): Promise<string> {
+  const headers: Record<string, string> = {
+    Accept: accept,
+    'User-Agent': 'codeup-auto-updater',
+  };
+  if (ghToken) {
+    headers.Authorization = `Bearer ${ghToken}`;
+  }
+  const res = await fetch(url, {
+    headers,
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) {
+    const remaining = res.headers.get('x-ratelimit-remaining');
+    const rateHint =
+      (res.status === 403 || res.status === 429) && remaining === '0'
+        ? '（GitHub API 匿名限流已耗尽）'
+        : '';
+    throw new Error(`HTTP ${res.status} ${res.statusText}${rateHint}`);
+  }
+  return await res.text();
+}
+
+export async function httpGetText(
+  url: string,
+  accept = 'application/vnd.github+json',
+  opts?: {
+    /** Optional test-only curl fallback injection (defaults to `runCurlTextViaStdinConfig`). */
+    curlTextFn?: (url: string, accept: string, ghToken: string) => Promise<string>;
+  }
+): Promise<string> {
   const curl = resolveCurlExe();
-  try {
-    const { stdout } = await execFileAsync(
-      curl,
-      [
-        '-fsSL',
-        '--connect-timeout',
-        '10',
-        '--max-time',
-        '20',
-        '-H',
-        `Accept: ${accept}`,
-        '-H',
-        'User-Agent: codeup-auto-updater',
-        url,
-      ],
-      {
-        timeout: 25_000,
-        maxBuffer: 4 * 1024 * 1024,
-        windowsHide: true,
-        env: getProxyAwareEnv(),
-      }
-    );
-    return stdout;
-  } catch (curlErr) {
-    // Fallback to Node fetch when curl is unavailable or fails
+  const runCurl = opts?.curlTextFn
+    ? (u: string, a: string, t: string) => opts.curlTextFn!(u, a, t)
+    : (u: string, a: string, t: string) => runCurlTextViaStdinConfig(curl, u, a, t);
+  const isGithubApi = /^https:\/\/api\.github\.com\//i.test(url);
+  const ghToken = isGithubApi ? resolveGithubAuthToken() : '';
+
+  // When a GitHub token is present, prefer in-process Node `fetch` FIRST so credentials never touch
+  // external process arguments; fall back to curl with stdin `-K -` (still never in argv).
+  if (ghToken) {
     try {
-      const res = await fetch(url, {
-        headers: {
-          Accept: accept,
-          'User-Agent': 'codeup-auto-updater',
-        },
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status} ${res.statusText}`);
+      return await fetchTextDirect(url, accept, ghToken);
+    } catch (fetchErr) {
+      try {
+        return await runCurl(url, accept, ghToken);
+      } catch (curlErr) {
+        const fetchMsg = redactGithubToken(fetchErr instanceof Error ? fetchErr.message : String(fetchErr));
+        const curlMsg = redactGithubToken(curlErr instanceof Error ? curlErr.message : String(curlErr));
+        throw new Error(isRateLimitedErrorMessage(fetchMsg) ? fetchMsg : curlMsg || fetchMsg || '网络请求失败');
       }
-      return await res.text();
-    } catch {
-      const msg =
-        curlErr instanceof Error
-          ? ((curlErr as { stderr?: string }).stderr || curlErr.message).trim()
-          : String(curlErr);
-      throw new Error(msg || '网络请求失败');
+    }
+  }
+
+  try {
+    return await runCurl(url, accept, '');
+  } catch (curlErr) {
+    try {
+      return await fetchTextDirect(url, accept, '');
+    } catch (fetchErr) {
+      const fetchMsg = redactGithubToken(fetchErr instanceof Error ? fetchErr.message : String(fetchErr));
+      const curlMsg = redactGithubToken(curlErr instanceof Error ? curlErr.message : String(curlErr));
+      throw new Error(isRateLimitedErrorMessage(fetchMsg) ? fetchMsg : curlMsg || fetchMsg || '网络请求失败');
     }
   }
 }
@@ -443,7 +1076,7 @@ async function httpDownloadFile(
       {
         timeout: 130_000,
         windowsHide: true,
-        env: getProxyAwareEnv(),
+        env: getUpdaterChildEnv(),
       }
     );
     if (!fs.existsSync(destFile)) {
@@ -509,7 +1142,7 @@ export function getLocalInstallInfo(): {
   const releaseMeta = readReleaseMeta();
   const isGit = fs.existsSync(path.join(ROOT_DIR, '.git'));
 
-  const repoFromOrigin = isGit ? parseGithubRepoFromUrl(runGitSyncQuiet(['remote', 'get-url', 'origin'])) : '';
+  const repoFromOrigin = isGit ? parseStrictGithubRemoteRepo(runGitSyncQuiet(['remote', 'get-url', 'origin'])) : '';
   const repoFromPkg =
     parseGithubRepoFromUrl(pkg.update?.githubRepo) ||
     parseGithubRepoFromUrl(typeof pkg.repository === 'string' ? pkg.repository : pkg.repository?.url);
@@ -591,8 +1224,12 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
       const latestReleaseApiUrl = `https://api.github.com/repos/${local.githubRepo}/releases/latest`;
       const floatingManifestUrl = `https://github.com/${local.githubRepo}/releases/latest/download/release-manifest.json`;
 
+      let commitApiErr: unknown = null;
       const [commitRaw, pkgRaw, latestReleaseRaw] = await Promise.all([
-        httpGetText(commitApiUrl),
+        httpGetText(commitApiUrl).catch((err) => {
+          commitApiErr = err;
+          return '';
+        }),
         httpGetText(rawPkgUrl, 'application/json').catch(() => ''),
         httpGetText(latestReleaseApiUrl).catch(() => ''),
       ]);
@@ -620,60 +1257,114 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
       const manifestUrl = pinnedAssetUrls.get('release-manifest.json') || floatingManifestUrl;
       const manifestRaw = await httpGetText(manifestUrl, 'application/json').catch(() => '');
 
-      const commitJson = JSON.parse(commitRaw) as {
+      let parsedManifest: PrebuiltReleaseManifest | null = null;
+      if (manifestRaw) {
+        try {
+          parsedManifest = JSON.parse(manifestRaw) as PrebuiltReleaseManifest;
+        } catch {
+          parsedManifest = null;
+        }
+      }
+
+      let commitJson: {
         sha?: string;
         html_url?: string;
         commit?: {
           message?: string;
           author?: { name?: string; date?: string };
         };
-      };
+      } = {};
+      if (commitRaw) {
+        commitJson = JSON.parse(commitRaw);
+      }
 
-      const latestCommit = (commitJson.sha || '').trim();
-      const latestCommitShort = latestCommit.slice(0, 7);
-      const latestCommitMessage = (commitJson.commit?.message || '').split(/\r?\n/, 1)[0].trim();
-      const latestCommitDate = commitJson.commit?.author?.date || '';
+      const commitApiSha = (commitJson.sha || '').trim();
+      const commitApiMessage = (commitJson.commit?.message || '').split(/\r?\n/, 1)[0].trim();
+      const commitApiDate = commitJson.commit?.author?.date || '';
       const latestAuthor = commitJson.commit?.author?.name || '';
 
-      let latestVersion = local.currentVersion;
+      let rawBranchPkgVersion = '';
       if (pkgRaw) {
         try {
           const remotePkg = JSON.parse(pkgRaw) as { version?: string };
-          if (remotePkg.version) latestVersion = remotePkg.version.trim();
+          if (remotePkg.version) rawBranchPkgVersion = remotePkg.version.trim();
         } catch {
           // ignore malformed remote package.json
         }
       }
 
-      let prebuiltReady = false;
+      const fetchPinnedPkgVersion = async (sha: string): Promise<string> => {
+        if (!/^[0-9a-f]{40}$/i.test(sha)) return '';
+        const pinnedUrl = `https://raw.githubusercontent.com/${local.githubRepo}/${sha}/package.json`;
+        const raw = await httpGetText(pinnedUrl, 'application/json').catch(() => '');
+        if (!raw) return '';
+        try {
+          const parsed = JSON.parse(raw) as { version?: string };
+          return parsed.version ? parsed.version.trim() : '';
+        } catch {
+          return '';
+        }
+      };
+
+      let lsRemoteSha = '';
+      if (!commitApiSha && local.installMode === 'git') {
+        // Strictly verify local `origin` belongs to `local.githubRepo` BEFORE making ANY Git remote network call (R4-03)
+        const strictOriginRepo = parseStrictGithubRemoteRepo(
+          runGitSyncQuiet(['remote', 'get-url', 'origin'])
+        );
+        if (strictOriginRepo && strictOriginRepo.toLowerCase() === local.githubRepo.toLowerCase()) {
+          const lsRemoteOut = await runGitAsyncQuiet([
+            'ls-remote',
+            'origin',
+            `refs/heads/${local.branch}`,
+          ]);
+          const firstToken = lsRemoteOut.split(/\s+/)[0]?.trim() || '';
+          if (/^[0-9a-f]{40}$/i.test(firstToken)) {
+            lsRemoteSha = firstToken;
+          }
+        }
+      }
+      const candidateShaForPinnedPkg = commitApiSha || lsRemoteSha;
+      const pinnedPkgVersion = candidateShaForPinnedPkg
+        ? await fetchPinnedPkgVersion(candidateShaForPinnedPkg)
+        : '';
+
+      const target = resolveCoherentUpdateTarget({
+        currentVersion: local.currentVersion,
+        commitApiSha,
+        commitApiMessage,
+        commitApiDate,
+        lsRemoteSha,
+        pinnedPkgVersion,
+        rawBranchPkgVersion,
+        manifest: parsedManifest,
+        commitApiErrorMessage:
+          commitApiErr instanceof Error ? commitApiErr.message : String(commitApiErr || ''),
+      });
+
+      const {
+        latestCommit,
+        latestVersion,
+        latestCommitMessage,
+        latestCommitDate,
+        targetFromManifest,
+        prebuiltReady,
+        isDowngradeTarget,
+      } = target;
+      const latestCommitShort = latestCommit.slice(0, 7);
+
       let prebuiltUrl = '';
       let prebuiltSha256 = '';
       let prebuiltSizeBytes = 0;
-      if (manifestRaw) {
-        try {
-          const manifest = JSON.parse(manifestRaw) as PrebuiltReleaseManifest;
-          const mSha = (manifest.commitSha || '').trim();
-          const mHash = (manifest.sha256 || '').trim().toLowerCase();
-          const mAsset = (manifest.assetName || '').trim();
-          if (
-            mSha &&
-            latestCommit &&
-            mSha === latestCommit &&
-            /^[a-f0-9]{64}$/.test(mHash) &&
-            /^[a-zA-Z0-9._-]+\.zip$/.test(mAsset)
-          ) {
-            prebuiltReady = true;
-            prebuiltUrl =
-              pinnedAssetUrls.get(mAsset) ||
-              (pinnedReleaseTag
-                ? `https://github.com/${local.githubRepo}/releases/download/${encodeURIComponent(pinnedReleaseTag)}/${encodeURIComponent(mAsset)}`
-                : `https://github.com/${local.githubRepo}/releases/latest/download/${encodeURIComponent(mAsset)}`);
-            prebuiltSha256 = mHash;
-            prebuiltSizeBytes = Number(manifest.sizeBytes || 0);
-          }
-        } catch {
-          // ignore malformed release manifest
-        }
+      if (prebuiltReady && parsedManifest) {
+        const mAsset = (parsedManifest.assetName || '').trim();
+        prebuiltUrl =
+          pinnedAssetUrls.get(mAsset) ||
+          (pinnedReleaseTag
+            ? `https://github.com/${local.githubRepo}/releases/download/${encodeURIComponent(pinnedReleaseTag)}/${encodeURIComponent(mAsset)}`
+            : `https://github.com/${local.githubRepo}/releases/latest/download/${encodeURIComponent(mAsset)}`);
+        prebuiltSha256 = (parsedManifest.sha256 || '').trim().toLowerCase();
+        prebuiltSizeBytes = Number(parsedManifest.sizeBytes || 0);
       }
 
       let hasUpdate = false;
@@ -682,7 +1373,7 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
       let commits: UpdateCommitItem[] = [];
 
       if (latestCommit && local.currentCommit) {
-        if (latestCommit !== local.currentCommit) {
+        if (latestCommit !== local.currentCommit && !(targetFromManifest && isDowngradeTarget)) {
           try {
             const cmpUrl = `https://api.github.com/repos/${local.githubRepo}/compare/${encodeURIComponent(local.currentCommit)}...${encodeURIComponent(latestCommit)}`;
             const cmpRaw = await httpGetText(cmpUrl);
@@ -702,7 +1393,7 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
             // base=currentCommit, head=latestCommit: ahead_by means remote has new commits for user
             behindCount = Number(cmpJson.ahead_by || 0);
             aheadCount = Number(cmpJson.behind_by || 0);
-            hasUpdate = behindCount > 0;
+            hasUpdate = behindCount > 0 && !isDowngradeTarget;
             if (Array.isArray(cmpJson.commits)) {
               commits = cmpJson.commits
                 .slice(-20)
@@ -720,7 +1411,7 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
                 });
             }
           } catch {
-            // Compare failed (e.g. commit not on remote history) -> fall back to semver + recent commits
+            // Compare failed (e.g. commit not on remote history or rate limited) -> strict semver upgrade only (never downgrade!)
             hasUpdate = compareSemver(latestVersion, local.currentVersion) > 0;
             behindCount = hasUpdate ? 1 : 0;
             if (latestCommit) {
@@ -738,9 +1429,9 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
           }
         }
       } else if (latestCommit) {
-        // Legacy zip install without .codeup-release.json: compare semver, or fetch recent commits
+        // Legacy zip install without .codeup-release.json: compare semver (never downgrade!)
         const verCmp = compareSemver(latestVersion, local.currentVersion);
-        hasUpdate = verCmp > 0 || !local.currentCommit;
+        hasUpdate = verCmp > 0 || (!local.currentCommit && verCmp >= 0);
         behindCount = hasUpdate ? 1 : 0;
         commits = [
           {
@@ -754,8 +1445,15 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
         ];
       }
 
-      const hasPendingRetry = fs.existsSync(UPDATE_PENDING_FILE);
-      if (hasPendingRetry) {
+      const pendingMarker = readPendingUpdateMarker();
+      const hasSafePendingRetry = computePendingRetryAllowsUpdate({
+        pendingMarker,
+        currentVersion: local.currentVersion,
+        latestVersion,
+        latestCommit,
+        isDowngradeTarget,
+      });
+      if (hasSafePendingRetry) {
         hasUpdate = true;
       }
 
@@ -771,6 +1469,7 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
         latestCommitDate,
         latestCommitMessage,
         hasUpdate,
+        isDowngradeTarget,
         aheadCount,
         behindCount,
         commits,
@@ -779,7 +1478,7 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
       cachedCheck = result;
       return result;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = redactGithubToken(err instanceof Error ? err.message : String(err));
       const result: UpdateCheckResult = {
         ...baseResult,
         checkedAt: Date.now(),
@@ -839,27 +1538,31 @@ function runCommandStreaming(
       shell: Boolean(options.shell),
       detached: !isWin,
       windowsHide: shouldHideChildWindow(),
-      env: options.env || process.env,
+      env: options.env || getUpdaterChildEnv(),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    let tail = '';
+    const recentRedactedLines: string[] = [];
     let settled = false;
     let timedOut = false;
     let forceRejectTimer: NodeJS.Timeout | null = null;
-    const onData = (text: string) => {
-      tail = (tail + text).slice(-2000);
-      for (const line of text.split(/\r?\n/)) {
-        const clean = line.trim();
-        if (clean) appendLog(clean);
+    const recordRedactedLine = (safeLine: string) => {
+      appendLog(safeLine);
+      recentRedactedLines.push(safeLine.slice(-600));
+      if (recentRedactedLines.length > 10) {
+        recentRedactedLines.shift();
       }
     };
-    child.stdout.setEncoding('utf8').on('data', onData);
-    child.stderr.setEncoding('utf8').on('data', onData);
+    const stdoutSink = createLineBufferedLogSink(recordRedactedLine, redactGithubToken);
+    const stderrSink = createLineBufferedLogSink(recordRedactedLine, redactGithubToken);
+    child.stdout.setEncoding('utf8').on('data', (text: string) => stdoutSink.push(text));
+    child.stderr.setEncoding('utf8').on('data', (text: string) => stderrSink.push(text));
 
     const timeoutMsg = `命令超时（${Math.round((options.timeoutMs || 180_000) / 1000)}s）：${command} ${args.join(' ')}`;
     const finish = (err?: Error) => {
       if (settled) return;
       settled = true;
+      stdoutSink.flush();
+      stderrSink.flush();
       clearTimeout(timer);
       if (forceRejectTimer) clearTimeout(forceRejectTimer);
       if (err) reject(err);
@@ -874,16 +1577,18 @@ function runCommandStreaming(
     }, options.timeoutMs || 180_000);
 
     child.on('error', (err) => {
-      finish(err);
+      finish(new Error(redactGithubToken(err.message || String(err))));
     });
     child.on('close', (code) => {
+      stdoutSink.flush();
+      stderrSink.flush();
       if (timedOut) {
         finish(new Error(timeoutMsg));
       } else if (code === 0) {
         finish();
       } else {
         finish(
-          new Error(`命令退出码 ${code}：${tail.split(/\r?\n/).filter(Boolean).slice(-3).join(' | ')}`)
+          new Error(`命令退出码 ${code}：${recentRedactedLines.slice(-3).join(' | ')}`)
         );
       }
     });
@@ -1217,8 +1922,12 @@ async function applyPrebuiltReleaseZip(
       ) {
         throw new Error('预编译包校验失败：缺少核心 package.json 文件');
       }
+      verifyExtractedPackageVersion(extractedRoot, check.latestVersion, check.currentVersion);
       applyArchiveDirectory(extractedRoot, true);
     } else {
+      if (fs.existsSync(path.join(extractedRoot, 'package.json'))) {
+        verifyExtractedPackageVersion(extractedRoot, check.latestVersion, check.currentVersion);
+      }
       syncDirectoryTree(serverDist, path.join(ROOT_DIR, 'server', 'dist'), true);
       syncDirectoryTree(webDist, path.join(ROOT_DIR, 'web', 'dist'), true);
     }
@@ -1257,6 +1966,7 @@ async function applyArchiveUpdate(check: UpdateCheckResult): Promise<void> {
     ) {
       throw new Error('更新包校验失败：缺少核心 package.json 文件');
     }
+    verifyExtractedPackageVersion(extractedRoot, check.latestVersion, check.currentVersion);
 
     applyArchiveDirectory(extractedRoot, false);
   } finally {
@@ -1269,7 +1979,12 @@ async function applyArchiveUpdate(check: UpdateCheckResult): Promise<void> {
 }
 
 async function applyGitUpdate(check: UpdateCheckResult): Promise<void> {
-  setPhase('downloading', `正在从远端拉取 Git 更新（origin/${check.branch}）...`);
+  if (!check.latestCommit || !SHA40_RE.test(check.latestCommit)) {
+    throw new Error('更新校验失败：目标提交 SHA 无效，已拒绝执行 Git 更新。');
+  }
+  const targetSha = check.latestCommit.trim();
+  verifyGitOriginMatchesTargetRepo(runGitSyncQuiet(['remote', 'get-url', 'origin']), check.githubRepo);
+  setPhase('downloading', `正在从远端拉取 Git 更新（origin/${check.branch} · ${targetSha.slice(0, 7)}）...`);
   const currentBranch = runGitSyncQuiet(['symbolic-ref', '--short', 'HEAD']);
   if (!currentBranch || currentBranch !== check.branch) {
     throw new Error(
@@ -1287,22 +2002,57 @@ async function applyGitUpdate(check: UpdateCheckResult): Promise<void> {
     );
   }
 
-  const env = getProxyAwareEnv();
+  const env = getUpdaterChildEnv();
   await runCommandStreaming('git', ['fetch', 'origin', check.branch], {
     cwd: ROOT_DIR,
     env,
     timeoutMs: 60_000,
   });
+  if (runGitSyncQuiet(['cat-file', '-t', targetSha]) !== 'commit') {
+    await runCommandStreaming('git', ['fetch', 'origin', targetSha], {
+      cwd: ROOT_DIR,
+      env,
+      timeoutMs: 60_000,
+    }).catch(() => {});
+  }
+  if (runGitSyncQuiet(['cat-file', '-t', targetSha]) !== 'commit') {
+    throw new Error(
+      `安全拦截：远端未找到已校验的目标提交 ${targetSha.slice(0, 7)}，请重新检查更新后再试。`
+    );
+  }
+  const ancestorRes = spawnSync('git', ['merge-base', '--is-ancestor', 'HEAD', targetSha], {
+    cwd: ROOT_DIR,
+    windowsHide: true,
+    timeout: 5_000,
+    env,
+  });
+  if (ancestorRes.status !== 0) {
+    throw new Error(
+      `安全拦截：本地 HEAD 无法快进至已校验目标提交 ${targetSha.slice(0, 7)}（存在分叉或目标落后），已中止自动更新。`
+    );
+  }
+  // Verify the actual `package.json` inside `targetSha` BEFORE modifying HEAD or working tree (R3-05)
+  verifyGitCommitPackageVersion(ROOT_DIR, targetSha, check.latestVersion, check.currentVersion);
 
-  setPhase('applying', `正在快进合并 origin/${check.branch}...`);
-  await runCommandStreaming('git', ['pull', '--ff-only', 'origin', check.branch], {
+  setPhase('applying', `正在快进合并已校验提交 ${targetSha.slice(0, 7)}...`);
+  await runCommandStreaming('git', ['merge', '--ff-only', targetSha], {
     cwd: ROOT_DIR,
     env,
     timeoutMs: 60_000,
   });
+  const mergedHead = runGitSyncQuiet(['rev-parse', 'HEAD']);
+  if (!mergedHead || mergedHead.toLowerCase() !== targetSha.toLowerCase()) {
+    throw new Error(
+      `安全拦截：合并后实际 HEAD（${mergedHead.slice(0, 7) || '未知'}）与目标提交 ${targetSha.slice(0, 7)} 不一致，已中止更新。`
+    );
+  }
+  verifyExtractedPackageVersion(ROOT_DIR, check.latestVersion, check.currentVersion);
 }
 
-export async function startApplyUpdate(): Promise<UpdateJobState> {
+export async function startApplyUpdate(opts?: {
+  /** Optional test-only update check dependency injection (defaults to `checkForUpdates`). */
+  checkFn?: (force: boolean) => Promise<UpdateCheckResult>;
+}): Promise<UpdateJobState> {
   if (isUpdateInProgress()) {
     throw Object.assign(new Error('已有更新任务正在进行中，请稍候...'), { status: 409 });
   }
@@ -1328,21 +2078,18 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
   updateJob.finishedAt = null;
   setPhase('checking', '正在校验 GitHub 最新版本信息...');
 
-  const check = await checkForUpdates(true);
-  if (!check.configured) {
-    const err = '当前未配置 GitHub 更新源仓库，请先配置仓库后再试。';
+  const runCheckFn = opts?.checkFn || checkForUpdates;
+  let check: UpdateCheckResult;
+  try {
+    check = await runCheckFn(true);
+    validateUpdateApplyEligibility(check);
+  } catch (eligErr) {
+    const msg = redactGithubToken(eligErr instanceof Error ? eligErr.message : String(eligErr));
     updateJob.phase = 'failed';
-    updateJob.error = err;
-    updateJob.message = err;
+    updateJob.error = msg;
+    updateJob.message = msg;
     updateJob.finishedAt = Date.now();
-    throw Object.assign(new Error(err), { status: 400 });
-  }
-  if (check.error) {
-    updateJob.phase = 'failed';
-    updateJob.error = check.error;
-    updateJob.message = check.error;
-    updateJob.finishedAt = Date.now();
-    throw Object.assign(new Error(check.error), { status: 502 });
+    throw eligErr;
   }
 
   updateJob.targetVersion = check.latestVersion;
@@ -1366,6 +2113,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
             {
               startedAt: new Date().toISOString(),
               targetCommit: check.latestCommit,
+              targetVersion: check.latestVersion,
               installMode: check.installMode,
             },
             null,
@@ -1380,7 +2128,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
       if (check.installMode === 'git') {
         await applyGitUpdate(check);
         const pulledHead = runGitSyncQuiet(['rev-parse', 'HEAD']);
-        if (check.prebuiltReady && pulledHead && pulledHead === check.latestCommit) {
+        if (check.prebuiltReady && pulledHead && pulledHead.toLowerCase() === check.latestCommit.toLowerCase()) {
           try {
             prebuiltApplied = await applyPrebuiltReleaseZip(check, 'dist-only');
           } catch (prebuiltErr) {
@@ -1388,8 +2136,10 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
             const detail = prebuiltErr instanceof Error ? prebuiltErr.message : String(prebuiltErr);
             appendLog(`预编译包下载/校验失败（${detail}），自动回退为本机 pnpm build...`);
           }
-        } else if (check.prebuiltReady && pulledHead && pulledHead !== check.latestCommit) {
-          appendLog('检测到远端存在比预编译包更新的提交，将直接执行本机 pnpm build 以确保产物一致...');
+        } else if (check.prebuiltReady && pulledHead && pulledHead.toLowerCase() !== check.latestCommit.toLowerCase()) {
+          throw new Error(
+            `安全拦截：当前 HEAD（${pulledHead.slice(0, 7)}）与目标提交（${check.latestCommitShort}）不一致，已中止构建`
+          );
         }
       } else if (check.prebuiltReady) {
         try {
@@ -1427,7 +2177,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
             {
               cwd: path.join(ROOT_DIR, 'server'),
               shell: npm.shell,
-              env: getProxyAwareEnv(),
+              env: getUpdaterChildEnv(),
               timeoutMs: 180_000,
             }
           );
@@ -1452,7 +2202,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
             cwd: ROOT_DIR,
             shell: pnpm.shell,
             env: {
-              ...getProxyAwareEnv(),
+              ...getUpdaterChildEnv(),
               npm_config_strict_dep_builds: 'false',
             },
             timeoutMs: 240_000,
@@ -1466,7 +2216,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
           await runCommandStreaming(pnpm.command, [...pnpm.prefixArgs, 'build'], {
             cwd: ROOT_DIR,
             shell: pnpm.shell,
-            env: getProxyAwareEnv(),
+            env: getUpdaterChildEnv(),
             timeoutMs: 240_000,
           });
         }
@@ -1535,7 +2285,7 @@ export async function startApplyUpdate(): Promise<UpdateJobState> {
         updateJob.finishedAt = Date.now();
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = redactGithubToken(err instanceof Error ? err.message : String(err));
       updateJob.phase = 'failed';
       updateJob.error = msg;
       updateJob.message = `更新失败：${msg}`;

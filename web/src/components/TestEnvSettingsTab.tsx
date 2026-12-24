@@ -727,21 +727,31 @@ export function TestEnvSettingsTab({
                 </button>
               </div>
               {storageRows.map((row, idx) => (
-                <div key={row.id || idx} className="space-y-1">
-                  <div className="grid grid-cols-[112px_minmax(0,1fr)_minmax(0,1.4fr)_28px] gap-1.5 items-center">
-                    <select
-                      value={row.storage}
-                      onChange={(e) =>
-                        handleUpdateStorageRow(idx, {
-                          storage: e.target.value as TestStorageKind,
-                        })
-                      }
-                      className="h-7.5 rounded-md border border-[#E4E4E7] bg-[#FAFAFA] px-1.5 text-[11px] font-mono text-[#111113]"
-                    >
-                      <option value="localStorage">localStorage</option>
-                      <option value="sessionStorage">sessionStorage</option>
-                      <option value="cookie">cookie</option>
-                    </select>
+                <div key={row.id || idx} className="space-y-1.5 rounded-md border border-[#F4F4F5] sm:border-0 p-2 sm:p-0 bg-[#FAFAFA] sm:bg-transparent">
+                  <div className="grid grid-cols-1 sm:grid-cols-[112px_minmax(0,1fr)_minmax(0,1.4fr)_28px] gap-1.5 items-center">
+                    <div className="flex items-center gap-1.5 sm:contents">
+                      <select
+                        value={row.storage}
+                        onChange={(e) =>
+                          handleUpdateStorageRow(idx, {
+                            storage: e.target.value as TestStorageKind,
+                          })
+                        }
+                        className="flex-1 sm:flex-none h-7.5 rounded-md border border-[#E4E4E7] bg-white sm:bg-[#FAFAFA] px-1.5 text-[11px] font-mono text-[#111113]"
+                      >
+                        <option value="localStorage">localStorage</option>
+                        <option value="sessionStorage">sessionStorage</option>
+                        <option value="cookie">cookie</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveStorageRow(idx)}
+                        className="sm:hidden h-7.5 w-7.5 rounded-md border border-[#E4E4E7] bg-white hover:bg-rose-50 text-[#71717A] hover:text-rose-600 inline-flex items-center justify-center cursor-pointer shrink-0"
+                        title="删除此项"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                     <input
                       type="text"
                       value={row.key}
@@ -763,7 +773,7 @@ export function TestEnvSettingsTab({
                     <button
                       type="button"
                       onClick={() => handleRemoveStorageRow(idx)}
-                      className="h-7.5 w-7 inline-flex items-center justify-center rounded-md text-[#71717A] hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                      className="hidden sm:inline-flex h-7.5 w-7 items-center justify-center rounded-md text-[#71717A] hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
                       title="移除此项"
                     >
                       <Trash2 className="w-3.5 h-3.5" />

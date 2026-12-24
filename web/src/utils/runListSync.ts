@@ -317,3 +317,57 @@ export function pickInitialBugScreenshots(
   }
   return picked;
 }
+
+export interface RescannedBugScreenshotsResult {
+  nextSelectedPaths: string[];
+  newShotsCount: number;
+  removedSelectedCount: number;
+  changedSelectedNames: string[];
+}
+
+/**
+ * Reconcile user's manual screenshot selection on manual "重新扫描":
+ * - Preserves every still-existing, embeddable screenshot the user kept checked (NEVER re-checks user-unchecked items).
+ * - Leaves newly discovered screenshots unchecked and reports `newShotsCount`.
+ * - Flags any already-selected screenshot whose `mtime` or `size` changed on disk since the previous scan.
+ */
+export function reconcileRescannedBugScreenshots(params: {
+  prevScreenshots: RunScreenshotItem[];
+  prevSelectedPaths: string[];
+  nextScreenshots: RunScreenshotItem[];
+}): RescannedBugScreenshotsResult {
+  const { prevScreenshots, prevSelectedPaths, nextScreenshots } = params;
+  const prevByPath = new Map(prevScreenshots.map((s) => [s.path, s]));
+  const nextByPath = new Map(nextScreenshots.map((s) => [s.path, s]));
+
+  const nextSelectedPaths: string[] = [];
+  const changedSelectedNames: string[] = [];
+  let removedSelectedCount = 0;
+
+  for (const p of prevSelectedPaths) {
+    const nextShot = nextByPath.get(p);
+    if (!nextShot || !nextShot.canEmbedBase64) {
+      removedSelectedCount += 1;
+      continue;
+    }
+    nextSelectedPaths.push(p);
+    const prevShot = prevByPath.get(p);
+    if (prevShot && (prevShot.mtime !== nextShot.mtime || prevShot.size !== nextShot.size)) {
+      changedSelectedNames.push(nextShot.name);
+    }
+  }
+
+  let newShotsCount = 0;
+  for (const s of nextScreenshots) {
+    if (!prevByPath.has(s.path)) {
+      newShotsCount += 1;
+    }
+  }
+
+  return {
+    nextSelectedPaths,
+    newShotsCount,
+    removedSelectedCount,
+    changedSelectedNames,
+  };
+}

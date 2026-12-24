@@ -1,7 +1,13 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { normalizePathForCompare, RUN_ASSETS_DIR } from '../config.js';
+import { normalizePathForCompare } from '../config.js';
+import {
+  ensureVerifiedRunAssetsSubdir,
+  prepareVerifiedRunAssetFilePath,
+  readVerifiedRunAssetText,
+  resolveVerifiedRunAssetFilePath,
+} from '../run-assets.js';
 import {
   killChildProcessTree,
   removeFileWithRetry,
@@ -117,10 +123,16 @@ export function buildCodexExecArgs(opts: {
 
 export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
   const isWin = process.platform === 'win32';
-  const assetsDir = path.join(RUN_ASSETS_DIR, params.runId);
-  fs.mkdirSync(assetsDir, { recursive: true });
+  const assetsDir = ensureVerifiedRunAssetsSubdir(params.runId);
   const startedAt = Date.now();
-  const lastMsgFile = path.join(assetsDir, `codex-last-${params.turnIndex}-${startedAt}.txt`);
+  const lastMsgFilename = `codex-last-${params.turnIndex}-${startedAt}.txt`;
+  const lastMsgFile = prepareVerifiedRunAssetFilePath(params.runId, lastMsgFilename);
+  const cleanupLastMsgFile = (scheduleRetries = true) => {
+    removeFileWithRetry(lastMsgFile, {
+      scheduleRetries,
+      verifyBeforeUnlink: () => resolveVerifiedRunAssetFilePath(params.runId, lastMsgFilename),
+    });
+  };
   const codexDefaultModel = readCodexConfigDefaults().model;
   const effectiveModel = params.model || codexDefaultModel || 'Codex 默认';
 
@@ -399,9 +411,9 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
       if (buffer.trim()) safeHandleJsonLine(buffer);
       if (stderrBuf.trim()) flushStderrLines(true);
       const exitCode = code ?? 1;
-      if (!aborted && exitCode === 0 && fs.existsSync(lastMsgFile)) {
+      if (!aborted && exitCode === 0) {
         try {
-          const fromFile = fs.readFileSync(lastMsgFile, 'utf8').trim();
+          const fromFile = (readVerifiedRunAssetText(params.runId, lastMsgFilename) || '').trim();
           const normFile = fromFile.replace(/\r\n/g, '\n');
           const normLast = lastSummary.trim().replace(/\r\n/g, '\n');
           if (fromFile && normFile !== normLast) {
@@ -413,9 +425,8 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
           // ignore
         }
       }
-      // Always unlink unconditionally AFTER child exits (even if abort() already tried earlier
-      // before Codex flushed its final output file during shutdown).
-      removeFileWithRetry(lastMsgFile, { scheduleRetries: true });
+      // Always unlink unconditionally AFTER child exits (live-verifying managed dir on every retry).
+      cleanupLastMsgFile(true);
       if (aborted) {
         resolve({ exitCode: 130, summary: lastSummary, error: '已手动中止执行' });
       } else if (stdinErrored) {
@@ -444,7 +455,7 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
     });
 
     child.on('error', (err) => {
-      removeFileWithRetry(lastMsgFile, { scheduleRetries: true });
+      cleanupLastMsgFile(true);
       resolve({ exitCode: 1, summary: lastSummary, error: err.message });
     });
   });
@@ -454,7 +465,7 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
       aborted = true;
       killChildProcessTree(child);
       // Best-effort early cleanup without suppressing final cleanup in `close`.
-      removeFileWithRetry(lastMsgFile, { scheduleRetries: false });
+      cleanupLastMsgFile(false);
     },
     done,
   };

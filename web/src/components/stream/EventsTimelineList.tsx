@@ -22,6 +22,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { RunEventRecord } from '../../types';
+import { copyTextSafe } from '../../utils/clipboard';
 import { MarkdownView } from '../MarkdownView';
 import {
   isIgnorableNoiseEvent,
@@ -98,12 +99,10 @@ const AssistantMessageCard = memo(function AssistantMessageCard({
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(ev.content);
+    const ok = await copyTextSafe(ev.content);
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // ignore
     }
   };
 

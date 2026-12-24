@@ -20,7 +20,9 @@ import {
 } from '../db/index.js';
 import { readEmbeddableRunScreenshots } from '../testing/service.js';
 import { validateOptionalCliArg } from '../runners/context-sync.js';
-import { sanitizeRunForClient } from '../runners/stream-hub.js';
+import { beginExternalWrite } from '../runners/runtime-state.js';
+import { sanitizeRunForClient, sanitizeRunsForClient } from '../runners/stream-hub.js';
+import { isUpdateInProgress } from '../updater/service.js';
 import {
   parseStrictLinkedWorkspacesInput,
   sanitizeLinkedWorkspacePrefs,
@@ -125,6 +127,11 @@ yunxiaoRouter.get('/projects/:projectId/workitems-brief', async (req, res, next)
 });
 
 yunxiaoRouter.post('/bugs', async (req, res, next) => {
+  if (isUpdateInProgress()) {
+    res.status(409).json({ error: '工作台正在执行在线更新，请等待更新完成后再创建云效缺陷' });
+    return;
+  }
+  const releaseExternalWrite = beginExternalWrite();
   try {
     const body = (req.body || {}) as Record<string, unknown>;
     const spaceId = typeof body.spaceId === 'string' ? body.spaceId.trim() : '';
@@ -253,6 +260,8 @@ yunxiaoRouter.post('/bugs', async (req, res, next) => {
       return;
     }
     next(err);
+  } finally {
+    releaseExternalWrite();
   }
 });
 
@@ -275,14 +284,32 @@ yunxiaoRouter.get('/workitems', async (req, res, next) => {
     const allPrefs = listAllWorkitemPrefs();
     const prefsByWorkitem = new Map(allPrefs.map((p) => [p.workitem_id, p]));
 
+    const runsToSanitize: Array<NonNullable<ReturnType<typeof latestRunByWorkitem.get>>> = [];
+    const seenRunIds = new Set<string>();
+    for (const item of result.items) {
+      const lr = latestRunByWorkitem.get(item.id);
+      if (lr && !seenRunIds.has(lr.id)) {
+        seenRunIds.add(lr.id);
+        runsToSanitize.push(lr);
+      }
+      const ltr = latestTestRunByWorkitem.get(item.id);
+      if (ltr && !seenRunIds.has(ltr.id)) {
+        seenRunIds.add(ltr.id);
+        runsToSanitize.push(ltr);
+      }
+    }
+    const sanitizedRunMap = new Map(
+      sanitizeRunsForClient(runsToSanitize).map((r) => [r.id, r])
+    );
+
     const items = result.items.map((item) => {
       const p = prefsByWorkitem.get(item.id);
       const latestRun = latestRunByWorkitem.get(item.id);
       const latestTestRun = latestTestRunByWorkitem.get(item.id);
       return {
         ...item,
-        latestRun: latestRun ? sanitizeRunForClient(latestRun) : null,
-        latestTestRun: latestTestRun ? sanitizeRunForClient(latestTestRun) : null,
+        latestRun: latestRun ? sanitizedRunMap.get(latestRun.id) ?? null : null,
+        latestTestRun: latestTestRun ? sanitizedRunMap.get(latestTestRun.id) ?? null : null,
         cachedRepoId: p?.repo_id || '',
         hasCachedContext: latestRun ? hasRunSupplements(latestRun) : hasPrefsSupplements(p),
       };
@@ -355,14 +382,32 @@ yunxiaoRouter.get('/testhub/repos/:repoId/testcases', async (req, res, next) => 
     const allPrefs = listAllWorkitemPrefs();
     const prefsByWorkitem = new Map(allPrefs.map((p) => [p.workitem_id, p]));
 
+    const tcRunsToSanitize: Array<NonNullable<ReturnType<typeof latestRunByWorkitem.get>>> = [];
+    const seenTcRunIds = new Set<string>();
+    for (const item of result.items) {
+      const lr = latestRunByWorkitem.get(item.workitemId);
+      if (lr && !seenTcRunIds.has(lr.id)) {
+        seenTcRunIds.add(lr.id);
+        tcRunsToSanitize.push(lr);
+      }
+      const ltr = latestTestRunByWorkitem.get(item.workitemId);
+      if (ltr && !seenTcRunIds.has(ltr.id)) {
+        seenTcRunIds.add(ltr.id);
+        tcRunsToSanitize.push(ltr);
+      }
+    }
+    const sanitizedTcRunMap = new Map(
+      sanitizeRunsForClient(tcRunsToSanitize).map((r) => [r.id, r])
+    );
+
     const items = result.items.map((item) => {
       const p = prefsByWorkitem.get(item.workitemId);
       const latestRun = latestRunByWorkitem.get(item.workitemId);
       const latestTestRun = latestTestRunByWorkitem.get(item.workitemId);
       return {
         ...item,
-        latestRun: latestRun ? sanitizeRunForClient(latestRun) : null,
-        latestTestRun: latestTestRun ? sanitizeRunForClient(latestTestRun) : null,
+        latestRun: latestRun ? sanitizedTcRunMap.get(latestRun.id) ?? null : null,
+        latestTestRun: latestTestRun ? sanitizedTcRunMap.get(latestTestRun.id) ?? null : null,
         cachedRepoId: p?.repo_id || '',
         hasCachedContext: latestRun ? hasRunSupplements(latestRun) : hasPrefsSupplements(p),
       };

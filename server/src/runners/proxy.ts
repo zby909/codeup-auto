@@ -20,11 +20,20 @@ function normalizeNoProxy(rawOverride?: string): string {
   return Array.from(new Set([...base, ...parts])).join(',');
 }
 
+function buildMinimalSystemProbeEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (/^(?:github_token|gh_token)$/i.test(k)) continue;
+    env[k] = v;
+  }
+  return env;
+}
+
 function detectWindowsSystemProxy(): Record<string, string> {
   const res = spawnSync(
     'reg.exe',
     ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
-    { encoding: 'utf8', timeout: 2500, windowsHide: true }
+    { encoding: 'utf8', timeout: 2500, windowsHide: true, env: buildMinimalSystemProbeEnv() }
   );
   if (res.status !== 0 || !res.stdout) return {};
 
@@ -79,7 +88,11 @@ function detectWindowsSystemProxy(): Record<string, string> {
 }
 
 function detectMacSystemProxy(): Record<string, string> {
-  const res = spawnSync('scutil', ['--proxy'], { encoding: 'utf8', timeout: 2500 });
+  const res = spawnSync('scutil', ['--proxy'], {
+    encoding: 'utf8',
+    timeout: 2500,
+    env: buildMinimalSystemProbeEnv(),
+  });
   if (res.status !== 0 || !res.stdout) return {};
   const out = res.stdout;
   const readVal = (key: string): string => {
