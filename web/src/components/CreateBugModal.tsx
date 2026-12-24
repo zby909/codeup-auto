@@ -1684,7 +1684,41 @@ export function CreateBugModal({
                         <MarkdownView
                           content={description}
                           runId={run?.id}
-                          onPreviewImg={(url) => setPreviewState({ src: url })}
+                          onPreviewImg={(url) => {
+                            const directIdx = screenshotGallery.findIndex((item) => item.src === url);
+                            if (directIdx >= 0) {
+                              setPreviewState({ src: screenshotGallery[directIdx].src, index: directIdx });
+                              return;
+                            }
+                            try {
+                              const parsed = new URL(url, window.location.origin);
+                              const rawPath = (parsed.searchParams.get('path') || '')
+                                .replace(/\\/g, '/')
+                                .toLowerCase();
+                              if (rawPath) {
+                                const baseName = rawPath.split('/').filter(Boolean).pop() || '';
+                                let matchedIdx = screenshots.findIndex((s) => {
+                                  const norm = s.path.replace(/\\/g, '/').toLowerCase();
+                                  return norm === rawPath || norm.endsWith(`/${rawPath}`);
+                                });
+                                if (matchedIdx < 0 && baseName) {
+                                  matchedIdx = screenshots.findIndex(
+                                    (s) => s.name.toLowerCase() === baseName
+                                  );
+                                }
+                                if (matchedIdx >= 0 && screenshotGallery[matchedIdx]) {
+                                  setPreviewState({
+                                    src: screenshotGallery[matchedIdx].src,
+                                    index: matchedIdx,
+                                  });
+                                  return;
+                                }
+                              }
+                            } catch {
+                              // fallback to standalone preview URL
+                            }
+                            setPreviewState({ src: url });
+                          }}
                         />
                       ) : (
                         <div className="text-[#71717A] italic">（暂无缺陷描述内容）</div>

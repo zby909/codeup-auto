@@ -871,6 +871,7 @@ export interface DiffFileItem {
   status: string;
   additions: number;
   deletions: number;
+  uncommitted?: boolean;
 }
 
 export interface WorktreeDiffResult {

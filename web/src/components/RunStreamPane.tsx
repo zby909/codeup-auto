@@ -932,10 +932,18 @@ const RunComposer = memo(function RunComposer({
         )}
 
         {!isRunning &&
+          Boolean(crossCheckpoint) &&
           (Boolean(crossCheckpoint?.integrityViolation) ||
-            ((run.status === 'failed' || run.status === 'aborted') &&
-              Boolean(run.worktree_path) &&
-              worktreeExists !== false)) && (
+            (Boolean(onResumeCrossReview) &&
+              (run.workspaces && run.workspaces.length > 0
+                ? run.workspaces.some(
+                    (w) =>
+                      w.access === 'write' &&
+                      w.is_git &&
+                      Boolean(w.workspace_mode === 'worktree' ? w.worktree_path : w.worktree_path || w.source_path) &&
+                      !missingWorkspaceIds.includes(w.id)
+                  )
+                : Boolean(run.worktree_path) && worktreeExists !== false))) && (
           <div
             className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 flex-wrap ${
               crossCheckpoint?.integrityViolation

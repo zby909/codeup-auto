@@ -13,6 +13,7 @@ export interface DiffFileItem {
   status: string;
   additions: number;
   deletions: number;
+  uncommitted?: boolean;
 }
 
 export type WorktreeDiffScope = 'full' | 'uncommitted';
@@ -84,6 +85,7 @@ export async function getWorktreeDiff(
   // Parse NUL-delimited `git status --porcelain=v1 -z -uall` losslessly for Chinese/spaces/renames
   const statusLines: string[] = [];
   const untrackedPaths: string[] = [];
+  const uncommittedPathSet = new Set<string>();
   let uncommittedFileCount = 0;
   const rawStatusTokens = statusRes.stdout.split('\0');
   for (let i = 0; i < rawStatusTokens.length; ) {
@@ -94,11 +96,13 @@ export async function getWorktreeDiff(
     const filePath = entry.slice(3);
     if (!filePath) continue;
     uncommittedFileCount++;
+    uncommittedPathSet.add(filePath);
     if (xy === '??') {
       untrackedPaths.push(filePath);
       statusLines.push(`?? ${filePath}`);
     } else if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
       const origPath = rawStatusTokens[i++] || '';
+      if (origPath) uncommittedPathSet.add(origPath);
       statusLines.push(origPath ? `${xy} ${origPath} -> ${filePath}` : `${xy} ${filePath}`);
     } else {
       statusLines.push(`${xy} ${filePath}`);
@@ -308,6 +312,14 @@ export async function getWorktreeDiff(
     netUncommittedFileCount = uncommittedFileCount;
   }
 
+  const annotatedFiles = Array.from(filesMap.values()).map((item) => ({
+    ...item,
+    uncommitted:
+      statusRes.exitCode === 0
+        ? uncommittedPathSet.has(item.path) || Boolean(item.oldPath && uncommittedPathSet.has(item.oldPath))
+        : undefined,
+  }));
+
   return {
     exists: true,
     branchName: branchRes.stdout.trim(),
@@ -316,7 +328,7 @@ export async function getWorktreeDiff(
     commitCountAhead,
     scope,
     ...(effectiveBaseHeadOid ? { baseHeadOid: effectiveBaseHeadOid } : {}),
-    files: Array.from(filesMap.values()),
+    files: annotatedFiles,
     patch,
     statusText,
     fingerprint,

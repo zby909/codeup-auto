@@ -1229,11 +1229,13 @@ export const TaskDetailPane = memo(function TaskDetailPane({
     if (!previewDoc) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         setPreviewDoc(null);
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [previewDoc]);
 
   const flushNotes = (val: string, immediate = false) => {

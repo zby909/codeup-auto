@@ -106,6 +106,7 @@ interface DiffDeliveryPaneProps {
   onManageReviewPrompts?: () => void;
   onSaveReviewPrefs: (workitemId: string, patch: Partial<WorkitemPrefs>) => void;
   onBeforeCrossReview?: () => Promise<void>;
+  onCrossReviewStarted?: (run: RunRecord) => void;
   onResumeCrossReview?: () => Promise<void>;
   onAcknowledgeIntegrity?: () => Promise<void>;
   onRunUpdated: () => Promise<void>;
@@ -132,6 +133,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   onManageReviewPrompts,
   onSaveReviewPrefs,
   onBeforeCrossReview,
+  onCrossReviewStarted,
   onResumeCrossReview,
   onAcknowledgeIntegrity,
   onRunUpdated,
@@ -1339,6 +1341,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         },
         submitting: null,
       });
+      if ((e as { status?: number })?.status === 409) {
+        void onRunUpdated();
+      }
     }
   };
 
@@ -1414,6 +1419,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         mergeResult: { type: 'err', text: msg },
         submitting: null,
       });
+      if ((e as { status?: number })?.status === 409) {
+        void onRunUpdated();
+      }
       return;
     }
     if (shouldRefresh) {
@@ -1528,6 +1536,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         mrResult: { type: 'err', text: e instanceof Error ? e.message : String(e) },
         submitting: null,
       });
+      if ((e as { status?: number })?.status === 409) {
+        void onRunUpdated();
+      }
     }
   };
 
@@ -1547,6 +1558,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         feedback: { type: 'err', text: e instanceof Error ? e.message : String(e) },
         submitting: null,
       });
+      if ((e as { status?: number })?.status === 409) {
+        void onRunUpdated();
+      }
     }
   };
 
@@ -1680,7 +1694,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       const autoFix = dialogueMode !== 'single';
       const untilPass = dialogueMode === 'until-pass';
       const maxFixRounds = untilPass ? 8 : 2;
-      await api.reviewRunDiff(requestRunId, {
+      const reviewRes = await api.reviewRunDiff(requestRunId, {
         runner: reviewRunner,
         model: reviewModel || undefined,
         effort: reviewEffort || undefined,
@@ -1692,11 +1706,17 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         reviewExecutionMode,
       });
       if (activeRunIdRef.current !== requestRunId) return;
+      if (reviewRes?.run) {
+        onCrossReviewStarted?.(reviewRes.run);
+      }
       // Jump straight to Tab 02 so the user watches the live Dual-AI dialogue full-screen with zero duplicate rendering!
       onGoToStream();
     } catch (e) {
       if (activeRunIdRef.current === requestRunId) {
         setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
+        if ((e as { status?: number })?.status === 409) {
+          void onRunUpdated();
+        }
       }
     } finally {
       if (activeRunIdRef.current === requestRunId) {

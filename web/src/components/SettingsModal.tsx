@@ -875,7 +875,6 @@ export function SettingsModal({
               <button
                 type="button"
                 onClick={() => {
-                  onClose();
                   onOpenUpdateModal();
                 }}
                 className={`inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-md border text-[11px] font-medium transition cursor-pointer ${
@@ -1616,7 +1615,6 @@ export function SettingsModal({
                     <button
                       type="button"
                       onClick={() => {
-                        onClose();
                         onOpenHelp('yunxiao');
                       }}
                       className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[#2563EB] text-[11px] font-medium transition cursor-pointer"

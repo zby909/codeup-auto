@@ -196,6 +196,7 @@ export function buildCrossReviewPrompt(input: {
   reviewScope?: ReviewScope;
   reviewExecutionMode?: CrossReviewExecutionMode;
   testEnv?: TestEnvProfileRecord | null;
+  testEnvUpdated?: boolean;
   screenshotsDir?: string;
   hasExistingReviewerSession?: boolean;
   coderBrief?: string;
@@ -222,7 +223,7 @@ export function buildCrossReviewPrompt(input: {
     ? (input.screenshotsDir || '').trim().replace(/\\/g, '/')
     : '';
   const testEnvSection =
-    isVerifyMode && !input.hasExistingReviewerSession
+    isVerifyMode && (!input.hasExistingReviewerSession || input.testEnvUpdated)
       ? buildTestEnvBlock(input.testEnv, { includeSecrets: true })
       : '';
   const userFocus = (input.customPrompt || '').trim();
@@ -533,6 +534,7 @@ export function buildCrossReverifyPrompt(input: {
   reviewScope?: ReviewScope;
   reviewExecutionMode?: CrossReviewExecutionMode;
   testEnv?: TestEnvProfileRecord | null;
+  testEnvUpdated?: boolean;
   screenshotsDir?: string;
   hasExistingReviewerSession?: boolean;
   previousReviewSummary?: string;
@@ -549,7 +551,7 @@ export function buildCrossReverifyPrompt(input: {
     ? (input.screenshotsDir || '').trim().replace(/\\/g, '/')
     : '';
   const testEnvSection =
-    isVerifyMode && !input.hasExistingReviewerSession
+    isVerifyMode && (!input.hasExistingReviewerSession || input.testEnvUpdated)
       ? buildTestEnvBlock(input.testEnv, { includeSecrets: true })
       : '';
   const userFocus = (input.customPrompt || '').trim();

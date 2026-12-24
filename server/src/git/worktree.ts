@@ -570,6 +570,9 @@ export async function createTaskWorktree(
         `${depsPlan.autoReason || '正在独立安装隔离依赖'}，正在 Worktree 中执行 ${pmLabel} 依赖安装（离线缓存优先）...`
       );
       const installRes = await installWorktreeDependencies(worktreePath, { signal: options?.signal });
+      if (installRes.aborted || options?.signal?.aborted) {
+        throw new Error('依赖安装期间任务已中止，已回滚 Worktree');
+      }
       if (installRes.ok && installRes.note) {
         fetchNote += ` · ${installRes.note}`;
       } else if (installRes.warning) {

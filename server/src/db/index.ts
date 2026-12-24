@@ -341,12 +341,7 @@ for (const col of [
   'linked_workspaces_json',
 ] as const) {
   if (!prefCols.has(col)) {
-    const defVal =
-      col === 'linked_workspaces_json'
-        ? "'[]'"
-        : col === 'review_execution_mode'
-          ? "'verify'"
-          : "''";
+    const defVal = col === 'linked_workspaces_json' ? "'[]'" : "''";
     db.exec(`ALTER TABLE workitem_prefs ADD COLUMN ${col} TEXT NOT NULL DEFAULT ${defVal};`);
   }
 }
@@ -2547,7 +2542,7 @@ export function upsertWorkitemPrefs(
     review_effort: patch.review_effort ?? existing?.review_effort ?? '',
     review_dialogue_mode: patch.review_dialogue_mode ?? existing?.review_dialogue_mode ?? '',
     review_execution_mode:
-      patch.review_execution_mode ?? existing?.review_execution_mode ?? 'verify',
+      patch.review_execution_mode ?? existing?.review_execution_mode ?? '',
     review_custom_prompt: patch.review_custom_prompt ?? existing?.review_custom_prompt ?? '',
     user_notes: patch.user_notes ?? existing?.user_notes ?? '',
     user_images: patch.user_images ?? existing?.user_images ?? '[]',

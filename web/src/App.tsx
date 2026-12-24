@@ -866,6 +866,8 @@ export default function App() {
   const deletingRunIdsRef = useRef<Set<string>>(new Set());
   const [deletingTaskIds, setDeletingTaskIds] = useState<string[]>([]);
   const deletingTaskIdsRef = useRef<Set<string>>(new Set());
+  const deletedLocalTaskIdsRef = useRef<Set<string>>(new Set());
+  const resyncActiveRunRef = useRef<(reqRunId: string) => Promise<void>>(async () => {});
   const [updatingStatusIds, setUpdatingStatusIds] = useState<string[]>([]);
   const updatingStatusIdsRef = useRef<Set<string>>(new Set());
   const [uploadingDetailFiles, setUploadingDetailFiles] = useState(false);
@@ -1280,11 +1282,15 @@ export default function App() {
 
   const persistPrefs = useCallback(
     (workitemId: string, patch: PrefsPatch) => {
-      if (!workitemId) return;
+      if (!workitemId || deletedLocalTaskIdsRef.current.has(workitemId)) return;
       if (editsDuringLoadRef.current?.id === workitemId) {
         Object.assign(editsDuringLoadRef.current.patch, patch);
       }
-      void prefsWriter.write(workitemId, patch).catch((error) => setBannerError(error.message));
+      void prefsWriter.write(workitemId, patch).catch((error) => {
+        if (!deletedLocalTaskIdsRef.current.has(workitemId)) {
+          setBannerError(error.message);
+        }
+      });
       if (selectedWorkitemIdRef.current === workitemId) {
         setWorkitemPrefs((prev) => {
           const merged = mergePrefs(prev, patch);
@@ -1590,12 +1596,58 @@ export default function App() {
         );
         const curWid = selectedWorkitemIdRef.current;
         setTaskRuns((prev) => upsertTaskRunList(prev, updated, curWid));
+        const prevActiveRun = activeRunRef.current;
+        const isCurrentActiveRun = prevActiveRun?.id === updated.id || activeRunIdRef.current === updated.id;
         if (curWid === updated.workitem_id && !activeRunIdRef.current) {
           // Cross-tab first session created for this 0-run task -> bind immediately so Tab 01 switches to run scope
           setActiveRunId(updated.id);
           setActiveRun(updated);
         } else {
           setActiveRun((prev) => (prev?.id === updated.id ? updated : prev));
+        }
+        if (isCurrentActiveRun) {
+          const prevCrossState = (prevActiveRun?.cross_state || '').trim();
+          const nextCrossState = (updated.cross_state || '').trim();
+          if (!nextCrossState) {
+            setServerCrossCheckpoint((prev) => (prev?.runId === updated.id ? null : prev));
+          }
+          const prevWsPaths = (prevActiveRun?.workspaces || [])
+            .filter((w) => w.access === 'write')
+            .map((w) => `${w.id}:${w.worktree_path || ''}`)
+            .join('|');
+          const nextWsPaths = (updated.workspaces || [])
+            .filter((w) => w.access === 'write')
+            .map((w) => `${w.id}:${w.worktree_path || ''}`)
+            .join('|');
+          if (updated.workspaces && updated.workspaces.length > 0) {
+            const clearedWorktreeIds = updated.workspaces
+              .filter((w) => w.access === 'write' && w.workspace_mode === 'worktree' && !w.worktree_path)
+              .map((w) => w.id);
+            if (clearedWorktreeIds.length > 0) {
+              setActiveRunWorktreeExists(false);
+              setActiveRunMissingWorkspaceIds((prev) =>
+                Array.from(new Set([...prev, ...clearedWorktreeIds]))
+              );
+            } else if (nextWsPaths !== prevWsPaths) {
+              setActiveRunWorktreeExists(true);
+              setActiveRunMissingWorkspaceIds([]);
+            }
+          } else if (updated.worktree_path && !prevActiveRun?.worktree_path) {
+            setActiveRunWorktreeExists(true);
+            setActiveRunMissingWorkspaceIds([]);
+          } else if (!updated.worktree_path && updated.workspace_mode !== 'direct') {
+            setActiveRunWorktreeExists(false);
+          }
+          // When per-run SSE is idle/closed and cross_state or worktree paths changed from another tab, resync active run cleanly
+          if (
+            prevActiveRun?.id === updated.id &&
+            updated.status !== 'running' &&
+            (prevCrossState !== nextCrossState ||
+              prevWsPaths !== nextWsPaths ||
+              (prevActiveRun.worktree_path || '') !== (updated.worktree_path || ''))
+          ) {
+            void resyncActiveRunRef.current(updated.id);
+          }
         }
         setGlobalRunningIds((prev) => {
           const set = new Set(prev);
@@ -2152,6 +2204,7 @@ export default function App() {
     },
     [applyServerQueue, syncRunSnapshotToLists]
   );
+  resyncActiveRunRef.current = resyncActiveRun;
 
   // Effect 1: Load initial snapshot when activeRunId changes
   useEffect(() => {
@@ -2780,6 +2833,23 @@ export default function App() {
       setNewRunModalOpen(true);
     }
   }, []);
+  const handleOpenUpdateFromSettings = useCallback(() => {
+    if (stashedNewRunDraftRef.current) {
+      stashedNewRunDraftRef.current.reopenOnSettingsClose = false;
+    }
+    setSettingsOpen(false);
+    setFocusPresetsToken(0);
+    setUpdateModalOpen(true);
+  }, []);
+  const handleOpenHelpFromSettings = useCallback((section: HelpGuideSection = 'quickstart') => {
+    if (stashedNewRunDraftRef.current) {
+      stashedNewRunDraftRef.current.reopenOnSettingsClose = false;
+    }
+    setSettingsOpen(false);
+    setFocusPresetsToken(0);
+    setHelpSection(section);
+    setHelpOpen(true);
+  }, []);
   const handleManageQuickPrompts = useCallback(() => {
     setSettingsTab('ai');
     setSettingsPresetGroup(detailRef.current?.isTestcase ? 'testcase' : 'task');
@@ -3041,14 +3111,25 @@ export default function App() {
       const reqWid = selectedWorkitemIdRef.current;
       if (!reqRunId) return;
       await flushActiveContext(reqWid, reqRunId);
-      const res = await api.continueRun(reqRunId, payload);
-      const merged = syncRunSnapshotToLists(res.run);
-      if (activeRunIdRef.current === reqRunId) {
-        if (merged) setActiveRun(merged);
-        if (Array.isArray(res.queue)) applyServerQueue(reqRunId, res.queue);
+      try {
+        const res = await api.continueRun(reqRunId, payload);
+        const merged = syncRunSnapshotToLists(res.run);
+        if (activeRunIdRef.current === reqRunId) {
+          if (merged) setActiveRun(merged);
+          if (Array.isArray(res.queue)) applyServerQueue(reqRunId, res.queue);
+        }
+      } catch (err) {
+        if (
+          activeRunIdRef.current === reqRunId &&
+          (err as { status?: number })?.status === 409 &&
+          (err as { code?: string })?.code !== 'CONTEXT_CONFLICT'
+        ) {
+          void resyncActiveRun(reqRunId);
+        }
+        throw err;
       }
     },
-    [applyServerQueue, flushActiveContext, syncRunSnapshotToLists]
+    [applyServerQueue, flushActiveContext, resyncActiveRun, syncRunSnapshotToLists]
   );
 
   const applyReconciledQueueResponse = useCallback(
@@ -3087,14 +3168,25 @@ export default function App() {
       if (!reqRunId) return;
       const queueBeforeReq = latestQueueSnapshotRef.current;
       await flushActiveContext(reqWid, reqRunId);
-      const res = await api.enqueueRunFollowup(reqRunId, payload);
-      const merged = res.run ? syncRunSnapshotToLists(res.run) : null;
-      if (activeRunIdRef.current === reqRunId) {
-        applyReconciledQueueResponse(reqRunId, res.queue, queueBeforeReq);
-        if (merged) setActiveRun(merged);
+      try {
+        const res = await api.enqueueRunFollowup(reqRunId, payload);
+        const merged = res.run ? syncRunSnapshotToLists(res.run) : null;
+        if (activeRunIdRef.current === reqRunId) {
+          applyReconciledQueueResponse(reqRunId, res.queue, queueBeforeReq);
+          if (merged) setActiveRun(merged);
+        }
+      } catch (err) {
+        if (
+          activeRunIdRef.current === reqRunId &&
+          (err as { status?: number })?.status === 409 &&
+          (err as { code?: string })?.code !== 'CONTEXT_CONFLICT'
+        ) {
+          void resyncActiveRun(reqRunId);
+        }
+        throw err;
       }
     },
-    [applyReconciledQueueResponse, flushActiveContext, syncRunSnapshotToLists]
+    [applyReconciledQueueResponse, flushActiveContext, resyncActiveRun, syncRunSnapshotToLists]
   );
 
   const handleSteerRun = useCallback(
@@ -3112,14 +3204,25 @@ export default function App() {
       if (!reqRunId) return;
       const queueBeforeReq = latestQueueSnapshotRef.current;
       await flushActiveContext(reqWid, reqRunId);
-      const res = await api.steerRun(reqRunId, payload);
-      const merged = syncRunSnapshotToLists(res.run);
-      if (activeRunIdRef.current === reqRunId) {
-        if (merged) setActiveRun(merged);
-        applyReconciledQueueResponse(reqRunId, res.queue, queueBeforeReq);
+      try {
+        const res = await api.steerRun(reqRunId, payload);
+        const merged = syncRunSnapshotToLists(res.run);
+        if (activeRunIdRef.current === reqRunId) {
+          if (merged) setActiveRun(merged);
+          applyReconciledQueueResponse(reqRunId, res.queue, queueBeforeReq);
+        }
+      } catch (err) {
+        if (
+          activeRunIdRef.current === reqRunId &&
+          (err as { status?: number })?.status === 409 &&
+          (err as { code?: string })?.code !== 'CONTEXT_CONFLICT'
+        ) {
+          void resyncActiveRun(reqRunId);
+        }
+        throw err;
       }
     },
-    [applyReconciledQueueResponse, flushActiveContext, syncRunSnapshotToLists]
+    [applyReconciledQueueResponse, flushActiveContext, resyncActiveRun, syncRunSnapshotToLists]
   );
 
   const handleRunQueuedNow = useCallback(
@@ -3426,18 +3529,40 @@ export default function App() {
     setBugModalState({ open: false });
   }, []);
 
+  const handleCrossReviewStarted = useCallback(
+    (startedRun: RunRecord) => {
+      const merged = syncRunSnapshotToLists(startedRun);
+      if (activeRunIdRef.current === startedRun.id) {
+        if (merged) setActiveRun(merged);
+        setServerCrossCheckpoint(null);
+      }
+    },
+    [syncRunSnapshotToLists]
+  );
+
   const handleResumeCrossReview = useCallback(async () => {
     const reqRunId = activeRunIdRef.current;
     const reqWid = selectedWorkitemIdRef.current;
     if (!reqRunId) return;
     await flushActiveContext(reqWid, reqRunId);
-    const res = await api.resumeCrossReview(reqRunId);
-    const merged = syncRunSnapshotToLists(res.run);
-    if (activeRunIdRef.current === reqRunId) {
-      if (merged) setActiveRun(merged);
-      setServerCrossCheckpoint(null);
+    try {
+      const res = await api.resumeCrossReview(reqRunId);
+      const merged = syncRunSnapshotToLists(res.run);
+      if (activeRunIdRef.current === reqRunId) {
+        if (merged) setActiveRun(merged);
+        setServerCrossCheckpoint(null);
+      }
+    } catch (err) {
+      if (
+        activeRunIdRef.current === reqRunId &&
+        (err as { status?: number })?.status === 409 &&
+        (err as { code?: string })?.code !== 'CONTEXT_CONFLICT'
+      ) {
+        void resyncActiveRun(reqRunId);
+      }
+      throw err;
     }
-  }, [flushActiveContext, syncRunSnapshotToLists]);
+  }, [flushActiveContext, resyncActiveRun, syncRunSnapshotToLists]);
 
   const handleAcknowledgeCrossIntegrity = useCallback(async () => {
     const reqRunId = activeRunIdRef.current;
@@ -3582,6 +3707,7 @@ export default function App() {
       }
       if (!scopeKey.startsWith('wi:')) return;
       const wid = scopeKey.slice(3);
+      if (deletedLocalTaskIdsRef.current.has(wid)) return;
       userNotesMapRef.current = { ...userNotesMapRef.current, [wid]: val };
       setUserNotesMap((prev) => ({ ...prev, [wid]: val }));
       persistPrefs(wid, { user_notes: val });
@@ -3640,6 +3766,7 @@ export default function App() {
       }
       if (!scopeKey.startsWith('wi:')) return;
       const wid = scopeKey.slice(3);
+      if (deletedLocalTaskIdsRef.current.has(wid) || imgs.length === 0) return;
       const next = [...(userImagesMapRef.current[wid] || []), ...imgs];
       userImagesMapRef.current = { ...userImagesMapRef.current, [wid]: next };
       setUserImagesMap((prev) => ({ ...prev, [wid]: next }));
@@ -3679,6 +3806,7 @@ export default function App() {
       }
       if (!scopeKey.startsWith('wi:')) return;
       const wid = scopeKey.slice(3);
+      if (deletedLocalTaskIdsRef.current.has(wid) || files.length === 0) return;
       const next = [...(userAttachmentsMapRef.current[wid] || []), ...files];
       userAttachmentsMapRef.current = { ...userAttachmentsMapRef.current, [wid]: next };
       setUserAttachmentsMap((prev) => ({ ...prev, [wid]: next }));
@@ -3771,6 +3899,27 @@ export default function App() {
     showNotifToast('info', `正在删除本地任务「${task.subject}」...`, 0, true);
     try {
       await api.deleteLocalTask(task.id);
+      deletedLocalTaskIdsRef.current.add(task.id);
+      prefsWriter.discard(task.id);
+      scopeUploadPromisesRef.current.delete(`wi:${task.id}`);
+      if (userNotesMapRef.current[task.id] !== undefined) {
+        const nextNotes = { ...userNotesMapRef.current };
+        delete nextNotes[task.id];
+        userNotesMapRef.current = nextNotes;
+        setUserNotesMap(nextNotes);
+      }
+      if (userImagesMapRef.current[task.id] !== undefined) {
+        const nextImgs = { ...userImagesMapRef.current };
+        delete nextImgs[task.id];
+        userImagesMapRef.current = nextImgs;
+        setUserImagesMap(nextImgs);
+      }
+      if (userAttachmentsMapRef.current[task.id] !== undefined) {
+        const nextAtts = { ...userAttachmentsMapRef.current };
+        delete nextAtts[task.id];
+        userAttachmentsMapRef.current = nextAtts;
+        setUserAttachmentsMap(nextAtts);
+      }
       setWorkitems((prev) => prev.filter((item) => item.id !== task.id));
       if (lastSelectedByModeRef.current.projex === task.id) {
         lastSelectedByModeRef.current.projex = null;
@@ -3794,14 +3943,25 @@ export default function App() {
   const handleRecreateWorktree = useCallback(async () => {
     const reqRunId = activeRunIdRef.current;
     if (!reqRunId) return;
-    const res = await api.recreateRunWorktree(reqRunId);
-    const merged = syncRunSnapshotToLists(res.run);
-    if (activeRunIdRef.current === reqRunId) {
-      if (merged) setActiveRun(merged);
-      setDiffRefreshSeq((n) => n + 1);
-      void resyncActiveRun(reqRunId);
+    try {
+      const res = await api.recreateRunWorktree(reqRunId);
+      const merged = syncRunSnapshotToLists(res.run);
+      if (activeRunIdRef.current === reqRunId) {
+        if (merged) setActiveRun(merged);
+        setDiffRefreshSeq((n) => n + 1);
+        void resyncActiveRun(reqRunId);
+      }
+      void refreshAllRuns();
+    } catch (err) {
+      if (
+        activeRunIdRef.current === reqRunId &&
+        (err as { status?: number })?.status === 409 &&
+        (err as { code?: string })?.code !== 'CONTEXT_CONFLICT'
+      ) {
+        void resyncActiveRun(reqRunId);
+      }
+      throw err;
     }
-    void refreshAllRuns();
   }, [refreshAllRuns, resyncActiveRun, syncRunSnapshotToLists]);
 
   const handleStorageCleaned = useCallback(async () => {
@@ -3852,17 +4012,28 @@ export default function App() {
             '',
             reviewMarkdown,
           ].join('\n');
-      const { run: rawRun } = await api.continueRun(curRunId, {
-        message: prompt,
-        mode: 'execute',
-      });
-      const merged = syncRunSnapshotToLists(rawRun);
-      if (activeRunIdRef.current === curRunId) {
-        if (merged) setActiveRun(merged);
-        setWorkspaceTab('stream');
+      try {
+        const { run: rawRun } = await api.continueRun(curRunId, {
+          message: prompt,
+          mode: 'execute',
+        });
+        const merged = syncRunSnapshotToLists(rawRun);
+        if (activeRunIdRef.current === curRunId) {
+          if (merged) setActiveRun(merged);
+          setWorkspaceTab('stream');
+        }
+      } catch (err) {
+        if (
+          activeRunIdRef.current === curRunId &&
+          (err as { status?: number })?.status === 409 &&
+          (err as { code?: string })?.code !== 'CONTEXT_CONFLICT'
+        ) {
+          void resyncActiveRun(curRunId);
+        }
+        throw err;
       }
     },
-    [flushActiveContext, syncRunSnapshotToLists]
+    [flushActiveContext, resyncActiveRun, syncRunSnapshotToLists]
   );
 
   const handleDeleteRun = async (runId: string) => {
@@ -4172,6 +4343,16 @@ export default function App() {
 
   const activeCrossCheckpoint = useMemo<CrossReviewCheckpoint | null>(() => {
     if (!activeRun || activeRun.status === 'running') return null;
+    const hasAnyResumableGitWorkspace =
+      activeRun.workspaces && activeRun.workspaces.length > 0
+        ? activeRun.workspaces.some(
+            (w) =>
+              w.access === 'write' &&
+              w.is_git &&
+              Boolean(w.workspace_mode === 'worktree' ? w.worktree_path : w.worktree_path || w.source_path) &&
+              !activeRunMissingWorkspaceIds.includes(w.id)
+          )
+        : Boolean(activeRun.worktree_path) && activeRunWorktreeExists !== false;
     if (activeRun.cross_state && activeRun.cross_state.trim()) {
       try {
         const parsed = JSON.parse(activeRun.cross_state) as CrossReviewCheckpoint;
@@ -4183,11 +4364,7 @@ export default function App() {
             (isPendingUnverified
               ? '上次 Reviewer 实测验证尚未完成工作区完整性核验（进程可能异常中断），禁止直接断点续跑，请人工核查工作区改动后再重新发起互审。'
               : '');
-          if (
-            effectiveViolation ||
-            ((activeRun.status === 'aborted' || activeRun.status === 'failed') &&
-              Boolean(activeRun.worktree_path))
-          ) {
+          if (effectiveViolation || hasAnyResumableGitWorkspace) {
             return {
               ...parsed,
               ...(effectiveViolation ? { integrityViolation: effectiveViolation } : {}),
@@ -4204,14 +4381,13 @@ export default function App() {
       if (
         cp?.integrityViolation ||
         (cp?.reviewExecutionMode === 'verify' && cp?.integrityStatus === 'pending') ||
-        ((activeRun.status === 'aborted' || activeRun.status === 'failed') &&
-          Boolean(activeRun.worktree_path))
+        (Boolean(cp) && hasAnyResumableGitWorkspace)
       ) {
         return cp;
       }
     }
     return null;
-  }, [activeRun, serverCrossCheckpoint]);
+  }, [activeRun, activeRunMissingWorkspaceIds, activeRunWorktreeExists, serverCrossCheckpoint]);
 
   const effectiveActiveRun =
     activeRun || (activeRunId ? taskRuns.find((r) => r.id === activeRunId) || null : null);
@@ -5094,6 +5270,7 @@ export default function App() {
                         onManageReviewPrompts={handleManageReviewPrompts}
                         onSaveReviewPrefs={persistPrefs}
                         onBeforeCrossReview={handleBeforeCrossReview}
+                        onCrossReviewStarted={handleCrossReviewStarted}
                         onResumeCrossReview={handleResumeCrossReview}
                         onAcknowledgeIntegrity={handleAcknowledgeCrossIntegrity}
                         onRunUpdated={handleDiffRunUpdated}
@@ -5181,8 +5358,8 @@ export default function App() {
           themeMode={themeMode}
           hasUpdate={Boolean(updateInfo?.hasUpdate)}
           onChangeThemeMode={setThemeMode}
-          onOpenHelp={handleOpenHelp}
-          onOpenUpdateModal={onTopBarOpenUpdateModal}
+          onOpenHelp={handleOpenHelpFromSettings}
+          onOpenUpdateModal={handleOpenUpdateFromSettings}
           onClose={handleCloseSettings}
           onSaved={handleSettingsSaved}
           onTestEnvProfilesChange={handleTestEnvProfilesChange}

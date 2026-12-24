@@ -1994,6 +1994,8 @@ async function launchCrossReviewLoop(
       }
       let lastReviewDiffHash = checkpoint.lastDiffHash || '';
       let userFollowupReadonlyPass = !autoFix && startPass > 1;
+      let lastInjectedTestEnvUpdatedAt: number | undefined =
+        isResume && reviewerSessionId ? checkpoint.testEnvUpdatedAt : undefined;
 
       for (let pass = startPass; pass <= effectiveMaxPasses; pass++) {
         if (aborted) break;
@@ -2124,11 +2126,17 @@ async function launchCrossReviewLoop(
               isVerifyReview && latestRunForEnv.test_env_id
                 ? getTestEnvProfileById(latestRunForEnv.test_env_id) || reviewTestEnv
                 : null;
+            const curEnvTs = turnTestEnv?.updated_at || 0;
+            const testEnvUpdatedForReviewer = Boolean(
+              isVerifyReview &&
+                turnTestEnv &&
+                hasExistingRevSession &&
+                lastInjectedTestEnvUpdatedAt !== curEnvTs
+            );
             if (turnTestEnv) {
               for (const sec of collectTestEnvSecrets(turnTestEnv)) {
                 dispatchedSecretPool.add(sec);
               }
-              const curEnvTs = turnTestEnv.updated_at || 0;
               if (!hasExistingRevSession) {
                 // Brand-new Reviewer session: bind checkpoint timestamp strictly to this session's initial credentials
                 if (
@@ -2166,6 +2174,7 @@ async function launchCrossReviewLoop(
                     reviewScope,
                     reviewExecutionMode,
                     testEnv: turnTestEnv,
+                    testEnvUpdated: testEnvUpdatedForReviewer,
                     screenshotsDir: reviewScreenshotsDir,
                     hasExistingReviewerSession: hasExistingRevSession,
                     coderBrief,
@@ -2196,6 +2205,7 @@ async function launchCrossReviewLoop(
                     reviewScope,
                     reviewExecutionMode,
                     testEnv: turnTestEnv,
+                    testEnvUpdated: testEnvUpdatedForReviewer,
                     screenshotsDir: reviewScreenshotsDir,
                     hasExistingReviewerSession: hasExistingRevSession,
                     previousReviewSummary: lastSummary,
@@ -2232,6 +2242,9 @@ async function launchCrossReviewLoop(
               persistCoderSession: false,
               onLaunched: () => {
                 markInterjectionsDelivered(freshForReviewer, 'reviewer');
+                if (isVerifyReview && turnTestEnv) {
+                  lastInjectedTestEnvUpdatedAt = curEnvTs;
+                }
               },
             });
 

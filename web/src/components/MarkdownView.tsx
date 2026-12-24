@@ -613,7 +613,11 @@ export const MarkdownView = memo(function MarkdownView({
               const target = e.target as HTMLElement;
               if (target.tagName === 'IMG') {
                 const src = target.getAttribute('src') || (target as HTMLImageElement).src;
-                if (src) onPreviewImg(src);
+                if (src) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onPreviewImg(src);
+                }
               }
             }
           : undefined

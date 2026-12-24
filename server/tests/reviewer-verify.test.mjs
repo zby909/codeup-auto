@@ -17,15 +17,22 @@ ensureDataDirs();
 const {
   createRunRecord,
   getRunById,
+  getSettings,
   getWorkitemPrefs,
   listRunEvents,
+  listRunWorkspaces,
   recoverStaleRunningRuns,
   replaceRunWorkspaces,
   saveSettings,
+  updateRunRecord,
   upsertRepo,
   upsertTestEnvProfile,
   upsertWorkitemPrefs,
+  upsertYunxiaoProfile,
 } = await import('../dist/db/index.js');
+const { areAllSegmentsNonSymlinkDirs } = await import('../dist/run-assets.js');
+const { clearYunxiaoCache, postWorkitemComment } = await import('../dist/yunxiao/client.js');
+const { getWorktreeDiff } = await import('../dist/git/service.js');
 saveSettings({ yunxiao_use_mock: true });
 const {
   AGY_READONLY_MUTATING_CMD_REGEX,
@@ -1291,7 +1298,7 @@ test('HTTP routes validate reviewExecutionMode, persist prefs, and reject violat
     assert.equal(getWorkitemPrefs(run.workitem_id)?.review_execution_mode, 'verify');
 
     upsertWorkitemPrefs('wi-default-mode', { repo_id: repo.id });
-    assert.equal(getWorkitemPrefs('wi-default-mode')?.review_execution_mode, 'verify');
+    assert.equal(getWorkitemPrefs('wi-default-mode')?.review_execution_mode, '');
   } finally {
     await srv.close();
   }
@@ -1969,9 +1976,11 @@ test('R4 P1 closures: empty worktree_path blocks recreate & complete with 409, m
   let s2Done;
   const p2Done = new Promise((r) => { s2Done = r; });
   let resumeSidSameProc = '';
+  let resumePromptSameProc = '';
   await resumeCrossReviewLoopSession(runMultiRot.id, undefined, (runner, execParams) =>
     launchRunnerProcess(runner, execParams, (_r, wp) => {
       resumeSidSameProc = wp.resumeSessionId || '';
+      resumePromptSameProc = wp.prompt || '';
       s2Ready();
       return { abort: () => s2Done({ exitCode: 130, summary: '' }), done: p2Done };
     })
@@ -1980,6 +1989,10 @@ test('R4 P1 closures: empty worktree_path blocks recreate & complete with 409, m
   abortTaskRun(runMultiRot.id);
   await waitForRunIdle(runMultiRot.id);
   assert.equal(resumeSidSameProc, 'sid-r4-1', 'same-process resume should reuse session while in-memory pool holds A+B');
+  assert.ok(
+    resumePromptSameProc.includes('R4_SECRET_B_222'),
+    'B5: same-process resumed Reviewer verify turn must inject rotated test-env credentials into prompt'
+  );
   const cpBeforeRestart = getResumableCrossCheckpoint(getRunById(runMultiRot.id));
   assert.equal(cpBeforeRestart?.testEnvUpdatedAt, t1, 'testEnvUpdatedAt must stay anchored to session creation T1');
   assert.equal(cpBeforeRestart?.reviewerSessionHasRotatedSecrets, true);
@@ -2036,5 +2049,227 @@ test('R4 P1 closures: empty worktree_path blocks recreate & complete with 409, m
     const afterSym = await verifyReferenceRootsUnchanged(beforeSym);
     assert.equal(afterSym.length, 1, 'retargeting ignored symlink MUST trigger violation');
     assert.equal(afterSym[0].severity, 'violation');
+  }
+});
+
+test('v0.6.7 platform audit fixes: delivery 409 guards, noop local commit preservation, --directory ignored snapshot, symlinked outer ancestor, per-file uncommitted diff, and comment fallback 404/405 only', async () => {
+  // 1. B1: computeGitContentSnapshot uses --directory so node_modules/ skips O(1) (complete=false) while still catching edits in non-skipped ignored dirs
+  const refRepoDir = createTempGitRepo('repo-v067-ignored-dir');
+  fs.appendFileSync(path.join(refRepoDir, '.gitignore'), 'node_modules/\n.local-cfg/\n', 'utf8');
+  git(refRepoDir, ['add', '.gitignore']);
+  git(refRepoDir, ['commit', '-m', 'ignore dirs']);
+  fs.mkdirSync(path.join(refRepoDir, 'node_modules', 'pkg'), { recursive: true });
+  fs.writeFileSync(path.join(refRepoDir, 'node_modules', 'pkg', 'index.js'), 'module.exports = 1;\n', 'utf8');
+  fs.mkdirSync(path.join(refRepoDir, '.local-cfg'), { recursive: true });
+  fs.writeFileSync(path.join(refRepoDir, '.local-cfg', 'secret.env'), 'K=1\n', 'utf8');
+
+  const beforeRef = await snapshotReferenceRoots([refRepoDir], { includeIgnoredFiles: true });
+  assert.equal(beforeRef[0].probeError, undefined, 'node_modules ignored dir must not trigger probeError');
+  assert.equal(beforeRef[0].complete, false, 'skipping node_modules must still mark snapshot incomplete');
+  fs.writeFileSync(path.join(refRepoDir, '.local-cfg', 'secret.env'), 'K=2\n', 'utf8');
+  const afterRef = await verifyReferenceRootsUnchanged(beforeRef);
+  assert.ok(
+    afterRef.some((x) => x.severity === 'violation'),
+    'edits inside non-skipped ignored directory must still be detected as violation'
+  );
+
+  // 2. B3: areAllSegmentsNonSymlinkDirs accepts realpath target under symlinked/junctioned outer ancestor while rejecting symlinked root/child
+  const outerReal = fs.mkdtempSync(path.join(scratchRoot, 'v067-outer-real-'));
+  const outerLink = path.join(scratchRoot, `v067-outer-link-${Date.now()}`);
+  const innerManagedRoot = path.join(outerReal, 'managed-root');
+  const innerSub = path.join(innerManagedRoot, 'run-a', 'screenshots');
+  fs.mkdirSync(innerSub, { recursive: true });
+  fs.symlinkSync(outerReal, outerLink, process.platform === 'win32' ? 'junction' : 'dir');
+  const logicalRoot = path.join(outerLink, 'managed-root');
+  const realTarget = fs.realpathSync(innerSub);
+  assert.equal(
+    areAllSegmentsNonSymlinkDirs(logicalRoot, realTarget),
+    true,
+    'realpath target under verified non-symlink root behind symlinked outer ancestor should pass'
+  );
+  assert.equal(
+    areAllSegmentsNonSymlinkDirs(outerLink, realTarget),
+    false,
+    'symlinked root itself must still be rejected'
+  );
+
+  // 3. F5: getWorktreeDiff annotates committed vs uncommitted files accurately
+  const diffRepoDir = createTempGitRepo('repo-v067-diff-uncommitted', 'develop');
+  git(diffRepoDir, ['checkout', '-b', 'ai/v067-diff']);
+  fs.writeFileSync(path.join(diffRepoDir, 'committed.ts'), 'export const c = 1;\n', 'utf8');
+  git(diffRepoDir, ['add', 'committed.ts']);
+  git(diffRepoDir, ['commit', '-m', 'add committed']);
+  fs.writeFileSync(path.join(diffRepoDir, 'uncommitted.ts'), 'export const u = 1;\n', 'utf8');
+  const fullDiff = await getWorktreeDiff(diffRepoDir, 'develop', { scope: 'full' });
+  const committedItem = fullDiff.files.find((f) => f.path === 'committed.ts');
+  const uncommittedItem = fullDiff.files.find((f) => f.path === 'uncommitted.ts');
+  assert.equal(committedItem?.uncommitted, false, 'already-committed file must have uncommitted=false');
+  assert.equal(uncommittedItem?.uncommitted, true, 'untracked/uncommitted file must have uncommitted=true');
+
+  // 4. B2 & B7: Delivery routes reject integrity-blocked runs with 409; noop local commit preserves pushed delivery_status & delivered_head_oid
+  const delivRepoDir = createTempGitRepo('repo-v067-deliv', 'develop');
+  git(delivRepoDir, ['checkout', '-b', 'ai/v067-deliv']);
+  const delivRepo = registerRepo('repo-v067-deliv-id', 'repo-v067-deliv', delivRepoDir, {
+    baseBranch: 'develop',
+  });
+  const delivFp = await getRepoIdentityFingerprint(delivRepoDir);
+  const blockedRun = makeRun('run-v067-deliv-blocked', delivRepo, delivRepoDir, {
+    branch_name: 'ai/v067-deliv',
+    base_branch: 'develop',
+    status: 'failed',
+  });
+  updateRunRecord(blockedRun.id, {
+    cross_state: JSON.stringify({
+      crossSessionId: 'cs-v067-block',
+      pass: 1,
+      stage: 'reviewer',
+      status: 'interrupted',
+      reviewExecutionMode: 'verify',
+      integrityStatus: 'violation',
+      integrityViolation: 'Reviewer 实测篡改了受保护目录',
+      reviewerRunner: 'codex',
+      autoFix: false,
+      untilPass: false,
+      maxFixRounds: 1,
+      updatedAt: Date.now(),
+    }),
+  });
+  replaceRunWorkspaces(blockedRun.id, [
+    {
+      id: `${blockedRun.id}:primary`,
+      run_id: blockedRun.id,
+      repo_id: delivRepo.id,
+      repo_name: delivRepo.name,
+      source_path: delivRepoDir,
+      is_git: true,
+      role: 'primary',
+      access: 'write',
+      workspace_mode: 'direct',
+      worktree_path: delivRepoDir,
+      branch_name: 'ai/v067-deliv',
+      base_branch: 'develop',
+      repo_common_dir: delivFp,
+      mr_url: '',
+      delivery_status: 'pushed',
+      delivered_head_oid: 'abcdef1234567890abcdef1234567890abcdef12',
+      sort_order: 0,
+      created_at: Date.now(),
+    },
+  ]);
+
+  const srv = await startTestApp();
+  try {
+    const cpBlocked = await fetch(`${srv.baseUrl}/api/runs/${blockedRun.id}/commit-push`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ commitMessage: 'test', push: false }),
+    });
+    assert.equal(cpBlocked.status, 409, 'commit-push must be blocked with 409 under integrity violation');
+
+    const mergeBlocked = await fetch(`${srv.baseUrl}/api/runs/${blockedRun.id}/merge-local`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetBranch: 'develop' }),
+    });
+    assert.equal(mergeBlocked.status, 409, 'merge-local must be blocked with 409 under integrity violation');
+
+    const mrBlocked = await fetch(`${srv.baseUrl}/api/runs/${blockedRun.id}/create-mr`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'MR', targetBranch: 'develop' }),
+    });
+    assert.equal(mrBlocked.status, 409, 'create-mr must be blocked with 409 under integrity violation');
+
+    // Acknowledge integrity, then test B7: noop local commit (clean tree, push=false) preserves `pushed` + `delivered_head_oid`
+    const ackRes = await fetch(
+      `${srv.baseUrl}/api/runs/${blockedRun.id}/review-diff/acknowledge-integrity`,
+      { method: 'POST' }
+    );
+    assert.equal(ackRes.status, 200);
+    const noopCommitRes = await fetch(`${srv.baseUrl}/api/runs/${blockedRun.id}/commit-push`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ commitMessage: 'noop local commit', push: false }),
+    });
+    assert.equal(noopCommitRes.status, 200);
+    const wsAfterNoop = listRunWorkspaces(blockedRun.id)[0];
+    assert.equal(wsAfterNoop.delivery_status, 'pushed', 'B7: noop local commit must preserve pushed status');
+    assert.equal(
+      wsAfterNoop.delivered_head_oid,
+      'abcdef1234567890abcdef1234567890abcdef12',
+      'B7: noop local commit must preserve delivered_head_oid'
+    );
+  } finally {
+    await srv.close();
+  }
+
+  // 5. Pi-2: postWorkitemComment only falls back on explicit 404/405, NEVER on 500
+  let primaryCalls = 0;
+  let fallbackCalls = 0;
+  let primaryMode = '500';
+  const mockYx = http.createServer((req, res) => {
+    const url = req.url || '';
+    if (url === '/oapi/v1/platform/user') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 'u-v067', name: 'V067' }));
+      return;
+    }
+    if (url === '/oapi/v1/platform/organizations') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ id: 'org-v067', name: 'Org' }]));
+      return;
+    }
+    if (url.endsWith('/comments')) {
+      primaryCalls += 1;
+      res.writeHead(primaryMode === '500' ? 500 : 404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ message: primaryMode === '500' ? 'server error' : 'not found' }));
+      return;
+    }
+    if (url.endsWith('/workitems/comment')) {
+      fallbackCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, id: 'c-fallback' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockYx.listen(0, '127.0.0.1', r));
+  const yxPort = mockYx.address().port;
+  const prevSettings = getSettings();
+  const profId = `prof-v067-comment-${Date.now()}`;
+  try {
+    upsertYunxiaoProfile({
+      id: profId,
+      name: 'V067 Comment Mock',
+      domain: `http://127.0.0.1:${yxPort}`,
+      token: 'v067-token',
+      org_id: 'org-v067',
+      project_id: '',
+      sprint_id: '',
+      created_at: Date.now(),
+    });
+    saveSettings({ active_yunxiao_profile_id: profId, yunxiao_use_mock: false });
+    clearYunxiaoCache();
+
+    // Primary 500 -> MUST NOT call fallback!
+    primaryMode = '500';
+    await assert.rejects(() => postWorkitemComment('wi-v067-1', 'hello'), /500/);
+    assert.equal(primaryCalls, 1);
+    assert.equal(fallbackCalls, 0, 'Pi-2: 500 error must NOT trigger duplicate fallback POST');
+
+    // Primary 404 -> SHOULD fall back cleanly!
+    primaryMode = '404';
+    const fbRes = await postWorkitemComment('wi-v067-1', 'hello');
+    assert.equal(primaryCalls, 2);
+    assert.equal(fallbackCalls, 1, 'Pi-2: explicit 404 should fall back to legacy comment route');
+    assert.equal(fbRes?.ok, true);
+  } finally {
+    saveSettings({
+      active_yunxiao_profile_id: prevSettings.active_yunxiao_profile_id || '',
+      yunxiao_use_mock: true,
+    });
+    clearYunxiaoCache();
+    await new Promise((r) => mockYx.close(r));
   }
 });

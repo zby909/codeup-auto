@@ -1807,7 +1807,12 @@ export async function postWorkitemComment(workitemId: string, content: string): 
     );
     return res.data;
   } catch (err) {
-    // Fallback to alternate v1 comment route format if needed
+    // Only fall back to alternate v1 comment route when the primary route is explicitly unsupported (404 / 405).
+    // Never auto-retry non-idempotent POST on timeout, connection reset, 5xx, or unknown outcomes.
+    const errStatus = (err as { status?: number })?.status;
+    if (errStatus !== 404 && errStatus !== 405) {
+      throw err;
+    }
     try {
       const res2 = await yunxiaoFetch(
         'POST',

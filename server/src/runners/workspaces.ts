@@ -640,7 +640,11 @@ async function computeGitContentSnapshot(
     runGit(dirPath, ['diff', '--cached', '--binary', '--no-ext-diff', '--'], 12_000),
     runGit(dirPath, ['ls-files', '--others', '--exclude-standard', '-z'], 8_000),
     includeIgnored
-      ? runGit(dirPath, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z'], 8_000)
+      ? runGit(
+          dirPath,
+          ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'],
+          8_000
+        )
       : Promise.resolve({ exitCode: 0, stdout: '', stderr: '' }),
   ]);
   // `symbolic-ref --quiet` exits 0 on a named branch and 1 on detached HEAD; any other exit is a probe failure.
@@ -697,14 +701,78 @@ async function computeGitContentSnapshot(
   if (includeIgnored && ignoredRes.exitCode === 0) {
     const rawIgnored = ignoredRes.stdout.split('\0').filter(Boolean).sort();
     const scanIgnored: string[] = [];
-    for (const rel of rawIgnored) {
+    const maxIgnored = 500;
+    const maxIgnoredDepth = 8;
+
+    const walkIgnoredDir = (relDir: string, depth: number) => {
+      if (scanIgnored.length >= maxIgnored) {
+        truncated = true;
+        return;
+      }
+      if (depth > maxIgnoredDepth) {
+        truncated = true;
+        return;
+      }
+      const absDir = path.join(dirPath, relDir);
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(absDir, { withFileTypes: true }).sort((a, b) =>
+          a.name.localeCompare(b.name)
+        );
+      } catch {
+        readErrorCount++;
+        return;
+      }
+      for (const ent of entries) {
+        if (scanIgnored.length >= maxIgnored) {
+          truncated = true;
+          return;
+        }
+        const childRel = relDir ? `${relDir}/${ent.name}` : ent.name;
+        if (ent.isDirectory() && !ent.isSymbolicLink()) {
+          if (GIT_IGNORED_SKIP_DIRS.has(ent.name)) {
+            skippedTreeItems = true;
+            continue;
+          }
+          walkIgnoredDir(childRel, depth + 1);
+        } else {
+          scanIgnored.push(childRel);
+        }
+      }
+    };
+
+    for (const rawEntry of rawIgnored) {
+      if (scanIgnored.length >= maxIgnored) {
+        truncated = true;
+        break;
+      }
+      const isDirEntry = rawEntry.endsWith('/');
+      const rel = isDirEntry ? rawEntry.slice(0, -1) : rawEntry;
+      if (!rel) continue;
       if (isInsideSkippedIgnoredDir(rel)) {
         skippedTreeItems = true;
         continue;
       }
-      scanIgnored.push(rel);
+      if (isDirEntry) {
+        // Distinguish real directory vs symlinked directory (symlink hashed directly without following)
+        try {
+          const st = fs.lstatSync(path.join(dirPath, rel));
+          if (st.isSymbolicLink()) {
+            scanIgnored.push(rel);
+          } else if (st.isDirectory()) {
+            walkIgnoredDir(rel, 0);
+          } else {
+            scanIgnored.push(rel);
+          }
+        } catch {
+          readErrorCount++;
+        }
+      } else {
+        scanIgnored.push(rel);
+      }
     }
-    const maxIgnored = 500;
+
+    scanIgnored.sort();
     for (let i = 0; i < scanIgnored.length; i++) {
       if (i >= maxIgnored) {
         truncated = true;

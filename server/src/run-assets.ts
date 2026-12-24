@@ -54,10 +54,25 @@ export function areAllSegmentsNonSymlinkDirs(rootDir: string, targetDir: string)
   const resolvedRoot = path.resolve(rootDir);
   const resolvedTarget = path.resolve(targetDir);
   if (!isNonSymlinkDirectory(resolvedRoot)) return false;
-  const rel = path.relative(resolvedRoot, resolvedTarget);
+  let baseRoot = resolvedRoot;
+  let rel = path.relative(baseRoot, resolvedTarget);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    // Allow comparing against `realpathSync(resolvedRoot)` ONLY AFTER verifying `resolvedRoot`
+    // itself is a real non-symlink directory (handles symlinked outer ancestors like macOS `/tmp -> /private/tmp`
+    // or a Windows parent directory junction above `ROOT_DIR`/`DATA_DIR`).
+    try {
+      const realRoot = fs.realpathSync(resolvedRoot);
+      if (realRoot !== resolvedRoot) {
+        baseRoot = realRoot;
+        rel = path.relative(baseRoot, resolvedTarget);
+      }
+    } catch {
+      return false;
+    }
+  }
   if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
   if (!rel || rel === '.') return true;
-  let cur = resolvedRoot;
+  let cur = baseRoot;
   for (const seg of rel.split(path.sep).filter(Boolean)) {
     cur = path.join(cur, seg);
     if (!isNonSymlinkDirectory(cur)) return false;

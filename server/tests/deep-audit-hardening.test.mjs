@@ -52,8 +52,10 @@ const {
   isStrictPackageSemver,
   isUpdateInProgress,
   isValidSemver,
+  finalizePendingUpdateMarker,
   parseStrictGithubRemoteRepo,
   readPendingUpdateMarker,
+  reconcilePendingMarkerOnUpdateCheck,
   redactGithubToken,
   resolveCoherentUpdateTarget,
   startApplyUpdate,
@@ -2405,6 +2407,147 @@ test('v0.6.4 hardening: --directory ignored check skips node_modules & catches n
     true,
     'exact matching same-version pending commit recovery MUST be allowed'
   );
+  assert.equal(
+    computePendingRetryAllowsUpdate({
+      pendingMarker: { status: 'completed', targetCommit: sha064, targetVersion: '0.6.3' },
+      currentVersion: '0.6.3',
+      latestVersion: '0.6.3',
+      latestCommit: sha064,
+      isDowngradeTarget: false,
+    }),
+    false,
+    'completed update marker must NOT re-trigger same-version update'
+  );
+
+  // P2-01 & P2-02: finalizePendingUpdateMarker single-file bounded retry, completed fallback, warning logs, and opportunistic cleanup
+  const markerRetryPath = path.join(tmpDataDir, 'pending-retry-ok.json');
+  fs.writeFileSync(
+    markerRetryPath,
+    JSON.stringify({ status: 'pending', targetCommit: sha064, targetVersion: '0.6.4' }),
+    'utf8'
+  );
+  let retryUnlinkCalls = 0;
+  const retryRes = await finalizePendingUpdateMarker({
+    markerPath: markerRetryPath,
+    targetCommit: sha064,
+    targetVersion: '0.6.4',
+    installMode: 'git',
+    maxAttempts: 4,
+    retryDelayMs: 0,
+    fsOps: {
+      unlinkSync: (p) => {
+        retryUnlinkCalls += 1;
+        if (retryUnlinkCalls < 2) {
+          const e = Object.assign(new Error('EBUSY locked'), { code: 'EBUSY' });
+          throw e;
+        }
+        fs.unlinkSync(p);
+      },
+    },
+  });
+  assert.equal(retryRes.outcome, 'removed', 'transient EBUSY on attempt 1 should succeed on retry attempt 2');
+  assert.equal(retryRes.attempts, 2);
+  assert.equal(retryUnlinkCalls, 2);
+  assert.equal(fs.existsSync(markerRetryPath), false);
+
+  const markerFallbackPath = path.join(tmpDataDir, 'pending-fallback.json');
+  fs.writeFileSync(
+    markerFallbackPath,
+    JSON.stringify({ status: 'pending', targetCommit: sha064, targetVersion: '0.6.4' }),
+    'utf8'
+  );
+  const fallbackWarns = [];
+  let fallbackUnlinkCalls = 0;
+  const fallbackRes = await finalizePendingUpdateMarker({
+    markerPath: markerFallbackPath,
+    targetCommit: sha064,
+    targetVersion: '0.6.4',
+    installMode: 'git',
+    maxAttempts: 3,
+    retryDelayMs: 0,
+    onWarn: (m) => fallbackWarns.push(m),
+    fsOps: {
+      unlinkSync: () => {
+        fallbackUnlinkCalls += 1;
+        throw Object.assign(new Error('EPERM persistent lock'), { code: 'EPERM' });
+      },
+    },
+  });
+  assert.equal(fallbackRes.outcome, 'marked_completed', 'persistent unlink failure must write completed fallback');
+  assert.equal(fallbackRes.attempts, 3);
+  assert.equal(fallbackUnlinkCalls, 3);
+  assert.ok(fallbackWarns.some((w) => w.includes('清理更新事务标记文件失败')));
+  const persistedCompleted = readPendingUpdateMarker(markerFallbackPath);
+  assert.equal(persistedCompleted?.status, 'completed');
+  assert.equal(
+    computePendingRetryAllowsUpdate({
+      pendingMarker: persistedCompleted,
+      currentVersion: '0.6.4',
+      latestVersion: '0.6.4',
+      latestCommit: sha064,
+      isDowngradeTarget: false,
+    }),
+    false,
+    'fallback completed marker must block same-version repeat update'
+  );
+  // Subsequent update check cleans up residual completed marker and logs warnings on failure
+  const checkWarnLogs = [];
+  const checkFailRes = await reconcilePendingMarkerOnUpdateCheck({
+    markerPath: markerFallbackPath,
+    onWarn: (m) => checkWarnLogs.push(m),
+    fsOps: {
+      unlinkSync: () => {
+        throw Object.assign(new Error('EPERM check cleanup locked'), { code: 'EPERM' });
+      },
+    },
+  });
+  assert.equal(checkFailRes.cleanupOutcome, 'failed');
+  assert.ok(checkWarnLogs.some((w) => w.includes('清理已完成更新标记文件失败')));
+  assert.equal(
+    computePendingRetryAllowsUpdate({
+      pendingMarker: checkFailRes.pendingMarker,
+      currentVersion: '0.6.4',
+      latestVersion: '0.6.4',
+      latestCommit: sha064,
+      isDowngradeTarget: false,
+    }),
+    false
+  );
+  const checkCleanupRes = await reconcilePendingMarkerOnUpdateCheck({
+    markerPath: markerFallbackPath,
+  });
+  assert.equal(checkCleanupRes.cleanupOutcome, 'removed');
+  assert.equal(fs.existsSync(markerFallbackPath), false);
+
+  // Both unlink and fallback write failing must return failed + emit clear warning
+  const markerBothFailPath = path.join(tmpDataDir, 'pending-both-fail.json');
+  fs.writeFileSync(
+    markerBothFailPath,
+    JSON.stringify({ status: 'pending', targetCommit: sha064, targetVersion: '0.6.4' }),
+    'utf8'
+  );
+  const bothFailWarns = [];
+  const bothFailRes = await finalizePendingUpdateMarker({
+    markerPath: markerBothFailPath,
+    targetCommit: sha064,
+    targetVersion: '0.6.4',
+    installMode: 'git',
+    maxAttempts: 2,
+    retryDelayMs: 0,
+    onWarn: (m) => bothFailWarns.push(m),
+    fsOps: {
+      unlinkSync: () => {
+        throw Object.assign(new Error('EPERM unlink denied'), { code: 'EPERM' });
+      },
+      writeFileSync: () => {
+        throw Object.assign(new Error('EACCES write denied'), { code: 'EACCES' });
+      },
+    },
+  });
+  assert.equal(bothFailRes.outcome, 'failed');
+  assert.equal(bothFailRes.attempts, 2);
+  assert.ok(bothFailWarns.some((w) => w.includes('无法清理或更新')));
+  fs.rmSync(markerBothFailPath, { force: true });
   assert.equal(
     computePendingRetryAllowsUpdate({
       pendingMarker: { targetCommit: sha062, targetVersion: '0.6.2' },

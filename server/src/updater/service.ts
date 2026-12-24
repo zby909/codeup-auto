@@ -267,10 +267,36 @@ async function runGitAsyncQuiet(args: string[], timeoutMs = 8_000): Promise<stri
 }
 
 export interface PendingUpdateMarker {
+  status?: 'pending' | 'completed';
   startedAt?: string;
+  completedAt?: string;
   targetCommit?: string;
   targetVersion?: string;
   installMode?: string;
+}
+
+export async function reconcilePendingMarkerOnUpdateCheck(opts?: {
+  markerPath?: string;
+  onWarn?: (msg: string) => void;
+  fsOps?: PendingMarkerFsOps;
+}): Promise<{
+  pendingMarker: PendingUpdateMarker | null;
+  cleanupOutcome?: 'removed' | 'marked_completed' | 'failed';
+}> {
+  const markerPath = opts?.markerPath || UPDATE_PENDING_FILE;
+  const pendingMarker = readPendingUpdateMarker(markerPath);
+  if (pendingMarker?.status === 'completed') {
+    const res = await finalizePendingUpdateMarker({
+      markerPath,
+      maxAttempts: 2,
+      retryDelayMs: 40,
+      writeCompletedFallback: false,
+      onWarn: opts?.onWarn ?? ((msg) => console.warn(`[codeup-auto] ${msg}`)),
+      fsOps: opts?.fsOps,
+    });
+    return { pendingMarker, cleanupOutcome: res.outcome };
+  }
+  return { pendingMarker };
 }
 
 export function readPendingUpdateMarker(markerPath = UPDATE_PENDING_FILE): PendingUpdateMarker | null {
@@ -281,6 +307,115 @@ export function readPendingUpdateMarker(markerPath = UPDATE_PENDING_FILE): Pendi
     return parsed as PendingUpdateMarker;
   } catch {
     return null;
+  }
+}
+
+const TRANSIENT_UNLINK_ERROR_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'EMFILE', 'ENFILE']);
+
+export interface PendingMarkerFsOps {
+  existsSync?: (p: string) => boolean;
+  lstatSync?: (p: string) => { isSymbolicLink: () => boolean; isDirectory: () => boolean };
+  unlinkSync?: (p: string) => void;
+  writeFileSync?: (p: string, data: string, encoding: BufferEncoding) => void;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * Single-file bounded retry cleanup for `.codeup-update-pending.json` (never uses `recursive: true`).
+ * Node's `fs.rmSync({ maxRetries })` only retries when `recursive: true`, so we perform an explicit
+ * bounded retry loop for single-file `unlinkSync`, and fall back to writing `status: 'completed'`
+ * when the marker remains locked after all retries.
+ */
+export async function finalizePendingUpdateMarker(opts: {
+  markerPath?: string;
+  targetCommit?: string;
+  targetVersion?: string;
+  installMode?: string;
+  maxAttempts?: number;
+  retryDelayMs?: number;
+  writeCompletedFallback?: boolean;
+  onWarn?: (msg: string) => void;
+  fsOps?: PendingMarkerFsOps;
+}): Promise<{ outcome: 'removed' | 'marked_completed' | 'failed'; attempts: number; error?: string }> {
+  const markerPath = opts.markerPath || UPDATE_PENDING_FILE;
+  const maxAttempts = Math.max(1, Math.min(8, Math.floor(opts.maxAttempts ?? 4)));
+  const retryDelayMs = Math.max(0, Math.floor(opts.retryDelayMs ?? 80));
+  const existsFn = opts.fsOps?.existsSync ?? fs.existsSync;
+  const lstatFn = opts.fsOps?.lstatSync ?? fs.lstatSync;
+  const unlinkFn = opts.fsOps?.unlinkSync ?? fs.unlinkSync;
+  const writeFn = opts.fsOps?.writeFileSync ?? ((p, d, enc) => fs.writeFileSync(p, d, enc));
+  const sleepFn =
+    opts.fsOps?.sleep ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+
+  let attempts = 0;
+  let lastErr: unknown = null;
+
+  for (let i = 0; i < maxAttempts; i += 1) {
+    attempts += 1;
+    if (!existsFn(markerPath)) {
+      return { outcome: 'removed', attempts };
+    }
+    try {
+      const st = lstatFn(markerPath);
+      if (st.isSymbolicLink() || st.isDirectory()) {
+        const msg = '更新事务标记路径异常（符号链接或目录），已拒绝删除';
+        opts.onWarn?.(`⚠️ ${msg}`);
+        return { outcome: 'failed', attempts, error: msg };
+      }
+      unlinkFn(markerPath);
+      if (!existsFn(markerPath)) {
+        return { outcome: 'removed', attempts };
+      }
+      lastErr = new Error('删除后标记文件仍存在');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code || '';
+      if (code === 'ENOENT') {
+        return { outcome: 'removed', attempts };
+      }
+      lastErr = err;
+      if (!TRANSIENT_UNLINK_ERROR_CODES.has(code) && i + 1 < maxAttempts) {
+        // Non-transient error: break early and try completed fallback
+        break;
+      }
+    }
+    if (i + 1 < maxAttempts && retryDelayMs > 0) {
+      await sleepFn(retryDelayMs);
+    }
+  }
+
+  const removeDetail = lastErr instanceof Error ? lastErr.message : String(lastErr || '未知错误');
+  if (opts.writeCompletedFallback === false) {
+    opts.onWarn?.(`⚠️ 清理已完成更新标记文件失败（${removeDetail}）`);
+    return { outcome: 'failed', attempts, error: removeDetail };
+  }
+
+  opts.onWarn?.(
+    `⚠️ 清理更新事务标记文件失败（${removeDetail}），尝试标记为 completed 以避免重复提示更新...`
+  );
+  try {
+    writeFn(
+      markerPath,
+      JSON.stringify(
+        {
+          status: 'completed',
+          completedAt: new Date().toISOString(),
+          targetCommit: opts.targetCommit,
+          targetVersion: opts.targetVersion,
+          installMode: opts.installMode,
+        } satisfies PendingUpdateMarker,
+        null,
+        2
+      ),
+      'utf8'
+    );
+    return { outcome: 'marked_completed', attempts };
+  } catch (markErr) {
+    const markDetail = markErr instanceof Error ? markErr.message : String(markErr);
+    opts.onWarn?.(
+      `⚠️ 更新已完成，但无法清理或更新 .codeup-update-pending.json（${markDetail}）；若下次检查重复提示同版本更新，可手动删除该文件。`
+    );
+    return { outcome: 'failed', attempts, error: markDetail };
   }
 }
 
@@ -298,7 +433,7 @@ export function computePendingRetryAllowsUpdate(input: {
   isDowngradeTarget: boolean;
 }): boolean {
   const { pendingMarker, currentVersion, latestVersion, latestCommit, isDowngradeTarget } = input;
-  if (!pendingMarker || isDowngradeTarget) return false;
+  if (!pendingMarker || isDowngradeTarget || pendingMarker.status === 'completed') return false;
   const pendingCommit =
     typeof pendingMarker.targetCommit === 'string' ? pendingMarker.targetCommit.trim() : '';
   if (!SHA40_RE.test(pendingCommit) || !SHA40_RE.test((latestCommit || '').trim())) {
@@ -1445,7 +1580,7 @@ export async function checkForUpdates(force = false): Promise<UpdateCheckResult>
         ];
       }
 
-      const pendingMarker = readPendingUpdateMarker();
+      const { pendingMarker } = await reconcilePendingMarkerOnUpdateCheck();
       const hasSafePendingRetry = computePendingRetryAllowsUpdate({
         pendingMarker,
         currentVersion: local.currentVersion,
@@ -2098,31 +2233,46 @@ export async function startApplyUpdate(opts?: {
   // Execute heavy download/build asynchronously so HTTP POST returns immediately and UI polls status
   void (async () => {
     try {
-      const hadPendingIncompleteUpdate = fs.existsSync(UPDATE_PENDING_FILE);
+      const existingPendingMarker = readPendingUpdateMarker();
+      const hadPendingIncompleteUpdate = Boolean(
+        existingPendingMarker && existingPendingMarker.status !== 'completed'
+      );
       const depsBefore = hashDependencyManifests();
       const serverDepsBefore = serverRuntimeDeps();
       let prebuiltApplied = false;
 
       // Mark update transaction pending BEFORE modifying files so if install/build fails mid-way,
       // retries always know to re-run dependency installation and never skip pnpm install.
+      // Fail-closed: if the marker cannot be written atomically, abort BEFORE touching Git/files.
       assertSafeSyncTargetPath(UPDATE_PENDING_FILE);
+      const pendingPayload = JSON.stringify(
+        {
+          status: 'pending',
+          startedAt: new Date().toISOString(),
+          targetCommit: check.latestCommit,
+          targetVersion: check.latestVersion,
+          installMode: check.installMode,
+        } satisfies PendingUpdateMarker,
+        null,
+        2
+      );
+      const pendingTmp = `${UPDATE_PENDING_FILE}.tmp-${process.pid}-${Date.now().toString(36)}`;
       try {
-        fs.writeFileSync(
-          UPDATE_PENDING_FILE,
-          JSON.stringify(
-            {
-              startedAt: new Date().toISOString(),
-              targetCommit: check.latestCommit,
-              targetVersion: check.latestVersion,
-              installMode: check.installMode,
-            },
-            null,
-            2
-          ),
-          'utf8'
+        fs.writeFileSync(pendingTmp, pendingPayload, { encoding: 'utf8', flag: 'wx' });
+        assertSafeSyncTargetPath(UPDATE_PENDING_FILE);
+        fs.renameSync(pendingTmp, UPDATE_PENDING_FILE);
+        // Confirm readable after rename before mutating Git/source files
+        fs.readFileSync(UPDATE_PENDING_FILE, 'utf8');
+      } catch (markerErr) {
+        try {
+          fs.rmSync(pendingTmp, { force: true });
+        } catch {
+          // ignore cleanup failure
+        }
+        const detail = markerErr instanceof Error ? markerErr.message : String(markerErr);
+        throw new Error(
+          `无法写入更新事务标记文件（.codeup-update-pending.json），为避免源码与构建产物不一致已中止更新：${detail}`
         );
-      } catch {
-        // best-effort marker
       }
 
       if (check.installMode === 'git') {
@@ -2244,11 +2394,16 @@ export async function startApplyUpdate(opts?: {
           'utf8'
         );
       }
-      try {
-        fs.rmSync(UPDATE_PENDING_FILE, { force: true });
-      } catch {
-        // ignore cleanup error
-      }
+      await finalizePendingUpdateMarker({
+        markerPath: UPDATE_PENDING_FILE,
+        targetCommit: check.latestCommit,
+        targetVersion: check.latestVersion,
+        installMode: check.installMode,
+        maxAttempts: 4,
+        retryDelayMs: 80,
+        writeCompletedFallback: true,
+        onWarn: appendLog,
+      });
 
       cachedCheck = null;
 

@@ -22,7 +22,7 @@ import { readEmbeddableRunScreenshots } from '../testing/service.js';
 import { validateOptionalCliArg } from '../runners/context-sync.js';
 import { beginExternalWrite } from '../runners/runtime-state.js';
 import { sanitizeRunForClient, sanitizeRunsForClient } from '../runners/stream-hub.js';
-import { isUpdateInProgress } from '../updater/service.js';
+import { assertUpdateIdle, isUpdateInProgress } from '../updater/service.js';
 import {
   parseStrictLinkedWorkspacesInput,
   sanitizeLinkedWorkspacePrefs,
@@ -459,7 +459,9 @@ yunxiaoRouter.get('/workitems/:workitemId', async (req, res, next) => {
           review_effort: rawPrefs.review_effort || '',
           review_dialogue_mode: rawPrefs.review_dialogue_mode || '',
           review_execution_mode:
-            rawPrefs.review_execution_mode === 'static' ? 'static' : 'verify',
+            rawPrefs.review_execution_mode === 'static' || rawPrefs.review_execution_mode === 'verify'
+              ? rawPrefs.review_execution_mode
+              : '',
           review_custom_prompt: rawPrefs.review_custom_prompt || '',
           user_notes: rawPrefs.user_notes,
           user_images: parseStoredPrefsImages(rawPrefs.user_images),
@@ -715,8 +717,14 @@ yunxiaoRouter.put('/workitems/:workitemId/status', async (req, res, next) => {
       res.status(400).json({ error: '缺少目标 statusId' });
       return;
     }
-    await updateWorkitemStatus(req.params.workitemId, statusId);
-    res.json({ ok: true });
+    const releaseExternalWrite = beginExternalWrite();
+    try {
+      assertUpdateIdle();
+      await updateWorkitemStatus(req.params.workitemId, statusId);
+      res.json({ ok: true });
+    } finally {
+      releaseExternalWrite();
+    }
   } catch (err) {
     next(err);
   }
@@ -733,8 +741,14 @@ yunxiaoRouter.post('/workitems/:workitemId/comments', async (req, res, next) => 
       res.status(400).json({ error: '评论内容不能为空' });
       return;
     }
-    const result = await postWorkitemComment(req.params.workitemId, content);
-    res.json({ ok: true, result });
+    const releaseExternalWrite = beginExternalWrite();
+    try {
+      assertUpdateIdle();
+      const result = await postWorkitemComment(req.params.workitemId, content);
+      res.json({ ok: true, result });
+    } finally {
+      releaseExternalWrite();
+    }
   } catch (err) {
     next(err);
   }

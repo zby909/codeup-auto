@@ -139,6 +139,7 @@ import type {
   RunAbortReason,
   RunMode,
   RunnerType,
+  RunningHandle,
   WorkspaceMode,
 } from './types.js';
 import {
@@ -197,6 +198,7 @@ export interface ContinueTaskInput {
 }
 
 const drainingQueueRuns = new Set<string>();
+const steeredReadonlyViolations = new WeakMap<RunningHandle, string>();
 
 /**
  * Unified pre-spawn abort finalizer for `PendingRunGuard`.
@@ -1150,16 +1152,29 @@ export async function startNewTaskRun(input: {
         targetDir = wt.worktreePath;
         boundBranch = wt.branchName;
 
+        if (pending.isAborted()) {
+          // Roll back newly created single worktree if aborted right as createTaskWorktree returned
+          try {
+            const cleanRes = await cleanupWorktree(repo.local_path, wt.worktreePath, wt.branchName, true, {
+              force: true,
+              requireRegistry: false,
+              branchRules: repo,
+            });
+            if (cleanRes.removed) {
+              deleteWorktreeRegistryEntry(wt.worktreePath);
+            }
+          } catch {
+            // ignore rollback error during abort
+          }
+          finalizePendingAbort(runId, pending, '任务初始化期间已中止');
+          return;
+        }
+
         updateAndBroadcastRun(runId, {
           branch_name: wt.branchName,
           base_branch: wt.baseBranch,
           worktree_path: wt.worktreePath,
         });
-
-        if (pending.isAborted()) {
-          finalizePendingAbort(runId, pending, '任务初始化期间已中止');
-          return;
-        }
 
         recordAndEmit(runId, {
           kind: 'system',
@@ -2531,6 +2546,13 @@ async function executeTurn(opts: {
       }
     }
     if (wasSteeredAbort) {
+      if (readonlyViolationMsg) {
+        steeredReadonlyViolations.set(handle, readonlyViolationMsg);
+        updateAndBroadcastRun(opts.runId, {
+          status: 'failed',
+          error_message: readonlyViolationMsg,
+        });
+      }
       return;
     }
     if (result.exitCode === 130) {
@@ -2759,7 +2781,12 @@ export async function steerTaskRun(input: ContinueTaskInput): Promise<{
         }
       }
 
-      // P1-03: Re-check latest checkpoint after abort exit in case an integrity violation occurred
+      // P1-03: Re-check latest checkpoint AND normal-turn readonly violation after abort exit
+      const steeredViolation = handle ? steeredReadonlyViolations.get(handle) : undefined;
+      if (handle && steeredViolation) {
+        steeredReadonlyViolations.delete(handle);
+        throw Object.assign(new Error(steeredViolation), { status: 409 });
+      }
       const postAbortRun = getRunById(input.runId);
       if (postAbortRun && getCrossIntegrityBlockState(postAbortRun)) {
         throw Object.assign(

@@ -979,6 +979,13 @@ runsRouter.post('/:id/commit-push', async (req, res, next) => {
         res.status(409).json({ error: 'AI 正在运行或排队启动中，请等待本轮完成或先中止后再提交/推送' });
         return;
       }
+      const integrityBlock = getCrossIntegrityBlockState(run);
+      if (integrityBlock) {
+        res.status(409).json({
+          error: `${integrityBlock.integrityViolation}（提交/推送前请先人工核查工作区改动并点击「已核查，解除拦截」）`,
+        });
+        return;
+      }
       const allWorkspaces = resolveRunWorkspaces(run);
       if (!rawWsId && allWorkspaces.length === 0) {
         const fallbackRepo = run.repo_id ? getRepoById(run.repo_id) : undefined;
@@ -1052,16 +1059,28 @@ runsRouter.post('/:id/commit-push', async (req, res, next) => {
       const deliveredHeadOid = push
         ? result.pushedHeadSha || (await getGitHeadOid(wsPath).catch(() => ''))
         : '';
-      updateRunWorkspace(run.id, ws.id, {
-        delivery_status: push ? 'pushed' : 'local_committed',
-        delivered_head_oid: deliveredHeadOid,
-      });
+      if (push) {
+        updateRunWorkspace(run.id, ws.id, {
+          delivery_status: 'pushed',
+          delivered_head_oid: deliveredHeadOid,
+        });
+      } else if (result.committed) {
+        updateRunWorkspace(run.id, ws.id, {
+          delivery_status: 'local_committed',
+          delivered_head_oid: '',
+        });
+      }
       const wsPrefix = isMultiWorkspaceRun(run) && ws.repo_name ? `[${ws.repo_name}] ` : '';
+      const commitEventTitle = push
+        ? result.committed
+          ? `${wsPrefix}已提交并推送分支 ${ws.branch_name}`
+          : `${wsPrefix}已推送分支 ${ws.branch_name}（无新增本地提交）`
+        : result.committed
+          ? `${wsPrefix}已本地提交 ${result.commitHash}`
+          : `${wsPrefix}本地工作区无新增改动（保持提交 ${result.commitHash}）`;
       recordAndEmit(run.id, {
         kind: 'system',
-        title: push
-          ? `${wsPrefix}已提交并推送分支 ${ws.branch_name}`
-          : `${wsPrefix}已本地提交 ${result.commitHash}`,
+        title: commitEventTitle,
         content: `${commitMessage}\n${result.output}`,
         meta: { ...(result as unknown as Record<string, unknown>), workspaceId: ws.id, repoName: ws.repo_name },
       });
@@ -1114,6 +1133,13 @@ runsRouter.post('/:id/merge-local', async (req, res, next) => {
       }
       if (isRunActive(run.id) || run.status === 'running' || run.status === 'queued') {
         res.status(400).json({ error: 'AI 正在运行或排队中，请等待本轮完成或先中止后再执行分支合并' });
+        return;
+      }
+      const integrityBlock = getCrossIntegrityBlockState(run);
+      if (integrityBlock) {
+        res.status(409).json({
+          error: `${integrityBlock.integrityViolation}（合并分支前请先人工核查工作区改动并点击「已核查，解除拦截」）`,
+        });
         return;
       }
       const allWorkspaces = resolveRunWorkspaces(run);
@@ -1347,6 +1373,13 @@ runsRouter.post('/:id/create-mr', async (req, res, next) => {
       }
       if (isRunActive(run.id) || run.status === 'running' || run.status === 'queued') {
         res.status(400).json({ error: 'AI 正在运行中，请等待本轮完成或先中止后再创建 MR' });
+        return;
+      }
+      const integrityBlock = getCrossIntegrityBlockState(run);
+      if (integrityBlock) {
+        res.status(409).json({
+          error: `${integrityBlock.integrityViolation}（创建 MR 前请先人工核查工作区改动并点击「已核查，解除拦截」）`,
+        });
         return;
       }
       const allWorkspaces = resolveRunWorkspaces(run);

@@ -485,7 +485,7 @@ export const DiffViewerSection = memo(function DiffViewerSection({
                         <span className="diff-line-add-marker">+{f.additions}</span>{' '}
                         <span className="diff-line-del-marker">-{f.deletions}</span>
                       </span>
-                      {canRevert && (
+                      {canRevert && f.uncommitted !== false && (
                         <button
                           type="button"
                           disabled={revertingPath === f.path}
@@ -614,7 +614,7 @@ export const DiffViewerSection = memo(function DiffViewerSection({
 
             <div
               className={`${
-                fullscreen ? 'flex' : 'hidden @[920px]:flex'
+                fullscreen ? 'hidden md:flex' : 'hidden @[920px]:flex'
               } items-center gap-1.5 min-w-0 flex-1`}
             >
               <FileCode2 className="w-3.5 h-3.5 text-[var(--ink-muted)] shrink-0" />
@@ -687,7 +687,7 @@ export const DiffViewerSection = memo(function DiffViewerSection({
               </div>
             )}
 
-            {canRevert && activeFileItem && !showAllPatch && (
+            {canRevert && activeFileItem && activeFileItem.uncommitted !== false && !showAllPatch && (
               <button
                 type="button"
                 disabled={revertingPath === activeFileItem.path}

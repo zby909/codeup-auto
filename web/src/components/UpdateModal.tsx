@@ -69,16 +69,20 @@ export function UpdateModal({
 
   const isBusy =
     !reconnectTimedOut &&
-    (Boolean(updateJob && BUSY_PHASES.includes(updateJob.phase)) || reconnecting);
+    (starting || Boolean(updateJob && BUSY_PHASES.includes(updateJob.phase)) || reconnecting);
 
   // Escape to close when not mid-update
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !isBusy) onClose();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!isBusy) onClose();
+      }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [open, isBusy, onClose]);
 
   // Refresh check when opened if not busy
