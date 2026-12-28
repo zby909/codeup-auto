@@ -5,6 +5,7 @@ import type {
   UploadedImage,
   WorkitemDetail,
 } from '../types';
+import { pickFresherLiveRuntime } from './runStall';
 
 export interface RunContextPatch {
   user_notes?: string;
@@ -310,7 +311,8 @@ export function applyUnsavedRunContext(
  */
 export function mergeConfirmedRunSnapshot(
   prevConfirmed: RunRecord | null | undefined,
-  rawIncoming: RunRecord
+  rawIncoming: RunRecord,
+  opts?: { authoritativeSnapshot?: boolean }
 ): RunRecord {
   const incoming = normalizeRunDto(rawIncoming);
   if (!prevConfirmed) return incoming;
@@ -327,6 +329,9 @@ export function mergeConfirmedRunSnapshot(
   const incomingRuntimeAhead =
     incomingRuntimeRev > prevRuntimeRev ||
     (incomingRuntimeRev === prevRuntimeRev && incoming.updated_at > prev.updated_at);
+  const incomingRuntimeOlder =
+    incomingRuntimeRev < prevRuntimeRev ||
+    (incomingRuntimeRev === prevRuntimeRev && incoming.updated_at < prev.updated_at);
   const runtimeBase: RunRecord = incomingRuntimeAhead ? incoming : prev;
 
   const contextSource: RunRecord =
@@ -342,14 +347,34 @@ export function mergeConfirmedRunSnapshot(
         ? prev
         : runtimeBase;
 
-  if (runtimeBase === prev && contextSource === prev && verdictSource === prev) {
+  const isActiveRuntimeBase =
+    runtimeBase.status === 'running' || runtimeBase.status === 'queued';
+  const mergedRuntime = isActiveRuntimeBase
+    ? pickFresherLiveRuntime(prev.runtime, incoming.runtime, {
+        incomingRuntimeAhead,
+        incomingRuntimeOlder,
+        authoritativeSnapshot: opts?.authoritativeSnapshot,
+      })
+    : undefined;
+
+  if (
+    runtimeBase === prev &&
+    contextSource === prev &&
+    verdictSource === prev &&
+    mergedRuntime === prev.runtime
+  ) {
     return prev;
   }
-  if (runtimeBase === incoming && contextSource === incoming && verdictSource === incoming) {
+  if (
+    runtimeBase === incoming &&
+    contextSource === incoming &&
+    verdictSource === incoming &&
+    mergedRuntime === incoming.runtime
+  ) {
     return incoming;
   }
 
-  return {
+  const next: RunRecord = {
     ...runtimeBase,
     runtime_revision: Number(runtimeBase.runtime_revision) || 0,
     user_notes: contextSource.user_notes,
@@ -360,6 +385,12 @@ export function mergeConfirmedRunSnapshot(
     test_verdict_source: verdictSource.test_verdict_source,
     verdict_revision: Number(verdictSource.verdict_revision) || 0,
   };
+  if (mergedRuntime) {
+    next.runtime = mergedRuntime;
+  } else {
+    delete next.runtime;
+  }
+  return next;
 }
 
 /**

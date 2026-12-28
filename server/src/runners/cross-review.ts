@@ -68,11 +68,14 @@ import {
   acquireRunControlLock,
   acquireWorkspaceWriteLocks,
   activeHandles,
+  beginRunRuntimeSession,
   createPendingHandle,
+  endRunRuntimeSession,
   hasActiveDirectRunOnPath,
   hasActiveDirectRunOnRepo,
   isRepoCommonMergeActive,
   isRepoMergeActive,
+  markRunSessionProgress,
   SCRATCH_REPO_ID,
   steeredAbortHandles,
   steeringRuns,
@@ -762,7 +765,11 @@ async function launchCrossReviewLoop(
   initialCheckpoint: CrossReviewCheckpoint,
   isResume: boolean,
   onDrainQueue?: (runId: string) => void,
-  launchRunnerFn: typeof launchRunnerProcess = launchRunnerProcess
+  launchRunnerFn: typeof launchRunnerProcess = launchRunnerProcess,
+  testHooks?: {
+    countUserEventsFn?: typeof countRunUserEvents;
+    getWritableGitWorkspacesFn?: typeof getWritableGitRunWorkspaces;
+  }
 ): Promise<{ run: RunRecord; crossSessionId: string }> {
   const autoFix = initialCheckpoint.autoFix === true;
   const untilPass = autoFix && initialCheckpoint.untilPass === true;
@@ -776,12 +783,13 @@ async function launchCrossReviewLoop(
   // Reserve slot before async diff/inspect checks so concurrent clicks cannot launch two cross-reviews
   const pending = createPendingHandle(existing.id);
 
-  const writableGitWorkspaces = getWritableGitRunWorkspaces(existing);
-  const writableAllWorkspaces = getWritableRunWorkspaces(existing);
-  const isMultiGit = writableGitWorkspaces.length > 1;
-  const primaryGitWs = writableGitWorkspaces[0];
-
-  let execRoots = resolveRunExecutionRoots(existing);
+  let writableGitWorkspaces: ReturnType<typeof getWritableGitRunWorkspaces> = [];
+  let writableAllWorkspaces: ReturnType<typeof getWritableRunWorkspaces> = [];
+  let isMultiGit = false;
+  let primaryGitWs: ReturnType<typeof getWritableGitRunWorkspaces>[number] | undefined;
+  let execRoots!: ReturnType<typeof resolveRunExecutionRoots>;
+  const getWritableGitWorkspacesExec =
+    testHooks?.getWritableGitWorkspacesFn || getWritableGitRunWorkspaces;
   let initialDiff!: Awaited<ReturnType<typeof getWorktreeDiff>>;
   let revModel = '';
   let revProvider = '';
@@ -831,6 +839,7 @@ async function launchCrossReviewLoop(
   let compositeHandle!: RunningHandle;
   let crossController!: ActiveCrossSessionController;
   let markedRunning = false;
+  let crossRuntimeSession: { sessionToken: string; attemptId: string; attemptSeq: number } | null = null;
   let currentStage: 'brief' | 'reviewer' | 'coder' = initialCheckpoint.stage || 'reviewer';
   let currentPass = initialCheckpoint.pass || 1;
   const userInterjections: CrossUserInterjection[] = Array.isArray(
@@ -895,6 +904,12 @@ async function launchCrossReviewLoop(
   };
 
   try {
+    writableGitWorkspaces = getWritableGitWorkspacesExec(existing);
+    writableAllWorkspaces = getWritableRunWorkspaces(existing);
+    isMultiGit = writableGitWorkspaces.length > 1;
+    primaryGitWs = writableGitWorkspaces[0];
+    execRoots = resolveRunExecutionRoots(existing);
+
     if (writableGitWorkspaces.length === 0) {
       throw new Error('当前会话没有可写 Git 工作区，无法进行双 AI 互审');
     }
@@ -1022,6 +1037,7 @@ async function launchCrossReviewLoop(
       throw new Error('交叉验证在启动前已被中止');
     }
 
+    crossRuntimeSession = beginRunRuntimeSession(existing.id, '正在准备双 AI 交叉验证');
     updated = updateAndBroadcastRun(existing.id, {
       status: 'running',
       error_message: '',
@@ -1029,8 +1045,13 @@ async function launchCrossReviewLoop(
     })!;
     markedRunning = true;
 
+    let loopSettled = false;
     const loopDone = new Promise<{ exitCode: number; summary: string; error?: string }>((r) => {
-      resolveLoopDone = r;
+      resolveLoopDone = (res) => {
+        if (loopSettled) return;
+        loopSettled = true;
+        r(res);
+      };
     });
 
     compositeHandle = {
@@ -1100,108 +1121,111 @@ async function launchCrossReviewLoop(
       },
     };
 
+    if (!isResume) {
+      const dialogueModeStr = !autoFix ? 'single' : untilPass ? 'until-pass' : 'loop-2';
+      upsertWorkitemPrefs(existing.workitem_id, {
+        review_runner: initialCheckpoint.reviewerRunner,
+        review_model: (initialCheckpoint.reviewerModel || '').trim(),
+        review_effort: revEffort,
+        review_dialogue_mode: dialogueModeStr,
+        review_execution_mode: reviewExecutionMode,
+        review_custom_prompt: customPrompt,
+      });
+    }
+
+    const scopeLabel =
+      reviewScope === 'uncommitted'
+        ? `范围：仅未提交改动（基线 ${checkpoint.baseHeadOid ? checkpoint.baseHeadOid.slice(0, 8) : 'HEAD'}）`
+        : '范围：全量需求审查';
+    const execModeLabel = isVerifyReview
+      ? '方式：实测验证（可浏览器/MCP/命令，禁写源码）'
+      : '方式：纯静态只读';
+    const bannerMetaParts = [
+      scopeLabel,
+      execModeLabel,
+      `当前变更文件：${initialDiff.files.length} 个`,
+      isMultiGit
+        ? `多仓库：${writableGitWorkspaces.map((w) => w.repo_name || w.id).join(' + ')}`
+        : `分支：${existing.branch_name || '-'} → ${existing.base_branch}`,
+    ];
+    if (customPrompt) {
+      bannerMetaParts.push(
+        `补充审查重点：${customPrompt.replace(/\s+/g, ' ').slice(0, 120)}${customPrompt.length > 120 ? '…' : ''}`
+      );
+    }
+
+    if (isResume) {
+      const resumeStageLabel =
+        checkpoint.stage === 'brief'
+          ? `主 AI 上下文交底 → 第 1 轮 Reviewer ${isVerifyReview ? '实测审查' : '只读审查'}`
+          : checkpoint.stage === 'coder'
+            ? `第 ${checkpoint.pass} 轮 Coder 自动修复 → 自动衔接第 ${checkpoint.pass + 1} 轮 Reviewer 复核`
+            : `第 ${checkpoint.pass} 轮 Reviewer ${isVerifyReview ? '实测审查' : '只读审查'}`;
+      recordAndEmit(existing.id, {
+        kind: 'system',
+        title: `断点续跑双 AI 实时交叉验证（${resumeStageLabel}）`,
+        content: `${reviewerTag} ⇄ ${coderTag} | ${bannerMetaParts.join(' | ')}`,
+        meta: {
+          isCrossDialogue: true,
+          isCrossBanner: true,
+          isCrossResume: true,
+          crossSessionId,
+          autoFix,
+          untilPass,
+          maxFixRounds,
+          customPrompt,
+          reviewScope,
+          reviewExecutionMode,
+          ...(checkpoint.baseHeadOid ? { baseHeadOid: checkpoint.baseHeadOid } : {}),
+          ...(checkpoint.baseHeadOids ? { baseHeadOids: checkpoint.baseHeadOids } : {}),
+          reviewerRunner: initialCheckpoint.reviewerRunner,
+          reviewerModel: revModel,
+          coderRunner: existing.runner,
+          coderModel: existing.actual_model || coderModel,
+        },
+      });
+    } else {
+      recordAndEmit(existing.id, {
+        kind: 'system',
+        title: autoFix
+          ? untilPass
+            ? `启动双 AI 实时交叉验证（${reviewerTag} ⇄ ${coderTag} · ${reviewScope === 'uncommitted' ? '仅未提交改动 · ' : ''}直至可提交 · 安全上限 ${maxFixRounds} 轮）`
+            : `启动双 AI 实时交叉验证（${reviewerTag} ⇄ ${coderTag} · ${reviewScope === 'uncommitted' ? '仅未提交改动 · ' : ''}最多 ${maxFixRounds} 轮自动修复）`
+          : `启动交叉 AI Code Review（Reviewer: ${reviewerTag}${reviewScope === 'uncommitted' ? ' · 仅未提交改动' : ''}${isVerifyReview ? ' · 实测验证' : ' · 纯静态'}）`,
+        content: bannerMetaParts.join(' | '),
+        meta: {
+          isCrossDialogue: true,
+          isCrossBanner: true,
+          crossSessionId,
+          autoFix,
+          untilPass,
+          maxFixRounds,
+          customPrompt,
+          reviewScope,
+          reviewExecutionMode,
+          ...(checkpoint.baseHeadOid ? { baseHeadOid: checkpoint.baseHeadOid } : {}),
+          ...(checkpoint.baseHeadOids ? { baseHeadOids: checkpoint.baseHeadOids } : {}),
+          reviewerRunner: initialCheckpoint.reviewerRunner,
+          reviewerModel: revModel,
+          coderRunner: existing.runner,
+          coderModel: existing.actual_model || coderModel,
+        },
+      });
+    }
+
     activeHandles.set(existing.id, compositeHandle);
     activeCrossSessions.set(existing.id, crossController);
     pending.finish();
   } catch (err) {
+    if (crossRuntimeSession) {
+      endRunRuntimeSession(existing.id, crossRuntimeSession.sessionToken);
+    }
     pending.finish({ exitCode: 1, summary: '' });
     if (markedRunning) {
       const msg = err instanceof Error ? err.message : String(err);
       updateAndBroadcastRun(existing.id, { status: 'failed', error_message: msg });
     }
     throw err;
-  }
-
-  if (!isResume) {
-    const dialogueModeStr = !autoFix ? 'single' : untilPass ? 'until-pass' : 'loop-2';
-    upsertWorkitemPrefs(existing.workitem_id, {
-      review_runner: initialCheckpoint.reviewerRunner,
-      review_model: (initialCheckpoint.reviewerModel || '').trim(),
-      review_effort: revEffort,
-      review_dialogue_mode: dialogueModeStr,
-      review_execution_mode: reviewExecutionMode,
-      review_custom_prompt: customPrompt,
-    });
-  }
-
-  const scopeLabel =
-    reviewScope === 'uncommitted'
-      ? `范围：仅未提交改动（基线 ${checkpoint.baseHeadOid ? checkpoint.baseHeadOid.slice(0, 8) : 'HEAD'}）`
-      : '范围：全量需求审查';
-  const execModeLabel = isVerifyReview
-    ? '方式：实测验证（可浏览器/MCP/命令，禁写源码）'
-    : '方式：纯静态只读';
-  const bannerMetaParts = [
-    scopeLabel,
-    execModeLabel,
-    `当前变更文件：${initialDiff.files.length} 个`,
-    isMultiGit
-      ? `多仓库：${writableGitWorkspaces.map((w) => w.repo_name || w.id).join(' + ')}`
-      : `分支：${existing.branch_name || '-'} → ${existing.base_branch}`,
-  ];
-  if (customPrompt) {
-    bannerMetaParts.push(
-      `补充审查重点：${customPrompt.replace(/\s+/g, ' ').slice(0, 120)}${customPrompt.length > 120 ? '…' : ''}`
-    );
-  }
-
-  if (isResume) {
-    const resumeStageLabel =
-      checkpoint.stage === 'brief'
-        ? `主 AI 上下文交底 → 第 1 轮 Reviewer ${isVerifyReview ? '实测审查' : '只读审查'}`
-        : checkpoint.stage === 'coder'
-          ? `第 ${checkpoint.pass} 轮 Coder 自动修复 → 自动衔接第 ${checkpoint.pass + 1} 轮 Reviewer 复核`
-          : `第 ${checkpoint.pass} 轮 Reviewer ${isVerifyReview ? '实测审查' : '只读审查'}`;
-    recordAndEmit(existing.id, {
-      kind: 'system',
-      title: `断点续跑双 AI 实时交叉验证（${resumeStageLabel}）`,
-      content: `${reviewerTag} ⇄ ${coderTag} | ${bannerMetaParts.join(' | ')}`,
-      meta: {
-        isCrossDialogue: true,
-        isCrossBanner: true,
-        isCrossResume: true,
-        crossSessionId,
-        autoFix,
-        untilPass,
-        maxFixRounds,
-        customPrompt,
-        reviewScope,
-        reviewExecutionMode,
-        ...(checkpoint.baseHeadOid ? { baseHeadOid: checkpoint.baseHeadOid } : {}),
-        ...(checkpoint.baseHeadOids ? { baseHeadOids: checkpoint.baseHeadOids } : {}),
-        reviewerRunner: initialCheckpoint.reviewerRunner,
-        reviewerModel: revModel,
-        coderRunner: existing.runner,
-        coderModel: existing.actual_model || coderModel,
-      },
-    });
-  } else {
-    recordAndEmit(existing.id, {
-      kind: 'system',
-      title: autoFix
-        ? untilPass
-          ? `启动双 AI 实时交叉验证（${reviewerTag} ⇄ ${coderTag} · ${reviewScope === 'uncommitted' ? '仅未提交改动 · ' : ''}直至可提交 · 安全上限 ${maxFixRounds} 轮）`
-          : `启动双 AI 实时交叉验证（${reviewerTag} ⇄ ${coderTag} · ${reviewScope === 'uncommitted' ? '仅未提交改动 · ' : ''}最多 ${maxFixRounds} 轮自动修复）`
-        : `启动交叉 AI Code Review（Reviewer: ${reviewerTag}${reviewScope === 'uncommitted' ? ' · 仅未提交改动' : ''}${isVerifyReview ? ' · 实测验证' : ' · 纯静态'}）`,
-      content: bannerMetaParts.join(' | '),
-      meta: {
-        isCrossDialogue: true,
-        isCrossBanner: true,
-        crossSessionId,
-        autoFix,
-        untilPass,
-        maxFixRounds,
-        customPrompt,
-        reviewScope,
-        reviewExecutionMode,
-        ...(checkpoint.baseHeadOid ? { baseHeadOid: checkpoint.baseHeadOid } : {}),
-        ...(checkpoint.baseHeadOids ? { baseHeadOids: checkpoint.baseHeadOids } : {}),
-        reviewerRunner: initialCheckpoint.reviewerRunner,
-        reviewerModel: revModel,
-        coderRunner: existing.runner,
-        coderModel: existing.actual_model || coderModel,
-      },
-    });
   }
 
   void (async () => {
@@ -1212,41 +1236,46 @@ async function launchCrossReviewLoop(
     let lastSummary = checkpoint.lastReviewSummary || '';
     let lastReviewerActualModel =
       checkpoint.lastReviewerActualModel || revModel || initialCheckpoint.reviewerRunner.toUpperCase();
-    let stepTurn = countRunUserEvents(existing.id) + 1;
-    // P1-04: Session-scoped in-memory secret pool survives pause/resume in the same server process;
-    // if the server restarted (pool absent) and testEnv rotated since last turn, drop old reviewerSessionId
-    // so an un-redactable historical session is never resumed!
-    const hadInMemoryPool = crossSessionSecretPools.has(crossSessionId);
-    const dispatchedSecretPool = getOrCreateSessionSecretPool(crossSessionId);
-    if (isResume && isVerifyReview && reviewerSessionId && existing.test_env_id) {
-      const currentEnvOnResume = getTestEnvProfileById(existing.test_env_id) || null;
-      const prevEnvTs = checkpoint.testEnvUpdatedAt;
-      const curEnvTs = currentEnvOnResume?.updated_at || 0;
-      // P1-04 + R4-P1-02: Fail closed after server restart whenever the in-memory secret pool is absent
-      // AND we cannot positively prove the resumed session holds ONLY current DB secrets
-      // (either it previously absorbed rotated secrets, lacks testEnvUpdatedAt, or timestamp differs).
-      if (
-        !hadInMemoryPool &&
-        (checkpoint.reviewerSessionHasRotatedSecrets === true ||
-          prevEnvTs === undefined ||
-          curEnvTs !== prevEnvTs)
-      ) {
-        reviewerSessionId = '';
-        persistCheckpoint({
-          reviewerSessionId: '',
-          reviewerSessionHasRotatedSecrets: false,
-          testEnvUpdatedAt: curEnvTs,
-        });
-        recordAndEmit(existing.id, {
-          kind: 'system',
-          title: '检测到重启后测试环境凭据状态可能变更，已重置 Reviewer 会话以防旧凭据回显',
-          content: '本轮续跑将使用最新测试环境配置重新建立 Reviewer 实测会话。',
-          meta: { isCrossDialogue: true, crossSessionId },
-        });
-      }
-    }
+    let stepTurn = 1;
+    let dispatchedSecretPool = new Set<string>();
+    const countUserEventsExec = testHooks?.countUserEventsFn || countRunUserEvents;
 
-    const runActorTurn = async (cfg: {
+    try {
+      stepTurn = countUserEventsExec(existing.id) + 1;
+      // P1-04: Session-scoped in-memory secret pool survives pause/resume in the same server process;
+      // if the server restarted (pool absent) and testEnv rotated since last turn, drop old reviewerSessionId
+      // so an un-redactable historical session is never resumed!
+      const hadInMemoryPool = crossSessionSecretPools.has(crossSessionId);
+      dispatchedSecretPool = getOrCreateSessionSecretPool(crossSessionId);
+      if (isResume && isVerifyReview && reviewerSessionId && existing.test_env_id) {
+        const currentEnvOnResume = getTestEnvProfileById(existing.test_env_id) || null;
+        const prevEnvTs = checkpoint.testEnvUpdatedAt;
+        const curEnvTs = currentEnvOnResume?.updated_at || 0;
+        // P1-04 + R4-P1-02: Fail closed after server restart whenever the in-memory secret pool is absent
+        // AND we cannot positively prove the resumed session holds ONLY current DB secrets
+        // (either it previously absorbed rotated secrets, lacks testEnvUpdatedAt, or timestamp differs).
+        if (
+          !hadInMemoryPool &&
+          (checkpoint.reviewerSessionHasRotatedSecrets === true ||
+            prevEnvTs === undefined ||
+            curEnvTs !== prevEnvTs)
+        ) {
+          reviewerSessionId = '';
+          persistCheckpoint({
+            reviewerSessionId: '',
+            reviewerSessionHasRotatedSecrets: false,
+            testEnvUpdatedAt: curEnvTs,
+          });
+          recordAndEmit(existing.id, {
+            kind: 'system',
+            title: '检测到重启后测试环境凭据状态可能变更，已重置 Reviewer 会话以防旧凭据回显',
+            content: '本轮续跑将使用最新测试环境配置重新建立 Reviewer 实测会话。',
+            meta: { isCrossDialogue: true, crossSessionId },
+          });
+        }
+      }
+
+      const runActorTurn = async (cfg: {
       actor: 'reviewer' | 'coder';
       stage: 'brief' | 'reviewer' | 'coder';
       round: number;
@@ -1511,7 +1540,12 @@ async function launchCrossReviewLoop(
         });
 
         currentChild = handle;
-        let res: { exitCode: number; summary: string; error?: string };
+        let res: {
+          exitCode: number;
+          summary: string;
+          error?: string;
+          orphanedPipeAfterExit?: boolean;
+        };
         try {
           res = await handle.done;
         } catch (doneErr) {
@@ -1524,6 +1558,11 @@ async function launchCrossReviewLoop(
         } finally {
           currentChild = null;
           broadcastStreamDelta(existing.id, { done: true, crossSessionId });
+          if (crossRuntimeSession) {
+            markRunSessionProgress(existing.id, crossRuntimeSession.sessionToken, {
+              title: isReviewerVerifyStep ? '核验 Reviewer 工作区完整性' : `衔接下一阶段（${cfg.phaseLabel}）`,
+            });
+          }
         }
 
         let reviewerIntegrityViolation = '';
@@ -1561,6 +1600,14 @@ async function launchCrossReviewLoop(
           } catch (verifyErr) {
             const msg = verifyErr instanceof Error ? verifyErr.message : String(verifyErr);
             reviewerIntegrityViolation = `工作区完整性核验执行失败（按安全护栏阻断）：${msg}`;
+          }
+
+          if (!reviewerIntegrityViolation && res.orphanedPipeAfterExit) {
+            const orphanNote =
+              '- 检测到 Reviewer 主进程退出后仍有后台衍生进程持有输出管道，无法确认后台写入已完全静止（已阻断自动 PASS，请人工确认工作区状态）';
+            reviewerIntegrityIncomplete = reviewerIntegrityIncomplete
+              ? `${reviewerIntegrityIncomplete}\n${orphanNote}`
+              : orphanNote;
           }
 
           if (reviewerIntegrityViolation) {
@@ -1703,7 +1750,6 @@ async function launchCrossReviewLoop(
       }
     };
 
-    try {
       const isUncommittedScope = reviewScope === 'uncommitted';
       const [workitem, repo] = await Promise.all([
         isUncommittedScope
@@ -2950,9 +2996,14 @@ async function launchCrossReviewLoop(
       resolveLoopDone({ exitCode: 0, summary: lastSummary });
     } catch (err: unknown) {
       const rawMsg = err instanceof Error ? err.message : String(err);
-      const latestEnvForCatch = existing.test_env_id
-        ? getTestEnvProfileById(existing.test_env_id)
-        : null;
+      let latestEnvForCatch: ReturnType<typeof getTestEnvProfileById> | null = null;
+      try {
+        latestEnvForCatch = existing.test_env_id
+          ? getTestEnvProfileById(existing.test_env_id)
+          : null;
+      } catch {
+        latestEnvForCatch = null;
+      }
       const catchSecrets = [
         ...Array.from(dispatchedSecretPool),
         ...(latestEnvForCatch ? collectTestEnvSecrets(latestEnvForCatch) : []),
@@ -2961,18 +3012,29 @@ async function launchCrossReviewLoop(
         catchSecrets.length > 0
           ? createRunSecretRedactor(catchSecrets).redactText(rawMsg)
           : rawMsg;
-      recordAndEmit(existing.id, {
-        kind: 'error',
-        title: '双 AI 交叉验证异常',
-        content: msg,
-        meta: { isCrossDialogue: true, crossSessionId },
-      });
-      persistCheckpoint(
-        { status: 'interrupted', interruptedReason: msg },
-        { status: 'failed', error_message: msg }
-      );
+      try {
+        recordAndEmit(existing.id, {
+          kind: 'error',
+          title: '双 AI 交叉验证异常',
+          content: msg,
+          meta: { isCrossDialogue: true, crossSessionId },
+        });
+      } catch {
+        // DB write failed during error handling; still settle handle and clean up runtime state
+      }
+      try {
+        persistCheckpoint(
+          { status: 'interrupted', interruptedReason: msg },
+          { status: 'failed', error_message: msg }
+        );
+      } catch {
+        // ignore DB error in catch fallback
+      }
       resolveLoopDone({ exitCode: 1, summary: lastSummary, error: msg });
     } finally {
+      if (crossRuntimeSession) {
+        endRunRuntimeSession(existing.id, crossRuntimeSession.sessionToken);
+      }
       if (activeHandles.get(existing.id) === compositeHandle) {
         activeHandles.delete(existing.id);
       }
@@ -2982,8 +3044,17 @@ async function launchCrossReviewLoop(
       if (completedNormally) {
         crossSessionSecretPools.delete(crossSessionId);
       }
-      if (completedNormally && !aborted && onDrainQueue && hasQueuedFollowups(existing.id)) {
-        setTimeout(() => onDrainQueue(existing.id), 80);
+      resolveLoopDone({ exitCode: 1, summary: lastSummary, error: '双 AI 交叉验证异常终止' });
+      if (completedNormally && !aborted && onDrainQueue) {
+        let hasQueued = false;
+        try {
+          hasQueued = hasQueuedFollowups(existing.id);
+        } catch {
+          hasQueued = false;
+        }
+        if (hasQueued) {
+          setTimeout(() => onDrainQueue(existing.id), 80);
+        }
       }
     }
   })();
@@ -3005,7 +3076,11 @@ export async function startCrossReviewLoopSession(
     reviewExecutionMode?: CrossReviewExecutionMode;
   },
   onDrainQueue?: (runId: string) => void,
-  launchRunnerFn?: typeof launchRunnerProcess
+  launchRunnerFn?: typeof launchRunnerProcess,
+  testHooks?: {
+    countUserEventsFn?: typeof countRunUserEvents;
+    getWritableGitWorkspacesFn?: typeof getWritableGitRunWorkspaces;
+  }
 ): Promise<{ run: RunRecord; crossSessionId: string }> {
   if (isUpdateInProgress()) {
     throw Object.assign(
@@ -3080,7 +3155,8 @@ export async function startCrossReviewLoopSession(
       },
       false,
       onDrainQueue,
-      launchRunnerFn
+      launchRunnerFn,
+      testHooks
     );
   } finally {
     releaseControl();
@@ -3090,7 +3166,11 @@ export async function startCrossReviewLoopSession(
 export async function resumeCrossReviewLoopSession(
   runId: string,
   onDrainQueue?: (runId: string) => void,
-  launchRunnerFn?: typeof launchRunnerProcess
+  launchRunnerFn?: typeof launchRunnerProcess,
+  testHooks?: {
+    countUserEventsFn?: typeof countRunUserEvents;
+    getWritableGitWorkspacesFn?: typeof getWritableGitRunWorkspaces;
+  }
 ): Promise<{ run: RunRecord; crossSessionId: string }> {
   if (isUpdateInProgress()) {
     throw Object.assign(
@@ -3149,7 +3229,14 @@ export async function resumeCrossReviewLoopSession(
       );
     }
 
-    return await launchCrossReviewLoop(existing, checkpoint, true, onDrainQueue, launchRunnerFn);
+    return await launchCrossReviewLoop(
+      existing,
+      checkpoint,
+      true,
+      onDrainQueue,
+      launchRunnerFn,
+      testHooks
+    );
   } finally {
     releaseControl();
   }

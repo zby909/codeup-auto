@@ -1,8 +1,12 @@
+import crypto from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import { normalizePathForCompare, RUN_ASSETS_DIR } from '../config.js';
 import { getRepoById, getRunById, listRunWorkspaces, type RunRecord } from '../db/index.js';
-import type { RunAbortReason, RunningHandle } from './types.js';
+import type { LiveRunRuntimeSnapshot, RunAbortReason, RunningHandle } from './types.js';
+
+export const SERVER_INSTANCE_ID = crypto.randomUUID();
 
 export const SCRATCH_REPO_ID = '__testcase_scratch__';
 
@@ -538,4 +542,201 @@ export function getActiveWriteOperationCount(): number {
     keys.add(entry.physKey || `repo:${entry.repoId}`);
   }
   return keys.size + activeExternalWrites.size;
+}
+
+interface ActiveRunProgressState {
+  attemptId: string;
+  attemptSeq: number;
+  sessionToken: string;
+  activeChildToken: string | null;
+  startedMonoMs: number;
+  lastProgressMonoMs: number;
+  lastIoMonoMs: number;
+  progressSeq: number;
+  lastEventTitle: string;
+}
+
+const activeRunProgress = new Map<string, ActiveRunProgressState>();
+let runProgressAttemptSeq = 0;
+let runChildTokenSeq = 0;
+
+function makeAttemptIdentity(): { attemptId: string; attemptSeq: number } {
+  const attemptSeq = ++runProgressAttemptSeq;
+  return {
+    attemptId: `${SERVER_INSTANCE_ID.slice(0, 8)}-${attemptSeq}`,
+    attemptSeq,
+  };
+}
+
+/**
+ * Registers a fresh outer runtime-progress session for `runId` (covering prep, worktree setup,
+ * CLI execution, and cross-review stage handoffs continuously until the outer lifecycle ends).
+ */
+export function beginRunRuntimeSession(
+  runId: string,
+  initialTitle = ''
+): { sessionToken: string; attemptId: string; attemptSeq: number } {
+  const { attemptId, attemptSeq } = makeAttemptIdentity();
+  const sessionToken = `sess-${attemptSeq}-${crypto.randomBytes(4).toString('hex')}`;
+  const now = performance.now();
+  activeRunProgress.set(runId, {
+    attemptId,
+    attemptSeq,
+    sessionToken,
+    activeChildToken: null,
+    startedMonoMs: now,
+    lastProgressMonoMs: now,
+    lastIoMonoMs: now,
+    progressSeq: 1,
+    lastEventTitle: initialTitle.trim().slice(0, 140),
+  });
+  return { sessionToken, attemptId, attemptSeq };
+}
+
+export function markRunSessionProgress(
+  runId: string,
+  sessionToken: string,
+  opts?: { title?: string }
+): void {
+  const cur = activeRunProgress.get(runId);
+  if (!cur || cur.sessionToken !== sessionToken) return;
+  const now = performance.now();
+  cur.lastProgressMonoMs = now;
+  cur.lastIoMonoMs = now;
+  cur.progressSeq += 1;
+  if (typeof opts?.title === 'string' && opts.title.trim()) {
+    cur.lastEventTitle = opts.title.trim().slice(0, 140);
+  }
+}
+
+export function endRunRuntimeSession(runId: string, sessionToken: string): void {
+  const cur = activeRunProgress.get(runId);
+  if (cur && cur.sessionToken === sessionToken) {
+    activeRunProgress.delete(runId);
+  }
+}
+
+/**
+ * Attaches a spawned CLI child process to the run's active runtime session (or creates a
+ * standalone session if invoked directly outside manager/cross-review).
+ * Each child receives a unique `childToken` so late callbacks from a prior/aborted child can
+ * NEVER mutate business state or reset a newer child's progress!
+ */
+export function attachRunChildAttempt(
+  runId: string,
+  initialTitle = ''
+): {
+  childToken: string;
+  standaloneSessionToken: string | null;
+  attemptId: string;
+  attemptSeq: number;
+} {
+  const childToken = `child-${++runChildTokenSeq}-${crypto.randomBytes(4).toString('hex')}`;
+  const existing = activeRunProgress.get(runId);
+  const now = performance.now();
+  if (existing) {
+    existing.activeChildToken = childToken;
+    existing.lastProgressMonoMs = now;
+    existing.lastIoMonoMs = now;
+    existing.progressSeq += 1;
+    if (initialTitle.trim()) {
+      existing.lastEventTitle = initialTitle.trim().slice(0, 140);
+    }
+    return {
+      childToken,
+      standaloneSessionToken: null,
+      attemptId: existing.attemptId,
+      attemptSeq: existing.attemptSeq,
+    };
+  }
+  const { sessionToken, attemptId, attemptSeq } = beginRunRuntimeSession(runId, initialTitle);
+  const created = activeRunProgress.get(runId);
+  if (created) {
+    created.activeChildToken = childToken;
+  }
+  return {
+    childToken,
+    standaloneSessionToken: sessionToken,
+    attemptId,
+    attemptSeq,
+  };
+}
+
+export function isCurrentRunChildAttempt(runId: string, childToken: string): boolean {
+  const cur = activeRunProgress.get(runId);
+  return Boolean(cur && cur.activeChildToken === childToken);
+}
+
+export function markRunChildProgress(
+  runId: string,
+  childToken: string,
+  opts?: { title?: string }
+): void {
+  const cur = activeRunProgress.get(runId);
+  if (!cur || cur.activeChildToken !== childToken) return;
+  const now = performance.now();
+  cur.lastProgressMonoMs = now;
+  cur.lastIoMonoMs = now;
+  cur.progressSeq += 1;
+  if (typeof opts?.title === 'string' && opts.title.trim()) {
+    cur.lastEventTitle = opts.title.trim().slice(0, 140);
+  }
+}
+
+export function markRunChildIo(runId: string, childToken: string): void {
+  const cur = activeRunProgress.get(runId);
+  if (!cur || cur.activeChildToken !== childToken) return;
+  cur.lastIoMonoMs = performance.now();
+}
+
+export function detachRunChildAttempt(
+  runId: string,
+  childToken: string,
+  standaloneSessionToken: string | null
+): void {
+  const cur = activeRunProgress.get(runId);
+  if (!cur) return;
+  if (cur.activeChildToken === childToken) {
+    cur.activeChildToken = null;
+  }
+  if (standaloneSessionToken && cur.sessionToken === standaloneSessionToken) {
+    activeRunProgress.delete(runId);
+  }
+}
+
+export function getRunLiveRuntimeSnapshot(
+  runId: string,
+  nowMonoMs: number = performance.now()
+): LiveRunRuntimeSnapshot | undefined {
+  const cur = activeRunProgress.get(runId);
+  if (!cur) return undefined;
+  return {
+    serverInstanceId: SERVER_INSTANCE_ID,
+    attemptId: cur.attemptId,
+    attemptSeq: cur.attemptSeq,
+    progressSeq: cur.progressSeq,
+    silentForMs: Math.max(0, Math.round(nowMonoMs - cur.lastProgressMonoMs)),
+    ...(cur.lastEventTitle ? { lastEventTitle: cur.lastEventTitle } : {}),
+  };
+}
+
+/** Test-only helper to backdate an active run's monotonic progress timestamp deterministically. */
+export function shiftRunProgressClockForTest(runId: string, deltaMs: number): void {
+  const cur = activeRunProgress.get(runId);
+  if (!cur) return;
+  cur.lastProgressMonoMs -= deltaMs;
+}
+
+/** Test-only helper to inspect last raw I/O monotonic timestamp. */
+export function getRunProgressDebugStateForTest(
+  runId: string
+): { lastProgressMonoMs: number; lastIoMonoMs: number; progressSeq: number; activeChildToken: string | null } | undefined {
+  const cur = activeRunProgress.get(runId);
+  if (!cur) return undefined;
+  return {
+    lastProgressMonoMs: cur.lastProgressMonoMs,
+    lastIoMonoMs: cur.lastIoMonoMs,
+    progressSeq: cur.progressSeq,
+    activeChildToken: cur.activeChildToken,
+  };
 }

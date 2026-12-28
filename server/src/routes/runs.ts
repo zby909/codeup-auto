@@ -2,7 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
-import { normalizeBranchName, RUN_ASSETS_DIR, WORKTREES_DIR } from '../config.js';
+import {
+  normalizeBranchName,
+  normalizePathForCompare,
+  RUN_ASSETS_DIR,
+  WORKTREES_DIR,
+} from '../config.js';
 import {
   deleteRunRecord,
   getRepoById,
@@ -16,33 +21,48 @@ import {
   listRuns,
   listRunsWithWorktree,
   listRunWorkspaces,
+  persistVerifiedRepoCommonDirForWorktree,
   updateRunWorkspace,
 } from '../db/index.js';
 import {
   assertWorktreeBranchMatch,
   cleanupWorktree,
   commitAndPushWorktree,
+  getGitCommonDir,
   getGitHeadOid,
   getRepoIdentityFingerprint,
   getWorktreeDiff,
   getWorktreeRegistryEntry,
+  getWorktreeRegistryEntryStrict,
   hasDirtyWorktree,
   hasLocalIgnoredChanges,
+  inspectStaleAdminDirsForWorktreePath,
+  inspectWorktreeDotGit,
+  isCanonicalRepoIdentityFingerprint,
   isManagedContainerPath,
   isManagedWorktreePath,
+  isPreferredAdminMatchVerifiedForCleanup,
   isSafeBranchName,
+  isStrongRepoIdentityFingerprint,
   isolateWorktreeNodeModules,
+  listGitWorktrees,
+  matchesRecordedDirEntity,
   matchesRepoIdentityFingerprint,
   mergeBranchesLocal,
   openFileInEditor,
   openWorktreeExternally,
+  probeWorktreePathState,
   queryRemoteRefExact,
-  removeEmptyManagedContainerDir,
+  readWorktreeOwnerToken,
+  readWorktreeRegistryState,
   resolveAllowedRunLocalFile,
+  resolveVerifiedWorktreeAdminDir,
   revertWorktreeFile,
   runCheckCommand,
   runGit,
+  verifyLinkedAdminDirAgainstRegistry,
 } from '../git/service.js';
+import { tryRemoveEmptyManagedContainerAuthorized } from '../storage/service.js';
 import { generateDeliveryDraft } from '../llm/openai.js';
 import { validateOptionalCliArg } from '../runners/context-sync.js';
 import { broadcastRunQueue, hasQueuedFollowups } from '../runners/queue-store.js';
@@ -67,6 +87,7 @@ import {
   isRepoCommonMergeActive,
   isRepoMergeActive,
   isServerShuttingDown,
+  SERVER_INSTANCE_ID,
 } from '../runners/runtime-state.js';
 import {
   abortAndWaitRun,
@@ -133,7 +154,11 @@ import {
   resolveRunScreenshotsOpenTarget,
   resolveStrictRunScreenshotRoots,
 } from '../testing/service.js';
-import { isLexicalPathInsideRoot, isPathInsideRoot } from '../run-assets.js';
+import {
+  areAllSegmentsNonSymlinkDirs,
+  isLexicalPathInsideRoot,
+  isPathInsideRoot,
+} from '../run-assets.js';
 
 export const runsRouter = Router();
 
@@ -164,6 +189,7 @@ runsRouter.get('/', (req, res) => {
   res.json({
     runs: sanitizeRunsForClient(listRuns(workitemId)),
     activeRunIds: getActiveRunIds(),
+    serverInstanceId: SERVER_INSTANCE_ID,
   });
 });
 
@@ -198,7 +224,12 @@ runsRouter.get('/stream', (req, res) => {
 
   try {
     res.write('retry: 2000\n\n');
-    res.write(`event: hello\ndata: ${JSON.stringify({ activeRunIds: getActiveRunIds() })}\n\n`);
+    res.write(
+      `event: hello\ndata: ${JSON.stringify({
+        activeRunIds: getActiveRunIds(),
+        serverInstanceId: SERVER_INSTANCE_ID,
+      })}\n\n`
+    );
   } catch {
     cleanup();
   }
@@ -314,6 +345,7 @@ runsRouter.get('/:id', (req, res) => {
         : !run.worktree_path || fs.existsSync(run.worktree_path);
   res.json({
     run: sanitizeRunForClient(run),
+    serverInstanceId: SERVER_INSTANCE_ID,
     events: windowed.events,
     eventsMeta: windowed.meta,
     active: isRunActive(run.id),
@@ -2060,12 +2092,26 @@ runsRouter.post('/:id/cleanup', async (req, res, next) => {
       let releaseCleanupLock: (() => void) | null = null;
       try {
         releaseCleanupLock = acquireWorkspaceWriteLock(wsPath, '清理 Worktree');
-        const existingReg = getWorktreeRegistryEntry(wsPath);
+        const regLookup = getWorktreeRegistryEntryStrict(wsPath);
+        if (regLookup.status === 'corrupt') {
+          res.status(409).json({
+            error: `清理 Worktree 失败（Worktree 登记册损坏或不可读，已保留目录以确保安全）：${regLookup.error}`,
+          });
+          return;
+        }
+        const existingReg = regLookup.entry;
         const wtBaseName = path.basename(wsPath);
         const isLegacyPreRegistryMatch =
           !existingReg &&
           Boolean(run.id) &&
           (wtBaseName.endsWith(`-${run.id}`) || wtBaseName.endsWith(`-${run.id.slice(0, 6)}`));
+        const expectedDbFps = Array.from(
+          new Set(
+            [ws.repo_common_dir, ws.role === 'primary' ? run.repo_common_dir : '']
+              .map((s) => (s || '').trim())
+              .filter(Boolean)
+          )
+        );
         const cleanRes = await cleanupWorktree(
           repo?.local_path || '',
           wsPath,
@@ -2074,20 +2120,44 @@ runsRouter.post('/:id/cleanup', async (req, res, next) => {
           {
             force: true,
             expectedRunId: run.id,
+            expectedWorkspaceId: ws.id,
+            expectedRepoFingerprints: expectedDbFps,
             requireRegistry: !isLegacyPreRegistryMatch,
             branchRules: repo,
+            beforeRegistryDelete: ({ verifiedRepoCommonDir }) => {
+              const needsPersist =
+                !isCanonicalRepoIdentityFingerprint(ws.repo_common_dir) ||
+                (ws.role === 'primary' && !isCanonicalRepoIdentityFingerprint(run.repo_common_dir));
+              if (!needsPersist) return true;
+              if (!isCanonicalRepoIdentityFingerprint(verifiedRepoCommonDir)) return false;
+              return persistVerifiedRepoCommonDirForWorktree(
+                run.id,
+                wsPath,
+                verifiedRepoCommonDir!,
+                { workspaceId: ws.id }
+              );
+            },
           }
         );
         if (!cleanRes.removed) {
+          const errorMsg = cleanRes.directoryRemoved
+            ? `Worktree 目录已移除，但主仓库 Git 元数据清理失败（请前往「设置 → 存储清理」重试）：${cleanRes.reason || '未知原因'}`
+            : `清理 Worktree 失败（目录已保留以确保安全）：${cleanRes.reason || '未知原因'}`;
           res.status(409).json({
-            error: `清理 Worktree 失败（目录已保留以确保安全）：${cleanRes.reason || '未知原因'}`,
+            error: errorMsg,
+            ...(cleanRes.directoryRemoved ? { directoryRemoved: true } : {}),
           });
           return;
         }
         updateRunWorkspace(run.id, ws.id, { worktree_path: '' });
         let clearRootContainer = false;
         if (run.workspace_root_path && isManagedContainerPath(run.workspace_root_path)) {
-          if (removeEmptyManagedContainerDir(run.workspace_root_path) || !fs.existsSync(run.workspace_root_path)) {
+          if (
+            tryRemoveEmptyManagedContainerAuthorized(run.workspace_root_path, {
+              expectedRunId: run.id,
+            }).removed ||
+            !fs.existsSync(run.workspace_root_path)
+          ) {
             clearRootContainer = true;
           }
         }
@@ -2147,7 +2217,71 @@ runsRouter.delete('/:id', async (req, res, next) => {
           repoLocalPath: string;
           worktreePath: string;
           branchName: string;
+          /** R13-P0-01: ALL applicable DB repo fingerprints (primary collects BOTH workspace & run fp; linked collects workspace fp ONLY). */
+          dbRepoCommonDirs: string[];
         }
+        const collectTargetDbFps = (fps: Array<string | undefined | null>): string[] =>
+          Array.from(new Set(fps.map((s) => (s || '').trim()).filter(Boolean)));
+        const statTargetPathStrict = (targetPath: string): 'exists' | 'enoent' | 'error' => {
+          try {
+            const st = fs.lstatSync(targetPath);
+            if (st.isSymbolicLink() || !st.isDirectory()) return 'error';
+            return 'exists';
+          } catch (err) {
+            return (err as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'enoent' : 'error';
+          }
+        };
+        let realWorktreesDirForDelete = '';
+        try {
+          realWorktreesDirForDelete = fs.realpathSync(WORKTREES_DIR);
+        } catch {
+          realWorktreesDirForDelete = '';
+        }
+        const isLexicallyUnderWorktreesRoot = (p: string): boolean => {
+          if (!p) return false;
+          const underRaw =
+            isLexicalPathInsideRoot(p, WORKTREES_DIR) &&
+            path.resolve(p).toLowerCase() !== path.resolve(WORKTREES_DIR).toLowerCase();
+          if (underRaw) return true;
+          if (realWorktreesDirForDelete) {
+            return (
+              isLexicalPathInsideRoot(p, realWorktreesDirForDelete) &&
+              path.resolve(p).toLowerCase() !== path.resolve(realWorktreesDirForDelete).toLowerCase()
+            );
+          }
+          return false;
+        };
+        const isManagedTargetPathCorruptedOrEscaped = (
+          wtPath: string,
+          repoLocalPath?: string
+        ): boolean => {
+          if (!wtPath || !isLexicallyUnderWorktreesRoot(wtPath)) return false;
+          // 1. Walk EVERY lexical ancestor between WORKTREES_DIR and `wtPath` using non-following
+          //    `lstatSync` (`probeWorktreePathState`) so BOTH live AND dangling parent `ws-*`
+          //    junctions/symlinks are caught even when `fs.existsSync(parentDir)` is false!
+          let cursor = path.resolve(wtPath);
+          while (isLexicallyUnderWorktreesRoot(cursor)) {
+            const st = probeWorktreePathState(cursor);
+            if (st === 'symlink' || st === 'not_dir' || st === 'error') {
+              return true;
+            }
+            const nextParent = path.dirname(cursor);
+            if (nextParent === cursor) break;
+            cursor = nextParent;
+          }
+          // 2. Lexically inside WORKTREES_DIR, yet realpath resolves OUTSIDE managed root!
+          if (!isManagedWorktreePath(wtPath, repoLocalPath)) return true;
+          // 3. Any existing parent segment under WORKTREES_DIR must be a real non-symlink chain
+          const parentDir = path.dirname(path.resolve(wtPath));
+          if (
+            isLexicallyUnderWorktreesRoot(parentDir) &&
+            probeWorktreePathState(parentDir) === 'exists_dir' &&
+            !areAllSegmentsNonSymlinkDirs(WORKTREES_DIR, parentDir)
+          ) {
+            return true;
+          }
+          return false;
+        };
         const managedTargets: ManagedCleanupTarget[] = [];
         const directPaths: string[] = [];
         const allRepoPaths = new Set<string>();
@@ -2157,6 +2291,19 @@ runsRouter.delete('/:id', async (req, res, next) => {
             const repo = ws.repo_id ? getRepoById(ws.repo_id) : undefined;
             if (repo?.local_path) allRepoPaths.add(repo.local_path);
             if (ws.access === 'readonly') continue;
+            // P1-02: Reject BEFORE path classification if a managed worktree path OR its parent
+            // `ws-*` container was replaced by a symlink/junction (pointing outside OR inside root)
+            // or non-directory/inaccessible path!
+            if (
+              ws.workspace_mode !== 'direct' &&
+              ws.worktree_path &&
+              isManagedTargetPathCorruptedOrEscaped(ws.worktree_path, repo?.local_path)
+            ) {
+              res.status(409).json({
+                error: `Worktree 目录或父容器状态异常、变为符号链接或越界（not_linked_worktree），为防止误删目录或丢失归属记录，已暂停删除会话`,
+              });
+              return;
+            }
             if (
               ws.workspace_mode !== 'direct' &&
               ws.worktree_path &&
@@ -2168,6 +2315,10 @@ runsRouter.delete('/:id', async (req, res, next) => {
                 repoLocalPath: repo?.local_path || '',
                 worktreePath: ws.worktree_path,
                 branchName: ws.branch_name,
+                dbRepoCommonDirs: collectTargetDbFps([
+                  ws.repo_common_dir,
+                  ws.role === 'primary' ? latestRun.repo_common_dir : '',
+                ]),
               });
             } else {
               const p = getEffectiveWorkspacePath(ws);
@@ -2180,6 +2331,16 @@ runsRouter.delete('/:id', async (req, res, next) => {
           if (
             latestRun.workspace_mode !== 'direct' &&
             latestRun.worktree_path &&
+            isManagedTargetPathCorruptedOrEscaped(latestRun.worktree_path, repo?.local_path)
+          ) {
+            res.status(409).json({
+              error: `Worktree 目录或父容器状态异常、变为符号链接或越界（not_linked_worktree），为防止误删目录或丢失归属记录，已暂停删除会话`,
+            });
+            return;
+          }
+          if (
+            latestRun.workspace_mode !== 'direct' &&
+            latestRun.worktree_path &&
             isManagedWorktreePath(latestRun.worktree_path, repo?.local_path)
           ) {
             managedTargets.push({
@@ -2187,6 +2348,7 @@ runsRouter.delete('/:id', async (req, res, next) => {
               repoLocalPath: repo?.local_path || '',
               worktreePath: latestRun.worktree_path,
               branchName: latestRun.branch_name,
+              dbRepoCommonDirs: collectTargetDbFps([latestRun.repo_common_dir]),
             });
           } else if (latestRun.worktree_path) {
             directPaths.push(latestRun.worktree_path);
@@ -2218,6 +2380,21 @@ runsRouter.delete('/:id', async (req, res, next) => {
         }
 
         const worktreeWarnings: string[] = [];
+        const hasManagedContainer = Boolean(
+          latestRun.workspace_root_path &&
+            isManagedContainerPath(latestRun.workspace_root_path)
+        );
+        if (managedTargets.length > 0 || hasManagedContainer) {
+          // P1-01: Fail closed with 409 BEFORE deleting any worktree, container, DB run record,
+          // or disk assets if `worktree-registry.json` is corrupt/unreadable.
+          const preRegState = readWorktreeRegistryState();
+          if (preRegState.status === 'corrupt') {
+            res.status(409).json({
+              error: `Worktree 登记册（worktree-registry.json）损坏或不可读（${preRegState.error}），为防止误删目录或丢失归属记录，已暂停删除会话`,
+            });
+            return;
+          }
+        }
         if (managedTargets.length > 0) {
           // Two-phase deletion: acquire ALL locks + preflight check ALL managed worktrees BEFORE deleting ANY!
           const releaseWtLocks = acquireWorkspaceWriteLocks(
@@ -2226,6 +2403,15 @@ runsRouter.delete('/:id', async (req, res, next) => {
           );
           try {
             // Phase 1: read-only preflight across ALL managed worktrees before deleting ANY
+            // P1-01: Fail closed with 409 BEFORE deleting any worktree, DB run record, or disk
+            // assets if `worktree-registry.json` is corrupt/unreadable (preserves recovery metadata!).
+            const regStateCheck = readWorktreeRegistryState();
+            if (regStateCheck.status === 'corrupt') {
+              res.status(409).json({
+                error: `Worktree 登记册（worktree-registry.json）损坏或不可读（${regStateCheck.error}），为防止误删目录或丢失归属记录，已暂停删除会话`,
+              });
+              return;
+            }
             const dirtyTargets: typeof managedTargets = [];
             for (const target of managedTargets) {
               if (
@@ -2237,7 +2423,239 @@ runsRouter.delete('/:id', async (req, res, next) => {
                 });
                 return;
               }
-              if (!forceDelete && fs.existsSync(target.worktreePath)) {
+              // R10-P1-02 + R10-P1-05: Preflight repo availability & registry/token/entity/dotGit
+              // ownership across ALL targets BEFORE deleting ANY worktree in a multi-workspace run!
+              const preLookup = getWorktreeRegistryEntryStrict(target.worktreePath);
+              if (preLookup.status === 'corrupt') {
+                res.status(409).json({
+                  error: `Worktree 登记册（worktree-registry.json）损坏或不可读（${preLookup.error}），为防止误删目录或丢失归属记录，已暂停删除会话`,
+                });
+                return;
+              }
+              const preReg = preLookup.entry;
+              const targetPathState = statTargetPathStrict(target.worktreePath);
+              if (targetPathState === 'error') {
+                res.status(409).json({
+                  error: `Worktree 目录状态异常或无法安全访问（not_linked_worktree），为防止误删目录或丢失归属记录，已暂停删除会话`,
+                });
+                return;
+              }
+              const targetExists = targetPathState === 'exists';
+              const repoAvailable = Boolean(target.repoLocalPath && fs.existsSync(target.repoLocalPath));
+              const preWtBaseName = path.basename(target.worktreePath);
+              const preLegacySuffixMatch =
+                !preReg &&
+                Boolean(latestRun.id) &&
+                (preWtBaseName.endsWith(`-${latestRun.id}`) ||
+                  preWtBaseName.endsWith(`-${latestRun.id.slice(0, 6)}`));
+              // R11-P1-02: Enforce the EXACT same requireRegistry/legacy rule in Phase 1 as Phase 2
+              // BEFORE deleting even the 1st workspace in a multi-workspace run!
+              // Note: when BOTH directory (strict ENOENT) AND registry are already gone,
+              // Phase 2 performs zero filesystem/metadata deletions (safe DB-only cleanup).
+              if (targetExists && !preReg && !preLegacySuffixMatch) {
+                res.status(409).json({
+                  error: `Worktree 身份或归属核验失败（unverified_ownership），为防止误删目录或丢失归属记录，已暂停删除会话`,
+                });
+                return;
+              }
+              const allTargetRequiredFps = collectTargetDbFps([
+                preReg?.repoCommonDir,
+                ...target.dbRepoCommonDirs,
+              ]);
+              const preStrongFp =
+                allTargetRequiredFps.find((fp) => isStrongRepoIdentityFingerprint(fp)) || '';
+              // R13-P1-01: Match Phase 2 `requiresOnlineRepoProof` across ALL merged fingerprints
+              // (registry + DB) so offline repo with DB-only strong fp blocks in Phase 1 before deleting sibling!
+              if (
+                !repoAvailable &&
+                (targetExists ||
+                  Boolean(preReg && (allTargetRequiredFps.length > 0 || preReg.adminDir)))
+              ) {
+                res.status(409).json({
+                  error: `所属主代码仓库「${target.repoName || path.basename(target.worktreePath)}」当前不可访问或已离线，无法核验 Worktree 归属与锁定状态，已暂停删除会话`,
+                });
+                return;
+              }
+              // R13-P0-01 + R13-P1-01: Enforce ALL merged DB & registry repo fingerprints whenever
+              // repo is needed (both with AND without `preReg`!).
+              if (repoAvailable && (targetExists || preReg)) {
+                for (const reqFp of allTargetRequiredFps) {
+                  const fpMatch = await matchesRepoIdentityFingerprint(reqFp, target.repoLocalPath);
+                  if (!fpMatch) {
+                    res.status(409).json({
+                      error: `Worktree 身份或归属核验失败（unverified_ownership），为防止误删目录或丢失归属记录，已暂停删除会话`,
+                    });
+                    return;
+                  }
+                }
+              }
+              if (preReg) {
+                if (preReg.runId && preReg.runId !== latestRun.id) {
+                  res.status(409).json({
+                    error: `Worktree 身份或归属核验失败（run_ownership_mismatch），为防止误删目录或丢失归属记录，已暂停删除会话`,
+                  });
+                  return;
+                }
+                if (target.workspaceId && preReg.workspaceId && preReg.workspaceId !== target.workspaceId) {
+                  res.status(409).json({
+                    error: `Worktree 身份或归属核验失败（run_ownership_mismatch），为防止误删目录或丢失归属记录，已暂停删除会话`,
+                  });
+                  return;
+                }
+              }
+              // R13-P1-01: Enforce `.git` linked kind, main-repo `listGitWorktrees()` membership,
+              // and lock status for ALL existing targets (INCLUDING legacy unregistered targets!)
+              // BEFORE deleting even the 1st sibling workspace!
+              if (targetExists) {
+                if (inspectWorktreeDotGit(target.worktreePath) !== 'linked') {
+                  res.status(409).json({
+                    error: `Worktree 目录结构异常或缺少 .git 指针（not_linked_worktree），为防止误删目录或丢失归属记录，已暂停删除会话`,
+                  });
+                  return;
+                }
+                const targetNormPre = normalizePathForCompare(target.worktreePath);
+                let preMatchedWt: Awaited<ReturnType<typeof listGitWorktrees>>[number] | undefined;
+                try {
+                  const listedPre = await listGitWorktrees(target.repoLocalPath);
+                  preMatchedWt = listedPre.find(
+                    (wt) => !wt.isMain && normalizePathForCompare(wt.path) === targetNormPre
+                  );
+                } catch {
+                  preMatchedWt = undefined;
+                }
+                if (!preMatchedWt) {
+                  res.status(409).json({
+                    error: `Worktree 身份或归属核验失败（unverified_ownership），为防止误删目录或丢失归属记录，已暂停删除会话`,
+                  });
+                  return;
+                }
+                if (preMatchedWt.locked) {
+                  res.status(409).json({
+                    error: `Worktree 已被 Git 锁定（locked），为防止破坏其他工作区已暂停删除会话`,
+                  });
+                  return;
+                }
+                // Bidirectional `.git <-> adminDir` ownership check for ALL existing targets (including
+                // legacy unregistered ones!) so a stale one-way adminDir in expected repo can NEVER
+                // pass Phase 1 when the directory is actually a live worktree of a foreign repo!
+                const preCommonDir = await getGitCommonDir(target.repoLocalPath);
+                const preAdminDir = preCommonDir
+                  ? resolveVerifiedWorktreeAdminDir(target.worktreePath, preCommonDir)
+                  : null;
+                if (!preAdminDir) {
+                  res.status(409).json({
+                    error: `Worktree 身份或归属核验失败（unverified_ownership），为防止误删目录或丢失归属记录，已暂停删除会话`,
+                  });
+                  return;
+                }
+                if (fs.existsSync(path.join(preAdminDir, 'locked'))) {
+                  res.status(409).json({
+                    error: `Worktree 已被 Git 锁定（locked），为防止破坏其他工作区已暂停删除会话`,
+                  });
+                  return;
+                }
+                if (preReg) {
+                  const liveToken = readWorktreeOwnerToken(target.worktreePath);
+                  if (!preReg.worktreeToken || !liveToken || liveToken !== preReg.worktreeToken) {
+                    res.status(409).json({
+                      error: `Worktree 身份或归属核验失败（worktree_token_mismatch），为防止误删目录或丢失归属记录，已暂停删除会话`,
+                    });
+                    return;
+                  }
+                  if (preReg.dirEntity && !matchesRecordedDirEntity(target.worktreePath, preReg.dirEntity)) {
+                    res.status(409).json({
+                      error: `Worktree 身份或归属核验失败（worktree_entity_mismatch），为防止误删目录或丢失归属记录，已暂停删除会话`,
+                    });
+                    return;
+                  }
+                  // R11-P1-02 + R12-P1-04 + R13-P0-02: Preflight linked adminDir path, `adminDirEntity`,
+                  // `emptyAdminRmdirOnly`, and weak-fp proof BEFORE deleting any sibling!
+                  const preAdminCheck = verifyLinkedAdminDirAgainstRegistry({
+                    preVerifiedAdminDir: preAdminDir,
+                    repoCommonDir: preCommonDir,
+                    effectiveRepoFp: preStrongFp,
+                    recordedAdminDir: preReg.adminDir,
+                    recordedAdminEntity: preReg.adminDirEntity,
+                    recordedOwnerToken: preReg.worktreeToken || undefined,
+                    emptyAdminRmdirOnly: Boolean(preReg.emptyAdminRmdirOnly),
+                  });
+                  if (!preAdminCheck.ok) {
+                    res.status(409).json({
+                      error: `Worktree 身份或归属核验失败（unverified_ownership:${preAdminCheck.reason}），为防止误删目录或丢失归属记录，已暂停删除会话`,
+                    });
+                    return;
+                  }
+                }
+              } else if (preReg) {
+                // R11-P1-02 + R12-P0-01 + R12-P1-01: Preflight missing-dir metadata recovery
+                // constraints identically to `cleanupWorktree()` before deleting any sibling!
+                const requiresPref = !preStrongFp;
+                if (
+                  requiresPref &&
+                  (!preReg.adminDir || (!preReg.worktreeToken && !preReg.adminDirEntity))
+                ) {
+                  res.status(409).json({
+                    error: `Worktree 身份或归属核验失败（unverified_ownership），为防止误删目录或丢失归属记录，已暂停删除会话`,
+                  });
+                  return;
+                }
+                if (repoAvailable) {
+                  const preCommonDir = await getGitCommonDir(target.repoLocalPath);
+                  const preInsp = preCommonDir
+                    ? inspectStaleAdminDirsForWorktreePath(target.worktreePath, preCommonDir, {
+                        preferredAdminDir: preReg.adminDir,
+                        expectedOwnerToken: preReg.worktreeToken || undefined,
+                        expectedAdminEntity: preReg.adminDirEntity,
+                        preferredOnly: Boolean(preReg.adminDir),
+                      })
+                    : { ok: false, matches: [] };
+                  if (!preInsp.ok || preInsp.matches.some((m) => m.locked)) {
+                    res.status(409).json({
+                      error: `Worktree 残留元数据归属或锁定状态核验失败（stale_metadata_cleanup_failed），已暂停删除会话`,
+                    });
+                    return;
+                  }
+                  if (preReg.adminDir) {
+                    const preVerifiedPref = preInsp.matches.find((m) =>
+                      isPreferredAdminMatchVerifiedForCleanup(m, {
+                        emptyAdminRmdirOnly: Boolean(preReg.emptyAdminRmdirOnly),
+                      })
+                    );
+                    let preAdminExistsOnDisk = false;
+                    try {
+                      fs.lstatSync(preReg.adminDir);
+                      preAdminExistsOnDisk = true;
+                    } catch (statErr) {
+                      if ((statErr as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+                        preAdminExistsOnDisk = true;
+                      }
+                    }
+                    if (
+                      (requiresPref && !preVerifiedPref) ||
+                      (preAdminExistsOnDisk && !preVerifiedPref)
+                    ) {
+                      res.status(409).json({
+                        error: `Worktree 残留元数据归属或锁定状态核验失败（stale_metadata_cleanup_failed），已暂停删除会话`,
+                      });
+                      return;
+                    }
+                  } else {
+                    const hasUnverifiableMatch = preInsp.matches.some(
+                      (m) =>
+                        Boolean(preReg.emptyAdminRmdirOnly) ||
+                        Boolean(preReg.worktreeToken && !m.tokenMatches) ||
+                        Boolean(m.gitdirMissing && !m.hasVerifiedOwnerToken)
+                    );
+                    if (hasUnverifiableMatch) {
+                      res.status(409).json({
+                        error: `Worktree 残留元数据归属或锁定状态核验失败（stale_metadata_cleanup_failed），已暂停删除会话`,
+                      });
+                      return;
+                    }
+                  }
+                }
+              }
+              if (!forceDelete && targetExists) {
                 const isDirty =
                   (await hasDirtyWorktree(target.worktreePath)) ||
                   (await hasLocalIgnoredChanges(target.worktreePath));
@@ -2276,8 +2694,31 @@ runsRouter.delete('/:id', async (req, res, next) => {
             for (const target of managedTargets) {
               let cleanRes: Awaited<ReturnType<typeof cleanupWorktree>> | null = null;
               let cleanErrMsg = '';
+              const regLookup = getWorktreeRegistryEntryStrict(target.worktreePath);
+              if (regLookup.status === 'corrupt') {
+                res.status(409).json({
+                  error: `Worktree 登记册（worktree-registry.json）损坏或不可读（${regLookup.error}），为防止误删目录或丢失归属记录，已暂停删除会话`,
+                });
+                return;
+              }
               try {
-                const existingReg = getWorktreeRegistryEntry(target.worktreePath);
+                const existingReg = regLookup.entry;
+                // Strictly confirm ENOENT via lstatSync (never confuse EACCES/offline mount/broken symlink with ENOENT!)
+                const phase2PathState = statTargetPathStrict(target.worktreePath);
+                if (phase2PathState === 'error') {
+                  res.status(409).json({
+                    error: `Worktree 目录状态异常或无法安全访问（not_linked_worktree），为防止误删目录或丢失归属记录，已暂停删除会话`,
+                  });
+                  return;
+                }
+                // When BOTH directory (strict ENOENT) AND registry entry are already absent (and registry is healthy),
+                // there is nothing on disk or in `.git/worktrees/` to delete — skip cleanly!
+                if (!existingReg && phase2PathState === 'enoent') {
+                  if (target.workspaceId) {
+                    updateRunWorkspace(latestRun.id, target.workspaceId, { worktree_path: '' });
+                  }
+                  continue;
+                }
                 const wtBaseName = path.basename(target.worktreePath);
                 const isLegacyPreRegistryMatch =
                   !existingReg &&
@@ -2292,7 +2733,22 @@ runsRouter.delete('/:id', async (req, res, next) => {
                   {
                     force: forceDelete,
                     expectedRunId: latestRun.id,
+                    expectedWorkspaceId: target.workspaceId || undefined,
+                    expectedRepoFingerprints:
+                      target.dbRepoCommonDirs.length > 0 ? target.dbRepoCommonDirs : undefined,
                     requireRegistry: !isLegacyPreRegistryMatch,
+                    // R10-P1-02: Persist verified canonical repo fingerprint to DB BEFORE deleting
+                    // each workspace's registry so a partial failure on a later workspace still
+                    // preserves verified repo identity for already-cleaned workspaces!
+                    beforeRegistryDelete: ({ verifiedRepoCommonDir }) => {
+                      if (!verifiedRepoCommonDir) return !existingReg;
+                      return persistVerifiedRepoCommonDirForWorktree(
+                        latestRun.id,
+                        target.worktreePath,
+                        verifiedRepoCommonDir,
+                        { workspaceId: target.workspaceId || undefined }
+                      );
+                    },
                   }
                 );
               } catch (cleanErr) {
@@ -2311,6 +2767,33 @@ runsRouter.delete('/:id', async (req, res, next) => {
                 });
                 return;
               }
+              const DELETE_FAIL_CLOSED_REASONS = new Set([
+                'worktree_registry_unreadable',
+                'worktree_metadata_cleanup_failed',
+                'unverified_ownership',
+                'worktree_token_mismatch',
+                'run_ownership_mismatch',
+                'worktree_entity_mismatch',
+                'repo_missing',
+                'not_linked_worktree',
+                'unsafe_path_change',
+              ]);
+              if (
+                cleanRes &&
+                !cleanRes.removed &&
+                cleanRes.reason &&
+                DELETE_FAIL_CLOSED_REASONS.has(cleanRes.reason)
+              ) {
+                res.status(409).json({
+                  error:
+                    cleanRes.reason === 'worktree_registry_unreadable'
+                      ? 'Worktree 登记册（worktree-registry.json）损坏、不可读或写回失败，为防止误删目录或丢失归属记录，已暂停删除会话'
+                      : cleanRes.reason === 'repo_missing'
+                        ? '所属主代码仓库当前不可访问或已离线，无法核验 Worktree 归属与锁定状态，已暂停删除会话'
+                        : `Worktree 身份或归属核验失败（${cleanRes.reason}），为防止误删目录或丢失归属记录，已暂停删除会话`,
+                });
+                return;
+              }
               if (!forceDelete && cleanRes && !cleanRes.removed && cleanRes.reason === 'dirty') {
                 const multiHint =
                   managedTargets.length > 1 ? `（工作区「${target.repoName}」）` : '';
@@ -2325,21 +2808,36 @@ runsRouter.delete('/:id', async (req, res, next) => {
               }
               if (cleanErrMsg || (cleanRes && !cleanRes.removed)) {
                 const label = managedTargets.length > 1 ? `[${target.repoName}] ` : '';
-                worktreeWarnings.push(
-                  `${label}${cleanErrMsg || cleanRes?.reason || '可能正被 VS Code 或终端占用'}`
-                );
+                const mappedReason =
+                  cleanRes?.reason === 'worktree_locked'
+                    ? 'Worktree 已被 Git 锁定（git worktree lock），已跳过自动删除'
+                    : cleanRes?.reason === 'nested_git_repo_protected'
+                      ? '目录内检测到嵌套独立 Git 仓库，为保护数据已中止删除'
+                      : cleanRes?.reason === 'worktree_metadata_cleanup_failed'
+                        ? '临时目录已移除，但主仓库 Git Worktree 元数据清理失败（可能被占用或锁定）'
+                        : cleanRes?.reason === 'unsafe_path_change'
+                          ? '清理期间检测到目录或符号链接变化，为保护数据已中止删除'
+                          : cleanRes?.reason === 'worktree_entity_mismatch'
+                            ? '目录实体身份与登记记录不一致（原路径可能已被新目录替换），为保护数据已拒绝删除'
+                            : cleanRes?.reason === 'worktree_registry_unreadable'
+                              ? 'Worktree 登记册损坏或不可读，为保护数据已跳过自动删除'
+                              : cleanRes?.reason;
+                const reasonText = cleanErrMsg || mappedReason || '可能正被 VS Code 或终端占用';
+                worktreeWarnings.push(`${label}${reasonText}`);
               }
-            }
-
-            if (
-              latestRun.workspace_root_path &&
-              isManagedContainerPath(latestRun.workspace_root_path)
-            ) {
-              removeEmptyManagedContainerDir(latestRun.workspace_root_path);
             }
           } finally {
             releaseWtLocks();
           }
+        }
+
+        // Remove empty managed container even when `managedTargets.length === 0` (Pi R8 observation),
+        // strictly guarded by `tryRemoveEmptyManagedContainerAuthorized` (corrupt check already passed above).
+        if (hasManagedContainer && latestRun.workspace_root_path) {
+          tryRemoveEmptyManagedContainerAuthorized(latestRun.workspace_root_path, {
+            expectedRunId: latestRun.id,
+            ignoreProtectionForRunId: latestRun.id,
+          });
         }
 
         const worktreeWarning =

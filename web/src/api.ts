@@ -367,9 +367,10 @@ export const api = {
       method: 'DELETE',
     }),
 
-  listRuns: (workitemId?: string) =>
-    request<{ runs: RunRecord[]; activeRunIds: string[] }>(
-      workitemId ? `/api/runs?workitemId=${encodeURIComponent(workitemId)}` : '/api/runs'
+  listRuns: (workitemId?: string, opts?: { signal?: AbortSignal }) =>
+    request<{ runs: RunRecord[]; activeRunIds: string[]; serverInstanceId?: string }>(
+      workitemId ? `/api/runs?workitemId=${encodeURIComponent(workitemId)}` : '/api/runs',
+      opts?.signal ? { signal: opts.signal } : undefined
     ),
   startRun: (payload: {
     workitemId: string;
@@ -462,6 +463,7 @@ export const api = {
     const qs = q.toString();
     return request<{
       run: RunRecord;
+      serverInstanceId?: string;
       events: RunEventRecord[];
       eventsMeta?: RunEventsMeta;
       active: boolean;
@@ -798,10 +800,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(options),
     }),
-  removeStorageWorktree: (name: string) =>
+  removeStorageWorktree: (name: string, opts?: { metadataOnly?: boolean }) =>
     request<RemoveStorageWorktreeResult>('/api/settings/storage/worktree/remove', {
       method: 'POST',
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({
+        name,
+        ...(opts?.metadataOnly ? { metadataOnly: true } : {}),
+      }),
     }),
   cleanupMergeWorktrees: () =>
     request<import('./types').CleanupMergeWorktreesResult>(

@@ -223,11 +223,14 @@ test('all 4 runners enforce reviewVerify least-privilege args without parent ass
   assert.ok(agyVerifySettings.permissions.allow.includes('read_file(*)'));
   assert.ok(agyVerifySettings.permissions.allow.includes('command(*)'));
   assert.ok(agyVerifySettings.permissions.allow.includes('mcp(*)'));
+  assert.ok(agyVerifySettings.permissions.allow.includes('read_url(*)'));
+  assert.ok(agyVerifySettings.permissions.allow.includes('execute_url(*)'));
   assert.ok(agyVerifySettings.permissions.deny.includes('write_file(*)'));
   assert.ok(
     agyVerifySettings.permissions.deny.includes(`command(regex:${AGY_READONLY_MUTATING_CMD_REGEX})`)
   );
   assert.ok(!agyVerifySettings.permissions.deny.includes('mcp(*)'));
+  assert.ok(!agyVerifySettings.permissions.deny.includes('execute_url(*)'));
 
   const agyVerifyArgs = buildAgyExecArgs({
     mode: 'plan',

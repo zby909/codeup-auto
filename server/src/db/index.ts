@@ -1301,15 +1301,30 @@ export function commitRecreatedWorkspaces(
       }
     }
     // P1-01: When only linked workspaces were recreated (e.g. after a primary-direct + linked-worktree init failure),
-    // sync the persisted primary workspace row back onto `runs` so legacy mirror columns stay consistent.
+    // sync the persisted primary workspace row back onto `runs` WITHOUT downgrading an existing strong
+    // `runs.repo_common_dir` fingerprint to a weaker path-only/empty `currentPrimary.repo_common_dir`!
     if (Object.keys(primaryMirror).length === 0) {
       const currentPrimary = listRunWorkspaces(runId).find((w) => w.role === 'primary');
       if (currentPrimary) {
+        const isStrongMirrorFp = (val: string | undefined | null): boolean => {
+          const s = (val || '').trim();
+          if (!s) return false;
+          const parts = s.split('|');
+          if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2] || parts[1] === 'unborn') {
+            return false;
+          }
+          return parts[1].split(',').every((sha) => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(sha));
+        };
+        const preservedPrimaryFp = isStrongMirrorFp(currentPrimary.repo_common_dir)
+          ? currentPrimary.repo_common_dir
+          : isStrongMirrorFp(existing.repo_common_dir)
+            ? existing.repo_common_dir
+            : currentPrimary.repo_common_dir || existing.repo_common_dir;
         primaryMirror = {
           worktree_path: currentPrimary.worktree_path,
           branch_name: currentPrimary.branch_name,
           base_branch: currentPrimary.base_branch,
-          repo_common_dir: currentPrimary.repo_common_dir,
+          repo_common_dir: preservedPrimaryFp,
           mr_url: currentPrimary.mr_url,
         };
       }
@@ -1346,6 +1361,112 @@ export function commitRecreatedWorkspaces(
     writeRunUpdateStatement(runId, nextRun);
     db.exec('COMMIT;');
     return nextRun;
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+}
+
+/**
+ * Atomically persists a positively-verified canonical `repo_common_dir` fingerprint onto the
+ * matching workspace row (and mirrored `runs.repo_common_dir` ONLY for `primary` workspaces or
+ * legacy single-repo runs with zero `run_workspaces` rows) BEFORE deleting the last worktree
+ * registry proof.
+ * Returns `false` (rolling back cleanly) whenever the expected run/workspace/path target cannot
+ * be verified so callers fail closed and preserve the registry entry!
+ */
+export function persistVerifiedRepoCommonDirForWorktree(
+  runId: string,
+  expectedWorktreePath: string,
+  verifiedRepoCommonDir: string,
+  opts?: { workspaceId?: string }
+): boolean {
+  const fp = (verifiedRepoCommonDir || '').trim();
+  const expectedNorm = normalizePathForCompare(expectedWorktreePath);
+  const isCanonicalFp = (val: string | undefined | null): boolean => {
+    const s = (val || '').trim();
+    if (!s) return false;
+    const parts = s.split('|');
+    if (parts.length !== 3 || !parts[0] || !parts[1]) return false;
+    const rootsOk =
+      parts[1] === 'unborn' ||
+      parts[1].split(',').every((sha) => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(sha));
+    if (!rootsOk) return false;
+    return parts[2] === 'local' || /^remote:[a-f0-9]{32}$/i.test(parts[2]);
+  };
+  if (!runId || !isCanonicalFp(fp) || !expectedNorm) return false;
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const run = getRunById(runId);
+    if (!run) {
+      db.exec('ROLLBACK;');
+      return false;
+    }
+    const allWs = listRunWorkspaces(runId);
+    if (allWs.length > 0 && opts?.workspaceId) {
+      const ws = allWs.find((w) => w.id === opts.workspaceId);
+      if (!ws) {
+        db.exec('ROLLBACK;');
+        return false;
+      }
+      const wsNorm = ws.worktree_path ? normalizePathForCompare(ws.worktree_path) : '';
+      // R11-P1-04: Strictly require non-empty matching DB worktree_path (never match already-cleared path!)
+      if (!wsNorm || wsNorm !== expectedNorm) {
+        db.exec('ROLLBACK;');
+        return false;
+      }
+      if (!isCanonicalFp(ws.repo_common_dir)) {
+        db.prepare('UPDATE run_workspaces SET repo_common_dir = ? WHERE run_id = ? AND id = ?').run(
+          fp,
+          runId,
+          ws.id
+        );
+      }
+      if (ws.role === 'primary' && !isCanonicalFp(run.repo_common_dir)) {
+        db.prepare(
+          'UPDATE runs SET repo_common_dir = ?, runtime_revision = runtime_revision + 1 WHERE id = ?'
+        ).run(fp, runId);
+      }
+      db.exec('COMMIT;');
+      return true;
+    }
+    if (allWs.length > 0) {
+      const matchedWs = allWs.find(
+        (w) => w.worktree_path && normalizePathForCompare(w.worktree_path) === expectedNorm
+      );
+      if (!matchedWs) {
+        db.exec('ROLLBACK;');
+        return false;
+      }
+      if (!isCanonicalFp(matchedWs.repo_common_dir)) {
+        db.prepare('UPDATE run_workspaces SET repo_common_dir = ? WHERE run_id = ? AND id = ?').run(
+          fp,
+          runId,
+          matchedWs.id
+        );
+      }
+      if (matchedWs.role === 'primary' && !isCanonicalFp(run.repo_common_dir)) {
+        db.prepare(
+          'UPDATE runs SET repo_common_dir = ?, runtime_revision = runtime_revision + 1 WHERE id = ?'
+        ).run(fp, runId);
+      }
+      db.exec('COMMIT;');
+      return true;
+    }
+    // Legacy single-repo run with zero `run_workspaces` rows
+    const runNorm = run.worktree_path ? normalizePathForCompare(run.worktree_path) : '';
+    // R11-P1-04: Strictly require non-empty matching DB worktree_path
+    if (!runNorm || runNorm !== expectedNorm) {
+      db.exec('ROLLBACK;');
+      return false;
+    }
+    if (!isCanonicalFp(run.repo_common_dir)) {
+      db.prepare(
+        'UPDATE runs SET repo_common_dir = ?, runtime_revision = runtime_revision + 1 WHERE id = ?'
+      ).run(fp, runId);
+    }
+    db.exec('COMMIT;');
+    return true;
   } catch (err) {
     db.exec('ROLLBACK;');
     throw err;

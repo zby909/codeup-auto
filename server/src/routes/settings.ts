@@ -598,11 +598,12 @@ settingsRouter.post('/storage/worktree/remove', async (req, res, next) => {
     assertUpdateIdle();
     const body = (req.body || {}) as Record<string, unknown>;
     const name = typeof body.name === 'string' ? body.name : '';
+    const metadataOnly = body.metadataOnly === true;
     if (!name.trim()) {
       res.status(400).json({ error: '请提供要清理的 Worktree 目录名称' });
       return;
     }
-    const result = await removeStorageWorktree(name);
+    const result = await removeStorageWorktree(name, { metadataOnly });
     res.json(result);
   } catch (err) {
     if (err instanceof StorageActionError) {

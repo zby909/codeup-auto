@@ -22,25 +22,48 @@ import {
   getRepoIdentityFingerprint,
   inspectGitRepo,
   isSafeBranchName,
+  isStrongRepoIdentityFingerprint,
   matchesRepoIdentityFingerprint,
 } from './repo.js';
 import {
   hasDirtyWorktree,
   inspectWorktreeDotGit,
   isLinkedWorktreeDir,
-  isRegisteredWorktreeOfRepo,
+  listGitWorktrees,
   readWorktreeOwnerToken,
+  resolveWorktreeGitAdminDir,
   writeWorktreeOwnerToken,
 } from './status.js';
 import {
+  captureDirEntityIdentity,
+  containsNestedGitEntry,
+  finalizeRemovedWorktreeMetadata,
+  inspectStaleAdminDirsForWorktreePath,
+  isPreferredAdminMatchVerifiedForCleanup,
+  isVerifiedWorktreeAdminDirStillOwnedAndUnlocked,
+  matchesDirEntityIdentity,
+  matchesRecordedDirEntity,
+  parseRecordedDirEntity,
+  precleanUntrackedWorktreeNodeModules,
+  probeWorktreePathState,
+  removeDirSymlinkSafe,
+  removeTargetedStaleAdminDirsForWorktreePath,
+  removeVerifiedWorktreeAdminDir,
+  resolveVerifiedWorktreeAdminDir,
+  verifyLinkedAdminDirAgainstRegistry,
+  type DirEntityIdentity,
+} from './worktree-fs.js';
+import {
   deleteWorktreeRegistryEntry,
   getWorktreeRegistryEntry,
+  getWorktreeRegistryEntryStrict,
   hasLocalIgnoredChanges,
   isManagedContainerPath,
   isManagedWorktreePath,
   isSkippedIgnoredFile,
   isWorktreesRootSafeDirectory,
   readManagedContainerMarker,
+  readWorktreeRegistryState,
   recordWorktreeRegistryEntry,
   removeEmptyManagedContainerDir,
   SKIP_IGNORED_DIR_NAMES,
@@ -393,6 +416,9 @@ export async function createTaskWorktree(
     parentContainerDir?: string;
     childDirName?: string;
     workspaceId?: string;
+    /** Optional test-only hooks to simulate owner token or registry persistence failures. */
+    writeOwnerTokenFn?: typeof writeWorktreeOwnerToken;
+    recordRegistryFn?: typeof recordWorktreeRegistryEntry;
   }
 ): Promise<{ worktreePath: string; branchName: string; baseBranch: string; baseRef: string; fetchNote: string }> {
   const baseBranch = normalizeBranchName(customBaseBranch || repo.base_branch || 'develop') || 'develop';
@@ -421,6 +447,15 @@ export async function createTaskWorktree(
       { status: 403 }
     );
   }
+  const regStateBeforeCreate = readWorktreeRegistryState();
+  if (regStateBeforeCreate.status === 'corrupt') {
+    throw Object.assign(
+      new Error(
+        `Worktree 登记册（worktree-registry.json）损坏或不可读（${regStateBeforeCreate.error}），为防止覆盖历史登记已拒绝创建新 Worktree`
+      ),
+      { status: 409 }
+    );
+  }
   if (options?.parentContainerDir) {
     if (!isManagedContainerPath(options.parentContainerDir)) {
       throw Object.assign(
@@ -446,6 +481,7 @@ export async function createTaskWorktree(
   let branchName = '';
   let worktreePath = '';
   let worktreeAdded = false;
+  let createdDirEntity: DirEntityIdentity | null = null;
   try {
     // Try fetching latest baseBranch from origin (non-fatal if offline or local-only repo)
     const fetchRes = await runGit(repo.local_path, ['fetch', 'origin', baseBranch], 20_000);
@@ -508,10 +544,30 @@ export async function createTaskWorktree(
     if (!options?.parentContainerDir && baseFolderName.toLowerCase().startsWith('ws-')) {
       baseFolderName = `t-${baseFolderName}`;
     }
-    // NEVER destructively pre-delete an existing worktree directory
+    // R8-P1-01: Conservative candidate-path guard — NEVER delete or overwrite an existing
+    // historical registry entry or stale adminDir during `createTaskWorktree()`! Any occupied
+    // directory, existing registry entry, or matching stale adminDir simply causes a fresh
+    // non-colliding path to be allocated; ONLY dedicated cleanup/recreate flows mutate history.
+    const commonDirForCreate = await getGitCommonDir(repo.local_path);
+    const isTargetPathOccupiedOrBlocked = async (candidatePath: string): Promise<boolean> => {
+      if (fs.existsSync(candidatePath)) return true;
+      const regLookup = getWorktreeRegistryEntryStrict(candidatePath);
+      if (regLookup.status === 'corrupt') {
+        throw new Error(
+          `Worktree 登记册（worktree-registry.json）损坏或不可读（${regLookup.error}），已拒绝创建新 Worktree`
+        );
+      }
+      if (regLookup.entry) return true;
+      if (commonDirForCreate) {
+        const insp = inspectStaleAdminDirsForWorktreePath(candidatePath, commonDirForCreate);
+        if (!insp.ok || insp.matches.length > 0) return true;
+      }
+      return false;
+    };
+
     worktreePath = path.join(targetParent, baseFolderName);
     let collisionAttempt = 0;
-    while (fs.existsSync(worktreePath)) {
+    while (await isTargetPathOccupiedOrBlocked(worktreePath)) {
       collisionAttempt++;
       if (collisionAttempt > 8) {
         throw new Error(`创建隔离 Worktree 目录失败：目录 ${worktreePath} 持续冲突`);
@@ -522,9 +578,6 @@ export async function createTaskWorktree(
       );
     }
 
-    // Prune any stale missing worktree entries (e.g. if user deleted folder manually) before adding
-    await runGit(repo.local_path, ['worktree', 'prune'], 10_000).catch(() => {});
-
     const addRes = await runGit(
       repo.local_path,
       ['worktree', 'add', '-b', branchName, worktreePath, baseRef],
@@ -534,6 +587,9 @@ export async function createTaskWorktree(
       throw new Error(`创建 git worktree 失败：${redactSecretsInGitText(addRes.stderr || addRes.stdout)}`);
     }
     worktreeAdded = true;
+    // Capture the exact filesystem entity identity IMMEDIATELY after `git worktree add` so even if
+    // subsequent token/registry steps fail after a same-path swap, rollback NEVER deletes a new dir!
+    createdDirEntity = captureDirEntityIdentity(worktreePath);
   } finally {
     releaseSharedMeta();
   }
@@ -541,6 +597,9 @@ export async function createTaskWorktree(
   try {
     if (options?.signal?.aborted) {
       throw new Error('Worktree 初始化期间已中止');
+    }
+    if (!createdDirEntity) {
+      throw new Error('无法获取新建 Worktree 的可靠目录实体身份（dev/ino），已中止创建并回滚隔离目录');
     }
     const depsPlan = resolveEffectiveWorktreeDepsMode(repo.worktree_deps_mode, worktreePath);
     const syncRes = await syncGitIgnoredToWorktree(repo.local_path, worktreePath, {
@@ -551,18 +610,43 @@ export async function createTaskWorktree(
     }
     const repoFingerprint = await getRepoIdentityFingerprint(repo.local_path);
     const worktreeToken = crypto.randomUUID();
-    writeWorktreeOwnerToken(worktreePath, worktreeToken);
-    recordWorktreeRegistryEntry(worktreePath, {
+    const writeOwnerTokenExec = options?.writeOwnerTokenFn || writeWorktreeOwnerToken;
+    const recordRegistryExec = options?.recordRegistryFn || recordWorktreeRegistryEntry;
+    if (!writeOwnerTokenExec(worktreePath, worktreeToken)) {
+      throw new Error('写入 Worktree 归属令牌失败，已中止创建并回滚隔离目录');
+    }
+    const createdAdminDir = resolveWorktreeGitAdminDir(worktreePath);
+    if (!matchesDirEntityIdentity(worktreePath, createdDirEntity)) {
+      throw new Error('新建 Worktree 目录在初始化期间被替换，已中止创建并保留现场');
+    }
+    const createdAdminEntity = createdAdminDir ? captureDirEntityIdentity(createdAdminDir) : null;
+    const regSaved = recordRegistryExec(worktreePath, {
       runId,
       repoCommonDir: repoFingerprint,
+      dirEntity: {
+        dev: createdDirEntity.dev.toString(),
+        ino: createdDirEntity.ino.toString(),
+      },
+      ...(createdAdminEntity
+        ? {
+            adminDirEntity: {
+              dev: createdAdminEntity.dev.toString(),
+              ino: createdAdminEntity.ino.toString(),
+            },
+          }
+        : {}),
       branchName,
       worktreeToken,
+      ...(createdAdminDir ? { adminDir: createdAdminDir } : {}),
       ...(options?.workspaceId ? { workspaceId: options.workspaceId } : {}),
       ...(options?.parentContainerDir ? { containerPath: options.parentContainerDir } : {}),
       linkedNodeModules: syncRes.linkedNodeModules,
       copiedIgnoredBaseline: syncRes.copiedIgnoredBaseline,
       createdAt: Date.now(),
     });
+    if (!regSaved) {
+      throw new Error('持久化 Worktree 登记册失败，已中止创建并回滚隔离目录');
+    }
 
     if (depsPlan.effectiveMode === 'install') {
       const pmLabel = depsPlan.detection.packageManager || 'pnpm';
@@ -592,11 +676,10 @@ export async function createTaskWorktree(
         const cleanRes = await cleanupWorktree(repo.local_path, worktreePath, branchName, true, {
           force: true,
           requireRegistry: false,
+          ...(createdDirEntity ? { expectedWorktreeIdentity: createdDirEntity } : {}),
           branchRules: repo,
         });
-        if (cleanRes.removed) {
-          deleteWorktreeRegistryEntry(worktreePath);
-        } else {
+        if (!cleanRes.removed) {
           rollbackWarning = `回滚未完全清理 Worktree (${worktreePath}): ${cleanRes.reason || '目录仍存在'}`;
           console.warn(`[codeup-auto] ${rollbackWarning}`);
         }
@@ -662,6 +745,15 @@ export async function createMultiTaskWorktrees(
     throw Object.assign(
       new Error(`受管 Worktree 根目录不可用（不能是符号链接）：${WORKTREES_DIR}（${existingWtRoot.reason}）`),
       { status: 403 }
+    );
+  }
+  const regStateBeforeCreate = readWorktreeRegistryState();
+  if (regStateBeforeCreate.status === 'corrupt') {
+    throw Object.assign(
+      new Error(
+        `Worktree 登记册（worktree-registry.json）损坏或不可读（${regStateBeforeCreate.error}），为防止覆盖历史登记已拒绝创建新 Worktree`
+      ),
+      { status: 409 }
     );
   }
   fs.mkdirSync(WORKTREES_DIR, { recursive: true });
@@ -815,6 +907,15 @@ export async function prepareDirectWorkspace(
   };
 }
 
+let cleanupGitRemoveObserverForTests: ((repoLocalPath: string, worktreePath: string) => void) | null = null;
+
+/** Test-only observer invoked right before `cleanupWorktree()` calls `git worktree remove`. */
+export function setCleanupGitRemoveObserverForTests(
+  observer: ((repoLocalPath: string, worktreePath: string) => void) | null
+): void {
+  cleanupGitRemoveObserverForTests = observer;
+}
+
 export async function cleanupWorktree(
   repoLocalPath: string,
   worktreePath: string,
@@ -824,17 +925,35 @@ export async function cleanupWorktree(
     force?: boolean;
     registeredRepoPaths?: string[];
     expectedRunId?: string;
+    /** R12-P1-03: Optional workspace ID to verify against `regEntry.workspaceId` in BOTH existing-dir and missing-dir paths. */
+    expectedWorkspaceId?: string;
+    /** R12-P0-02 + R12-P1-01: Optional DB repository fingerprints enforced EVEN WHEN registry entry is missing or holds a weaker format. */
+    expectedRepoFingerprints?: string[];
     requireRegistry?: boolean;
+    /** Optional caller-authorized directory entity identity (e.g. createTaskWorktree rollback). */
+    expectedWorktreeIdentity?: DirEntityIdentity;
     branchRules?: BranchProtectionRules;
+    /** Optional callback invoked right BEFORE deleting the worktree registry entry (e.g. to persist verified repo fingerprint into DB for run-preserving cleanups). Returning `false` or throwing aborts registry deletion and preserves the entry. */
+    beforeRegistryDelete?: (ctx: { verifiedRepoCommonDir?: string }) => boolean | void;
+    /** Optional test-only hook invoked right before junction unlink & node_modules preclean. */
+    beforePreclean?: () => void | Promise<void>;
+    /** Optional test-only Git runner injection for `worktree remove` (defaults to `runGit`). */
+    runGitRemoveFn?: typeof runGit;
+    /** Optional test-only injection for targeted admin metadata removal. */
+    removeAdminDirFn?: typeof removeVerifiedWorktreeAdminDir;
   }
-): Promise<{ removed: boolean; reason?: string }> {
+): Promise<{ removed: boolean; directoryRemoved?: boolean; reason?: string }> {
   // CRITICAL SAFETY GUARDS: never delete any user repo, standalone repo, symlink, or unverified dir.
   if (!isManagedWorktreePath(worktreePath, repoLocalPath || undefined)) {
     return { removed: false, reason: 'not_managed_path' };
   }
 
   const hasRepo = Boolean(repoLocalPath && fs.existsSync(repoLocalPath));
-  const dirExists = Boolean(worktreePath && fs.existsSync(worktreePath));
+  const dirState = probeWorktreePathState(worktreePath);
+  if (dirState === 'symlink' || dirState === 'not_dir' || dirState === 'error') {
+    return { removed: false, reason: 'not_linked_worktree' };
+  }
+  const dirExists = dirState === 'exists_dir';
 
   // Reject worktree removal/prune while a local merge is mutating shared refs/worktrees in the same common-dir.
   if (
@@ -881,41 +1000,109 @@ export async function cleanupWorktree(
     }
 
     // 3. Must be explicitly registered as a linked worktree (index >= 1) of the expected main repo
+    //    AND MUST NOT be locked (`git worktree lock`) before touching any file!
     if (!hasRepo) {
       return { removed: false, reason: 'repo_missing' };
     }
-    const registeredInRepo = await isRegisteredWorktreeOfRepo(repoLocalPath, worktreePath);
-    if (!registeredInRepo) {
+    let matchedWorktree: Awaited<ReturnType<typeof listGitWorktrees>>[number] | undefined;
+    try {
+      const worktrees = await listGitWorktrees(repoLocalPath);
+      matchedWorktree = worktrees.find(
+        (wt) => !wt.isMain && normalizePathForCompare(wt.path) === targetNorm
+      );
+    } catch {
+      matchedWorktree = undefined;
+    }
+    if (!matchedWorktree) {
       return { removed: false, reason: 'unverified_ownership' };
+    }
+    if (matchedWorktree.locked) {
+      return { removed: false, reason: 'worktree_locked' };
     }
 
     // 4. Verify workbench creation registry + per-worktree random admin token (prevents old run A
     //    from deleting a path reused by external/another worktree B in the exact same repo!)
-    const regEntry = getWorktreeRegistryEntry(worktreePath);
+    //    Fail closed if registry is corrupt/unreadable — NEVER degrade to unregistered deletion!
+    const regLookup = getWorktreeRegistryEntryStrict(worktreePath);
+    if (regLookup.status === 'corrupt') {
+      return { removed: false, reason: 'worktree_registry_unreadable' };
+    }
+    const regEntry = regLookup.entry;
     const requireRegistry = options?.requireRegistry !== false;
-    const repoIdentity = await getRepoIdentityFingerprint(repoLocalPath);
-    const repoCommonOnly = await getGitCommonDir(repoLocalPath);
+    const repoCommonDir = await getGitCommonDir(repoLocalPath);
     if (requireRegistry && !regEntry) {
       return { removed: false, reason: 'unverified_ownership' };
+    }
+    // R12-P0-02: Enforce ALL expected DB & registry repo fingerprints EVEN WHEN `regEntry` is missing
+    // (legacy suffix fallback only relaxes registry presence, NEVER DB repo identity constraints!).
+    const allRequiredLinkedFps = Array.from(
+      new Set(
+        [regEntry?.repoCommonDir, ...(options?.expectedRepoFingerprints || [])]
+          .map((s) => (s || '').trim())
+          .filter(Boolean)
+      )
+    );
+    for (const reqFp of allRequiredLinkedFps) {
+      const identityMatches = await matchesRepoIdentityFingerprint(reqFp, repoLocalPath);
+      if (!identityMatches) {
+        return { removed: false, reason: 'unverified_ownership' };
+      }
     }
     if (regEntry) {
       if (options?.expectedRunId && regEntry.runId && regEntry.runId !== options.expectedRunId) {
         return { removed: false, reason: 'run_ownership_mismatch' };
       }
-      if (regEntry.repoCommonDir) {
-        const identityMatches = await matchesRepoIdentityFingerprint(
-          regEntry.repoCommonDir,
-          repoLocalPath
-        );
-        if (!identityMatches) {
-          return { removed: false, reason: 'unverified_ownership' };
-        }
+      if (
+        options?.expectedWorkspaceId &&
+        regEntry.workspaceId &&
+        regEntry.workspaceId !== options.expectedWorkspaceId
+      ) {
+        return { removed: false, reason: 'run_ownership_mismatch' };
+      }
+      if (regEntry.emptyAdminRmdirOnly) {
+        return { removed: false, reason: 'unverified_ownership' };
       }
       if (requireRegistry) {
         const actualToken = readWorktreeOwnerToken(worktreePath);
         if (!regEntry.worktreeToken || !actualToken || actualToken !== regEntry.worktreeToken) {
           return { removed: false, reason: 'worktree_token_mismatch' };
         }
+      }
+      // P0-02: Enforce persisted creation dirEntity (`dev`/`ino`) BEFORE dirty checks, junction
+      // unlinking, preclean, or `git worktree remove`!
+      if (regEntry.dirEntity && !matchesRecordedDirEntity(worktreePath, regEntry.dirEntity)) {
+        return { removed: false, reason: 'worktree_entity_mismatch' };
+      }
+    }
+
+    // Establish ONE authoritative `authorizedWtIdentity` BEFORE any async dirty/preclean checks
+    // and carry it continuously through preclean, `git worktree remove`, and half-deleted recovery!
+    // P1-RACE-01: When BOTH `regEntry.dirEntity` AND caller-supplied `options.expectedWorktreeIdentity`
+    // (e.g. create rollback) exist, BOTH MUST match the live directory AND each other!
+    let authorizedWtIdentity: DirEntityIdentity | null = null;
+    if (regEntry?.dirEntity) {
+      authorizedWtIdentity = parseRecordedDirEntity(regEntry.dirEntity);
+      if (!authorizedWtIdentity || !matchesDirEntityIdentity(worktreePath, authorizedWtIdentity)) {
+        return { removed: false, reason: 'worktree_entity_mismatch' };
+      }
+    }
+    if (options?.expectedWorktreeIdentity) {
+      if (!matchesDirEntityIdentity(worktreePath, options.expectedWorktreeIdentity)) {
+        return { removed: false, reason: 'worktree_entity_mismatch' };
+      }
+      if (
+        authorizedWtIdentity &&
+        (authorizedWtIdentity.dev !== options.expectedWorktreeIdentity.dev ||
+          authorizedWtIdentity.ino !== options.expectedWorktreeIdentity.ino)
+      ) {
+        return { removed: false, reason: 'worktree_entity_mismatch' };
+      }
+      authorizedWtIdentity = options.expectedWorktreeIdentity;
+    }
+    if (!authorizedWtIdentity) {
+      authorizedWtIdentity = captureDirEntityIdentity(worktreePath);
+      if (!authorizedWtIdentity) {
+        return { removed: false, reason: 'worktree_entity_mismatch' };
       }
     }
 
@@ -925,48 +1112,475 @@ export async function cleanupWorktree(
       return { removed: false, reason: 'dirty' };
     }
 
-    // Only unlink the exact untracked `node_modules` junctions that Codeup Auto mounted (NEVER tracked or user-replaced symlinks!)
+    // Re-verify the SAME authorized entity identity after async dirty scans (NEVER rebind to a swapped dir!)
+    if (!matchesDirEntityIdentity(worktreePath, authorizedWtIdentity)) {
+      return { removed: false, reason: 'worktree_entity_mismatch' };
+    }
+
+    // Capture verified `.git/worktrees/<entry>` admin dir BEFORE touching files.
+    // Bidirectional proof (`worktree/.git -> repoCommonDir/worktrees/<entry>` AND reverse `gitdir -> worktree/.git`)
+    // is MANDATORY even for legacy unregistered worktrees so a stale one-way adminDir in Repo A can
+    // NEVER hijack and delete a live linked worktree actually owned by foreign Repo B!
+    const preVerifiedAdminDir = repoCommonDir
+      ? resolveVerifiedWorktreeAdminDir(worktreePath, repoCommonDir)
+      : null;
+    if (!preVerifiedAdminDir) {
+      return { removed: false, reason: 'unverified_ownership' };
+    }
+    // R8-P0-01 + R11-P0-01 + R12-P1-04: Enforce persisted `adminDirEntity`, `adminDir` path,
+    // `emptyAdminRmdirOnly`, and weak/empty-fp preferred proof BEFORE unlinking junctions, precleaning
+    // `node_modules`, or `git worktree remove`!
+    if (regEntry) {
+      const strongFp = allRequiredLinkedFps.find((fp) => isStrongRepoIdentityFingerprint(fp)) || '';
+      const adminCheck = verifyLinkedAdminDirAgainstRegistry({
+        preVerifiedAdminDir,
+        repoCommonDir,
+        effectiveRepoFp: strongFp,
+        recordedAdminDir: regEntry.adminDir,
+        recordedAdminEntity: regEntry.adminDirEntity,
+        recordedOwnerToken: regEntry.worktreeToken || undefined,
+        emptyAdminRmdirOnly: Boolean(regEntry.emptyAdminRmdirOnly),
+      });
+      if (!adminCheck.ok) {
+        return { removed: false, reason: 'unverified_ownership' };
+      }
+    }
+    const adminIdentity = preVerifiedAdminDir
+      ? captureDirEntityIdentity(preVerifiedAdminDir)
+      : null;
+
+    // Re-check lock right before destructive pre-cleanup (guards against locking during slow dirty scans)
+    if (preVerifiedAdminDir) {
+      try {
+        fs.lstatSync(path.join(preVerifiedAdminDir, 'locked'));
+        return { removed: false, reason: 'worktree_locked' };
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          return { removed: false, reason: 'worktree_locked' };
+        }
+      }
+    }
+
+    // 5b. Independent nested `.git` safety pre-check BEFORE unlinking junctions, pre-cleaning
+    //     `node_modules`, or invoking `git worktree remove`. Protects embedded Git repositories
+    //     even inside tracked/mixed `node_modules`, `dist/`, `.cache/`, or when Git queries fail.
+    if (await containsNestedGitEntry(worktreePath, { minDepth: 1 })) {
+      return { removed: false, reason: 'nested_git_repo_protected' };
+    }
+
+    // R8-P1-02: For empty-fp entries retaining historical `adminDir`, persist the newly verified
+    // `repoCommonDir` fingerprint BEFORE destroying the worktree & its last adminDir proof!
+    // If registry write fails now, abort cleanly with ZERO damage; if final registry delete fails
+    // later after deletion, retries retain the verified `repoCommonDir` and succeed cleanly.
+    // R8-P1-02 + R10-P1-03 + R11-P0-01: Always compute a fresh canonical credential-free fingerprint
+    // from the verified online repo (NEVER copy legacy path-only or raw-URL strings from `regEntry`!).
+    let verifiedRepoFpForCleanup = hasRepo ? (await getRepoIdentityFingerprint(repoLocalPath)) || '' : '';
+    if (regEntry && !isStrongRepoIdentityFingerprint(regEntry.repoCommonDir) && regEntry.adminDir && hasRepo) {
+      if (
+        !verifiedRepoFpForCleanup ||
+        !recordWorktreeRegistryEntry(worktreePath, {
+          ...regEntry,
+          repoCommonDir: verifiedRepoFpForCleanup,
+        })
+      ) {
+        return { removed: false, reason: 'worktree_registry_unreadable' };
+      }
+    }
+
+    if (options?.beforePreclean) {
+      await options.beforePreclean();
+    }
+    if (!matchesDirEntityIdentity(worktreePath, authorizedWtIdentity)) {
+      return { removed: false, reason: 'worktree_entity_mismatch' };
+    }
+
+    // 6a. Unlink the exact untracked `node_modules` junctions that Codeup Auto mounted
     if (regEntry && regEntry.linkedNodeModules.length > 0) {
-      await unlinkRecordedWorktreeNodeModules(worktreePath, regEntry.linkedNodeModules, repoLocalPath);
+      const unlinkRes = await unlinkRecordedWorktreeNodeModules(
+        worktreePath,
+        regEntry.linkedNodeModules,
+        repoLocalPath,
+        { expectedWorktreeIdentity: authorizedWtIdentity }
+      );
+      if (unlinkRes.identityMismatch) {
+        return { removed: false, reason: 'worktree_entity_mismatch' };
+      }
     } else if (force && !regEntry) {
       // Legacy pre-registry worktree explicit force cleanup: safely unlink untracked root node_modules junction pointing to main repo
-      await unlinkRecordedWorktreeNodeModules(worktreePath, ['node_modules'], repoLocalPath);
+      const unlinkRes = await unlinkRecordedWorktreeNodeModules(
+        worktreePath,
+        ['node_modules'],
+        repoLocalPath,
+        { expectedWorktreeIdentity: authorizedWtIdentity }
+      );
+      if (unlinkRes.identityMismatch) {
+        return { removed: false, reason: 'worktree_entity_mismatch' };
+      }
     }
+
+    if (!matchesDirEntityIdentity(worktreePath, authorizedWtIdentity)) {
+      return { removed: false, reason: 'worktree_entity_mismatch' };
+    }
+
+    // 6b. Fast single-pass symlink-safe pre-cleanup of strictly verified Git-ignored isolated `node_modules`
+    //     directories (e.g. pnpm monorepo `.pnpm` trees that routinely cause Windows `git worktree remove`
+    //     to time out mid-deletion). Security blocks (nested Git repos / path swaps) ALWAYS abort cleanup!
+    const precleanRes = await precleanUntrackedWorktreeNodeModules(worktreePath, {
+      expectedWorktreeIdentity: authorizedWtIdentity,
+    });
+    if (precleanRes.blockedDirs.length > 0) {
+      const firstBlock = precleanRes.blockedDirs[0];
+      return {
+        removed: false,
+        reason:
+          firstBlock.reason === 'nested_git_repo'
+            ? 'nested_git_repo_protected'
+            : 'unsafe_path_change',
+      };
+    }
+
+    // Re-verify live directory entity identity right before `git worktree remove`
+    // (guards against same-path directory swap during preclean/junction unlinking)
+    if (!matchesDirEntityIdentity(worktreePath, authorizedWtIdentity)) {
+      return { removed: false, reason: 'worktree_entity_mismatch' };
+    }
+
+    const removeAdminExec = options?.removeAdminDirFn || removeVerifiedWorktreeAdminDir;
+    const expectedOwnerTokenForAdmin =
+      requireRegistry && regEntry?.worktreeToken ? regEntry.worktreeToken : undefined;
 
     const removeArgs = force
       ? ['worktree', 'remove', '--force', worktreePath]
       : ['worktree', 'remove', worktreePath];
-    const rmRes = await runGit(repoLocalPath, removeArgs, 30_000);
-    if (rmRes.exitCode !== 0 || fs.existsSync(worktreePath)) {
-      // NEVER fall back to destructive recursive fs.rmSync when git worktree remove rejects
-      return {
-        removed: false,
-        reason: rmRes.stderr.trim() || rmRes.stdout.trim() || 'git_worktree_remove_failed',
-      };
+    const gitRemoveExec = options?.runGitRemoveFn || runGit;
+    if (cleanupGitRemoveObserverForTests) {
+      cleanupGitRemoveObserverForTests(repoLocalPath, worktreePath);
     }
-    deleteWorktreeRegistryEntry(worktreePath);
-    if (hasRepo) {
-      await runGit(repoLocalPath, ['worktree', 'prune']);
+    const rmRes = await gitRemoveExec(repoLocalPath, removeArgs, 120_000);
+    if (fs.existsSync(worktreePath)) {
+      // Half-deleted recovery: ONLY when `git worktree remove` ALREADY deleted `.git` mid-way
+      // (`inspectWorktreeDotGit === 'missing'`) AND entity identities (`dev`/`ino` of both worktree
+      // and adminDir), owner token, reverse `gitdir` pointer, and unlocked state ALL still match!
+      // When `.git` is STILL `'linked'`, NEVER fall back to destructive recursive fs removal!
+      let recoveryErr = '';
       if (
-        deleteBranch &&
-        branchName &&
-        isSafeBranchName(branchName) &&
-        !isProtectedBranch(branchName, options?.branchRules)
+        preVerifiedAdminDir &&
+        repoCommonDir &&
+        authorizedWtIdentity &&
+        adminIdentity &&
+        isWorktreesRootSafeDirectory().ok &&
+        isManagedWorktreePath(worktreePath, repoLocalPath) &&
+        inspectWorktreeDotGit(worktreePath) === 'missing'
       ) {
-        await runGit(repoLocalPath, ['branch', '-D', branchName]);
+        const adminStillOwnedAndUnlocked = isVerifiedWorktreeAdminDirStillOwnedAndUnlocked(
+          preVerifiedAdminDir,
+          worktreePath,
+          repoCommonDir,
+          {
+            expectedWorktreeIdentity: authorizedWtIdentity,
+            expectedAdminIdentity: adminIdentity,
+            expectedOwnerToken: expectedOwnerTokenForAdmin,
+          }
+        );
+
+        if (adminStillOwnedAndUnlocked) {
+          try {
+            await removeDirSymlinkSafe(worktreePath, {
+              expectedRootIdentity: authorizedWtIdentity,
+              rejectNestedGitRepo: true,
+            });
+          } catch (err) {
+            recoveryErr = err instanceof Error ? err.message : String(err);
+          }
+        }
+      }
+
+      if (fs.existsSync(worktreePath)) {
+        return {
+          removed: false,
+          reason:
+            recoveryErr ||
+            (rmRes.timedOut
+              ? 'git worktree remove 执行超时（120 秒），目录可能包含大量依赖文件或正被占用'
+              : rmRes.stderr.trim() || rmRes.stdout.trim() || 'git_worktree_remove_failed'),
+        };
       }
     }
-    return { removed: true };
+
+    // Worktree directory is confirmed gone from disk: REGARDLESS of git's exit code/timeout,
+    // ALWAYS finalize and confirm removal of the owning admin metadata BEFORE clearing registry!
+    const metaFinal = await finalizeRemovedWorktreeMetadata({
+      worktreePath,
+      repoCommonDir,
+      preVerifiedAdminDir,
+      adminIdentity,
+      expectedAdminEntity: regEntry?.adminDirEntity,
+      expectedOwnerToken: expectedOwnerTokenForAdmin,
+      gitRemoveFailed: rmRes.exitCode !== 0,
+      removeAdminDirFn: removeAdminExec,
+    });
+    if (!metaFinal.ok) {
+      return {
+        removed: false,
+        directoryRemoved: true,
+        reason: 'worktree_metadata_cleanup_failed',
+      };
+    }
+
+    if (options?.beforeRegistryDelete) {
+      try {
+        const okToDelete = options.beforeRegistryDelete({
+          verifiedRepoCommonDir: verifiedRepoFpForCleanup || undefined,
+        });
+        if (okToDelete === false) {
+          return {
+            removed: false,
+            directoryRemoved: true,
+            reason: 'worktree_registry_unreadable',
+          };
+        }
+      } catch {
+        return {
+          removed: false,
+          directoryRemoved: true,
+          reason: 'worktree_registry_unreadable',
+        };
+      }
+    }
+
+    if (!deleteWorktreeRegistryEntry(worktreePath)) {
+      return {
+        removed: false,
+        directoryRemoved: true,
+        reason: 'worktree_registry_unreadable',
+      };
+    }
+    if (
+      hasRepo &&
+      deleteBranch &&
+      branchName &&
+      isSafeBranchName(branchName) &&
+      !isProtectedBranch(branchName, options?.branchRules)
+    ) {
+      await runGit(repoLocalPath, ['branch', '-D', branchName]);
+    }
+    return { removed: true, directoryRemoved: true };
   }
 
-  // Worktree directory is already gone on disk: only prune stale worktree metadata and NEVER
-  // force-delete a local branch by name when the directory is missing (a newer branch with the
-  // same name could hold unrelated unpushed commits).
-  deleteWorktreeRegistryEntry(worktreePath);
-  if (hasRepo) {
-    await runGit(repoLocalPath, ['worktree', 'prune']);
+  // Worktree directory is already gone on disk: enforce registry/ownership checks and perform
+  // TARGETED cleanup of ONLY this worktree's stale admin metadata (never repo-wide `git worktree prune`),
+  // and NEVER force-delete a local branch by name when the directory is missing.
+  // P1-03: Re-confirm strict `ENOENT` right before running missing-dir metadata cleanup!
+  if (probeWorktreePathState(worktreePath) !== 'enoent') {
+    return { removed: false, reason: 'not_linked_worktree' };
   }
-  return { removed: true };
+  const staleRegLookup = getWorktreeRegistryEntryStrict(worktreePath);
+  if (staleRegLookup.status === 'corrupt') {
+    return { removed: false, directoryRemoved: true, reason: 'worktree_registry_unreadable' };
+  }
+  const staleReg = staleRegLookup.entry;
+  const requireRegistryMissing = options?.requireRegistry !== false;
+  if (requireRegistryMissing && !staleReg) {
+    return { removed: false, directoryRemoved: true, reason: 'unverified_ownership' };
+  }
+  // R11-P1-01: When directory AND registry are BOTH absent (e.g. `requireRegistry: false` legacy suffix),
+  // NEVER scan or delete unowned sibling adminDirs in the repo!
+  if (!staleReg) {
+    return { removed: true, directoryRemoved: true };
+  }
+  const allRequiredMissingFps = Array.from(
+    new Set(
+      [staleReg.repoCommonDir, ...(options?.expectedRepoFingerprints || [])]
+        .map((s) => (s || '').trim())
+        .filter(Boolean)
+    )
+  );
+  if (staleReg) {
+    if (options?.expectedRunId && staleReg.runId && staleReg.runId !== options.expectedRunId) {
+      return { removed: false, directoryRemoved: true, reason: 'run_ownership_mismatch' };
+    }
+    if (
+      options?.expectedWorkspaceId &&
+      staleReg.workspaceId &&
+      staleReg.workspaceId !== options.expectedWorkspaceId
+    ) {
+      return { removed: false, directoryRemoved: true, reason: 'run_ownership_mismatch' };
+    }
+    if (hasRepo) {
+      for (const reqFp of allRequiredMissingFps) {
+        const identityMatches = await matchesRepoIdentityFingerprint(reqFp, repoLocalPath);
+        if (!identityMatches) {
+          return { removed: false, directoryRemoved: true, reason: 'unverified_ownership' };
+        }
+      }
+    }
+  }
+  const hasRemainingRecordedAdminDir = (): boolean => {
+    if (!staleReg?.adminDir) return false;
+    try {
+      fs.lstatSync(staleReg.adminDir);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException)?.code !== 'ENOENT';
+    }
+  };
+  const requiresOnlineRepoProof = Boolean(
+    staleReg && (allRequiredMissingFps.length > 0 || staleReg.adminDir)
+  );
+  // R9-P1-01 + R11-P0-01 + R12-P0-01 + R12-P1-01:
+  // - Keep `preferredOnly` scoped to `staleReg.adminDir` EVEN AFTER pre-persisting `repoCommonDir`.
+  // - Use ALL required fingerprints (registry + DB) so Phase 1 and Phase 2 agree on strong identity.
+  // - Without strong root-commit identity, ALWAYS require a verifiable `staleReg.adminDir` (missing
+  //   optional `adminDir` itself fails closed!).
+  const preferredOnly = Boolean(staleReg.adminDir);
+  const hasStrongStaleFp = allRequiredMissingFps.some((fp) => isStrongRepoIdentityFingerprint(fp));
+  const requiresPreferredProof = !hasStrongStaleFp;
+  if (
+    requiresPreferredProof &&
+    (!staleReg.adminDir || (!staleReg.worktreeToken && !staleReg.adminDirEntity))
+  ) {
+    return {
+      removed: false,
+      directoryRemoved: true,
+      reason: 'worktree_metadata_cleanup_failed',
+    };
+  }
+  // R10-P1-03: Always compute fresh canonical credential-free fingerprint from the verified online repo!
+  let verifiedRepoFpMissing = '';
+  let effectiveEmptyAdminOnly = Boolean(staleReg.emptyAdminRmdirOnly);
+  if (hasRepo) {
+    const repoCommonDir = await getGitCommonDir(repoLocalPath);
+    if (repoCommonDir) {
+      verifiedRepoFpMissing = (await getRepoIdentityFingerprint(repoLocalPath)) || '';
+      if (staleReg.adminDir) {
+        const preInsp = inspectStaleAdminDirsForWorktreePath(worktreePath, repoCommonDir, {
+          preferredAdminDir: staleReg.adminDir,
+          expectedOwnerToken: staleReg.worktreeToken || undefined,
+          expectedAdminEntity: staleReg.adminDirEntity,
+          preferredOnly: true,
+        });
+        const verifiedPreferred = preInsp.ok
+          ? preInsp.matches.find((m) =>
+              isPreferredAdminMatchVerifiedForCleanup(m, {
+                emptyAdminRmdirOnly: effectiveEmptyAdminOnly,
+              })
+            )
+          : undefined;
+        if (requiresPreferredProof && !verifiedPreferred) {
+          return {
+            removed: false,
+            directoryRemoved: true,
+            reason: 'worktree_metadata_cleanup_failed',
+          };
+        }
+        const enteringEmptyAdminOnly = Boolean(verifiedPreferred?.emptyVerifiedAdmin);
+        if (enteringEmptyAdminOnly) {
+          effectiveEmptyAdminOnly = true;
+        }
+        if (requiresPreferredProof || (enteringEmptyAdminOnly && !staleReg.emptyAdminRmdirOnly)) {
+          if (
+            (requiresPreferredProof && !verifiedRepoFpMissing) ||
+            !recordWorktreeRegistryEntry(worktreePath, {
+              ...staleReg,
+              ...(requiresPreferredProof && verifiedRepoFpMissing
+                ? { repoCommonDir: verifiedRepoFpMissing }
+                : {}),
+              ...(effectiveEmptyAdminOnly ? { emptyAdminRmdirOnly: true } : {}),
+            })
+          ) {
+            return {
+              removed: false,
+              directoryRemoved: true,
+              reason: 'worktree_registry_unreadable',
+            };
+          }
+        }
+      }
+      const metaRes = await removeTargetedStaleAdminDirsForWorktreePath(
+        worktreePath,
+        repoCommonDir,
+        {
+          preferredAdminDir: staleReg?.adminDir,
+          expectedOwnerToken: staleReg?.worktreeToken || undefined,
+          expectedAdminEntity: staleReg?.adminDirEntity,
+          preferredOnly,
+          emptyAdminRmdirOnly: effectiveEmptyAdminOnly,
+        }
+      );
+      if (metaRes.failed) {
+        return {
+          removed: false,
+          directoryRemoved: true,
+          reason: 'worktree_metadata_cleanup_failed',
+        };
+      }
+      if (requiresPreferredProof && metaRes.preferredRemoved === 0) {
+        return {
+          removed: false,
+          directoryRemoved: true,
+          reason: 'worktree_metadata_cleanup_failed',
+        };
+      }
+    } else if (requiresOnlineRepoProof) {
+      // Main repo is inaccessible/corrupt so we cannot prove metadata is unlocked/gone: keep registry!
+      return {
+        removed: false,
+        directoryRemoved: true,
+        reason: 'worktree_metadata_cleanup_failed',
+      };
+    }
+  } else if (requiresOnlineRepoProof) {
+    // Main repo is offline/unavailable (e.g. unmounted disk or temporarily moved): BOTH repo and
+    // adminDir may return ENOENT while metadata is still locked on the offline volume -> keep registry!
+    return {
+      removed: false,
+      directoryRemoved: true,
+      reason: 'worktree_metadata_cleanup_failed',
+    };
+  }
+  if (hasRemainingRecordedAdminDir()) {
+    return {
+      removed: false,
+      directoryRemoved: true,
+      reason: 'worktree_metadata_cleanup_failed',
+    };
+  }
+  // R14-2 P1-02: Re-verify `worktreePath` is STILL strictly `ENOENT` right before clearing registry
+  // (aborts cleanly if the directory reappeared mid-recovery!).
+  if (probeWorktreePathState(worktreePath) !== 'enoent') {
+    return {
+      removed: false,
+      reason: 'not_linked_worktree',
+    };
+  }
+  if (options?.beforeRegistryDelete) {
+    try {
+      const okToDelete = options.beforeRegistryDelete({
+        verifiedRepoCommonDir: verifiedRepoFpMissing || undefined,
+      });
+      if (okToDelete === false) {
+        return {
+          removed: false,
+          directoryRemoved: true,
+          reason: 'worktree_registry_unreadable',
+        };
+      }
+    } catch {
+      return {
+        removed: false,
+        directoryRemoved: true,
+        reason: 'worktree_registry_unreadable',
+      };
+    }
+  }
+  if (!deleteWorktreeRegistryEntry(worktreePath)) {
+    return {
+      removed: false,
+      directoryRemoved: true,
+      reason: 'worktree_registry_unreadable',
+    };
+  }
+  return { removed: true, directoryRemoved: true };
   } finally {
     releaseMetaOp();
   }

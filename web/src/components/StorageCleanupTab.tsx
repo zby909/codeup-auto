@@ -157,27 +157,42 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
       item.protectionCode === 'waiting_review' ||
       item.protectionReason.includes('未提交改动');
 
-    const lines = [
-      `确认手动清理 Worktree 隔离目录「${item.name}」（占用 ${formatBytes(item.bytes)}）吗？`,
-      '',
-      `状态说明：${item.protectionReason}`,
-      ...(item.workitemSerial
-        ? [
-            `关联任务：${item.workitemSerial}${item.branchName ? ` · 分支 ${item.branchName}` : ''}`,
-          ]
-        : []),
-      '',
-      '安全保证：',
-      '• 仅删除 .data/worktrees/ 下的该隔离目录，绝不会触碰主代码仓库及主仓库 node_modules',
-      '• 不会删除任何 Git 分支（已提交的代码仍保留在本地/远程分支中）',
-      ...(hasUncommittedWarning
-        ? ['• 注意：该目录内尚未提交的本地修改将被永久删除']
-        : []),
-    ];
+    const lines = item.metadataOnly
+      ? [
+          `确认重试清理残留的 Git Worktree 元数据「${item.name}」吗？`,
+          '',
+          `状态说明：${item.protectionReason}`,
+          ...(item.workitemSerial
+            ? [
+                `关联任务：${item.workitemSerial}${item.branchName ? ` · 分支 ${item.branchName}` : ''}`,
+              ]
+            : []),
+          '',
+          '安全保证：',
+          '• 仅清理主仓库 .git/worktrees/ 中与该路径绑定的残留元数据，不会删除本地目录或任何 Git 分支',
+          '• 若原路径下已出现新建目录，服务端会自动拦截（409）以防误删',
+        ]
+      : [
+          `确认手动清理 Worktree 隔离目录「${item.name}」（占用 ${formatBytes(item.bytes)}）吗？`,
+          '',
+          `状态说明：${item.protectionReason}`,
+          ...(item.workitemSerial
+            ? [
+                `关联任务：${item.workitemSerial}${item.branchName ? ` · 分支 ${item.branchName}` : ''}`,
+              ]
+            : []),
+          '',
+          '安全保证：',
+          '• 仅删除 .data/worktrees/ 下的该隔离目录，绝不会触碰主代码仓库及主仓库 node_modules',
+          '• 不会删除任何 Git 分支（已提交的代码仍保留在本地/远程分支中）',
+          ...(hasUncommittedWarning
+            ? ['• 注意：该目录内尚未提交的本地修改将被永久删除']
+            : []),
+        ];
     const ok = await confirmDialog({
-      title: '手动清理 Worktree 目录',
+      title: item.metadataOnly ? '重试清理 Git 元数据' : '手动清理 Worktree 目录',
       message: lines.join('\n'),
-      confirmLabel: '确认清理',
+      confirmLabel: item.metadataOnly ? '重试清理' : '确认清理',
       tone: 'danger',
     });
     if (!ok) return;
@@ -187,7 +202,9 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
     setLastResult(null);
     setManualResult(null);
     try {
-      const res = await api.removeStorageWorktree(item.name);
+      const res = await api.removeStorageWorktree(item.name, {
+        metadataOnly: Boolean(item.metadataOnly),
+      });
       setOverview(res.overview);
       setManualResult({ name: res.name, freedBytes: res.freedBytes });
       if (onCleaned) {

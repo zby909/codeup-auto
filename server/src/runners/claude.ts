@@ -3,7 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { normalizePathForCompare } from '../config.js';
 import { ensureVerifiedRunAssetsSubdir } from '../run-assets.js';
-import { killChildProcessTree, resolveCliSpawnSpec, shouldHideChildWindow } from './detect.js';
+import {
+  attachProcessExitCloseFallback,
+  killChildProcessTree,
+  resolveCliSpawnSpec,
+  shouldHideChildWindow,
+} from './detect.js';
 import { readClaudeConfigDefaults } from './models.js';
 import type { RunnerExecutionParams, RunningHandle } from './types.js';
 
@@ -325,6 +330,12 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
         if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
           streamingAcc += delta.text;
           params.onStreamDelta?.({ stepKey: streamKey, text: streamingAcc });
+        } else if (
+          delta?.type === 'thinking_delta' &&
+          typeof delta.thinking === 'string' &&
+          delta.thinking
+        ) {
+          params.onProgress?.('思考中...');
         }
       }
       return;
@@ -467,6 +478,7 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
   child.stderr.setEncoding('utf8');
 
   child.stdout.on('data', (chunk: string) => {
+    params.onIo?.();
     buffer += chunk;
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() || '';
@@ -497,19 +509,36 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
       };
 
   child.stderr.on('data', (text: string) => {
+    params.onIo?.();
     stderrFilter.push(text);
   });
 
-  const done = new Promise<{ exitCode: number; summary: string; error?: string }>((resolve) => {
-    child.on('close', (code) => {
+  const done = new Promise<{
+    exitCode: number;
+    summary: string;
+    error?: string;
+    orphanedPipeAfterExit?: boolean;
+  }>((resolve) => {
+    let settled = false;
+    const exitGuard = attachProcessExitCloseFallback(child, (code, { orphanedPipeAfterExit }) => {
+      if (settled) return;
+      settled = true;
       if (buffer.trim()) safeHandleJsonLine(buffer);
       stderrFilter.flush();
       if (streamingAcc) {
         params.onStreamDelta?.({ stepKey: streamKey, text: '', done: true });
       }
+      if (orphanedPipeAfterExit && !aborted) {
+        params.onEvent({
+          kind: 'system',
+          title: '子进程已退出（检测到后台衍生进程持有管道）',
+          content: 'Claude Code CLI 主进程已结束，已自动断开残留输出管道以结束本轮等待。',
+        });
+      }
       const exitCode = code ?? 1;
+      const orphanFlag = orphanedPipeAfterExit ? { orphanedPipeAfterExit: true } : {};
       if (aborted) {
-        resolve({ exitCode: 130, summary: lastSummary, error: '已手动中止执行' });
+        resolve({ exitCode: 130, summary: lastSummary, error: '已手动中止执行', ...orphanFlag });
       } else if (stdinErrored && !spawnConfirmed) {
         resolve({
           exitCode: exitCode || 1,
@@ -518,6 +547,7 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
             terminalError ||
             stderrText.trim().slice(0, 1200) ||
             '向 Claude Code CLI 标准输入投递任务指令失败（子进程提前关闭管道）',
+          ...orphanFlag,
         });
       } else if (terminalError || exitCode !== 0) {
         resolve({
@@ -527,13 +557,17 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
             terminalError ||
             stderrText.trim().slice(0, 1200) ||
             `Claude Code 退出码 ${exitCode}`,
+          ...orphanFlag,
         });
       } else {
-        resolve({ exitCode: 0, summary: lastSummary });
+        resolve({ exitCode: 0, summary: lastSummary, ...orphanFlag });
       }
     });
 
     child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      exitGuard.cancel();
       resolve({
         exitCode: 1,
         summary: lastSummary,

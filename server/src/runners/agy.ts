@@ -3,7 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { normalizePathForCompare } from '../config.js';
 import { ensureVerifiedRunAssetsSubdir, writeVerifiedRunAssetFile } from '../run-assets.js';
-import { killChildProcessTree, resolveCliSpawnSpec, shouldHideChildWindow } from './detect.js';
+import {
+  attachProcessExitCloseFallback,
+  killChildProcessTree,
+  resolveCliSpawnSpec,
+  shouldHideChildWindow,
+} from './detect.js';
 import {
   inferEffortFromModelId,
   readAgyConfigDefaultModel,
@@ -47,13 +52,19 @@ export function buildAgyPlanSettings(): {
   permissions: { allow: string[]; deny: string[] };
 } {
   // agy CLI has no standalone list_dir/grep tools and relies on run_command for folder listing & code search.
-  // Allow read_file(*) + command(*) while strictly denying write_file(*), mcp(*), and mutating shell commands.
-  // Explicitly denying mcp(*) prevents headless plan/review runs from aborting with
-  // `no output produced — a tool required the "mcp" permission` when MCP defaults to `ask`.
+  // Allow read_file(*), command(*), and read_url(*) while strictly denying write_file(*), mcp(*),
+  // execute_url(*), and mutating shell commands. Explicitly denying mcp(*) and execute_url(*)
+  // prevents headless plan/review runs from aborting with `no output produced — a tool required
+  // the "..." permission` when those permissions default to `ask`.
   return {
     permissions: {
-      allow: ['read_file(*)', 'command(*)'],
-      deny: ['write_file(*)', 'mcp(*)', `command(regex:${AGY_READONLY_MUTATING_CMD_REGEX})`],
+      allow: ['read_file(*)', 'command(*)', 'read_url(*)'],
+      deny: [
+        'write_file(*)',
+        'mcp(*)',
+        'execute_url(*)',
+        `command(regex:${AGY_READONLY_MUTATING_CMD_REGEX})`,
+      ],
     },
   };
 }
@@ -61,12 +72,13 @@ export function buildAgyPlanSettings(): {
 export function buildAgyVerifySettings(): {
   permissions: { allow: string[]; deny: string[] };
 } {
-  // Reviewer verification mode: allow read_file(*), command(*), and mcp(*) (e.g. Chrome DevTools /
-  // Playwright MCP), while denying write_file(*) and mutating shell commands.
+  // Reviewer verification mode: allow read_file(*), command(*), mcp(*) (e.g. Chrome DevTools /
+  // Playwright MCP), read_url(*), and execute_url(*) (AGY built-in browser / URL interaction tools),
+  // while denying write_file(*) and mutating shell commands.
   // Server-side workspace snapshots still enforce hard integrity checks after every turn.
   return {
     permissions: {
-      allow: ['read_file(*)', 'command(*)', 'mcp(*)'],
+      allow: ['read_file(*)', 'command(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)'],
       deny: ['write_file(*)', `command(regex:${AGY_READONLY_MUTATING_CMD_REGEX})`],
     },
   };
@@ -205,6 +217,7 @@ export function createAgyStreamProcessor(opts: {
   onTelemetry?: RunnerExecutionParams['onTelemetry'];
   onEvent: RunnerExecutionParams['onEvent'];
   onStreamDelta?: RunnerExecutionParams['onStreamDelta'];
+  onProgress?: RunnerExecutionParams['onProgress'];
   onSummary: RunnerExecutionParams['onSummary'];
   redactText?: RunnerExecutionParams['redactText'];
 }): {
@@ -215,11 +228,82 @@ export function createAgyStreamProcessor(opts: {
   let lastSummary = '';
   let terminalError = '';
 
-  const stepTextBuffers = new Map<number, string>();
+  const stepTextBuffers = new Map<string, string>();
+  const thinkingBuffers = new Map<string, string>();
   const emittedResponses: string[] = [];
-  const finishedResponseSteps = new Set<number>();
-  const startedToolSteps = new Set<number>();
-  const finishedToolSteps = new Set<number>();
+  const finishedResponseSteps = new Set<string>();
+  const finishedThinkingSteps = new Set<string>();
+  const startedToolSteps = new Set<string>();
+  const finishedToolSteps = new Set<string>();
+  const lastToolOutputByKey = new Map<string, string>();
+  const lastStepStateByKey = new Map<string, string>();
+  const activeAnonToolKeys = new Map<string, string>();
+  let anonStepSeq = 0;
+  let activeAnonThinkingKey: string | null = null;
+  let activeAnonResponseKey: string | null = null;
+  const MAX_THINKING_BUFFER_CHARS = 64_000;
+
+  const buildAnonToolSig = (su: Record<string, unknown>): string => {
+    const toolInfoRaw = (su.tool_info || {}) as { name?: string; parameters?: unknown };
+    const toolName = String(su.tool_name || toolInfoRaw.name || 'tool');
+    let paramSig = '';
+    try {
+      paramSig = toolInfoRaw.parameters !== undefined ? JSON.stringify(toolInfoRaw.parameters) : '';
+    } catch {
+      paramSig = '';
+    }
+    return `${toolName}\0${paramSig}`;
+  };
+
+  const resolveStepKey = (
+    su: Record<string, unknown>,
+    stepType: string,
+    state: string
+  ): { key: string; isStable: boolean } => {
+    if (typeof su.step_index === 'number' && Number.isFinite(su.step_index) && su.step_index >= 0) {
+      return { key: String(su.step_index), isStable: true };
+    }
+    const explicitId =
+      (typeof su.step_id === 'string' && su.step_id.trim()) ||
+      (typeof su.id === 'string' && su.id.trim()) ||
+      (typeof su.tool_call_id === 'string' && su.tool_call_id.trim());
+    if (explicitId) {
+      return { key: `id:${stepType}:${explicitId}`, isStable: true };
+    }
+    // For sequential streamed thinking/agent_response steps lacking step_index, reuse ONE active
+    // anonymous key across delta chunks until DONE/result closes it so deltas accumulate cleanly.
+    if (stepType === 'thinking') {
+      if (!activeAnonThinkingKey) activeAnonThinkingKey = `anon:thinking:${++anonStepSeq}`;
+      return { key: activeAnonThinkingKey, isStable: true };
+    }
+    if (stepType === 'agent_response') {
+      if (!activeAnonResponseKey) activeAnonResponseKey = `anon:agent_response:${++anonStepSeq}`;
+      return { key: activeAnonResponseKey, isStable: true };
+    }
+    // For anonymous tool steps lacking step_index/id, reuse the active key keyed by (toolName, parameters)
+    // across repeated ACTIVE/RUNNING keepalive frames so identical RUNNING frames never spam new
+    // `tool_call` events or falsely reset the silence watchdog!
+    if (stepType === 'tool') {
+      const sig = buildAnonToolSig(su);
+      if (state === 'ACTIVE' || state === 'RUNNING') {
+        let existingKey = activeAnonToolKeys.get(sig);
+        if (!existingKey) {
+          existingKey = `anon:tool:${++anonStepSeq}`;
+          activeAnonToolKeys.set(sig, existingKey);
+        }
+        return { key: existingKey, isStable: true };
+      }
+      if (state === 'DONE') {
+        const existingKey = activeAnonToolKeys.get(sig);
+        if (existingKey) {
+          activeAnonToolKeys.delete(sig);
+          return { key: existingKey, isStable: true };
+        }
+        return { key: `anon:tool:${++anonStepSeq}`, isStable: false };
+      }
+    }
+    return { key: `anon:${stepType}:${++anonStepSeq}`, isStable: false };
+  };
 
   const handleJsonLine = (line: string) => {
     const trimmed = line.trim();
@@ -276,27 +360,72 @@ export function createAgyStreamProcessor(opts: {
         opts.onSessionId(su.conversation_id);
       }
 
-      const stepIdx = typeof su.step_index === 'number' ? su.step_index : -1;
       const stepType = String(su.step_type || '');
       const state = String(su.state || '');
+      const { key: stepKey, isStable: hasStableStepId } = resolveStepKey(su, stepType, state);
+      const redact = opts.redactText || ((s: string) => s);
+
+      if (stepType === 'thinking') {
+        if (hasStableStepId && finishedThinkingSteps.has(stepKey)) {
+          return;
+        }
+        const delta =
+          typeof su.thinking_delta === 'string'
+            ? su.thinking_delta
+            : typeof su.text_delta === 'string'
+              ? su.text_delta
+              : '';
+        if (delta) {
+          const prev = thinkingBuffers.get(stepKey) || '';
+          if (prev.length < MAX_THINKING_BUFFER_CHARS) {
+            thinkingBuffers.set(stepKey, (prev + delta).slice(0, MAX_THINKING_BUFFER_CHARS));
+          }
+          if (state !== 'DONE') {
+            opts.onProgress?.('思考中...');
+          }
+        }
+        if (state === 'DONE') {
+          if (hasStableStepId) finishedThinkingSteps.add(stepKey);
+          if (activeAnonThinkingKey === stepKey) activeAnonThinkingKey = null;
+          const direct =
+            typeof su.thinking === 'string'
+              ? su.thinking
+              : typeof su.text === 'string'
+                ? su.text
+                : '';
+          const fullThinking = (thinkingBuffers.get(stepKey) || direct).trim();
+          thinkingBuffers.delete(stepKey);
+          if (fullThinking) {
+            // Redact BEFORE slicing so secrets crossing the 6000-char boundary never leave partial leaks
+            opts.onEvent({
+              kind: 'thinking',
+              title: '思考过程',
+              content: redact(fullThinking).slice(0, 6000),
+            });
+          }
+        }
+        return;
+      }
 
       if (stepType === 'agent_response') {
-        if (stepIdx >= 0 && finishedResponseSteps.has(stepIdx)) {
+        if (hasStableStepId && finishedResponseSteps.has(stepKey)) {
           return;
         }
         const delta = typeof su.text_delta === 'string' ? su.text_delta : '';
         if (delta) {
-          const nextBuf = (stepTextBuffers.get(stepIdx) || '') + delta;
-          stepTextBuffers.set(stepIdx, nextBuf);
+          const nextBuf = (stepTextBuffers.get(stepKey) || '') + delta;
+          stepTextBuffers.set(stepKey, nextBuf);
           if (state !== 'DONE') {
-            opts.onStreamDelta?.({ stepKey: `agy-${stepIdx}`, text: nextBuf, done: false });
+            opts.onStreamDelta?.({ stepKey: `agy-${stepKey}`, text: nextBuf, done: false });
           }
         }
         if (state === 'DONE') {
-          if (stepIdx >= 0) finishedResponseSteps.add(stepIdx);
-          const fullText = (stepTextBuffers.get(stepIdx) || '').trim();
-          stepTextBuffers.delete(stepIdx);
-          opts.onStreamDelta?.({ stepKey: `agy-${stepIdx}`, text: fullText, done: true });
+          if (hasStableStepId) finishedResponseSteps.add(stepKey);
+          if (activeAnonResponseKey === stepKey) activeAnonResponseKey = null;
+          const directResp = typeof su.text === 'string' ? su.text : '';
+          const fullText = (stepTextBuffers.get(stepKey) || directResp).trim();
+          stepTextBuffers.delete(stepKey);
+          opts.onStreamDelta?.({ stepKey: `agy-${stepKey}`, text: fullText, done: true });
           if (fullText) {
             emittedResponses.push(fullText);
             lastSummary = fullText;
@@ -321,27 +450,39 @@ export function createAgyStreamProcessor(opts: {
           output?: string;
           error?: { type?: string; message?: string };
         };
-        const redact = opts.redactText || ((s: string) => s);
         const targetHint = summarizeToolTarget(toolInfo.parameters, redact);
         const suffix = targetHint ? ` · ${targetHint}` : '';
 
-        if (state === 'ACTIVE' && !startedToolSteps.has(stepIdx)) {
-          startedToolSteps.add(stepIdx);
-          // Redact secrets BEFORE slicing so truncated tokens never escape redaction
-          const paramPreview = toolInfo.parameters
-            ? redact(JSON.stringify(toolInfo.parameters, null, 2)).slice(0, 1200)
-            : '';
-          opts.onEvent({
-            kind: 'tool_call',
-            title: `调用工具: ${toolName}${suffix}`,
-            content: paramPreview,
-            meta: { toolName },
-          });
+        if (state === 'ACTIVE' || state === 'RUNNING') {
+          if (!hasStableStepId || !startedToolSteps.has(stepKey)) {
+            if (hasStableStepId) startedToolSteps.add(stepKey);
+            // Redact secrets BEFORE slicing so truncated tokens never escape redaction
+            const paramPreview = toolInfo.parameters
+              ? redact(JSON.stringify(toolInfo.parameters, null, 2)).slice(0, 1200)
+              : '';
+            opts.onEvent({
+              kind: 'tool_call',
+              title: `调用工具: ${toolName}${suffix}`,
+              content: paramPreview,
+              meta: { toolName },
+            });
+            return;
+          }
+          // Ongoing RUNNING tool step: advance progress ONLY if live tool output signature actually changed
+          if (typeof toolInfo.output === 'string' && toolInfo.output) {
+            const outSig = `${toolInfo.output.length}:${toolInfo.output.slice(-2048)}`;
+            const prevOut = lastToolOutputByKey.get(stepKey) || '';
+            if (outSig !== prevOut) {
+              lastToolOutputByKey.set(stepKey, outSig);
+              opts.onProgress?.(`执行工具: ${toolName}${suffix}`);
+            }
+          }
           return;
         }
 
-        if (state === 'DONE' && !finishedToolSteps.has(stepIdx)) {
-          finishedToolSteps.add(stepIdx);
+        if (state === 'DONE' && (!hasStableStepId || !finishedToolSteps.has(stepKey))) {
+          if (hasStableStepId) finishedToolSteps.add(stepKey);
+          lastToolOutputByKey.delete(stepKey);
           if (toolInfo.error?.message) {
             opts.onEvent({
               kind: 'tool_result',
@@ -366,15 +507,36 @@ export function createAgyStreamProcessor(opts: {
         }
         return;
       }
+      // Track real step-state transitions for other step types (e.g. background task / system steps)
+      // without letting repeated identical keepalive frames reset the silence watchdog.
+      if (hasStableStepId && state) {
+        const stateSig = `${stepType}:${state}`;
+        if (lastStepStateByKey.get(stepKey) !== stateSig) {
+          lastStepStateByKey.set(stepKey, stateSig);
+          opts.onProgress?.();
+        }
+      }
       return;
     }
 
     if (eventType === 'result') {
-      const pendingEntries = Array.from(stepTextBuffers.entries()).sort((a, b) => a[0] - b[0]);
-      for (const [idx] of pendingEntries) {
-        opts.onStreamDelta?.({ stepKey: `agy-${idx}`, text: '', done: true });
+      const pendingEntries = Array.from(stepTextBuffers.entries()).sort((a, b) => {
+        const aIsNum = /^\d+$/.test(a[0]);
+        const bIsNum = /^\d+$/.test(b[0]);
+        if (aIsNum && bIsNum) return Number(a[0]) - Number(b[0]);
+        if (aIsNum) return -1;
+        if (bIsNum) return 1;
+        return 0;
+      });
+      for (const [key] of pendingEntries) {
+        opts.onStreamDelta?.({ stepKey: `agy-${key}`, text: '', done: true });
       }
       stepTextBuffers.clear();
+      thinkingBuffers.clear();
+      lastToolOutputByKey.clear();
+      activeAnonToolKeys.clear();
+      activeAnonThinkingKey = null;
+      activeAnonResponseKey = null;
 
       const resObj =
         obj.result && typeof obj.result === 'object' && !Array.isArray(obj.result)
@@ -409,11 +571,11 @@ export function createAgyStreamProcessor(opts: {
           opts.onEvent({ kind: 'message', title: 'Antigravity 回复', content: unemitted });
         }
       } else {
-        for (const [idx, buf] of pendingEntries) {
-          if (idx >= 0 && finishedResponseSteps.has(idx)) continue;
+        for (const [key, buf] of pendingEntries) {
+          if (finishedResponseSteps.has(key)) continue;
           const text = buf.trim();
           if (!text) continue;
-          if (idx >= 0) finishedResponseSteps.add(idx);
+          finishedResponseSteps.add(key);
           emittedResponses.push(text);
           lastSummary = text;
           opts.onSummary(text);
@@ -463,10 +625,15 @@ export function createAgyStreamProcessor(opts: {
       }
     },
     flushOpenStreams: () => {
-      for (const stepIdx of Array.from(stepTextBuffers.keys())) {
-        opts.onStreamDelta?.({ stepKey: `agy-${stepIdx}`, text: '', done: true });
+      for (const key of Array.from(stepTextBuffers.keys())) {
+        opts.onStreamDelta?.({ stepKey: `agy-${key}`, text: '', done: true });
       }
       stepTextBuffers.clear();
+      thinkingBuffers.clear();
+      lastToolOutputByKey.clear();
+      activeAnonToolKeys.clear();
+      activeAnonThinkingKey = null;
+      activeAnonResponseKey = null;
     },
     getState: () => ({ lastSummary, terminalError }),
   };
@@ -605,6 +772,7 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
     onTelemetry: params.onTelemetry,
     onEvent: params.onEvent,
     onStreamDelta: params.onStreamDelta,
+    onProgress: params.onProgress,
     onSummary: params.onSummary,
     redactText: params.redactText,
   });
@@ -613,6 +781,7 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
   child.stderr.setEncoding('utf8');
 
   child.stdout.on('data', (chunk: string) => {
+    params.onIo?.();
     buffer += chunk;
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? '';
@@ -646,55 +815,81 @@ export function startAgyRun(params: RunnerExecutionParams): RunningHandle {
   };
 
   child.stderr.on('data', (chunk: string) => {
+    params.onIo?.();
     stderrBuf += chunk;
     flushStderrLines(false);
   });
 
-  const done = new Promise<{ exitCode: number; summary: string; error?: string }>((resolve) => {
-    child.on('close', (code) => {
-      if (buffer.trim()) streamProcessor.handleLine(buffer);
-      streamProcessor.flushOpenStreams();
-      if (stderrBuf.trim()) flushStderrLines(true);
-      const { lastSummary, terminalError } = streamProcessor.getState();
-      const exitCode = code ?? 1;
-      const deniedOrEmpty =
-        !lastSummary.trim() &&
-        (/no output produced|auto-denied/i.test(stderrText) || exitCode === 0);
+  const done = new Promise<{
+    exitCode: number;
+    summary: string;
+    error?: string;
+    orphanedPipeAfterExit?: boolean;
+  }>((resolve) => {
+    let settled = false;
+    const exitGuard = attachProcessExitCloseFallback(
+      child,
+      (code, { orphanedPipeAfterExit }) => {
+        if (settled) return;
+        settled = true;
+        if (buffer.trim()) streamProcessor.handleLine(buffer);
+        streamProcessor.flushOpenStreams();
+        if (stderrBuf.trim()) flushStderrLines(true);
+        if (orphanedPipeAfterExit && !aborted) {
+          params.onEvent({
+            kind: 'system',
+            title: '子进程已退出（检测到后台衍生进程持有管道）',
+            content: 'Antigravity CLI 主进程已结束，已自动断开残留输出管道以结束本轮等待。',
+          });
+        }
+        const { lastSummary, terminalError } = streamProcessor.getState();
+        const exitCode = code ?? 1;
+        const deniedOrEmpty =
+          !lastSummary.trim() &&
+          (/no output produced|auto-denied/i.test(stderrText) || exitCode === 0);
+        const orphanFlag = orphanedPipeAfterExit ? { orphanedPipeAfterExit: true } : {};
 
-      if (aborted) {
-        resolve({ exitCode: 130, summary: lastSummary, error: '已手动中止执行' });
-      } else if (stdinErrored) {
-        resolve({
-          exitCode: exitCode || 1,
-          summary: lastSummary,
-          error:
-            terminalError ||
-            stderrText.trim().slice(0, 1200) ||
-            '向 Antigravity CLI 标准输入投递任务指令失败（子进程提前关闭管道）',
-        });
-      } else if (terminalError || exitCode !== 0) {
-        resolve({
-          exitCode: exitCode || 1,
-          summary: lastSummary,
-          error:
-            terminalError ||
-            stderrText.trim().slice(0, 1200) ||
-            `Antigravity CLI 退出码 ${exitCode}`,
-        });
-      } else if (deniedOrEmpty) {
-        resolve({
-          exitCode: 1,
-          summary: '',
-          error:
-            stderrText.trim().slice(0, 1200) ||
-            'Antigravity 本轮未输出正文内容（可能触发了权限拦截或提前中止），请重试。',
-        });
-      } else {
-        resolve({ exitCode: 0, summary: lastSummary });
+        if (aborted) {
+          resolve({ exitCode: 130, summary: lastSummary, error: '已手动中止执行', ...orphanFlag });
+        } else if (stdinErrored) {
+          resolve({
+            exitCode: exitCode || 1,
+            summary: lastSummary,
+            error:
+              terminalError ||
+              stderrText.trim().slice(0, 1200) ||
+              '向 Antigravity CLI 标准输入投递任务指令失败（子进程提前关闭管道）',
+            ...orphanFlag,
+          });
+        } else if (terminalError || exitCode !== 0) {
+          resolve({
+            exitCode: exitCode || 1,
+            summary: lastSummary,
+            error:
+              terminalError ||
+              stderrText.trim().slice(0, 1200) ||
+              `Antigravity CLI 退出码 ${exitCode}`,
+            ...orphanFlag,
+          });
+        } else if (deniedOrEmpty) {
+          resolve({
+            exitCode: 1,
+            summary: '',
+            error:
+              stderrText.trim().slice(0, 1200) ||
+              'Antigravity 本轮未输出正文内容（可能触发了权限拦截或提前中止），请重试。',
+            ...orphanFlag,
+          });
+        } else {
+          resolve({ exitCode: 0, summary: lastSummary, ...orphanFlag });
+        }
       }
-    });
+    );
 
     child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      exitGuard.cancel();
       streamProcessor.flushOpenStreams();
       resolve({
         exitCode: 1,

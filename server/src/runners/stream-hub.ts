@@ -18,6 +18,8 @@ import {
   type UploadedAttachmentMeta,
   type UploadedImageMeta,
 } from '../uploads/supplements.js';
+import { getRunLiveRuntimeSnapshot } from './runtime-state.js';
+import type { LiveRunRuntimeSnapshot } from './types.js';
 
 export const DEFAULT_MAX_SSE_QUEUE_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_MAX_SSE_STALL_MS = 15_000;
@@ -411,6 +413,7 @@ export type ClientRunRecord = Omit<
   context_revision: number;
   verdict_revision: number;
   workspaces?: ClientRunWorkspace[];
+  runtime?: Readonly<LiveRunRuntimeSnapshot>;
 };
 
 function sanitizeRunForClientWithWorkspaces(
@@ -424,6 +427,10 @@ function sanitizeRunForClientWithWorkspaces(
     ...safe
   } = run;
   const supplements = resolveRunSupplements(run);
+  const liveRuntime =
+    run.status === 'running' || run.status === 'queued'
+      ? getRunLiveRuntimeSnapshot(run.id)
+      : undefined;
   const clientRun: ClientRunRecord = {
     ...safe,
     user_images: supplements.userImages,
@@ -431,6 +438,7 @@ function sanitizeRunForClientWithWorkspaces(
     runtime_revision: Number(run.runtime_revision) || 0,
     context_revision: Number(run.context_revision) || 0,
     verdict_revision: Number(run.verdict_revision) || 0,
+    ...(liveRuntime ? { runtime: liveRuntime } : {}),
   };
   if (rows.length > 0) {
     clientRun.workspaces = rows.map(sanitizeRunWorkspaceForClient);

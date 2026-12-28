@@ -58,9 +58,14 @@ import {
   type UploadedImage,
   type WorkitemDetail,
 } from '../types';
-import { extractPreviewImagesFromMarkdown, MarkdownView } from './MarkdownView';
+import { MarkdownView, extractPreviewImagesFromMarkdown } from './MarkdownView';
 import { PermissionSelect } from './PermissionSelect';
 import { EventsTimelineList } from './stream/EventsTimelineList';
+import {
+  formatSilentDurationZh,
+  RUN_STALL_WARN_MS,
+  type StalledRunInfo,
+} from '../utils/runStall';
 import {
   clearRunComposerDraft,
   composerDraftsByRun,
@@ -120,6 +125,8 @@ interface RunStreamPaneProps {
   onCreateBug?: (reportMarkdown?: string, reportEventSeq?: number) => void;
   runBugs?: RunBugRecord[];
   workitemBugs?: RunBugRecord[];
+  stalledInfo?: StalledRunInfo;
+  serverSyncDegraded?: boolean;
   visible?: boolean;
 }
 
@@ -1789,12 +1796,15 @@ export const RunStreamPane = memo(function RunStreamPane({
   onCreateBug,
   runBugs = [],
   workitemBugs = [],
+  stalledInfo,
+  serverSyncDegraded = false,
   visible = true,
 }: RunStreamPaneProps) {
   const streamingText = streamingDelta?.text || '';
   const [openingTarget, setOpeningTarget] = useState<OpenWorktreeTarget | null>(null);
   const [savingVerdict, setSavingVerdict] = useState(false);
   const [retesting, setRetesting] = useState(false);
+  const [abortingStalled, setAbortingStalled] = useState(false);
   const [openToast, setOpenToast] = useState('');
   const [openErr, setOpenErr] = useState('');
   const [expandAllProcess, setExpandAllProcess] = useState(false);
@@ -2885,6 +2895,54 @@ export const RunStreamPane = memo(function RunStreamPane({
                 </span>
               </div>
             )}
+
+            {isRunning && serverSyncDegraded && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50/75 px-3.5 py-2.5 flex items-center gap-2 text-xs text-amber-900">
+                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>与本地工作台服务连接暂时异常，正在尝试重新同步运行状态，暂不判定 AI 卡死。</span>
+              </div>
+            )}
+
+            {isRunning &&
+              !serverSyncDegraded &&
+              stalledInfo &&
+              stalledInfo.silentMs >= RUN_STALL_WARN_MS &&
+              (!run.runtime || stalledInfo.attemptId === run.runtime.attemptId) && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50/90 px-3.5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
+                  <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-semibold">
+                        已连续 {formatSilentDurationZh(stalledInfo.silentMs)} 无新输出
+                      </div>
+                      <div className="text-[11px] text-amber-900/85 break-words">
+                        AI 可能正在执行耗时命令，或卡在后台脚本、浏览器调试连接中
+                        {stalledInfo.lastEventTitle
+                          ? `（最后动态：${stalledInfo.lastEventTitle}）`
+                          : ''}
+                        。工作台不会自动强杀，确认异常时可手动中止（已写入工作区的代码改动不会丢失）。
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={abortingStalled}
+                    onClick={async () => {
+                      if (abortingStalled) return;
+                      setAbortingStalled(true);
+                      try {
+                        await onAbort();
+                      } finally {
+                        setAbortingStalled(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11.5px] font-medium transition cursor-pointer shrink-0 disabled:opacity-50"
+                  >
+                    <Square className="w-3 h-3 fill-current" />
+                    <span>{abortingStalled ? '中止中...' : '中止运行'}</span>
+                  </button>
+                </div>
+              )}
           </div>
         </div>
 

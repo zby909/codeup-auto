@@ -9,6 +9,7 @@ import {
   resolveVerifiedRunAssetFilePath,
 } from '../run-assets.js';
 import {
+  attachProcessExitCloseFallback,
   killChildProcessTree,
   removeFileWithRetry,
   resolveCliSpawnSpec,
@@ -384,6 +385,7 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
   child.stderr.setEncoding('utf8');
 
   child.stdout.on('data', (chunk: string) => {
+    params.onIo?.();
     buffer += chunk;
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? '';
@@ -417,14 +419,30 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
   };
 
   child.stderr.on('data', (chunk: string) => {
+    params.onIo?.();
     stderrBuf += chunk;
     flushStderrLines(false);
   });
 
-  const done = new Promise<{ exitCode: number; summary: string; error?: string }>((resolve) => {
-    child.on('close', (code) => {
+  const done = new Promise<{
+    exitCode: number;
+    summary: string;
+    error?: string;
+    orphanedPipeAfterExit?: boolean;
+  }>((resolve) => {
+    let settled = false;
+    const exitGuard = attachProcessExitCloseFallback(child, (code, { orphanedPipeAfterExit }) => {
+      if (settled) return;
+      settled = true;
       if (buffer.trim()) safeHandleJsonLine(buffer);
       if (stderrBuf.trim()) flushStderrLines(true);
+      if (orphanedPipeAfterExit && !aborted) {
+        params.onEvent({
+          kind: 'system',
+          title: '子进程已退出（检测到后台衍生进程持有管道）',
+          content: 'Codex CLI 主进程已结束，已自动断开残留输出管道以结束本轮等待。',
+        });
+      }
       const exitCode = code ?? 1;
       if (!aborted && exitCode === 0) {
         try {
@@ -442,8 +460,9 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
       }
       // Always unlink unconditionally AFTER child exits (live-verifying managed dir on every retry).
       cleanupLastMsgFile(true);
+      const orphanFlag = orphanedPipeAfterExit ? { orphanedPipeAfterExit: true } : {};
       if (aborted) {
-        resolve({ exitCode: 130, summary: lastSummary, error: '已手动中止执行' });
+        resolve({ exitCode: 130, summary: lastSummary, error: '已手动中止执行', ...orphanFlag });
       } else if (stdinErrored) {
         resolve({
           exitCode: exitCode || 1,
@@ -453,6 +472,7 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
             transientError ||
             stderrText.trim().slice(0, 1200) ||
             '向 Codex CLI 标准输入投递任务指令失败（子进程提前关闭管道）',
+          ...orphanFlag,
         });
       } else if (terminalError || transientError || exitCode !== 0) {
         resolve({
@@ -463,13 +483,17 @@ export function startCodexRun(params: RunnerExecutionParams): RunningHandle {
             transientError ||
             stderrText.trim().slice(0, 1200) ||
             `Codex 退出码 ${exitCode}`,
+          ...orphanFlag,
         });
       } else {
-        resolve({ exitCode: 0, summary: lastSummary });
+        resolve({ exitCode: 0, summary: lastSummary, ...orphanFlag });
       }
     });
 
     child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      exitGuard.cancel();
       cleanupLastMsgFile(true);
       resolve({ exitCode: 1, summary: lastSummary, error: err.message });
     });

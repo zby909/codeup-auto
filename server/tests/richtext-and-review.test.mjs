@@ -382,8 +382,10 @@ test('buildAgyPlanSettings allows read-only directory/search commands while bloc
   const settings = buildAgyPlanSettings();
   assert.ok(settings.permissions.allow.includes('read_file(*)'));
   assert.ok(settings.permissions.allow.includes('command(*)'));
+  assert.ok(settings.permissions.allow.includes('read_url(*)'));
   assert.ok(settings.permissions.deny.includes('write_file(*)'));
   assert.ok(settings.permissions.deny.includes('mcp(*)'));
+  assert.ok(settings.permissions.deny.includes('execute_url(*)'));
   assert.ok(
     settings.permissions.deny.includes(`command(regex:${AGY_READONLY_MUTATING_CMD_REGEX})`)
   );

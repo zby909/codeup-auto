@@ -266,76 +266,201 @@ export async function listRepoBranches(
   };
 }
 
-export async function getGitCommonDir(dirPath: string): Promise<string> {
+export async function getGitCommonDir(
+  dirPath: string,
+  options?: { runGitFn?: typeof runGit }
+): Promise<string> {
   if (!dirPath || !fs.existsSync(dirPath)) return '';
-  const res = await runGit(dirPath, ['rev-parse', '--git-common-dir'], 8_000);
-  if (res.exitCode !== 0 || !res.stdout.trim()) return '';
+  const gitExec = options?.runGitFn || runGit;
+  const res = await gitExec(dirPath, ['rev-parse', '--git-common-dir'], 8_000);
+  if (res.executionError || res.timedOut || res.exitCode !== 0 || !res.stdout.trim()) return '';
   const raw = res.stdout.trim();
   const abs = path.isAbsolute(raw) ? raw : path.resolve(dirPath, raw);
   return normalizePathForCompare(abs);
 }
 
+const GIT_COMMIT_SHA_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+
+function isStrongRootsSegment(seg: string): boolean {
+  if (!seg || seg === 'unborn') return false;
+  return seg.split(',').every((sha) => GIT_COMMIT_SHA_RE.test(sha));
+}
+
+function isValidRootsSegment(seg: string): boolean {
+  if (!seg) return false;
+  if (seg === 'unborn') return true;
+  return isStrongRootsSegment(seg);
+}
+
 /**
  * Returns a credential-free stable repository identity fingerprint combining canonical
- * git-common-dir, root commit SHA(s), and SHA-256 hash of the normalized remote URL.
+ * git-common-dir, root commit SHA(s), and 32-hex SHA-256 hash of the normalized remote URL.
+ * R11-P1-03 + R12-P1-02: Fails closed (`''`) on Git execution errors, timeouts, empty remote stdout,
+ * or unexpected non-zero exits instead of fabricating a pseudo-canonical `<commonDir>|unborn|local`
+ * fingerprint!
  */
-export async function getRepoIdentityFingerprint(dirPath: string): Promise<string> {
-  const commonDir = await getGitCommonDir(dirPath);
+export async function getRepoIdentityFingerprint(
+  dirPath: string,
+  options?: { runGitFn?: typeof runGit }
+): Promise<string> {
+  const gitExec = options?.runGitFn || runGit;
+  const commonDir = await getGitCommonDir(dirPath, { runGitFn: gitExec });
   if (!commonDir) return '';
   const [rootsRes, originRes] = await Promise.all([
-    runGit(dirPath, ['rev-list', '--max-parents=0', 'HEAD'], 8_000),
-    runGit(dirPath, ['remote', 'get-url', 'origin'], 8_000),
+    gitExec(dirPath, ['rev-list', '--max-parents=0', 'HEAD'], 8_000),
+    gitExec(dirPath, ['remote', 'get-url', 'origin'], 8_000),
   ]);
-  const roots =
-    rootsRes.exitCode === 0
-      ? rootsRes.stdout
-          .split(/\r?\n/)
-          .map((s) => s.trim())
-          .filter(Boolean)
-          .sort()
-          .join(',')
-      : '';
-  const rawOrigin = originRes.exitCode === 0 ? originRes.stdout.trim() : '';
-  const originPart = rawOrigin ? `remote:${hashRemoteUrl(rawOrigin, dirPath)}` : 'local';
-  return `${commonDir}|${roots || 'unborn'}|${originPart}`;
+  if (rootsRes.executionError || rootsRes.timedOut || originRes.executionError || originRes.timedOut) {
+    return '';
+  }
+
+  let rootsPart = '';
+  if (rootsRes.exitCode === 0) {
+    const shas = rootsRes.stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .sort();
+    if (shas.length > 0) {
+      if (!shas.every((sha) => GIT_COMMIT_SHA_RE.test(sha))) {
+        return '';
+      }
+      rootsPart = shas.join(',');
+    }
+  }
+  if (!rootsPart) {
+    // Only accept `'unborn'` when Git explicitly confirms HEAD is unborn AND no refs exist in the repo
+    const combinedRootsErr = `${rootsRes.stderr}\n${rootsRes.stdout}`;
+    const looksUnborn =
+      rootsRes.exitCode === 0 ||
+      /unknown revision|bad revision|ambiguous argument 'HEAD'|does not have any commits yet|needed a single revision/i.test(
+        combinedRootsErr
+      );
+    if (!looksUnborn) {
+      return '';
+    }
+    const [headCheck, refsCheck] = await Promise.all([
+      gitExec(dirPath, ['rev-parse', '--verify', '-q', 'HEAD'], 5_000),
+      gitExec(dirPath, ['for-each-ref', '--count=1'], 5_000),
+    ]);
+    if (
+      headCheck.executionError ||
+      headCheck.timedOut ||
+      headCheck.exitCode !== 1 ||
+      /\bfatal:/i.test(headCheck.stderr || '') ||
+      refsCheck.executionError ||
+      refsCheck.timedOut ||
+      refsCheck.exitCode !== 0 ||
+      Boolean(refsCheck.stdout.trim())
+    ) {
+      // Either HEAD/refs check errored, HEAD actually exists, or other branches/refs contain commits!
+      return '';
+    }
+    rootsPart = 'unborn';
+  }
+
+  let originPart = '';
+  if (originRes.exitCode === 0) {
+    const rawOrigin = originRes.stdout.trim();
+    // R12-P1-02: Successful `remote get-url origin` with empty stdout is incomplete -> fail closed!
+    if (!rawOrigin) {
+      return '';
+    }
+    originPart = `remote:${hashRemoteUrl(rawOrigin, dirPath)}`;
+  } else {
+    // Only accept `'local'` when Git explicitly reports missing `origin` remote (exitCode 2 / "No such remote")
+    const looksNoOrigin =
+      originRes.exitCode === 2 || /no such remote/i.test(originRes.stderr || '');
+    if (!looksNoOrigin) {
+      return '';
+    }
+    originPart = 'local';
+  }
+
+  return `${commonDir}|${rootsPart}|${originPart}`;
+}
+
+/**
+ * Returns true ONLY for the current canonical credential-free repository identity fingerprint
+ * format (`<commonDir>|<roots>|local` or `<commonDir>|<roots>|remote:<32-hex-sha256>`).
+ * Returns false for legacy path-only or pre-v0.5.3 raw-remote-URL strings so cleanup/recreate
+ * automatically upgrades them to the canonical format before persisting to DB!
+ */
+export function isCanonicalRepoIdentityFingerprint(fp: string | undefined | null): fp is string {
+  const s = (fp || '').trim();
+  if (!s) return false;
+  const parts = s.split('|');
+  if (parts.length !== 3 || !parts[0] || !isValidRootsSegment(parts[1])) return false;
+  return parts[2] === 'local' || /^remote:[a-f0-9]{32}$/i.test(parts[2]);
+}
+
+/**
+ * Returns true ONLY when `fp` contains strong Git root-commit SHA identity (`<commonDir>|<sha[,sha...]>|<origin>`),
+ * covering both canonical hashed fingerprints and pre-v0.5.3 legacy URL fingerprints with real commits.
+ * R12-P1-02: Returns `false` for empty strings, weak legacy path-only `<commonDir>` strings, AND
+ * `'unborn'` fingerprints (two unrelated commit-less repos at the same path share `<commonDir>|unborn|local`,
+ * so `'unborn'` CANNOT independently authorize destructive orphan cleanup without positive adminDir proof!).
+ */
+export function isStrongRepoIdentityFingerprint(fp: string | undefined | null): fp is string {
+  const s = (fp || '').trim();
+  if (!s) return false;
+  const parts = s.split('|');
+  return parts.length === 3 && Boolean(parts[0]) && isStrongRootsSegment(parts[1]) && Boolean(parts[2]);
 }
 
 /**
  * Compares a stored repository identity fingerprint against a live directory, supporting:
- * 1. Current credential-free hashed fingerprint (`commonDir|roots|remote:<sha256>`)
+ * 1. Current credential-free hashed fingerprint (`commonDir|roots|remote:<32-hex-sha256>` or `local`)
  * 2. Common-dir-only legacy format (`commonDir`)
  * 3. Pre-v0.5.3 legacy format (`commonDir|roots|<rawLowerOriginUrl>`) strictly in-memory without persisting raw URLs
+ * R12-P1-02: Canonical fingerprints NEVER fall through into legacy fallback, and legacy raw-URL comparison
+ * strictly reuses fail-closed Git identity checks (never swallowing timeout/execution errors!).
  */
 export async function matchesRepoIdentityFingerprint(
   expected: string,
-  dirPath: string
+  dirPath: string,
+  options?: { runGitFn?: typeof runGit }
 ): Promise<boolean> {
   if (!expected || !dirPath) return false;
+  const gitExec = options?.runGitFn || runGit;
   const [actualSafe, actualCommonDir] = await Promise.all([
-    getRepoIdentityFingerprint(dirPath),
-    getGitCommonDir(dirPath),
+    getRepoIdentityFingerprint(dirPath, { runGitFn: gitExec }),
+    getGitCommonDir(dirPath, { runGitFn: gitExec }),
   ]);
   if (!actualSafe || !actualCommonDir) return false;
   if (expected === actualSafe || expected === actualCommonDir) return true;
 
-  // Legacy migration check: pre-v0.5.3 stored `commonDir|roots|<lowerOriginUrl>` without `remote:` prefix
+  // R12-P1-02: If `expected` is already in canonical format and did NOT equal `actualSafe`, reject immediately!
+  if (isCanonicalRepoIdentityFingerprint(expected as string | undefined)) {
+    return false;
+  }
+
+  // Legacy migration check: ONLY for pre-v0.5.3 `commonDir|roots|<lowerOriginUrl>` (non-canonical 3rd segment)
   if (expected.startsWith(`${actualCommonDir}|`)) {
-    const [rootsRes, originRes] = await Promise.all([
-      runGit(dirPath, ['rev-list', '--max-parents=0', 'HEAD'], 8_000),
-      runGit(dirPath, ['remote', 'get-url', 'origin'], 8_000),
-    ]);
-    const roots =
-      rootsRes.exitCode === 0
-        ? rootsRes.stdout
-            .split(/\r?\n/)
-            .map((s) => s.trim())
-            .filter(Boolean)
-            .sort()
-            .join(',')
-        : '';
-    const legacyOrigin = originRes.exitCode === 0 ? originRes.stdout.trim().toLowerCase() : 'local';
-    const legacyFp = `${actualCommonDir}|${roots || 'unborn'}|${legacyOrigin || 'local'}`;
-    if (expected === legacyFp) return true;
+    const expParts = expected.split('|');
+    if (
+      expParts.length === 3 &&
+      isValidRootsSegment(expParts[1]) &&
+      expParts[2] &&
+      expParts[2] !== 'local' &&
+      !/^remote:[a-f0-9]{32}$/i.test(expParts[2])
+    ) {
+      const actualParts = actualSafe.split('|');
+      const actualRoots = actualParts[1];
+      if (!actualRoots || expParts[1] !== actualRoots) {
+        return false;
+      }
+      const originRes = await gitExec(dirPath, ['remote', 'get-url', 'origin'], 8_000);
+      if (originRes.executionError || originRes.timedOut || originRes.exitCode !== 0) {
+        return false;
+      }
+      const legacyOrigin = originRes.stdout.trim().toLowerCase();
+      if (!legacyOrigin) {
+        return false;
+      }
+      const legacyFp = `${actualCommonDir}|${actualRoots}|${legacyOrigin}`;
+      if (expected === legacyFp) return true;
+    }
   }
   return false;
 }

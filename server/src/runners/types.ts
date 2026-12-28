@@ -84,6 +84,15 @@ export interface RunTelemetryUpdate {
   usage?: RunUsageTelemetry;
 }
 
+export interface LiveRunRuntimeSnapshot {
+  serverInstanceId: string;
+  attemptId: string;
+  attemptSeq: number;
+  progressSeq: number;
+  silentForMs: number;
+  lastEventTitle?: string;
+}
+
 export interface RunnerExecutionParams {
   runId: string;
   turnIndex: number;
@@ -122,12 +131,19 @@ export interface RunnerExecutionParams {
   onSummary: (summary: string) => void;
   onTelemetry?: (update: RunTelemetryUpdate) => void;
   onStreamDelta?: (chunk: { stepKey: string; text: string; done?: boolean }) => void;
+  onProgress?: (title?: string) => void;
+  onIo?: () => void;
   onSpawned?: () => void;
 }
 
 export interface RunningHandle {
   abort: (reason?: RunAbortReason) => void;
-  done: Promise<{ exitCode: number; summary: string; error?: string }>;
+  done: Promise<{
+    exitCode: number;
+    summary: string;
+    error?: string;
+    orphanedPipeAfterExit?: boolean;
+  }>;
   failedBeforeSpawn?: boolean;
 }
 

@@ -32,6 +32,13 @@ import {
   parseTestcaseWorkitemId,
   testcaseDetailToWorkitemDetail,
 } from '../yunxiao/testhub.js';
+import {
+  attachRunChildAttempt,
+  detachRunChildAttempt,
+  isCurrentRunChildAttempt,
+  markRunChildIo,
+  markRunChildProgress,
+} from './runtime-state.js';
 import type {
   YunxiaoAttachment,
   YunxiaoComment,
@@ -202,73 +209,216 @@ export function launchRunnerProcess(
     execParams.redactSecrets || []
   );
 
-  const wrappedParams: RunnerExecutionParams = !dynRedactor.shouldWrap
-    ? execParams
-    : {
-        ...execParams,
-        redactText: (t) => dynRedactor.redactText(t),
-        createStreamFilter: dynRedactor.createStreamFilter,
-        onEvent: (ev) => {
-          const r = dynRedactor.getCurrent();
-          execParams.onEvent(
-            r.hasSecrets
-              ? {
-                  ...ev,
-                  title: r.redactText(ev.title),
-                  content: r.redactText(ev.content),
-                  ...(ev.meta !== undefined ? { meta: r.redactMeta(ev.meta) } : {}),
-                }
-              : ev
-          );
-        },
-        onSummary: (summary) => {
-          execParams.onSummary(dynRedactor.redactText(summary));
-        },
-        onStreamDelta: execParams.onStreamDelta
-          ? (chunk) => {
-              execParams.onStreamDelta?.({
-                ...chunk,
-                text: dynRedactor.redactStreamSnapshot(chunk.text, Boolean(chunk.done)),
-              });
+  const { childToken, standaloneSessionToken } = attachRunChildAttempt(
+    execParams.runId,
+    '启动 AI 引擎'
+  );
+  let lastSessionId = '';
+  let lastTelemetryFullSig = '';
+  let lastMeaningfulTelemetrySig = '';
+  let lastNoiseEventSig = '';
+  const lastStreamTextByStep = new Map<string, string>();
+
+  const safeRedact = (t: string): string => (dynRedactor.shouldWrap ? dynRedactor.redactText(t) : t);
+  const isActiveChild = () => isCurrentRunChildAttempt(execParams.runId, childToken);
+
+  const buildMeaningfulTelemetrySig = (telemetry: Parameters<NonNullable<RunnerExecutionParams['onTelemetry']>>[0]): string => {
+    const u = telemetry.usage;
+    return JSON.stringify({
+      m: telemetry.actualModel || '',
+      e: telemetry.actualEffort || '',
+      u: u
+        ? {
+            in: u.input_tokens ?? null,
+            out: u.output_tokens ?? null,
+            th: u.thinking_tokens ?? null,
+            cr: u.cache_read_tokens ?? null,
+            tot: u.total_tokens ?? null,
+            v: u.verified ?? null,
+          }
+        : null,
+    });
+  };
+
+  const wrappedParams: RunnerExecutionParams = {
+    ...execParams,
+    ...(dynRedactor.shouldWrap
+      ? {
+          redactText: (t) => dynRedactor.redactText(t),
+          createStreamFilter: dynRedactor.createStreamFilter,
+        }
+      : {}),
+    onSpawned: () => {
+      if (!isActiveChild()) return;
+      markRunChildProgress(execParams.runId, childToken);
+      execParams.onSpawned?.();
+    },
+    onIo: () => {
+      if (!isActiveChild()) return;
+      markRunChildIo(execParams.runId, childToken);
+      execParams.onIo?.();
+    },
+    onSessionId: (sid) => {
+      if (!isActiveChild()) return;
+      if (!sid || sid === lastSessionId) return;
+      lastSessionId = sid;
+      markRunChildProgress(execParams.runId, childToken);
+      execParams.onSessionId(sid);
+    },
+    onTelemetry: execParams.onTelemetry
+      ? (telemetry) => {
+          if (!isActiveChild()) return;
+          let fullSig = '';
+          try {
+            fullSig = JSON.stringify(telemetry);
+          } catch {
+            fullSig = '';
+          }
+          if (!fullSig || fullSig === '{}' || fullSig === lastTelemetryFullSig) {
+            return;
+          }
+          lastTelemetryFullSig = fullSig;
+          // Exclude duration_seconds when deciding if real forward progress happened
+          const meaningfulSig = buildMeaningfulTelemetrySig(telemetry);
+          if (meaningfulSig !== lastMeaningfulTelemetrySig) {
+            lastMeaningfulTelemetrySig = meaningfulSig;
+            markRunChildProgress(execParams.runId, childToken);
+          }
+          execParams.onTelemetry?.(telemetry);
+        }
+      : undefined,
+    onProgress: (title?: string) => {
+      if (!isActiveChild()) return;
+      const safeTitle = title ? safeRedact(title) : undefined;
+      markRunChildProgress(
+        execParams.runId,
+        childToken,
+        safeTitle ? { title: safeTitle } : undefined
+      );
+      execParams.onProgress?.(safeTitle);
+    },
+    onEvent: (ev) => {
+      if (!isActiveChild()) return;
+      const r = dynRedactor.shouldWrap ? dynRedactor.getCurrent() : null;
+      const safeEv =
+        r && r.hasSecrets
+          ? {
+              ...ev,
+              title: r.redactText(ev.title),
+              content: r.redactText(ev.content),
+              ...(ev.meta !== undefined ? { meta: r.redactMeta(ev.meta) } : {}),
             }
-          : undefined,
-      };
+          : ev;
+      // Avoid letting repeated identical stderr/system diagnostic spam mask a truly stalled CLI
+      const isDiagnosticNoise =
+        safeEv.kind === 'system' ||
+        safeEv.title === 'stderr' ||
+        Boolean(safeEv.meta && safeEv.meta.isStderr === true);
+      let emitEv = safeEv;
+      if (isDiagnosticNoise) {
+        const sig = `${safeEv.kind}\0${safeEv.title}\0${safeEv.content}`;
+        if (sig !== lastNoiseEventSig) {
+          lastNoiseEventSig = sig;
+          markRunChildProgress(execParams.runId, childToken, { title: safeEv.title });
+        } else {
+          markRunChildIo(execParams.runId, childToken);
+          emitEv = {
+            ...safeEv,
+            meta: {
+              ...(safeEv.meta && typeof safeEv.meta === 'object' ? safeEv.meta : {}),
+              progressSuppressed: true,
+            },
+          };
+        }
+      } else {
+        lastNoiseEventSig = '';
+        markRunChildProgress(execParams.runId, childToken, { title: safeEv.title });
+      }
+      execParams.onEvent(emitEv);
+    },
+    onSummary: (summary) => {
+      if (!isActiveChild()) return;
+      const safeSummary = safeRedact(summary);
+      if (safeSummary.trim()) {
+        markRunChildProgress(execParams.runId, childToken);
+      }
+      execParams.onSummary(safeSummary);
+    },
+    onStreamDelta: execParams.onStreamDelta
+      ? (chunk) => {
+          if (!isActiveChild()) return;
+          const safeText = dynRedactor.shouldWrap
+            ? dynRedactor.redactStreamSnapshot(chunk.text, Boolean(chunk.done))
+            : chunk.text;
+          const prevText = lastStreamTextByStep.get(chunk.stepKey);
+          if (chunk.done) {
+            lastStreamTextByStep.delete(chunk.stepKey);
+            if (prevText !== undefined || safeText.length > 0) {
+              markRunChildProgress(execParams.runId, childToken);
+            }
+          } else if (safeText.length > 0 && safeText !== prevText) {
+            lastStreamTextByStep.set(chunk.stepKey, safeText);
+            markRunChildProgress(execParams.runId, childToken);
+          } else {
+            // Empty or duplicate unchanged stream snapshot: record raw I/O only and do NOT broadcast redundant SSE delta
+            markRunChildIo(execParams.runId, childToken);
+            return;
+          }
+          execParams.onStreamDelta?.({
+            ...chunk,
+            text: safeText,
+          });
+        }
+      : undefined,
+  };
 
-  const rawHandle = spawnRunnerFn
-    ? spawnRunnerFn(runner, wrappedParams)
-    : runner === 'codex'
-      ? startCodexRun(wrappedParams)
-      : runner === 'claude'
-        ? startClaudeRun(wrappedParams)
-        : runner === 'pi'
-          ? startPiRun(wrappedParams)
-          : startAgyRun(wrappedParams);
+  let rawHandle: RunningHandle;
+  try {
+    rawHandle = spawnRunnerFn
+      ? spawnRunnerFn(runner, wrappedParams)
+      : runner === 'codex'
+        ? startCodexRun(wrappedParams)
+        : runner === 'claude'
+          ? startClaudeRun(wrappedParams)
+          : runner === 'pi'
+            ? startPiRun(wrappedParams)
+            : startAgyRun(wrappedParams);
+  } catch (err) {
+    detachRunChildAttempt(execParams.runId, childToken, standaloneSessionToken);
+    throw err;
+  }
 
-  if (!dynRedactor.shouldWrap) return rawHandle;
-
-  return {
-    ...rawHandle,
-    done: rawHandle.done.then(
-      (res) => ({
+  const wrappedDone = rawHandle.done.then(
+    (res) => {
+      detachRunChildAttempt(execParams.runId, childToken, standaloneSessionToken);
+      if (!dynRedactor.shouldWrap) return res;
+      return {
         ...res,
         summary: dynRedactor.redactText(res.summary || ''),
         ...(res.error ? { error: dynRedactor.redactText(res.error) } : {}),
-      }),
-      (err) => {
-        const rawMsg = err instanceof Error ? err.message : String(err);
-        const safeErr = new Error(dynRedactor.redactText(rawMsg)) as Error & {
-          status?: number;
-        };
-        if (
-          err &&
-          typeof err === 'object' &&
-          typeof (err as { status?: unknown }).status === 'number'
-        ) {
-          safeErr.status = (err as { status: number }).status;
-        }
-        throw safeErr;
+      };
+    },
+    (err) => {
+      detachRunChildAttempt(execParams.runId, childToken, standaloneSessionToken);
+      if (!dynRedactor.shouldWrap) throw err;
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const safeErr = new Error(dynRedactor.redactText(rawMsg)) as Error & {
+        status?: number;
+      };
+      if (
+        err &&
+        typeof err === 'object' &&
+        typeof (err as { status?: unknown }).status === 'number'
+      ) {
+        safeErr.status = (err as { status: number }).status;
       }
-    ),
+      throw safeErr;
+    }
+  );
+
+  return {
+    ...rawHandle,
+    done: wrappedDone,
   };
 }
 

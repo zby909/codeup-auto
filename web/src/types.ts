@@ -425,6 +425,15 @@ export interface QueuedFollowupItem {
   createdAt: number;
 }
 
+export interface LiveRunRuntimeSnapshot {
+  serverInstanceId: string;
+  attemptId: string;
+  attemptSeq: number;
+  progressSeq: number;
+  silentForMs: number;
+  lastEventTitle?: string;
+}
+
 export interface RunRecord {
   id: string;
   workitem_id: string;
@@ -447,6 +456,7 @@ export interface RunRecord {
   worktree_path: string;
   workspace_root_path?: string;
   workspaces?: RunWorkspaceRecord[];
+  runtime?: LiveRunRuntimeSnapshot;
   session_id: string;
   user_notes: string;
   user_images?: UploadedImage[];
@@ -546,6 +556,7 @@ export interface StorageWorktreeItem {
   protectionCode: StorageWorktreeProtectionCode;
   protectionReason: string;
   canManualForceDelete: boolean;
+  metadataOnly?: boolean;
   runId?: string;
   workspaceId?: string;
   repoName?: string;

@@ -39,17 +39,29 @@ function stripWinVerbatimPrefix(p: string): string {
 }
 
 export function normalizePathForCompare(p: string): string {
+  if (!p) return '';
   const resolved = path.resolve(stripWinVerbatimPrefix(p));
   const realpathFn = fs.realpathSync.native ?? fs.realpathSync;
   let real = resolved;
   try {
     real = realpathFn(resolved);
   } catch {
-    // target may not exist yet; canonicalize parent dir if possible
-    try {
-      real = path.join(realpathFn(path.dirname(resolved)), path.basename(resolved));
-    } catch {
-      // keep logical resolved path
+    // Target (and possibly multiple trailing segments, e.g. container/child) may not exist yet:
+    // walk up to the deepest existing ancestor so symlink/junction ancestors & Windows 8.3 short
+    // paths still canonicalize identically across aliases!
+    const suffixSegments: string[] = [];
+    let cursor = resolved;
+    while (true) {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      suffixSegments.unshift(path.basename(cursor));
+      cursor = parent;
+      try {
+        real = path.join(realpathFn(cursor), ...suffixSegments);
+        break;
+      } catch {
+        // continue walking up
+      }
     }
   }
   const clean = path.resolve(stripWinVerbatimPrefix(real));

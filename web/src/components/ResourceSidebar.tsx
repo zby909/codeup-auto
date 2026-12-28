@@ -1,12 +1,19 @@
 import { memo, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ChevronDown,
   ChevronUp,
   Loader2,
   Sparkles,
 } from 'lucide-react';
 import { SCRATCH_REPO_ID, type RunRecord } from '../types';
+import {
+  formatSilentBadgeShort,
+  formatSilentDurationZh,
+  RUN_STALL_WARN_MS,
+  type StalledRunInfo,
+} from '../utils/runStall';
 
 interface ResourceSidebarProps {
   width: number;
@@ -15,6 +22,7 @@ interface ResourceSidebarProps {
   isResizing: boolean;
   allRuns: RunRecord[];
   activeRunId: string | null;
+  stalledByRunId?: Record<string, StalledRunInfo>;
   onStartResize: (e: React.MouseEvent) => void;
   onResetWidth: () => void;
   onSelectRun: (run: RunRecord, tab: 'stream' | 'diff') => void;
@@ -43,6 +51,7 @@ export const ResourceSidebar = memo(function ResourceSidebar({
   isResizing,
   allRuns,
   activeRunId,
+  stalledByRunId,
   onStartResize,
   onResetWidth,
   onSelectRun,
@@ -178,6 +187,8 @@ export const ResourceSidebar = memo(function ResourceSidebar({
 
                 const isPlanConfirm =
                   !isRunning && !run.workitem_id.startsWith('tc:') && run.mode === 'plan';
+                const stallInfo = isRunning ? stalledByRunId?.[run.id] : undefined;
+                const isStalled = Boolean(stallInfo && stallInfo.silentMs >= RUN_STALL_WARN_MS);
                 return (
                   <button
                     key={run.id}
@@ -189,10 +200,19 @@ export const ResourceSidebar = memo(function ResourceSidebar({
                     style={{
                       backgroundColor: isCurrent ? 'var(--accent-soft)' : undefined,
                     }}
-                    title={`${run.workitem_serial} · ${run.workitem_subject} (${run.runner.toUpperCase()})`}
+                    title={
+                      isStalled && stallInfo
+                        ? `${run.workitem_serial} · 已连续 ${formatSilentDurationZh(stallInfo.silentMs)} 无新输出（点击查看或中止）`
+                        : `${run.workitem_serial} · ${run.workitem_subject} (${run.runner.toUpperCase()})`
+                    }
                   >
                     <div className="min-w-0 flex items-center gap-1.5">
-                      {isRunning ? (
+                      {isStalled ? (
+                        <AlertTriangle
+                          className="w-3 h-3 shrink-0"
+                          style={{ color: 'var(--warning)' }}
+                        />
+                      ) : isRunning ? (
                         <Loader2
                           className="w-3 h-3 animate-spin shrink-0"
                           style={{ color: 'var(--running)' }}
@@ -226,14 +246,18 @@ export const ResourceSidebar = memo(function ResourceSidebar({
                     <span
                       className="text-[10.5px] font-medium px-1.5 py-0.5 rounded shrink-0"
                       style={
-                        isRunning
-                          ? { backgroundColor: 'var(--running-soft)', color: 'var(--running)' }
-                          : isPlanConfirm
-                            ? { backgroundColor: 'var(--warning-soft)', color: 'var(--warning)' }
-                            : { backgroundColor: 'var(--success-soft)', color: 'var(--success)' }
+                        isStalled
+                          ? { backgroundColor: 'var(--warning-soft)', color: 'var(--warning)' }
+                          : isRunning
+                            ? { backgroundColor: 'var(--running-soft)', color: 'var(--running)' }
+                            : isPlanConfirm
+                              ? { backgroundColor: 'var(--warning-soft)', color: 'var(--warning)' }
+                              : { backgroundColor: 'var(--success-soft)', color: 'var(--success)' }
                       }
                     >
-                      {getMiniRunLabel(run)}
+                      {isStalled && stallInfo
+                        ? `静默 ${formatSilentBadgeShort(stallInfo.silentMs)}`
+                        : getMiniRunLabel(run)}
                     </span>
                   </button>
                 );

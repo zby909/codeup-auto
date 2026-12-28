@@ -2,6 +2,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
 import { scanCliGlobalCapabilities } from './capabilities.js';
 import type { CliInfo, RunnerType } from './types.js';
@@ -233,6 +234,131 @@ export function killChildProcessTree(child: ChildProcess): void {
   } catch {
     // ignore
   }
+}
+
+/**
+ * Guards CLI runner promises against an OS pipe-inheritance hang where the main CLI child
+ * process exits (`exit` fires), yet a detached/background grandchild daemon (e.g. Vite dev
+ * server or esbuild) inherited the stdout/stderr pipe handles so Node's `close` event never fires.
+ *
+ * On normal exit, `close` fires almost immediately and cancels the timer with zero overhead.
+ * If `close` still has not fired after `graceMs` (extended slightly while data is actively
+ * draining, up to `maxWaitMs`), local pipe readers are destroyed and `onFinalize` is invoked
+ * once with the child's real exit code.
+ */
+export function attachProcessExitCloseFallback(
+  child: ChildProcess,
+  onFinalize: (code: number | null, info: { orphanedPipeAfterExit: boolean }) => void,
+  options?: {
+    graceMs?: number;
+    maxWaitMs?: number;
+    onOrphanedPipe?: () => void;
+  }
+): { cancel: () => void } {
+  const graceMs = Math.max(50, options?.graceMs ?? 2_500);
+  const maxWaitMs = Math.max(graceMs, options?.maxWaitMs ?? 6_000);
+  const postDataExtendMs = 500;
+  let settled = false;
+  let drainTimer: ReturnType<typeof setTimeout> | null = null;
+  let exitedMonoMs = 0;
+  let hardDeadlineMonoMs = 0;
+  let currentDeadlineMonoMs = 0;
+  let exitedCode: number | null = null;
+
+  const detachPostExitData = () => {
+    child.stdout?.off('data', onPostExitData);
+    child.stderr?.off('data', onPostExitData);
+  };
+
+  const clearDrainTimer = () => {
+    if (drainTimer) {
+      clearTimeout(drainTimer);
+      drainTimer = null;
+    }
+  };
+
+  const cleanup = () => {
+    clearDrainTimer();
+    detachPostExitData();
+    child.off('close', onClose);
+    child.off('exit', onExit);
+  };
+
+  const finish = (code: number | null, orphanedPipeAfterExit: boolean) => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    onFinalize(code, { orphanedPipeAfterExit });
+  };
+
+  const armDeadlineTimer = (deadlineMonoMs: number) => {
+    clearDrainTimer();
+    currentDeadlineMonoMs = deadlineMonoMs;
+    const delayMs = Math.max(1, Math.ceil(deadlineMonoMs - performance.now()));
+    drainTimer = setTimeout(() => {
+      if (settled) return;
+      // Settle and detach `onClose` BEFORE destroying pipes or invoking hooks so a synchronous
+      // `close` fired by `destroy()` can NEVER override `orphanedPipeAfterExit: true`.
+      settled = true;
+      cleanup();
+      try {
+        child.stdout?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        child.stderr?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        options?.onOrphanedPipe?.();
+      } catch {
+        // ignore
+      }
+      onFinalize(exitedCode, { orphanedPipeAfterExit: true });
+    }, delayMs);
+    drainTimer.unref?.();
+  };
+
+  const onPostExitData = () => {
+    if (settled || !exitedMonoMs) return;
+    const now = performance.now();
+    // Monotonically extend deadline on active post-exit draining without EVER shrinking
+    // below `exitedMonoMs + graceMs` or exceeding `exitedMonoMs + maxWaitMs`.
+    const candidateDeadline = Math.min(
+      hardDeadlineMonoMs,
+      Math.max(currentDeadlineMonoMs, now + postDataExtendMs)
+    );
+    if (candidateDeadline > currentDeadlineMonoMs + 10) {
+      armDeadlineTimer(candidateDeadline);
+    }
+  };
+
+  const onClose = (code: number | null) => {
+    finish(code, false);
+  };
+
+  const onExit = (code: number | null) => {
+    if (settled) return;
+    exitedCode = code;
+    exitedMonoMs = performance.now();
+    hardDeadlineMonoMs = exitedMonoMs + maxWaitMs;
+    child.stdout?.on('data', onPostExitData);
+    child.stderr?.on('data', onPostExitData);
+    armDeadlineTimer(exitedMonoMs + graceMs);
+  };
+
+  child.once('close', onClose);
+  child.once('exit', onExit);
+
+  return {
+    cancel: () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+    },
+  };
 }
 
 const DEFAULT_UNLINK_RETRY_DELAYS_MS = [150, 500, 1500];

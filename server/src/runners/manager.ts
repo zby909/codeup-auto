@@ -13,6 +13,7 @@ import {
   getTestEnvProfileById,
   getWorkitemPrefs,
   listRunWorkspaces,
+  persistVerifiedRepoCommonDirForWorktree,
   recentRunMessages,
   replaceRunWorkspaces,
   saveSettings,
@@ -37,13 +38,24 @@ import {
   createMultiTaskWorktrees,
   createTaskWorktree,
   deleteWorktreeRegistryEntry,
+  getGitCommonDir,
   getRepoIdentityFingerprint,
   getWorktreeDiff,
+  getWorktreeRegistryEntry,
+  getWorktreeRegistryEntryStrict,
   hasDirtyWorktree,
   inspectGitRepo,
+  inspectStaleAdminDirsForWorktreePath,
   isManagedContainerPath,
+  isManagedWorktreePath,
+  isPreferredAdminMatchVerifiedForCleanup,
+  isStrongRepoIdentityFingerprint,
+  matchesRepoIdentityFingerprint,
   prepareDirectWorkspace,
+  probeWorktreePathState,
+  recordWorktreeRegistryEntry,
   removeEmptyManagedContainerDir,
+  removeTargetedStaleAdminDirsForWorktreePath,
 } from '../git/service.js';
 import { hasPiSessionTranscriptFile } from './pi.js';
 import { isUpdateInProgress } from '../updater/service.js';
@@ -104,10 +116,13 @@ import {
   type QueuedFollowupItem,
 } from './queue-store.js';
 import {
+  acquireRepoSharedMetaOp,
   acquireRunControlLock,
   acquireWorkspaceWriteLocks,
   activeHandles,
+  beginRunRuntimeSession,
   createPendingHandle,
+  endRunRuntimeSession,
   getActiveRunIds,
   getWorkspaceWriteLockOwner,
   hasActiveDirectRunOnRepo,
@@ -115,6 +130,7 @@ import {
   isRepoCommonMergeActive,
   isRepoMergeActive,
   isRunActive,
+  markRunSessionProgress,
   normalizePhysicalRepoKey,
   pendingDirectRepos,
   pendingRunStarts,
@@ -484,6 +500,7 @@ export async function startNewTaskRun(input: {
   let permissionMode: PermissionMode = 'workspace';
   let repoCommonDir = '';
   let pending!: PendingRunGuard;
+  let runSession: { sessionToken: string; attemptId: string; attemptSeq: number } | null = null;
   let prevPrefsUpdatedAt = 0;
   let isInitialTestExec = false;
 
@@ -745,7 +762,13 @@ export async function startNewTaskRun(input: {
     }
 
     pending = createPendingHandle(runId);
+    runSession = beginRunRuntimeSession(runId, '正在准备执行环境');
     broadcastToRun(runId, 'run_status', sanitizeRunForClient(initialRun));
+  } catch (initErr) {
+    if (runSession) {
+      endRunRuntimeSession(runId, runSession.sessionToken);
+    }
+    throw initErr;
   } finally {
     pendingRunStarts.delete(startToken);
     for (const key of acquiredDirectLockKeys) {
@@ -753,6 +776,7 @@ export async function startNewTaskRun(input: {
     }
   }
 
+  const activeRunSession = runSession!;
   void (async () => {
     try {
       let targetDir = '';
@@ -866,6 +890,7 @@ export async function startNewTaskRun(input: {
               {
                 signal: pending.signal,
                 onStatus: (msg) => {
+                  markRunSessionProgress(runId, activeRunSession.sessionToken, { title: '安装隔离 Worktree 依赖' });
                   recordAndEmit(runId, {
                     kind: 'system',
                     title: '安装隔离 Worktree 依赖',
@@ -894,6 +919,7 @@ export async function startNewTaskRun(input: {
                 signal: pending.signal,
                 workspaceId: singleWtSpec.id,
                 onStatus: (msg) => {
+                  markRunSessionProgress(runId, activeRunSession.sessionToken, { title: '安装隔离 Worktree 依赖' });
                   recordAndEmit(runId, {
                     kind: 'system',
                     title: '安装隔离 Worktree 依赖',
@@ -1141,6 +1167,7 @@ export async function startNewTaskRun(input: {
             signal: pending.signal,
             workspaceId: plannedWorkspaces[0]?.id,
             onStatus: (msg) => {
+              markRunSessionProgress(runId, activeRunSession.sessionToken, { title: '安装隔离 Worktree 依赖' });
               recordAndEmit(runId, {
                 kind: 'system',
                 title: '安装隔离 Worktree 依赖',
@@ -1155,14 +1182,11 @@ export async function startNewTaskRun(input: {
         if (pending.isAborted()) {
           // Roll back newly created single worktree if aborted right as createTaskWorktree returned
           try {
-            const cleanRes = await cleanupWorktree(repo.local_path, wt.worktreePath, wt.branchName, true, {
+            await cleanupWorktree(repo.local_path, wt.worktreePath, wt.branchName, true, {
               force: true,
               requireRegistry: false,
               branchRules: repo,
             });
-            if (cleanRes.removed) {
-              deleteWorktreeRegistryEntry(wt.worktreePath);
-            }
           } catch {
             // ignore rollback error during abort
           }
@@ -1375,6 +1399,8 @@ export async function startNewTaskRun(input: {
       pending.finish({ exitCode: 1, summary: '', error: message });
       recordAndEmit(runId, { kind: 'error', title: '任务初始化失败', content: message });
       updateAndBroadcastRun(runId, { status: 'failed', error_message: message });
+    } finally {
+      endRunRuntimeSession(runId, activeRunSession.sessionToken);
     }
   })();
 
@@ -1524,6 +1550,8 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
   let existing: RunRecord | undefined;
   let pending: PendingRunGuard | null = null;
   let markedRunning = false;
+  let continueSession: { sessionToken: string; attemptId: string; attemptSeq: number } | null = null;
+  let continueSessionTransferred = false;
 
   try {
     existing = getRunById(input.runId);
@@ -1612,6 +1640,9 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       nextMode === 'execute' &&
       isTestRunContinue &&
       (isPlanToExecuteTest || !existing.test_verdict);
+
+    // Start a continuous runtime session across continue prep (remote handoff fetch / diff) + CLI turn
+    continueSession = beginRunRuntimeSession(existing.id, '正在准备续跑上下文');
 
     // NEVER overwrite `branch_name` or the run's live `user_notes` draft on continue;
     // defer `synced_user_*` until CLI actually spawns!
@@ -2209,13 +2240,20 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       })();
     }
 
+    const capturedContinueSessionToken = continueSession.sessionToken;
+    const capturedContinueRunId = existing.id;
+    continueSessionTransferred = true;
+    const trackedTurn = turn.finally(() => {
+      endRunRuntimeSession(capturedContinueRunId, capturedContinueSessionToken);
+    });
+
     // A turn can abort or fail asynchronously before its launch callback runs.
     // ONLY an explicit manual cancellation (`abortReason === 'manual'`) discards the queued item
     // (emitting its user bubble once). Steer preemptions (including wait timeouts), graceful
     // shutdowns, and pre-spawn launch failures MUST return `'retry'` so queued work is never lost.
     if (input.finishQueueDispatch) {
       const capturedPending = pending;
-      void turn.finally(() => {
+      void trackedTurn.finally(() => {
         const manuallyAborted =
           capturedPending.isAborted() && capturedPending.getAbortReason() === 'manual';
         if (manuallyAborted) {
@@ -2223,9 +2261,14 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
         }
         input.finishQueueDispatch?.(manuallyAborted ? 'delivered' : 'retry');
       });
+    } else {
+      void trackedTurn;
     }
     return updated;
   } catch (err) {
+    if (continueSession && !continueSessionTransferred && existing) {
+      endRunRuntimeSession(existing.id, continueSession.sessionToken);
+    }
     pending?.finish({ exitCode: 1, summary: '' });
     if (markedRunning && existing) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2869,9 +2912,296 @@ export function abortAllActiveRuns(reason: RunAbortReason = 'shutdown'): void {
   }
 }
 
+function collectUniqueFingerprints(fps: Array<string | undefined | null>): string[] {
+  return Array.from(new Set(fps.map((s) => (s || '').trim()).filter(Boolean)));
+}
+
+async function assertExpectedRepoIdentityForRecreate(
+  expectedFingerprints: string[],
+  repoLocalPath: string,
+  repoLabel: string
+): Promise<void> {
+  for (const cleanFp of collectUniqueFingerprints(expectedFingerprints)) {
+    const repoMatches = await matchesRepoIdentityFingerprint(cleanFp, repoLocalPath);
+    if (!repoMatches) {
+      throw Object.assign(
+        new Error(
+          `仓库「${repoLabel}」当前主仓库的 Git 身份指纹与原会话记录不一致（原主仓库可能已离线或被替换为其他仓库），为防止错误绑定仓库已拒绝重建`
+        ),
+        { status: 409 }
+      );
+    }
+  }
+}
+
+async function ensureStaleWorktreeMetadataCleanedBeforeRecreate(opts: {
+  oldWorktreePath: string;
+  repoLocalPath: string;
+  repoLabel: string;
+  expectedRunId: string;
+  expectedWorkspaceId?: string;
+  dbRepoCommonDirs?: string[];
+  getGitCommonDirFn?: typeof getGitCommonDir;
+}): Promise<void> {
+  const {
+    oldWorktreePath,
+    repoLocalPath,
+    repoLabel,
+    expectedRunId,
+    expectedWorkspaceId,
+    dbRepoCommonDirs,
+    getGitCommonDirFn,
+  } = opts;
+  if (!oldWorktreePath) return;
+  // P1-03 + R14-2 P1-02: Callers invoke stale-metadata cleanup ONLY after verifying the old worktree
+  // is missing. If it reappeared (`exists_dir`) or failed `lstatSync`, abort with 409 so caller NEVER
+  // silently continues to `createTaskWorktree()`!
+  const oldPathState = probeWorktreePathState(oldWorktreePath);
+  if (oldPathState === 'exists_dir') {
+    throw Object.assign(
+      new Error(`仓库「${repoLabel}」原 Worktree 目录已重新出现，已中止重建并保留原登记记录`),
+      { status: 409 }
+    );
+  }
+  if (oldPathState !== 'enoent') {
+    throw Object.assign(
+      new Error(`仓库「${repoLabel}」原 Worktree 目录状态异常或暂时不可访问，已保留登记记录并拒绝重建`),
+      { status: 409 }
+    );
+  }
+  if (!isManagedWorktreePath(oldWorktreePath, repoLocalPath)) {
+    throw Object.assign(
+      new Error(`仓库「${repoLabel}」原 Worktree 路径不在受管目录范围内，已保留登记记录并拒绝重建`),
+      { status: 409 }
+    );
+  }
+  const oldRegLookup = getWorktreeRegistryEntryStrict(oldWorktreePath);
+  if (oldRegLookup.status === 'corrupt') {
+    throw Object.assign(
+      new Error(
+        `Worktree 登记册（worktree-registry.json）损坏或不可读（${oldRegLookup.error}），已暂停重建以保护原有登记记录`
+      ),
+      { status: 409 }
+    );
+  }
+  const oldReg = oldRegLookup.entry;
+  // R11-P1-01: When BOTH old directory AND historical registry are already gone (e.g. retrying
+  // recreate after a prior partial creation failure), NEVER scan/delete unowned sibling adminDirs!
+  // `createTaskWorktree()` will safely avoid any occupied/stale-adminDir candidate path.
+  if (!oldReg) {
+    return;
+  }
+  if (oldReg.runId && oldReg.runId !== expectedRunId) {
+    throw Object.assign(
+      new Error(
+        `仓库「${repoLabel}」原 Worktree 登记归属与其他会话不一致，已保留登记记录并拒绝重建`
+      ),
+      { status: 409 }
+    );
+  }
+  if (expectedWorkspaceId && oldReg.workspaceId && oldReg.workspaceId !== expectedWorkspaceId) {
+    throw Object.assign(
+      new Error(
+        `仓库「${repoLabel}」原 Worktree 登记工作区归属不一致，已保留登记记录并拒绝重建`
+      ),
+      { status: 409 }
+    );
+  }
+  // R13-P0-01 + R13-P1-03: Check ALL required fingerprints (registry + ALL DB fingerprints) AND
+  // enforce structural proof requirements BEFORE `getGitCommonDir()` so a transient common-dir
+  // failure NEVER bypasses weak/empty-fp + missing-adminDir rejection!
+  const allRequiredFps = collectUniqueFingerprints([
+    oldReg.repoCommonDir,
+    ...(dbRepoCommonDirs || []),
+  ]);
+  const hasStrongFp = allRequiredFps.some((fp) => isStrongRepoIdentityFingerprint(fp));
+  const requiresPreferredProof = !hasStrongFp;
+  if (
+    requiresPreferredProof &&
+    (!oldReg.adminDir || (!oldReg.worktreeToken && !oldReg.adminDirEntity))
+  ) {
+    throw Object.assign(
+      new Error(
+        `仓库「${repoLabel}」缺少强仓库身份指纹以及可验证的历史元数据目录（adminDir）/实体/令牌凭证，已保留原登记记录并拒绝重建`
+      ),
+      { status: 409 }
+    );
+  }
+  for (const reqFp of allRequiredFps) {
+    const repoMatches = await matchesRepoIdentityFingerprint(reqFp, repoLocalPath);
+    if (!repoMatches) {
+      throw Object.assign(
+        new Error(
+          `仓库「${repoLabel}」当前主仓库的 Git 身份指纹与原 Worktree 登记或数据库记录不一致（原主仓库可能已变更或离线），已保留原登记记录，暂不能重建`
+        ),
+        { status: 409 }
+      );
+    }
+  }
+  const commonDir = await (getGitCommonDirFn || getGitCommonDir)(repoLocalPath);
+  // R13-P1-03: Whenever an active historical registry entry exists (`oldReg`), failing to read
+  // `commonDir` MUST ALWAYS fail closed with 409 (NEVER silently return and proceed to create!).
+  if (!commonDir) {
+    throw Object.assign(
+      new Error(
+        `仓库「${repoLabel}」无法读取 Git 元数据目录，已保留原 Worktree 登记记录，暂不能重建`
+      ),
+      { status: 409 }
+    );
+  }
+  const releaseMeta = acquireRepoSharedMetaOp(
+    repoLocalPath,
+    '重建前核验并清理残留 Worktree 元数据'
+  );
+  try {
+    if (isRepoCommonMergeActive(repoLocalPath)) {
+      throw Object.assign(
+        new Error(`仓库「${repoLabel}」正在执行本地分支合并，请等待完成后再重建 Worktree`),
+        { status: 409 }
+      );
+    }
+    const preferredOnly = Boolean(oldReg.adminDir);
+    let effectiveEmptyAdminOnly = Boolean(oldReg.emptyAdminRmdirOnly);
+    if (oldReg.adminDir) {
+      const preInsp = inspectStaleAdminDirsForWorktreePath(oldWorktreePath, commonDir, {
+        preferredAdminDir: oldReg.adminDir,
+        expectedOwnerToken: oldReg.worktreeToken || undefined,
+        expectedAdminEntity: oldReg.adminDirEntity,
+        preferredOnly: true,
+      });
+      const verifiedPreferred = preInsp.ok
+        ? preInsp.matches.find((m) =>
+            isPreferredAdminMatchVerifiedForCleanup(m, {
+              emptyAdminRmdirOnly: effectiveEmptyAdminOnly,
+            })
+          )
+        : undefined;
+      if (requiresPreferredProof && !verifiedPreferred) {
+        throw Object.assign(
+          new Error(
+            `仓库「${repoLabel}」缺少强仓库身份指纹且未能在当前仓库中验证原登记的 Worktree 元数据目录（原主仓库可能已离线、锁定或被替换为其他仓库），已保留原登记记录并拒绝重建`
+          ),
+          { status: 409 }
+        );
+      }
+      const enteringEmptyAdminOnly = Boolean(verifiedPreferred?.emptyVerifiedAdmin);
+      if (enteringEmptyAdminOnly) {
+        effectiveEmptyAdminOnly = true;
+      }
+      if (requiresPreferredProof || (enteringEmptyAdminOnly && !oldReg.emptyAdminRmdirOnly)) {
+        const verifiedFp = requiresPreferredProof
+          ? await getRepoIdentityFingerprint(repoLocalPath)
+          : '';
+        if (
+          (requiresPreferredProof && !verifiedFp) ||
+          !recordWorktreeRegistryEntry(oldWorktreePath, {
+            ...oldReg,
+            ...(verifiedFp ? { repoCommonDir: verifiedFp } : {}),
+            ...(effectiveEmptyAdminOnly ? { emptyAdminRmdirOnly: true } : {}),
+          })
+        ) {
+          throw Object.assign(
+            new Error(
+              `仓库「${repoLabel}」Worktree 登记册写入失败（worktree-registry.json 可能已损坏或被占用），为保留归属证明已拒绝重建`
+            ),
+            { status: 409 }
+          );
+        }
+      }
+    }
+    const metaRes = await removeTargetedStaleAdminDirsForWorktreePath(
+      oldWorktreePath,
+      commonDir,
+      {
+        preferredAdminDir: oldReg.adminDir,
+        expectedOwnerToken: oldReg.worktreeToken || undefined,
+        expectedAdminEntity: oldReg.adminDirEntity,
+        preferredOnly,
+        emptyAdminRmdirOnly: effectiveEmptyAdminOnly,
+      }
+    );
+    if (metaRes.failed) {
+      throw Object.assign(
+        new Error(
+          `仓库「${repoLabel}」原 Worktree 存在残留或被锁定的 Git 元数据未能清理；已保留登记记录，请先在「设置 → 存储清理」排查后再重建`
+        ),
+        { status: 409 }
+      );
+    }
+    // P1-02 + R7-P1-02: When BOTH DB and registry repo fingerprints are empty yet registry recorded
+    // an `adminDir`, require POSITIVE proof that `repoLocalPath` owned and removed THAT SPECIFIC
+    // preferred `adminDir` (never an unrelated stale adminDir in Repo B with a matching back-pointer!).
+    if (requiresPreferredProof && metaRes.preferredRemoved === 0) {
+      throw Object.assign(
+        new Error(
+          `仓库「${repoLabel}」缺少仓库身份指纹且未能在当前仓库中验证并清理原登记的 Worktree 元数据目录（原主仓库可能已离线或被替换为其他仓库），已保留原登记记录并拒绝重建`
+        ),
+        { status: 409 }
+      );
+    }
+    if (oldReg?.adminDir) {
+      let adminStillExists = false;
+      try {
+        fs.lstatSync(oldReg.adminDir);
+        adminStillExists = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          adminStillExists = true;
+        }
+      }
+      if (adminStillExists) {
+        throw Object.assign(
+          new Error(
+            `仓库「${repoLabel}」原 Worktree 元数据目录仍存在且无法确认清理，已保留登记记录，暂不能重建`
+          ),
+          { status: 409 }
+        );
+      }
+    }
+    // R10-P1-02 + R10-P1-03 + R14-2 P1-02: Compute the async canonical fingerprint FIRST, then
+    // re-verify `oldWorktreePath` is STILL strictly `ENOENT` with ZERO `await` between final probe
+    // and synchronous DB persistence + registry deletion!
+    const liveCanonicalFp = oldReg ? await getRepoIdentityFingerprint(repoLocalPath) : '';
+    if (probeWorktreePathState(oldWorktreePath) !== 'enoent') {
+      throw Object.assign(
+        new Error(
+          `仓库「${repoLabel}」原 Worktree 目录在重建前复验中重新出现或状态异常，已中止重建并保留原登记记录`
+        ),
+        { status: 409 }
+      );
+    }
+    if (oldReg) {
+      if (
+        !liveCanonicalFp ||
+        !persistVerifiedRepoCommonDirForWorktree(expectedRunId, oldWorktreePath, liveCanonicalFp, {
+          workspaceId: expectedWorkspaceId,
+        })
+      ) {
+        throw Object.assign(
+          new Error(
+            `仓库「${repoLabel}」无法将已核验仓库身份指纹持久化到数据库，已保留原登记记录并拒绝重建`
+          ),
+          { status: 409 }
+        );
+      }
+    }
+    if (oldReg && !deleteWorktreeRegistryEntry(oldWorktreePath)) {
+      throw Object.assign(
+        new Error(
+          `仓库「${repoLabel}」Worktree 登记册写入或删除失败（worktree-registry.json 可能已损坏或被占用），暂不能重建`
+        ),
+        { status: 409 }
+      );
+    }
+  } finally {
+    releaseMeta();
+  }
+}
+
 export async function recreateRunWorktree(
   runId: string,
-  workspaceId?: string
+  workspaceId?: string,
+  options?: { getGitCommonDirFn?: typeof getGitCommonDir }
 ): Promise<{
   run: RunRecord;
   worktree: {
@@ -2937,7 +3267,9 @@ export async function recreateRunWorktree(
     if (allWorkspaces.length > 1) {
       const targetList = workspaceId
         ? managedWorktreeWs.filter((w) => w.id === workspaceId)
-        : managedWorktreeWs.filter((w) => !w.worktree_path || !fs.existsSync(w.worktree_path));
+        : managedWorktreeWs.filter(
+            (w) => !w.worktree_path || probeWorktreePathState(w.worktree_path) !== 'exists_dir'
+          );
 
       if (workspaceId && targetList.length === 0) {
         throw Object.assign(new Error('指定工作区不支持重建隔离 Worktree 或不存在'), { status: 400 });
@@ -2948,11 +3280,20 @@ export async function recreateRunWorktree(
         });
       }
 
-      // P1-06: Pre-validate ALL target repos upfront before creating ANY worktree!
+      // P1-06 + P1-03: Pre-validate ALL target repos & strict ENOENT path states upfront before creating ANY worktree!
       const validatedTargets: Array<{ ws: RunWorkspaceRecord; repo: RepoRecord }> = [];
       for (const ws of targetList) {
-        if (ws.worktree_path && fs.existsSync(ws.worktree_path)) {
-          throw Object.assign(new Error(`工作区「${ws.repo_name}」的隔离 Worktree 仍然存在`), { status: 409 });
+        if (ws.worktree_path) {
+          const wsState = probeWorktreePathState(ws.worktree_path);
+          if (wsState === 'exists_dir') {
+            throw Object.assign(new Error(`工作区「${ws.repo_name}」的隔离 Worktree 仍然存在`), { status: 409 });
+          }
+          if (wsState !== 'enoent') {
+            throw Object.assign(
+              new Error(`工作区「${ws.repo_name}」原 Worktree 目录状态异常或暂时不可访问，已拒绝重建`),
+              { status: 409 }
+            );
+          }
         }
         const repoRec = getRepoById(ws.repo_id);
         if (!repoRec || !repoRec.is_git || !fs.existsSync(repoRec.local_path)) {
@@ -2970,6 +3311,20 @@ export async function recreateRunWorktree(
         validatedTargets.push({ ws, repo: repoRec });
       }
 
+      // P1-02 + R13-P0-01: Verify ALL DB repo_common_dir fingerprints (primary checks BOTH workspace
+      // & run fp so weak primary fp NEVER shadows strong run fp; linked checks workspace fp ONLY!)
+      for (const { ws, repo: repoRec } of validatedTargets) {
+        const expectedDbFps = collectUniqueFingerprints([
+          ws.repo_common_dir,
+          ws.role === 'primary' ? existing.repo_common_dir : '',
+        ]);
+        await assertExpectedRepoIdentityForRecreate(
+          expectedDbFps,
+          repoRec.local_path,
+          ws.repo_name || repoRec.name
+        );
+      }
+
       const useContainer = managedWorktreeWs.length >= 2;
       const existingContainerDir =
         existing.workspace_root_path &&
@@ -2978,10 +3333,22 @@ export async function recreateRunWorktree(
           ? existing.workspace_root_path
           : '';
 
-      // Clear stale missing registry entries before creating
-      for (const { ws } of validatedTargets) {
+      // Verify ownership & clean stale metadata FIRST; ONLY delete old registry AFTER metadata is confirmed gone!
+      for (const { ws, repo: repoRec } of validatedTargets) {
         if (ws.worktree_path) {
-          deleteWorktreeRegistryEntry(ws.worktree_path);
+          const expectedDbFps = collectUniqueFingerprints([
+            ws.repo_common_dir,
+            ws.role === 'primary' ? existing.repo_common_dir : '',
+          ]);
+          await ensureStaleWorktreeMetadataCleanedBeforeRecreate({
+            oldWorktreePath: ws.worktree_path,
+            repoLocalPath: repoRec.local_path,
+            repoLabel: ws.repo_name || repoRec.name,
+            expectedRunId: existing.id,
+            expectedWorkspaceId: ws.id,
+            dbRepoCommonDirs: expectedDbFps,
+            getGitCommonDirFn: options?.getGitCommonDirFn,
+          });
         }
       }
 
@@ -3175,10 +3542,19 @@ export async function recreateRunWorktree(
     if (existing.workspace_mode === 'direct') {
       throw Object.assign(new Error('主目录直连模式无需重建隔离 Worktree'), { status: 400 });
     }
-    if (existing.worktree_path && fs.existsSync(existing.worktree_path)) {
-      throw Object.assign(new Error('该任务的隔离 Worktree 目录仍然存在，可直接继续追问'), {
-        status: 409,
-      });
+    if (existing.worktree_path) {
+      const soloPathState = probeWorktreePathState(existing.worktree_path);
+      if (soloPathState === 'exists_dir') {
+        throw Object.assign(new Error('该任务的隔离 Worktree 目录仍然存在，可直接继续追问'), {
+          status: 409,
+        });
+      }
+      if (soloPathState !== 'enoent') {
+        throw Object.assign(
+          new Error('该任务原 Worktree 目录状态异常或暂时不可访问，已拒绝重建'),
+          { status: 409 }
+        );
+      }
     }
     const repo = getRepoById(existing.repo_id);
     if (!repo || !repo.is_git || !fs.existsSync(repo.local_path)) {
@@ -3192,8 +3568,25 @@ export async function recreateRunWorktree(
       );
     }
 
+    // P1-02 + R13-P0-01: Verify ALL persisted DB repo_common_dir fingerprints (BOTH primary workspace
+    // AND runs mirror so weak primary fp NEVER shadows strong run fp!) BEFORE cleaning metadata or
+    // creating a new branch on `repo.local_path`.
+    const soloExpectedDbFps = collectUniqueFingerprints([
+      allWorkspaces[0]?.repo_common_dir,
+      existing.repo_common_dir,
+    ]);
+    await assertExpectedRepoIdentityForRecreate(soloExpectedDbFps, repo.local_path, repo.name);
+
     if (existing.worktree_path) {
-      deleteWorktreeRegistryEntry(existing.worktree_path);
+      await ensureStaleWorktreeMetadataCleanedBeforeRecreate({
+        oldWorktreePath: existing.worktree_path,
+        repoLocalPath: repo.local_path,
+        repoLabel: repo.name,
+        expectedRunId: existing.id,
+        expectedWorkspaceId: allWorkspaces[0]?.id,
+        dbRepoCommonDirs: soloExpectedDbFps,
+        getGitCommonDirFn: options?.getGitCommonDirFn,
+      });
     }
     const wt = await createTaskWorktree(
       repo,

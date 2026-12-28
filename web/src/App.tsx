@@ -44,6 +44,24 @@ import {
   type RunNotificationPayload,
 } from './utils/runNotification';
 import {
+  createEpochSingleFlight,
+  createServerInstanceTracker,
+  DEFAULT_RUN_REFRESH_TIMEOUT_MS,
+  evaluateIncomingServerInstance,
+  evaluateStalledRuns,
+  markLocalRunAnchorActivity,
+  RUN_STALL_WARN_MS,
+  RUN_SYNC_STALE_BACKGROUND_MS,
+  RUN_SYNC_STALE_MS,
+  shouldApplyWorkitemDetailRuns,
+  shouldEventResetLocalSilence,
+  syncRuntimeAnchorFromRun,
+  type EpochSingleFlightCoordinator,
+  type RunRuntimeClockAnchor,
+  type ServerInstanceTracker,
+  type StalledRunInfo,
+} from './utils/runStall';
+import {
   applyUnsavedRunContext,
   countSupplementsDraft,
   extractRunSupplementsDraft,
@@ -691,6 +709,22 @@ export default function App() {
   const [updateJob, setUpdateJob] = useState<UpdateJobState | null>(null);
   const [localTaskOpen, setLocalTaskOpen] = useState(false);
   const [bannerError, setBannerError] = useState('');
+  const [stalledByRunId, setStalledByRunId] = useState<Record<string, StalledRunInfo>>({});
+  const [serverSyncDegraded, setServerSyncDegraded] = useState(false);
+  const runtimeAnchorsRef = useRef<Map<string, RunRuntimeClockAnchor>>(new Map());
+  const notifiedStallKeysRef = useRef<Set<string>>(new Set());
+  const serverInstanceTrackerRef = useRef<ServerInstanceTracker>(createServerInstanceTracker());
+  const lastSuccessfulSyncPerfMsRef = useRef<number>(0);
+  const lastStallConfirmReqPerfMsRef = useRef<number>(0);
+  const refreshAllRunsCoordinatorRef = useRef<EpochSingleFlightCoordinator<void>>(
+    createEpochSingleFlight<void>()
+  );
+  const refreshAllRunsRef = useRef<(opts?: { timeoutMs?: number }) => Promise<void>>(async () => {});
+  const stalledByRunIdRef = useRef<Record<string, StalledRunInfo>>(stalledByRunId);
+  stalledByRunIdRef.current = stalledByRunId;
+  const serverSyncDegradedRef = useRef(serverSyncDegraded);
+  serverSyncDegradedRef.current = serverSyncDegraded;
+  const recomputeStalledRunsRef = useRef<(runs: RunRecord[], degraded: boolean) => void>(() => {});
   const [onboardingDismissed, setOnboardingDismissed] = useState(() =>
     readStoredBool('codeup_onboardingDismissed', false)
   );
@@ -936,13 +970,155 @@ export default function App() {
     [fireDesktopNotification]
   );
 
+  const observeServerInstanceId = useCallback(
+    (
+      incomingId?: string,
+      opts?: { requestEpoch?: number; isLiveStreamHello?: boolean }
+    ): 'stale' | 'unchanged' | 'switched' => {
+      const tracker = serverInstanceTrackerRef.current;
+      const hadPrev = Boolean(tracker.currentInstanceId);
+      const outcome = evaluateIncomingServerInstance(tracker, incomingId, opts);
+      if (outcome === 'switched') {
+        // Invalidate/abort any pre-restart single-flight listRuns request so post-restart refreshes
+        // NEVER piggyback on (and get discarded with) an obsolete pre-restart Promise!
+        refreshAllRunsCoordinatorRef.current.invalidateBefore(tracker.epoch);
+      }
+      if (outcome === 'switched' && hadPrev) {
+        const clean = tracker.currentInstanceId;
+        // Server restarted: clear pre-restart monotonic anchors and stall flags cleanly
+        runtimeAnchorsRef.current.clear();
+        for (const [id, cached] of confirmedRunCacheRef.current.entries()) {
+          if (cached.runtime && cached.runtime.serverInstanceId !== clean) {
+            const { runtime: _oldRt, ...rest } = cached;
+            confirmedRunCacheRef.current.set(id, rest);
+          }
+        }
+        setStalledByRunId((prevStalled) =>
+          Object.keys(prevStalled).length > 0 ? {} : prevStalled
+        );
+      }
+      return outcome;
+    },
+    []
+  );
+
+  const recomputeStalledRuns = useCallback(
+    (runs: RunRecord[], degraded: boolean) => {
+      const nowPerf = performance.now();
+      const isVisible = typeof document === 'undefined' || document.visibilityState === 'visible';
+      const syncStaleLimitMs = isVisible ? RUN_SYNC_STALE_MS : RUN_SYNC_STALE_BACKGROUND_MS;
+      const { stalledByRunId: nextMap, newNotifications, needsConfirmationRunIds, syncStale } =
+        evaluateStalledRuns({
+          runs,
+          anchors: runtimeAnchorsRef.current,
+          notifiedKeys: notifiedStallKeysRef.current,
+          nowPerfMs: nowPerf,
+          serverSyncDegraded: degraded,
+          lastSuccessfulSyncPerfMs: lastSuccessfulSyncPerfMsRef.current,
+          syncStaleLimitMs,
+        });
+      if (syncStale && !degraded && globalRunningIdsRef.current.length > 0) {
+        setServerSyncDegraded(true);
+      }
+      setStalledByRunId((prev) => {
+        const prevKeys = Object.keys(prev);
+        const nextKeys = Object.keys(nextMap);
+        if (
+          prevKeys.length === nextKeys.length &&
+          nextKeys.every((k) => {
+            const a = prev[k];
+            const b = nextMap[k];
+            return (
+              a &&
+              b &&
+              Math.floor(a.silentMs / 60_000) === Math.floor(b.silentMs / 60_000) &&
+              a.attemptId === b.attemptId &&
+              a.progressSeq === b.progressSeq &&
+              a.lastEventTitle === b.lastEventTitle
+            );
+          })
+        ) {
+          return prev;
+        }
+        return nextMap;
+      });
+      if (
+        needsConfirmationRunIds.length > 0 &&
+        !degraded &&
+        !syncStale &&
+        nowPerf - lastStallConfirmReqPerfMsRef.current >= 15_000
+      ) {
+        // Confirm fresh server state BEFORE firing a brand-new stall alert (cooldown-guarded)
+        lastStallConfirmReqPerfMsRef.current = nowPerf;
+        void refreshAllRunsRef.current({ timeoutMs: 8_000 });
+      }
+      for (const item of newNotifications) {
+        showNotifToast('warn', item.payload.title, 8000);
+        fireDesktopNotification(item.run, item.payload);
+      }
+    },
+    [fireDesktopNotification, showNotifToast]
+  );
+  recomputeStalledRunsRef.current = recomputeStalledRuns;
+
   const mergeIncomingRun = useCallback(
-    (incoming: RunRecord, opts?: { recordObserved?: boolean }): RunRecord | null => {
+    (
+      incoming: RunRecord,
+      opts?: { recordObserved?: boolean; authoritativeSnapshot?: boolean }
+    ): RunRecord | null => {
       if (recentlyDeletedRunIdsRef.current.has(incoming.id)) return null;
-      const prevConfirmed = confirmedRunCacheRef.current.get(incoming.id);
-      const confirmed = mergeConfirmedRunSnapshot(prevConfirmed, incoming);
+      const tracker = serverInstanceTrackerRef.current;
+      // Reject runtime payload belonging to a retired pre-restart server instance so delayed
+      // responses or cached snapshots can never re-introduce obsolete runtime state.
+      const incomingRuntimeIsRetired = Boolean(
+        incoming.runtime?.serverInstanceId &&
+          tracker.retiredInstanceIds.has(incoming.runtime.serverInstanceId)
+      );
+      const sanitizedIncoming = incomingRuntimeIsRetired
+        ? (() => {
+            const { runtime: _staleRt, ...rest } = incoming;
+            return rest as RunRecord;
+          })()
+        : incoming;
+      const prevConfirmed = confirmedRunCacheRef.current.get(sanitizedIncoming.id);
+      const confirmed = mergeConfirmedRunSnapshot(prevConfirmed, sanitizedIncoming, {
+        authoritativeSnapshot: opts?.authoritativeSnapshot && !incomingRuntimeIsRetired,
+      });
+      const incomingRuntimeWon = Boolean(
+        sanitizedIncoming.runtime && confirmed.runtime === sanitizedIncoming.runtime
+      );
+      if (incomingRuntimeWon && sanitizedIncoming.runtime?.serverInstanceId) {
+        observeServerInstanceId(sanitizedIncoming.runtime.serverInstanceId);
+      }
       // Persist ONLY the pure server-confirmed snapshot (never pollute with optimistic unsaved fields)
       confirmedRunCacheRef.current.set(confirmed.id, confirmed);
+      const syncRes = syncRuntimeAnchorFromRun(
+        runtimeAnchorsRef.current,
+        confirmed,
+        performance.now(),
+        {
+          currentServerInstanceId: tracker.currentInstanceId || undefined,
+          authoritativeSnapshot: opts?.authoritativeSnapshot && !incomingRuntimeIsRetired,
+          incomingRuntimeWon,
+        }
+      );
+      const hasStaleWarning = Boolean(stalledByRunIdRef.current[confirmed.id]);
+      if (
+        hasStaleWarning &&
+        (confirmed.status !== 'running' ||
+          syncRes.cleared ||
+          syncRes.progressed ||
+          (incomingRuntimeWon &&
+            confirmed.runtime &&
+            confirmed.runtime.silentForMs < RUN_STALL_WARN_MS))
+      ) {
+        setStalledByRunId((prev) => {
+          if (!prev[confirmed.id]) return prev;
+          const next = { ...prev };
+          delete next[confirmed.id];
+          return next;
+        });
+      }
       if (opts?.recordObserved) {
         runObservedSeqRef.current.set(confirmed.id, ++runLifecycleSeqRef.current);
       }
@@ -963,7 +1139,7 @@ export default function App() {
       }
       return applyUnsavedRunContext(confirmed, runContextWriter.unsaved(confirmed.id));
     },
-    [runContextWriter]
+    [observeServerInstanceId, runContextWriter]
   );
 
   const collectRunsObservedAfter = useCallback((startSeq: number): Set<string> => {
@@ -1028,138 +1204,178 @@ export default function App() {
   );
   mergeIncomingListItemRunsRef.current = mergeIncomingListItemRuns;
 
-  const refreshAllRuns = useCallback(async () => {
-    try {
-      const listStartSeq = runLifecycleSeqRef.current;
-      const runsRes = await api.listRuns();
-      const rawRunIds = new Set(runsRes.runs.map((r) => r.id));
-      const mergedIncomingRuns = runsRes.runs
-        .map((r) => mergeIncomingRun(r))
-        .filter((r): r is RunRecord => Boolean(r));
-      const observedAfterStartIds = collectRunsObservedAfter(listStartSeq);
-      const reconciledRuns = reconcileAllRunsSnapshot({
-        prevAllRuns: allRunsRef.current,
-        mergedIncomingRuns,
-        rawIncomingIds: rawRunIds,
-        confirmedCache: confirmedRunCacheRef.current,
-        deletedIds: recentlyDeletedRunIdsRef.current,
-        observedAfterStartIds,
-        overlayUnsaved: (confirmed) =>
-          applyUnsavedRunContext(confirmed, runContextWriter.unsaved(confirmed.id)),
-      });
-      setAllRuns(reconciledRuns);
-      const nextActiveIds = reconcileActiveRunIds({
-        incomingActiveIds: runsRes.activeRunIds,
-        mergedRuns: reconciledRuns,
-        rawRunIds,
-        prevActiveIds: globalRunningIdsRef.current,
-        confirmedCache: confirmedRunCacheRef.current,
-        deletedIds: recentlyDeletedRunIdsRef.current,
-      });
-      setGlobalRunningIds(nextActiveIds);
-      const activeIdSet = new Set(nextActiveIds);
-      const seenIds = new Set<string>(activeIdSet);
-      const latestByWorkitem = new Map<string, RunRecord>();
-      const latestTestByWorkitem = new Map<string, RunRecord>();
-      for (const r of reconciledRuns) {
-        seenIds.add(r.id);
-        observeRunStatus(r);
-        latestByWorkitem.set(r.workitem_id, pickNextLatestRun(latestByWorkitem.get(r.workitem_id), r));
-        const nextTest = pickNextLatestTestRun(latestTestByWorkitem.get(r.workitem_id), r);
-        if (nextTest) {
-          latestTestByWorkitem.set(r.workitem_id, nextTest);
-        }
-      }
-      for (const id of Object.keys(runStatusMapRef.current)) {
-        if (!seenIds.has(id)) {
-          delete runStatusMapRef.current[id];
-        }
-      }
-      const scheduledBackfills = new Set<string>();
-      const scheduleLatestTestBackfill = (wid: string) => {
-        if (scheduledBackfills.has(wid)) return;
-        scheduledBackfills.add(wid);
-        queueMicrotask(() => {
-          void api
-            .listRuns(wid)
-            .then((fullRes) => {
-              const mergedFull = fullRes.runs
-                .map((r) => mergeIncomingRun(r))
-                .filter((r): r is RunRecord => Boolean(r));
-              let bestTest: RunRecord | null = null;
-              for (const r of mergedFull) {
-                const next = pickNextLatestTestRun(bestTest, r, mergedFull);
-                if (next) bestTest = next;
-              }
-              if (!bestTest) return;
-              const resolvedBest = bestTest;
-              setWorkitems((prev) =>
-                prev.map((it) =>
-                  it.id === wid ? applyRunUpdateToListItem(it, resolvedBest, mergedFull) : it
-                )
-              );
-              setTestcases((prev) =>
-                prev.map((it) =>
-                  it.workitemId === wid
-                    ? applyRunUpdateToListItem(it, resolvedBest, mergedFull)
-                    : it
-                )
-              );
-            })
-            .catch(() => {});
+  const refreshAllRuns = useCallback(async (opts?: { timeoutMs?: number }) => {
+    const listReqEpoch = serverInstanceTrackerRef.current.epoch;
+    const effectiveTimeoutMs =
+      opts?.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_RUN_REFRESH_TIMEOUT_MS;
+    return refreshAllRunsCoordinatorRef.current.run(
+      listReqEpoch,
+      async (coordinatorSignal) => {
+        try {
+          const listStartSeq = runLifecycleSeqRef.current;
+          const runsRes = await api.listRuns(undefined, { signal: coordinatorSignal });
+        const instanceOutcome = observeServerInstanceId(runsRes.serverInstanceId, {
+          requestEpoch: listReqEpoch,
         });
-      };
-      const mergeRefreshItem = <
-        T extends {
-          latestRun?: RunRecord | null;
-          latestTestRun?: RunRecord | null;
-          hasCachedContext?: boolean;
+        if (instanceOutcome === 'stale') {
+          // Server restarted to a newer instance while this HTTP response was in flight; drop it!
+          return;
         }
-      >(
-        item: T,
-        wid: string
-      ): T => {
-        let nextItem = item;
-        const latest = latestByWorkitem.get(wid);
-        if (latest) nextItem = applyRunUpdateToListItem(nextItem, latest, reconciledRuns);
-        const latestTest = latestTestByWorkitem.get(wid);
-        if (latestTest && latestTest !== latest) {
-          nextItem = applyRunUpdateToListItem(nextItem, latestTest, reconciledRuns);
-        }
-        // If a different older latestTestRun wasn't invalidated by latest, preserve it across bounded fetches.
-        // If the same latestTestRun became ineligible (e.g. resumed running with empty verdict) and bounded
-        // reconciledRuns lacked an older replacement, DO NOT restore the ineligible run — query full history.
-        if (item.latestTestRun && !nextItem.latestTestRun) {
-          if (item.latestTestRun.id !== latest?.id) {
-            return { ...nextItem, latestTestRun: item.latestTestRun };
+        lastSuccessfulSyncPerfMsRef.current = performance.now();
+        const rawRunIds = new Set(runsRes.runs.map((r) => r.id));
+        const mergedIncomingRuns = runsRes.runs
+          .map((r) => mergeIncomingRun(r, { authoritativeSnapshot: true }))
+          .filter((r): r is RunRecord => Boolean(r));
+        const observedAfterStartIds = collectRunsObservedAfter(listStartSeq);
+        const reconciledRuns = reconcileAllRunsSnapshot({
+          prevAllRuns: allRunsRef.current,
+          mergedIncomingRuns,
+          rawIncomingIds: rawRunIds,
+          confirmedCache: confirmedRunCacheRef.current,
+          deletedIds: recentlyDeletedRunIdsRef.current,
+          observedAfterStartIds,
+          overlayUnsaved: (confirmed) =>
+            applyUnsavedRunContext(confirmed, runContextWriter.unsaved(confirmed.id)),
+        });
+        setAllRuns(reconciledRuns);
+        const nextActiveIds = reconcileActiveRunIds({
+          incomingActiveIds: runsRes.activeRunIds,
+          mergedRuns: reconciledRuns,
+          rawRunIds,
+          prevActiveIds: globalRunningIdsRef.current,
+          confirmedCache: confirmedRunCacheRef.current,
+          deletedIds: recentlyDeletedRunIdsRef.current,
+        });
+        setGlobalRunningIds(nextActiveIds);
+        const activeIdSet = new Set(nextActiveIds);
+        const seenIds = new Set<string>(activeIdSet);
+        const latestByWorkitem = new Map<string, RunRecord>();
+        const latestTestByWorkitem = new Map<string, RunRecord>();
+        for (const r of reconciledRuns) {
+          seenIds.add(r.id);
+          observeRunStatus(r);
+          latestByWorkitem.set(r.workitem_id, pickNextLatestRun(latestByWorkitem.get(r.workitem_id), r));
+          const nextTest = pickNextLatestTestRun(latestTestByWorkitem.get(r.workitem_id), r);
+          if (nextTest) {
+            latestTestByWorkitem.set(r.workitem_id, nextTest);
           }
-          scheduleLatestTestBackfill(wid);
         }
-        return nextItem;
-      };
-      setWorkitems((prev) => prev.map((item) => mergeRefreshItem(item, item.id)));
-      setTestcases((prev) => prev.map((item) => mergeRefreshItem(item, item.workitemId)));
-      const curWid = selectedWorkitemIdRef.current;
-      if (curWid) {
-        const nextTaskRuns = reconcileTaskRunsFromList(
-          taskRunsRef.current,
-          reconciledRuns,
-          curWid,
-          recentlyDeletedRunIdsRef.current
-        );
-        setTaskRuns(nextTaskRuns);
-        const byId = new Map(nextTaskRuns.map((r) => [r.id, r]));
-        if (!activeRunIdRef.current && nextTaskRuns.length > 0) {
-          setActiveRunId(nextTaskRuns[0].id);
-          setActiveRun(nextTaskRuns[0]);
-        } else {
-          setActiveRun((prev) => (prev ? byId.get(prev.id) ?? prev : prev));
+        for (const id of Object.keys(runStatusMapRef.current)) {
+          if (!seenIds.has(id)) {
+            delete runStatusMapRef.current[id];
+          }
+        }
+        const scheduledBackfills = new Set<string>();
+        const scheduleLatestTestBackfill = (wid: string) => {
+          if (scheduledBackfills.has(wid)) return;
+          scheduledBackfills.add(wid);
+          queueMicrotask(() => {
+            const backfillEpoch = serverInstanceTrackerRef.current.epoch;
+            void api
+              .listRuns(wid)
+              .then((fullRes) => {
+                if (
+                  observeServerInstanceId(fullRes.serverInstanceId, {
+                    requestEpoch: backfillEpoch,
+                  }) === 'stale'
+                ) {
+                  return;
+                }
+                const mergedFull = fullRes.runs
+                  .map((r) => mergeIncomingRun(r))
+                  .filter((r): r is RunRecord => Boolean(r));
+                let bestTest: RunRecord | null = null;
+                for (const r of mergedFull) {
+                  const next = pickNextLatestTestRun(bestTest, r, mergedFull);
+                  if (next) bestTest = next;
+                }
+                if (!bestTest) return;
+                const resolvedBest = bestTest;
+                setWorkitems((prev) =>
+                  prev.map((it) =>
+                    it.id === wid ? applyRunUpdateToListItem(it, resolvedBest, mergedFull) : it
+                  )
+                );
+                setTestcases((prev) =>
+                  prev.map((it) =>
+                    it.workitemId === wid
+                      ? applyRunUpdateToListItem(it, resolvedBest, mergedFull)
+                      : it
+                  )
+                );
+              })
+              .catch(() => {});
+          });
+        };
+        const mergeRefreshItem = <
+          T extends {
+            latestRun?: RunRecord | null;
+            latestTestRun?: RunRecord | null;
+            hasCachedContext?: boolean;
+          }
+        >(
+          item: T,
+          wid: string
+        ): T => {
+          let nextItem = item;
+          const latest = latestByWorkitem.get(wid);
+          if (latest) nextItem = applyRunUpdateToListItem(nextItem, latest, reconciledRuns);
+          const latestTest = latestTestByWorkitem.get(wid);
+          if (latestTest && latestTest !== latest) {
+            nextItem = applyRunUpdateToListItem(nextItem, latestTest, reconciledRuns);
+          }
+          // If a different older latestTestRun wasn't invalidated by latest, preserve it across bounded fetches.
+          // If the same latestTestRun became ineligible (e.g. resumed running with empty verdict) and bounded
+          // reconciledRuns lacked an older replacement, DO NOT restore the ineligible run — query full history.
+          if (item.latestTestRun && !nextItem.latestTestRun) {
+            if (item.latestTestRun.id !== latest?.id) {
+              return { ...nextItem, latestTestRun: item.latestTestRun };
+            }
+            scheduleLatestTestBackfill(wid);
+          }
+          return nextItem;
+        };
+        setWorkitems((prev) => prev.map((item) => mergeRefreshItem(item, item.id)));
+        setTestcases((prev) => prev.map((item) => mergeRefreshItem(item, item.workitemId)));
+        const curWid = selectedWorkitemIdRef.current;
+        if (curWid) {
+          const nextTaskRuns = reconcileTaskRunsFromList(
+            taskRunsRef.current,
+            reconciledRuns,
+            curWid,
+            recentlyDeletedRunIdsRef.current
+          );
+          setTaskRuns(nextTaskRuns);
+          const byId = new Map(nextTaskRuns.map((r) => [r.id, r]));
+          if (!activeRunIdRef.current && nextTaskRuns.length > 0) {
+            setActiveRunId(nextTaskRuns[0].id);
+            setActiveRun(nextTaskRuns[0]);
+          } else {
+            setActiveRun((prev) => (prev ? byId.get(prev.id) ?? prev : prev));
+          }
+        }
+        setServerSyncDegraded(false);
+        recomputeStalledRuns(reconciledRuns, false);
+      } catch {
+        // Ignore errors from superseded pre-restart requests so they NEVER overwrite the new instance's sync state!
+        if (serverInstanceTrackerRef.current.epoch !== listReqEpoch) {
+          return;
+        }
+        if (globalRunningIdsRef.current.length > 0) {
+          setServerSyncDegraded(true);
+          recomputeStalledRuns(allRunsRef.current, true);
         }
       }
-    } catch {
-      // ignore
-    }
-  }, [collectRunsObservedAfter, mergeIncomingRun, observeRunStatus, runContextWriter]);
+    }, { timeoutMs: effectiveTimeoutMs });
+  }, [
+    collectRunsObservedAfter,
+    mergeIncomingRun,
+    observeRunStatus,
+    observeServerInstanceId,
+    recomputeStalledRuns,
+    runContextWriter,
+  ]);
+  refreshAllRunsRef.current = refreshAllRuns;
 
   const sendTestDesktopNotification = useCallback(() => {
     try {
@@ -1335,6 +1551,7 @@ export default function App() {
   const loadBootstrap = useCallback(async () => {
     const bootSeq = ++bootstrapSeqRef.current;
     const bootStartSeq = runLifecycleSeqRef.current;
+    const bootReqEpoch = serverInstanceTrackerRef.current.epoch;
     setLoadingList(true);
     setListError('');
     try {
@@ -1349,38 +1566,47 @@ export default function App() {
       setTestEnvProfiles(settingsRes.testEnvProfiles || []);
       setClis(settingsRes.clis);
       setRepos(reposRes.repos);
-      const rawBootRunIds = new Set(runsRes.runs.map((r) => r.id));
-      const mergedIncomingBootRuns = runsRes.runs
-        .map((r) => mergeIncomingRun(r))
-        .filter((r): r is RunRecord => Boolean(r));
-      const mergedBootRuns = reconcileAllRunsSnapshot({
-        prevAllRuns: allRunsRef.current,
-        mergedIncomingRuns: mergedIncomingBootRuns,
-        rawIncomingIds: rawBootRunIds,
-        confirmedCache: confirmedRunCacheRef.current,
-        deletedIds: recentlyDeletedRunIdsRef.current,
-        observedAfterStartIds: collectRunsObservedAfter(bootStartSeq),
-        overlayUnsaved: (confirmed) =>
-          applyUnsavedRunContext(confirmed, runContextWriter.unsaved(confirmed.id)),
+      const bootInstanceOutcome = observeServerInstanceId(runsRes.serverInstanceId, {
+        requestEpoch: bootReqEpoch,
       });
-      setAllRuns(mergedBootRuns);
-      const nextBootActiveIds = reconcileActiveRunIds({
-        incomingActiveIds: runsRes.activeRunIds,
-        mergedRuns: mergedBootRuns,
-        rawRunIds: rawBootRunIds,
-        prevActiveIds: globalRunningIdsRef.current,
-        confirmedCache: confirmedRunCacheRef.current,
-        deletedIds: recentlyDeletedRunIdsRef.current,
-      });
-      setGlobalRunningIds(nextBootActiveIds);
-      const statusMap: Record<string, RunStatus> = {};
-      for (const r of mergedBootRuns) statusMap[r.id] = r.status;
-      for (const id of nextBootActiveIds) {
-        if (!statusMap[id]) {
-          statusMap[id] = confirmedRunCacheRef.current.get(id)?.status || 'running';
+      if (bootInstanceOutcome === 'stale') {
+        // Server restarted while bootstrap was in flight: do not roll back runtime state; refresh from new instance
+        void refreshAllRunsRef.current({ timeoutMs: 8_000 });
+      } else {
+        lastSuccessfulSyncPerfMsRef.current = performance.now();
+        const rawBootRunIds = new Set(runsRes.runs.map((r) => r.id));
+        const mergedIncomingBootRuns = runsRes.runs
+          .map((r) => mergeIncomingRun(r, { authoritativeSnapshot: true }))
+          .filter((r): r is RunRecord => Boolean(r));
+        const mergedBootRuns = reconcileAllRunsSnapshot({
+          prevAllRuns: allRunsRef.current,
+          mergedIncomingRuns: mergedIncomingBootRuns,
+          rawIncomingIds: rawBootRunIds,
+          confirmedCache: confirmedRunCacheRef.current,
+          deletedIds: recentlyDeletedRunIdsRef.current,
+          observedAfterStartIds: collectRunsObservedAfter(bootStartSeq),
+          overlayUnsaved: (confirmed) =>
+            applyUnsavedRunContext(confirmed, runContextWriter.unsaved(confirmed.id)),
+        });
+        setAllRuns(mergedBootRuns);
+        const nextBootActiveIds = reconcileActiveRunIds({
+          incomingActiveIds: runsRes.activeRunIds,
+          mergedRuns: mergedBootRuns,
+          rawRunIds: rawBootRunIds,
+          prevActiveIds: globalRunningIdsRef.current,
+          confirmedCache: confirmedRunCacheRef.current,
+          deletedIds: recentlyDeletedRunIdsRef.current,
+        });
+        setGlobalRunningIds(nextBootActiveIds);
+        const statusMap: Record<string, RunStatus> = {};
+        for (const r of mergedBootRuns) statusMap[r.id] = r.status;
+        for (const id of nextBootActiveIds) {
+          if (!statusMap[id]) {
+            statusMap[id] = confirmedRunCacheRef.current.get(id)?.status || 'running';
+          }
         }
+        runStatusMapRef.current = statusMap;
       }
-      runStatusMapRef.current = statusMap;
 
       const preferredRunner =
         (settingsRes.settings.last_used_runner as RunnerType) ||
@@ -1533,7 +1759,13 @@ export default function App() {
         setLoadingList(false);
       }
     }
-  }, [collectRunsObservedAfter, mergeIncomingListItemRuns, mergeIncomingRun, runContextWriter]);
+  }, [
+    collectRunsObservedAfter,
+    mergeIncomingListItemRuns,
+    mergeIncomingRun,
+    observeServerInstanceId,
+    runContextWriter,
+  ]);
 
   useEffect(() => {
     void loadBootstrap();
@@ -1545,7 +1777,15 @@ export default function App() {
     let hasConnectedOnce = false;
     es.addEventListener('hello', (e) => {
       try {
-        const data = JSON.parse((e as MessageEvent).data) as { activeRunIds?: string[] };
+        lastSuccessfulSyncPerfMsRef.current = performance.now();
+        setServerSyncDegraded(false);
+        const data = JSON.parse((e as MessageEvent).data) as {
+          activeRunIds?: string[];
+          serverInstanceId?: string;
+        };
+        const helloInstanceOutcome = data.serverInstanceId
+          ? observeServerInstanceId(data.serverInstanceId, { isLiveStreamHello: true })
+          : 'unchanged';
         let hasUnknownActive = false;
         if (Array.isArray(data.activeRunIds)) {
           setGlobalRunningIds(data.activeRunIds);
@@ -1558,16 +1798,27 @@ export default function App() {
             }
           }
         }
-        if (hasConnectedOnce || hasUnknownActive) {
-          void refreshAllRuns();
+        // Always refresh authoritative list when server restarted (switched instance), reconnected,
+        // or reports unknown active runs — even if the new instance has 0 active runs!
+        if (hasConnectedOnce || hasUnknownActive || helloInstanceOutcome === 'switched') {
+          void refreshAllRuns({ timeoutMs: 8_000 });
         }
         hasConnectedOnce = true;
       } catch {
         // ignore parse error
       }
     });
+    es.onerror = () => {
+      if (globalRunningIdsRef.current.length > 0) {
+        // Verify connectivity with a bounded HTTP probe so transient proxies don't false-alarm,
+        // while an actually dead/hung server promptly switches to degraded mode.
+        void refreshAllRuns({ timeoutMs: 6_000 });
+      }
+    };
     es.addEventListener('run_status', (e) => {
       try {
+        lastSuccessfulSyncPerfMsRef.current = performance.now();
+        if (serverSyncDegradedRef.current) setServerSyncDegraded(false);
         const rawUpdated = JSON.parse((e as MessageEvent).data) as RunRecord;
         const updated = mergeIncomingRun(rawUpdated, { recordObserved: true });
         if (!updated) return;
@@ -1660,7 +1911,7 @@ export default function App() {
       }
     });
     return () => es.close();
-  }, [mergeIncomingRun, observeRunStatus, refreshAllRuns]);
+  }, [mergeIncomingRun, observeRunStatus, observeServerInstanceId, refreshAllRuns]);
 
   // Safety net for throttled/slept tabs: re-check background runs & notification permission on tab wake-up
   useEffect(() => {
@@ -1674,17 +1925,49 @@ export default function App() {
         setNotificationsEnabled(false);
       }
       if (globalRunningIdsRef.current.length > 0) {
-        void refreshAllRuns();
+        void refreshAllRuns({ timeoutMs: 8_000 });
       }
     };
     document.addEventListener('visibilitychange', onVisibilityWake);
     return () => document.removeEventListener('visibilitychange', onVisibilityWake);
   }, [refreshAllRuns]);
 
+  const hasAnyGlobalRunning = globalRunningIds.length > 0;
+  // Centralized silent-stall watchdog & periodic snapshot calibration for ALL active runs.
+  // - Foreground: ticks every 10s, calibrates with server every 20s (single-flight + 8s timeout).
+  // - Background tab: runs low-frequency 60s calibration so desktop stall notifications still work
+  //   when the user switches to another tab.
+  // - Never auto-kills runs and suppresses false stall alerts if the local workbench server is unreachable.
+  useEffect(() => {
+    if (!hasAnyGlobalRunning) {
+      setStalledByRunId((prev) => (Object.keys(prev).length > 0 ? {} : prev));
+      setServerSyncDegraded(false);
+      return;
+    }
+    let lastSyncDispatchMono = performance.now();
+    recomputeStalledRuns(allRunsRef.current, serverSyncDegradedRef.current);
+    const tickTimer = setInterval(() => {
+      const nowMono = performance.now();
+      const isVisible = document.visibilityState === 'visible';
+      const syncCadenceMs = isVisible ? 20_000 : 60_000;
+      if (nowMono - lastSyncDispatchMono >= syncCadenceMs) {
+        lastSyncDispatchMono = nowMono;
+        void refreshAllRuns({ timeoutMs: 8_000 });
+        return;
+      }
+      recomputeStalledRuns(allRunsRef.current, serverSyncDegradedRef.current);
+    }, 10_000);
+    return () => {
+      clearInterval(tickTimer);
+    };
+  }, [hasAnyGlobalRunning, recomputeStalledRuns, refreshAllRuns]);
+
+  const loadWorkitemDetailRef = useRef<(workitemId: string) => Promise<void>>(async () => {});
   const loadWorkitemDetail = useCallback(async (workitemId: string) => {
     if (!workitemId || selectedWorkitemIdRef.current !== workitemId) return;
     const seq = ++detailReqSeqRef.current;
     const detailStartSeq = runLifecycleSeqRef.current;
+    const detailReqEpoch = serverInstanceTrackerRef.current.epoch;
     const edits = { id: workitemId, patch: prefsWriter.unsaved(workitemId) };
     editsDuringLoadRef.current = edits;
     setLoadingDetail(true);
@@ -1693,6 +1976,16 @@ export default function App() {
     try {
       const res = await api.getWorkitemDetail(workitemId);
       if (seq !== detailReqSeqRef.current || selectedWorkitemIdRef.current !== workitemId) return;
+      // P1-06 + P2: Check server instance epoch BEFORE mutating detail, prefs, runs, or selection —
+      // if the server restarted while this detail fetch was in flight, reload from the new instance!
+      if (!shouldApplyWorkitemDetailRuns(detailReqEpoch, serverInstanceTrackerRef.current.epoch)) {
+        setTimeout(() => {
+          if (selectedWorkitemIdRef.current === workitemId) {
+            void loadWorkitemDetailRef.current(workitemId);
+          }
+        }, 0);
+        return;
+      }
       setDetailLoadError('');
       setDetail(res.workitem);
       // A response may predate edits that were saved while this request was in flight.
@@ -1940,6 +2233,14 @@ export default function App() {
       }
     } catch (e) {
       if (seq !== detailReqSeqRef.current || selectedWorkitemIdRef.current !== workitemId) return;
+      if (!shouldApplyWorkitemDetailRuns(detailReqEpoch, serverInstanceTrackerRef.current.epoch)) {
+        setTimeout(() => {
+          if (selectedWorkitemIdRef.current === workitemId) {
+            void loadWorkitemDetailRef.current(workitemId);
+          }
+        }, 0);
+        return;
+      }
       const errMsg = e instanceof Error ? e.message : String(e);
       setDetailLoadError(errMsg);
       setBannerError(errMsg);
@@ -1950,6 +2251,7 @@ export default function App() {
       }
     }
   }, [collectRunsObservedAfter, mergeIncomingRun, prefsWriter, runContextWriter]);
+  loadWorkitemDetailRef.current = loadWorkitemDetail;
 
   useEffect(() => {
     if (selectedWorkitemId) {
@@ -1997,8 +2299,11 @@ export default function App() {
   const prevStreamingRunIdRef = useRef<string | null>(null);
 
   const syncRunSnapshotToLists = useCallback(
-    (incoming: RunRecord): RunRecord | null => {
-      const updated = mergeIncomingRun(incoming, { recordObserved: true });
+    (incoming: RunRecord, opts?: { authoritativeSnapshot?: boolean }): RunRecord | null => {
+      const updated = mergeIncomingRun(incoming, {
+        recordObserved: true,
+        authoritativeSnapshot: opts?.authoritativeSnapshot,
+      });
       if (!updated) return null;
       observeRunStatus(updated);
       setAllRuns((prev) =>
@@ -2061,9 +2366,20 @@ export default function App() {
       resyncPendingRef.current.delete(reqRunId);
       try {
         const queueBeforeFetch = latestQueueSnapshotRef.current;
+        const runReqEpoch = serverInstanceTrackerRef.current.epoch;
         const res = await api.getRun(reqRunId);
+        const runInstanceOutcome = observeServerInstanceId(
+          res.serverInstanceId ?? res.run.runtime?.serverInstanceId,
+          {
+            requestEpoch: runReqEpoch,
+          }
+        );
+        if (runInstanceOutcome === 'stale') {
+          return;
+        }
+        lastSuccessfulSyncPerfMsRef.current = performance.now();
         if (activeRunIdRef.current !== reqRunId) return;
-        const mergedRun = syncRunSnapshotToLists(res.run);
+        const mergedRun = syncRunSnapshotToLists(res.run, { authoritativeSnapshot: true });
         if (!mergedRun) return;
         opts?.onSnapshot?.(mergedRun);
         if (opts?.seenSeqs) {
@@ -2332,6 +2648,7 @@ export default function App() {
       });
 
     const es = new EventSource(`/api/runs/${encodeURIComponent(activeRunId)}/stream`);
+    let lastStreamDeltaText = '';
     es.onopen = () => {
       lastActivityAt = Date.now();
       // Always resync after subscribe (safely coalesced) to eliminate any subscribe-before-snapshot event gap
@@ -2340,6 +2657,7 @@ export default function App() {
     es.addEventListener('event', (e) => {
       try {
         lastActivityAt = Date.now();
+        lastSuccessfulSyncPerfMsRef.current = performance.now();
         const ev = JSON.parse((e as MessageEvent).data) as RunEventRecord;
         if (ev.kind === 'message' || ev.kind === 'done' || ev.kind === 'error') {
           if (deltaFlushTimer) {
@@ -2347,10 +2665,25 @@ export default function App() {
             deltaFlushTimer = null;
           }
           pendingDelta = undefined;
+          lastStreamDeltaText = '';
           setStreamingDelta(null);
         }
+        // Deduplicate by `seq` BEFORE updating local runtime activity anchor so replayed events
+        // cannot falsely reset silence duration! Also ignore repeated diagnostic noise tagged with
+        // `progressSuppressed: true` by the backend.
         if (seenSeqs.has(ev.seq)) return;
         seenSeqs.add(ev.seq);
+        if (shouldEventResetLocalSilence(ev)) {
+          markLocalRunAnchorActivity(
+            runtimeAnchorsRef.current,
+            activeRunId,
+            performance.now(),
+            ev.title
+          );
+          if (stalledByRunIdRef.current[activeRunId]) {
+            recomputeStalledRunsRef.current(allRunsRef.current, serverSyncDegradedRef.current);
+          }
+        }
         pendingEvents.push(ev);
         if (ev.kind === 'message' || ev.kind === 'user' || ev.kind === 'done' || ev.kind === 'error') {
           if (eventsFlushTimer) {
@@ -2368,6 +2701,7 @@ export default function App() {
     es.addEventListener('stream_delta', (e) => {
       try {
         lastActivityAt = Date.now();
+        lastSuccessfulSyncPerfMsRef.current = performance.now();
         const chunk = JSON.parse((e as MessageEvent).data) as {
           text?: string;
           done?: boolean;
@@ -2384,8 +2718,16 @@ export default function App() {
             deltaFlushTimer = null;
           }
           pendingDelta = undefined;
+          lastStreamDeltaText = '';
           setStreamingDelta(null);
         } else if (typeof chunk.text === 'string') {
+          if (chunk.text.length > 0 && chunk.text !== lastStreamDeltaText) {
+            lastStreamDeltaText = chunk.text;
+            markLocalRunAnchorActivity(runtimeAnchorsRef.current, activeRunId, performance.now());
+            if (stalledByRunIdRef.current[activeRunId]) {
+              recomputeStalledRunsRef.current(allRunsRef.current, serverSyncDegradedRef.current);
+            }
+          }
           pendingDelta = {
             text: chunk.text,
             actor: chunk.actor,
@@ -4088,6 +4430,15 @@ export default function App() {
         setRunNotesConflicts(nextConflicts);
       }
       confirmedRunCacheRef.current.delete(runId);
+      runtimeAnchorsRef.current.delete(runId);
+      if (stalledByRunIdRef.current[runId]) {
+        setStalledByRunId((prev) => {
+          if (!prev[runId]) return prev;
+          const next = { ...prev };
+          delete next[runId];
+          return next;
+        });
+      }
       runObservedSeqRef.current.delete(runId);
       scopeUploadPromisesRef.current.delete(`run:${runId}`);
       recentlyDeletedRunIdsRef.current.add(runId);
@@ -4756,6 +5107,7 @@ export default function App() {
           isResizing={isResizingSidebar}
           allRuns={allRuns}
           activeRunId={activeRunId}
+          stalledByRunId={stalledByRunId}
           onStartResize={handleStartSidebarResize}
           onResetWidth={handleResetSidebarWidth}
           onSelectRun={handleSelectRunFromDrawer}
@@ -5239,6 +5591,8 @@ export default function App() {
                         onCreateBug={handleOpenCreateBug}
                         runBugs={activeRunBugs}
                         workitemBugs={workitemBugs}
+                        stalledInfo={activeRun ? stalledByRunId[activeRun.id] : undefined}
+                        serverSyncDegraded={serverSyncDegraded}
                       />
                     </div>
 

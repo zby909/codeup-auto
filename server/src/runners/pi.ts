@@ -10,6 +10,7 @@ import {
   writeVerifiedRunAssetFile,
 } from '../run-assets.js';
 import {
+  attachProcessExitCloseFallback,
   killChildProcessTree,
   removeFileWithRetry,
   resolveCliSpawnSpec,
@@ -518,6 +519,8 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
         streamingAcc += ame.delta;
         hasOpenStreamDelta = true;
         params.onStreamDelta?.({ stepKey: `pi-${params.turnIndex}`, text: streamingAcc, done: false });
+      } else if (ame?.type === 'thinking_delta' && typeof ame.delta === 'string' && ame.delta) {
+        params.onProgress?.('思考中...');
       }
       return;
     }
@@ -651,6 +654,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   child.stderr?.setEncoding('utf8');
 
   child.stdout?.on('data', (chunk: string) => {
+    params.onIo?.();
     buffer += chunk;
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? '';
@@ -681,12 +685,21 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
   };
 
   child.stderr?.on('data', (chunk: string) => {
+    params.onIo?.();
     stderrBuf += chunk;
     flushStderrLines(false);
   });
 
-  const done = new Promise<{ exitCode: number; summary: string; error?: string }>((resolve) => {
-    child.on('close', (code) => {
+  const done = new Promise<{
+    exitCode: number;
+    summary: string;
+    error?: string;
+    orphanedPipeAfterExit?: boolean;
+  }>((resolve) => {
+    let settled = false;
+    const exitGuard = attachProcessExitCloseFallback(child, (code, { orphanedPipeAfterExit }) => {
+      if (settled) return;
+      settled = true;
       cleanupPromptFile(true);
       if (buffer.trim()) safeHandleJsonLine(buffer);
       if (hasOpenStreamDelta) {
@@ -695,21 +708,33 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
         params.onStreamDelta?.({ stepKey: `pi-${params.turnIndex}`, text: '', done: true });
       }
       if (stderrBuf.trim()) flushStderrLines(true);
+      if (orphanedPipeAfterExit && !aborted) {
+        params.onEvent({
+          kind: 'system',
+          title: '子进程已退出（检测到后台衍生进程持有管道）',
+          content: 'Pi CLI 主进程已结束，已自动断开残留输出管道以结束本轮等待。',
+        });
+      }
       const exitCode = code ?? 1;
+      const orphanFlag = orphanedPipeAfterExit ? { orphanedPipeAfterExit: true } : {};
       if (aborted) {
-        resolve({ exitCode: 130, summary: lastSummary, error: '已手动中止执行' });
+        resolve({ exitCode: 130, summary: lastSummary, error: '已手动中止执行', ...orphanFlag });
       } else if (terminalError || exitCode !== 0) {
         resolve({
           exitCode: exitCode || 1,
           summary: lastSummary,
           error: terminalError || stderrText.trim().slice(0, 1200) || `Pi 退出码 ${exitCode}`,
+          ...orphanFlag,
         });
       } else {
-        resolve({ exitCode: 0, summary: lastSummary });
+        resolve({ exitCode: 0, summary: lastSummary, ...orphanFlag });
       }
     });
 
     child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      exitGuard.cancel();
       cleanupPromptFile(true);
       if (hasOpenStreamDelta) {
         hasOpenStreamDelta = false;
