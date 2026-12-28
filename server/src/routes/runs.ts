@@ -84,6 +84,7 @@ import {
   acquireWorkspaceWriteLock,
   acquireWorkspaceWriteLocks,
   beginExternalWrite,
+  clearRunSessionSecretPool,
   isRepoCommonMergeActive,
   isRepoMergeActive,
   isServerShuttingDown,
@@ -495,6 +496,15 @@ runsRouter.post('/:id/continue', async (req, res, next) => {
   } catch (err) {
     next(err);
   }
+});
+
+runsRouter.get('/:id/queue', (req, res) => {
+  const run = getRunById(req.params.id);
+  if (!run) {
+    res.status(404).json({ error: '未找到执行记录' });
+    return;
+  }
+  res.json({ queue: getRunQueue(run.id) });
 });
 
 runsRouter.post('/:id/queue', async (req, res, next) => {
@@ -1315,9 +1325,10 @@ runsRouter.post('/:id/merge-local', async (req, res, next) => {
           }
           const mergedTaskBranch = Boolean(ws.branch_name) && result.sourceBranch === ws.branch_name;
           let mergedDeliveredHeadOid = '';
+          let liveSourceHeadOid = '';
           if (mergedTaskBranch && result.pushStatus !== 'failed' && result.pushStatus !== 'unknown') {
             if (worktreeExists && wsPath) {
-              mergedDeliveredHeadOid = await getGitHeadOid(wsPath).catch(() => '');
+              liveSourceHeadOid = await getGitHeadOid(wsPath).catch(() => '');
             } else if (repo?.local_path && fs.existsSync(repo.local_path)) {
               const branchRefRes = await runGit(
                 repo.local_path,
@@ -1325,18 +1336,36 @@ runsRouter.post('/:id/merge-local', async (req, res, next) => {
                 6_000
               ).catch(() => null);
               if (branchRefRes && branchRefRes.exitCode === 0 && branchRefRes.stdout.trim()) {
-                mergedDeliveredHeadOid = branchRefRes.stdout.trim();
-              } else {
-                mergedDeliveredHeadOid = ws.delivered_head_oid || '';
+                liveSourceHeadOid = branchRefRes.stdout.trim();
               }
-            } else {
-              mergedDeliveredHeadOid = ws.delivered_head_oid || '';
             }
+            // Pi P1-02: Always record the EXACT merged commit SHA (`result.sourceSha`) rather than
+            // blindly trusting live HEAD, so a concurrent external commit pushed to the source branch
+            // during merge is never falsely marked as delivered or auto-completed.
+            const exactMergedSha = typeof result.sourceSha === 'string' ? result.sourceSha.trim() : '';
+            mergedDeliveredHeadOid = exactMergedSha || liveSourceHeadOid || ws.delivered_head_oid || '';
+            const driftedDuringMerge = Boolean(
+              exactMergedSha && liveSourceHeadOid && liveSourceHeadOid !== exactMergedSha
+            );
+            if (driftedDuringMerge) {
+              const driftWarning = `源分支 ${result.sourceBranch} 在合并期间新增了提交（本次已合并 ${exactMergedSha.slice(0, 7)}，当前 HEAD ${liveSourceHeadOid.slice(0, 7)}），会话已保留未完成状态，请核对新提交后再决定是否继续交付。`;
+              result.warnings = [...(result.warnings || []), driftWarning];
+              eventContentParts.push(`⚠️ ${driftWarning}`);
+            }
+            // Pi P1-06: When the source branch advanced past `exactMergedSha`, do NOT persist
+            // `delivery_status: 'merged'` — otherwise a cleaned-up worktree would be treated as
+            // settled when another workspace in a multi-repo run is delivered later!
             updateRunWorkspace(run.id, ws.id, {
-              delivery_status: 'merged',
+              delivery_status: driftedDuringMerge ? 'pending' : 'merged',
               delivered_head_oid: mergedDeliveredHeadOid,
             });
           }
+          const sourceHeadDrifted = Boolean(
+            typeof result.sourceSha === 'string' &&
+              result.sourceSha.trim() &&
+              liveSourceHeadOid &&
+              liveSourceHeadOid !== result.sourceSha.trim()
+          );
           recordAndEmit(run.id, {
             kind: 'system',
             title: eventTitle,
@@ -1351,6 +1380,7 @@ runsRouter.post('/:id/merge-local', async (req, res, next) => {
               latestRun.status === 'aborted');
           if (
             mergedTaskBranch &&
+            !sourceHeadDrifted &&
             allowedToComplete &&
             result.pushStatus !== 'failed' &&
             result.pushStatus !== 'unknown' &&
@@ -2846,6 +2876,7 @@ runsRouter.delete('/:id', async (req, res, next) => {
             : '';
 
         deleteRunRecord(latestRun.id);
+        clearRunSessionSecretPool(latestRun.id);
         broadcastRunQueue(latestRun.id, []);
         cleanupRunDiskAssets(latestRun.id);
         res.json({ ok: true, ...(worktreeWarning ? { worktreeWarning } : {}) });

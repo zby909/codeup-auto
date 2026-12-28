@@ -335,7 +335,7 @@ export async function yunxiaoFetch<T>(
   apiPath: string,
   body?: unknown,
   authOverride?: { token: string; domain: string },
-  opts?: { timeoutMs?: number }
+  opts?: { timeoutMs?: number; signal?: AbortSignal }
 ): Promise<{ data: T; headers: Headers }> {
   const { token, domain } = authOverride || resolveYunxiaoAuth();
   if (!token) {
@@ -345,6 +345,10 @@ export async function yunxiaoFetch<T>(
     typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
       ? opts.timeoutMs
       : 30_000;
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const effectiveSignal = opts?.signal
+    ? AbortSignal.any([opts.signal, timeoutSignal])
+    : timeoutSignal;
 
   const res = await fetchSameOriginAuthed(domain, apiPath, {
     method,
@@ -353,7 +357,7 @@ export async function yunxiaoFetch<T>(
       'Content-Type': 'application/json',
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: effectiveSignal,
   });
 
   const text = await res.text();
@@ -378,7 +382,10 @@ export async function yunxiaoFetch<T>(
   return { data: parsed as T, headers: res.headers };
 }
 
-export async function getIdentity(forceRefresh = false): Promise<{
+export async function getIdentity(
+  forceRefresh = false,
+  opts?: { signal?: AbortSignal }
+): Promise<{
   mode: 'live' | 'mock';
   tokenSource: string;
   profileId: string;
@@ -415,9 +422,16 @@ export async function getIdentity(forceRefresh = false): Promise<{
   }
 
   const authSnap = { token: auth.token, domain: auth.domain };
+  const fetchOpts = opts?.signal ? { signal: opts.signal } : undefined;
   const [userRes, orgsRes] = await Promise.all([
-    yunxiaoFetch<YunxiaoUser>('GET', '/oapi/v1/platform/user', undefined, authSnap),
-    yunxiaoFetch<YunxiaoOrg[]>('GET', '/oapi/v1/platform/organizations', undefined, authSnap),
+    yunxiaoFetch<YunxiaoUser>('GET', '/oapi/v1/platform/user', undefined, authSnap, fetchOpts),
+    yunxiaoFetch<YunxiaoOrg[]>(
+      'GET',
+      '/oapi/v1/platform/organizations',
+      undefined,
+      authSnap,
+      fetchOpts
+    ),
   ]);
 
   const user = userRes.data;
@@ -903,6 +917,7 @@ export async function getWorkitemDetail(
   }
 
   // 2. Check mock tasks
+  const auth = resolveYunxiaoAuth();
   const id = await getIdentity();
   if (id.mode === 'mock' || workitemId.startsWith('mock-')) {
     const found = MOCK_WORKITEMS.find((m) => m.id === workitemId);
@@ -911,22 +926,26 @@ export async function getWorkitemDetail(
   }
 
   // 3. Real Yunxiao API
+  const authSnap = { token: auth.token, domain: auth.domain };
   const orgSeg = encodeURIComponent(id.orgId);
   const wiSeg = encodeURIComponent(workitemId);
   const includeActivities = opts?.includeActivities !== false;
   const [detailRes, commentsRes, attachmentsRes, rawActivities] = await Promise.all([
     yunxiaoFetch<Record<string, unknown>>(
       'GET',
-      `/oapi/v1/projex/organizations/${orgSeg}/workitems/${wiSeg}`
+      `/oapi/v1/projex/organizations/${orgSeg}/workitems/${wiSeg}`,
+      undefined,
+      authSnap
     ),
+    fetchWorkitemCommentsAll(orgSeg, wiSeg, authSnap),
     yunxiaoFetch<Array<Record<string, unknown>>>(
       'GET',
-      `/oapi/v1/projex/organizations/${orgSeg}/workitems/${wiSeg}/comments`
-    ).catch(() => ({ data: [] as Array<Record<string, unknown>> })),
-    yunxiaoFetch<Array<Record<string, unknown>>>(
-      'GET',
-      `/oapi/v1/projex/organizations/${orgSeg}/workitems/${wiSeg}/attachments`
-    ).catch(() => ({ data: [] as Array<Record<string, unknown>> })),
+      `/oapi/v1/projex/organizations/${orgSeg}/workitems/${wiSeg}/attachments`,
+      undefined,
+      authSnap
+    )
+      .then((res) => ({ data: Array.isArray(res.data) ? res.data : [], failed: false }))
+      .catch(() => ({ data: [] as Array<Record<string, unknown>>, failed: true })),
     includeActivities
       ? fetchWorkitemActivitiesRaw(orgSeg, wiSeg)
       : Promise.resolve([] as Array<Record<string, unknown>>),
@@ -996,10 +1015,86 @@ export async function getWorkitemDetail(
     descriptionHtml: parsedDesc.html,
     images: parsedDesc.images,
     comments,
+    ...(commentsRes.failed ? { commentsLoadFailed: true } : {}),
+    ...(commentsRes.partial ? { commentsPartial: true } : {}),
     activities,
     attachments,
+    ...(attachmentsRes.failed ? { attachmentsLoadFailed: true } : {}),
     workflowStatuses,
   };
+}
+
+export async function fetchWorkitemCommentsAll(
+  orgSeg: string,
+  wiSeg: string,
+  authSnap?: { token: string; domain: string },
+  opts?: {
+    perPage?: number;
+    maxPages?: number;
+    fetchPage?: (page: number, perPage: number) => Promise<Array<Record<string, unknown>>>;
+  }
+): Promise<{ data: Array<Record<string, unknown>>; failed: boolean; partial: boolean }> {
+  const perPage = Math.max(1, Math.min(200, Math.floor(opts?.perPage ?? 100)));
+  const maxPages = Math.max(1, Math.min(20, Math.floor(opts?.maxPages ?? 10)));
+  const fetchPage =
+    opts?.fetchPage ??
+    (async (page: number, pageSize: number) => {
+      const res = await yunxiaoFetch<Array<Record<string, unknown>>>(
+        'GET',
+        `/oapi/v1/projex/organizations/${orgSeg}/workitems/${wiSeg}/comments?page=${page}&perPage=${pageSize}`,
+        undefined,
+        authSnap
+      );
+      // R2-P2-02: Never silently coerce non-array HTTP 200 payloads to `[]` (which would wipe baseline)
+      if (!Array.isArray(res.data)) {
+        throw new Error('云效评论接口返回非数组响应结构');
+      }
+      return res.data;
+    });
+
+  const all: Array<Record<string, unknown>> = [];
+  const seenIds = new Set<string>();
+  let partial = false;
+  for (let page = 1; page <= maxPages; page++) {
+    let batch: Array<Record<string, unknown>>;
+    try {
+      batch = await fetchPage(page, perPage);
+    } catch {
+      return { data: all, failed: true, partial: true };
+    }
+    if (!Array.isArray(batch)) {
+      return { data: all, failed: true, partial: true };
+    }
+    if (batch.length === 0) {
+      break;
+    }
+    let addedNew = 0;
+    let sawKeyedItem = false;
+    for (const item of batch) {
+      const rawId = item && typeof item === 'object' ? String(item.id || '').trim() : '';
+      if (rawId) {
+        sawKeyedItem = true;
+        if (seenIds.has(rawId)) continue;
+        seenIds.add(rawId);
+      }
+      all.push(item);
+      addedNew++;
+    }
+    if (batch.length < perPage) {
+      break;
+    }
+    // Pi P2-03: If the server echoed page 1 on page > 1 (ignored `page`), OR if we hit `maxPages`
+    // while still receiving a full page, mark `partial: true` so existing baselines are preserved!
+    if (page > 1 && sawKeyedItem && addedNew === 0) {
+      partial = true;
+      break;
+    }
+    if (page === maxPages) {
+      partial = true;
+      break;
+    }
+  }
+  return { data: all, failed: false, partial };
 }
 
 const ACTIVITY_PROPERTY_LABEL_MAP: Record<string, string> = {
@@ -1470,6 +1565,40 @@ export async function assertSafeAttachmentTargetUrl(
   return parsedUrl;
 }
 
+/**
+ * R2-P1-09: Accepts a lazy factory `fn` (NEVER a pre-created Promise) so an already-aborted
+ * signal rejects immediately without spawning unhandled background Promises, AND attaches a
+ * defensive `.catch(() => {})` on the spawned Promise so late DNS rejections after abort can
+ * NEVER trigger Node 22 `unhandledRejection` crashes.
+ */
+function raceWithAbortSignal<T>(fn: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason || 'aborted'))
+    );
+  }
+  const promise = Promise.resolve().then(fn);
+  promise.catch(() => {});
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(
+        signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason || 'aborted'))
+      );
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 export async function fetchSafeYunxiaoAttachment(
   rawUrl: string,
   options: {
@@ -1477,6 +1606,8 @@ export async function fetchSafeYunxiaoAttachment(
     headers?: Record<string, string>;
     signal?: AbortSignal;
     timeoutMs?: number;
+    /** When true, timeout applies ONLY to DNS/connect/redirect/response-headers (never aborts long body streaming). */
+    headersOnlyTimeout?: boolean;
     maxRedirects?: number;
     fetchImpl?: typeof fetch;
     lookupImpl?: (hostname: string) => Promise<Array<{ address: string }>>;
@@ -1485,47 +1616,71 @@ export async function fetchSafeYunxiaoAttachment(
   const timeoutMs = Math.max(1000, options.timeoutMs ?? 30_000);
   const maxRedirects = Math.max(0, Math.min(10, options.maxRedirects ?? 5));
   const fetchFn = options.fetchImpl ?? fetch;
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const combinedSignal = options.signal
-    ? AbortSignal.any([options.signal, timeoutSignal])
-    : timeoutSignal;
 
-  let currentUrl = rawUrl;
-  for (let hop = 0; hop <= maxRedirects; hop++) {
-    const validated = await assertSafeAttachmentTargetUrl(
-      currentUrl,
-      options.configuredDomain,
-      options.lookupImpl
-    );
-    const res = await fetchFn(validated.toString(), {
-      headers: options.headers,
-      redirect: 'manual',
-      signal: combinedSignal,
-    });
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get('location');
-      await res.body?.cancel().catch(() => {});
-      if (!location) {
-        throw new Error(`云效附件重定向响应缺少 Location (${res.status})`);
-      }
-      if (hop === maxRedirects) {
-        throw new Error('云效附件重定向次数过多，已中止下载');
-      }
-      currentUrl = new URL(location, validated).toString();
-      continue;
-    }
-    return res;
+  let headerAbortController: AbortController | null = null;
+  let headerTimer: ReturnType<typeof setTimeout> | null = null;
+  let combinedSignal: AbortSignal;
+
+  if (options.headersOnlyTimeout) {
+    headerAbortController = new AbortController();
+    headerTimer = setTimeout(() => {
+      headerAbortController?.abort(new Error(`获取云效附件响应头超时 (${timeoutMs}ms)`));
+    }, timeoutMs);
+    combinedSignal = options.signal
+      ? AbortSignal.any([options.signal, headerAbortController.signal])
+      : headerAbortController.signal;
+  } else {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    combinedSignal = options.signal
+      ? AbortSignal.any([options.signal, timeoutSignal])
+      : timeoutSignal;
   }
 
-  throw new Error('云效附件重定向次数过多，已中止下载');
+  let currentUrl = rawUrl;
+  try {
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      // Pi P2-05 + R2-P1-09: Enforce the header/connect deadline across DNS validation lazily without unhandledRejection
+      const validated = await raceWithAbortSignal(
+        () => assertSafeAttachmentTargetUrl(currentUrl, options.configuredDomain, options.lookupImpl),
+        combinedSignal
+      );
+      const res = await fetchFn(validated.toString(), {
+        headers: options.headers,
+        redirect: 'manual',
+        signal: combinedSignal,
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        await res.body?.cancel().catch(() => {});
+        if (!location) {
+          throw new Error(`云效附件重定向响应缺少 Location (${res.status})`);
+        }
+        if (hop === maxRedirects) {
+          throw new Error('云效附件重定向次数过多，已中止下载');
+        }
+        currentUrl = new URL(location, validated).toString();
+        continue;
+      }
+      return res;
+    }
+
+    throw new Error('云效附件重定向次数过多，已中止下载');
+  } finally {
+    if (headerTimer) {
+      clearTimeout(headerTimer);
+      headerTimer = null;
+    }
+  }
 }
 
 export async function getWorkitemFileMeta(
   workitemId: string,
   fileId: string,
-  forceRefresh = false
+  forceRefresh = false,
+  opts?: { signal?: AbortSignal; lookupImpl?: (hostname: string) => Promise<Array<{ address: string }>> }
 ): Promise<{ name: string; suffix: string; size?: number; url: string }> {
-  const id = await getIdentity();
+  // R2-P2-03: Thread unified header-phase abort/timeout signal into `getIdentity` as well!
+  const id = await getIdentity(false, opts?.signal ? { signal: opts.signal } : undefined);
   if (id.mode === 'mock') {
     throw new Error('演示模式不支持下载云效文件');
   }
@@ -1558,13 +1713,23 @@ export async function getWorkitemFileMeta(
     'GET',
     `/oapi/v1/projex/organizations/${encodeURIComponent(id.orgId)}/workitems/${encodeURIComponent(nativeWorkitemId)}/files/${encodeURIComponent(fileId)}`,
     undefined,
-    { token: auth.token, domain: auth.domain }
+    { token: auth.token, domain: auth.domain },
+    opts?.signal ? { signal: opts.signal } : undefined
   );
 
   if (!data?.url) {
     throw new Error('未获取到文件下载链接');
   }
-  await assertSafeAttachmentTargetUrl(data.url, auth.domain);
+  // R2-P2-03: Apply the caller's deadline/abort signal to the initial file-meta DNS check as well!
+  const urlToValidate = data.url;
+  if (opts?.signal) {
+    await raceWithAbortSignal(
+      () => assertSafeAttachmentTargetUrl(urlToValidate, auth.domain, opts.lookupImpl),
+      opts.signal
+    );
+  } else {
+    await assertSafeAttachmentTargetUrl(urlToValidate, auth.domain, opts?.lookupImpl);
+  }
 
   const rawName = (data.name || data.fileName || '').trim();
   const suffix = (
@@ -1588,7 +1753,7 @@ export async function getWorkitemFileMeta(
 export async function openWorkitemFileStream(
   workitemId: string,
   fileId: string,
-  options?: { range?: string; signal?: AbortSignal }
+  options?: { range?: string; signal?: AbortSignal; timeoutMs?: number }
 ): Promise<{
   response: Response;
   contentType: string;
@@ -1600,36 +1765,53 @@ export async function openWorkitemFileStream(
       ? options.range.trim()
       : undefined;
   const auth = resolveYunxiaoAuth();
+  const headerTimeoutMs = Math.max(1000, options?.timeoutMs ?? 30_000);
+  const headerAbort = new AbortController();
+  const headerTimer = setTimeout(() => {
+    headerAbort.abort(new Error(`获取云效附件响应头超时 (${headerTimeoutMs}ms)`));
+  }, headerTimeoutMs);
+  const headerPhaseSignal = options?.signal
+    ? AbortSignal.any([options.signal, headerAbort.signal])
+    : headerAbort.signal;
 
   const fetchFromMeta = async (forceRefresh: boolean) => {
-    const meta = await getWorkitemFileMeta(workitemId, fileId, forceRefresh);
+    // R2-P2-03: Single shared deadline covers getWorkitemFileMeta (incl. first DNS check) + redirects + headers,
+    // then `finally` clears `headerTimer` so long-running media body streaming is never aborted by header timeout!
+    const meta = await getWorkitemFileMeta(workitemId, fileId, forceRefresh, {
+      signal: headerPhaseSignal,
+    });
     const headers: Record<string, string> = {};
     if (cleanRange) headers.Range = cleanRange;
     const response = await fetchSafeYunxiaoAttachment(meta.url, {
       configuredDomain: auth.domain,
       headers,
-      signal: options?.signal,
-      timeoutMs: 30_000,
+      signal: headerPhaseSignal,
+      timeoutMs: headerTimeoutMs,
+      headersOnlyTimeout: true,
     });
     return { meta, response };
   };
 
-  let { meta, response } = await fetchFromMeta(false);
-  if (response.status === 403 || response.status === 401) {
-    await response.body?.cancel().catch(() => {});
-    ({ meta, response } = await fetchFromMeta(true));
-  }
-  if (!response.ok && response.status !== 206 && response.status !== 416) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error(`获取云效附件失败 (${response.status})`);
-  }
+  try {
+    let { meta, response } = await fetchFromMeta(false);
+    if (response.status === 403 || response.status === 401) {
+      await response.body?.cancel().catch(() => {});
+      ({ meta, response } = await fetchFromMeta(true));
+    }
+    if (!response.ok && response.status !== 206 && response.status !== 416) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`获取云效附件失败 (${response.status})`);
+    }
 
-  return {
-    response,
-    contentType: resolveSafeMediaContentType(response.headers.get('content-type'), meta.suffix),
-    fileName: meta.name,
-    suffix: meta.suffix,
-  };
+    return {
+      response,
+      contentType: resolveSafeMediaContentType(response.headers.get('content-type'), meta.suffix),
+      fileName: meta.name,
+      suffix: meta.suffix,
+    };
+  } finally {
+    clearTimeout(headerTimer);
+  }
 }
 
 export async function downloadWorkitemFile(
@@ -1782,19 +1964,133 @@ export async function saveWorkitemImagesWithTracking(
   return saveWorkitemImageRefsForRun(detail.id, collectWorkitemImageRefs(detail), runId, options);
 }
 
-export async function updateWorkitemStatus(workitemId: string, statusId: string): Promise<void> {
+export interface YunxiaoIdentityExpectation {
+  expectedProfileId?: string;
+  expectedOrgId?: string;
+  expectedUserId?: string;
+  /** When true (enforced on live HTTP write routes), rejects requests missing `expectedUserId` or `expectedOrgId` with 409. */
+  requireExpectedIdentity?: boolean;
+}
+
+export function assertYunxiaoIdentityMatch(
+  live: { mode: 'live' | 'mock'; profileId: string; orgId: string; userId?: string },
+  expectation?: YunxiaoIdentityExpectation
+): void {
+  if (!expectation) return;
+  const expProfile = (expectation.expectedProfileId || '').trim();
+  const expOrg = (expectation.expectedOrgId || '').trim();
+  const expUser = (expectation.expectedUserId || '').trim();
+  if (expProfile) {
+    const liveProfile = live.mode === 'mock' ? 'mock' : (live.profileId || '').trim();
+    if (live.mode === 'mock' && expProfile !== 'mock') {
+      throw Object.assign(
+        new Error('当前云效连接已切换至演示模式，已拦截写入操作，请刷新页面核对后再试'),
+        { status: 409 }
+      );
+    }
+    if (live.mode !== 'mock' && expProfile === 'mock') {
+      throw Object.assign(
+        new Error('当前云效连接已切换为真实账号，已拦截演示模式写入，请刷新页面核对后再试'),
+        { status: 409 }
+      );
+    }
+    if (expProfile !== liveProfile) {
+      throw Object.assign(
+        new Error('当前云效连接主体已切换，为避免写入错误公司/组织，请刷新页面核对后再试'),
+        { status: 409 }
+      );
+    }
+  }
+  if (expOrg && (!live.orgId || expOrg !== live.orgId)) {
+    throw Object.assign(
+      new Error('当前云效组织上下文已变化或缺失，为避免写入错误组织，请刷新页面核对后再试'),
+      { status: 409 }
+    );
+  }
+  if (expUser && (!live.userId || expUser !== live.userId)) {
+    throw Object.assign(
+      new Error('当前云效登录账号已变更或缺失，为避免以错误账号提交已拦截，请刷新页面核对后再试'),
+      { status: 409 }
+    );
+  }
+}
+
+async function resolveVerifiedYunxiaoWriteContext(expectation?: YunxiaoIdentityExpectation): Promise<{
+  id: Awaited<ReturnType<typeof getIdentity>>;
+  authSnap: { token: string; domain: string };
+}> {
+  const authBefore = resolveYunxiaoAuth();
   const id = await getIdentity();
-  if (id.mode === 'mock' || workitemId.startsWith('local-')) return;
+  const authAfter = resolveYunxiaoAuth();
+  if (
+    authBefore.token !== authAfter.token ||
+    authBefore.domain !== authAfter.domain ||
+    authBefore.profileId !== authAfter.profileId ||
+    authBefore.useMock !== authAfter.useMock
+  ) {
+    throw Object.assign(
+      new Error('云效连接配置在提交过程中发生了切换，为避免写入错误账号已拦截，请刷新页面后重试'),
+      { status: 409 }
+    );
+  }
+  // R2-P1-07: Real Yunxiao writes must have a complete live identity (valid user.id + orgId),
+  // and HTTP write routes strictly require the client to supply expected userId + orgId (prevents
+  // stale pre-upgrade tabs from writing under a rotated token for a different user!).
+  if (id.mode === 'live') {
+    if (!id.user?.id || !id.orgId) {
+      throw Object.assign(
+        new Error('当前云效账号身份信息不完整，无法校验操作人归属，已拦截写入，请刷新页面后重试'),
+        { status: 409 }
+      );
+    }
+    if (
+      expectation?.requireExpectedIdentity &&
+      (!expectation.expectedUserId?.trim() || !expectation.expectedOrgId?.trim())
+    ) {
+      throw Object.assign(
+        new Error(
+          '请求缺少期望的云效账号或组织上下文（可能来自旧版已打开页面），为避免以错误账号写入已拦截，请刷新页面后重试'
+        ),
+        { status: 409 }
+      );
+    }
+  }
+  assertYunxiaoIdentityMatch(
+    { mode: id.mode, profileId: id.profileId, orgId: id.orgId, userId: id.user?.id || '' },
+    expectation
+  );
+  return {
+    id,
+    authSnap: { token: authBefore.token, domain: authBefore.domain },
+  };
+}
+
+export async function updateWorkitemStatus(
+  workitemId: string,
+  statusId: string,
+  expectation?: YunxiaoIdentityExpectation
+): Promise<void> {
+  if (workitemId.startsWith('local-') || workitemId.startsWith('mock-')) return;
+  const { id, authSnap } = await resolveVerifiedYunxiaoWriteContext(expectation);
+  if (id.mode === 'mock') return;
   await yunxiaoFetch(
     'PUT',
     `/oapi/v1/projex/organizations/${encodeURIComponent(id.orgId)}/workitems/${encodeURIComponent(workitemId)}`,
-    { status: statusId }
+    { status: statusId },
+    authSnap
   );
 }
 
-export async function postWorkitemComment(workitemId: string, content: string): Promise<unknown> {
-  const id = await getIdentity();
-  if (id.mode === 'mock' || workitemId.startsWith('local-')) {
+export async function postWorkitemComment(
+  workitemId: string,
+  content: string,
+  expectation?: YunxiaoIdentityExpectation
+): Promise<unknown> {
+  if (workitemId.startsWith('local-') || workitemId.startsWith('mock-')) {
+    return { ok: true, mock: true };
+  }
+  const { id, authSnap } = await resolveVerifiedYunxiaoWriteContext(expectation);
+  if (id.mode === 'mock') {
     return { ok: true, mock: true };
   }
   const orgSeg = encodeURIComponent(id.orgId);
@@ -1803,7 +2099,8 @@ export async function postWorkitemComment(workitemId: string, content: string): 
     const res = await yunxiaoFetch(
       'POST',
       `/oapi/v1/projex/organizations/${orgSeg}/workitems/${wiSeg}/comments`,
-      { content }
+      { content },
+      authSnap
     );
     return res.data;
   } catch (err) {
@@ -1822,7 +2119,8 @@ export async function postWorkitemComment(workitemId: string, content: string): 
           content,
           formatType: 'MARKDOWN',
           parentId: '0',
-        }
+        },
+        authSnap
       );
       return res2.data;
     } catch {

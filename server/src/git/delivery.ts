@@ -14,7 +14,12 @@ import {
   runGit,
 } from './exec.js';
 import { assertWorktreeNotQuarantinedForDelivery } from './merge-state.js';
-import { checkGitAncestor, queryRemoteRefExact, verifyWorktreeRestoredTo } from './merge-worktree.js';
+import {
+  checkGitAncestor,
+  detectInProgressGitOperation,
+  queryRemoteRefExact,
+  verifyWorktreeRestoredTo,
+} from './merge-worktree.js';
 import { getGitCommonDir, isSafeBranchName } from './repo.js';
 import { inspectWorktreeDotGit } from './status.js';
 
@@ -185,8 +190,100 @@ export async function commitAndPushWorktree(
     );
   }
 
+  // Check unmerged conflict entries first so users see exact conflicted filenames,
+  // then check in-progress Git operations (MERGE_HEAD / rebase / cherry-pick / revert / bisect)
+  // before any staging, commit, or pre-push rebase runs.
+  const unmergedRes = await runGit(worktreePath, ['ls-files', '-u', '-z'], 10_000);
+  if (unmergedRes.exitCode !== 0) {
+    throw createHttpError(
+      `核验工作区未解决冲突状态失败，已中止自动暂存与提交：${formatGitFailureOutput(unmergedRes) || unmergedRes.stderr}`,
+      409
+    );
+  }
+  if (unmergedRes.stdout) {
+    const conflictFiles = Array.from(
+      new Set(
+        unmergedRes.stdout
+          .split('\0')
+          .map((entry) => entry.split('\t')[1]?.trim() || '')
+          .filter(Boolean)
+      )
+    );
+    if (conflictFiles.length > 0) {
+      const preview = conflictFiles.slice(0, 6).join('、');
+      const suffix = conflictFiles.length > 6 ? ` 等共 ${conflictFiles.length} 个文件` : '';
+      throw createHttpError(
+        `硬护栏拦截：检测到存在尚未解决的 Git 合并冲突（${preview}${suffix}），已中止自动暂存与提交。请先手动解决冲突后再提交。`,
+        409
+      );
+    }
+  }
+
+  const inProgressOp = await detectInProgressGitOperation(worktreePath);
+  if (inProgressOp) {
+    if (inProgressOp.kind === 'error') {
+      throw createHttpError(
+        `提交/推送前无法核验仓库进行中的 Git 操作状态（${inProgressOp.label}），为避免破坏当前工作区现场已中止操作。`,
+        409
+      );
+    }
+    throw createHttpError(
+      `硬护栏拦截：检测到工作目录存在尚未完成的 Git 操作（${inProgressOp.label}），已中止自动暂存与提交。请先在终端或 VS Code 完成或中止该操作后再重试。`,
+      409
+    );
+  }
+
   const logs: string[] = [];
   let committed = false;
+  const branchRef = `refs/heads/${actualBranch}`;
+
+  // Pi P1-05 + R2-P1-06: Run common-dir, in-progress op, and HEAD SHA checks FIRST, then verify
+  // `symbolic-ref -q HEAD` as the VERY LAST check immediately prior to the mutating Git command
+  // so there is no trailing async probe window after verifying the checked-out branch.
+  const assertDeliveryWorktreeStable = async (
+    expectedBranchRef: string,
+    expectedHeadSha: string,
+    phaseLabel: string,
+    allowUnbornHead = false
+  ): Promise<void> => {
+    const curCommon = await getGitCommonDir(worktreePath);
+    if (!curCommon || curCommon !== repoCommonDir) {
+      throw createHttpError(
+        `${phaseLabel}检测到工作目录 Git 仓库上下文已变化，为避免误操作其他仓库已中止操作`,
+        409
+      );
+    }
+    const curInProg = await detectInProgressGitOperation(worktreePath);
+    if (curInProg) {
+      throw createHttpError(
+        `${phaseLabel}检测到未完成的 Git 操作（${curInProg.label}），已中止操作`,
+        409
+      );
+    }
+    const curHead = await runGit(worktreePath, ['rev-parse', '--verify', 'HEAD^{commit}'], 8_000);
+    const curHeadSha = !curHead.executionError && curHead.exitCode === 0 ? curHead.stdout.trim() : '';
+    if (expectedHeadSha) {
+      if (!curHeadSha || curHeadSha !== expectedHeadSha) {
+        throw createHttpError(
+          `${phaseLabel}检测到当前分支 HEAD 已发生变化（期望 ${expectedHeadSha.slice(0, 7)}，实际 ${curHeadSha.slice(0, 7) || '未知'}），已中止操作`,
+          409
+        );
+      }
+    } else if (!allowUnbornHead) {
+      throw createHttpError(
+        `${phaseLabel}缺少预期 HEAD 提交 SHA，已中止操作以防误写其他提交`,
+        409
+      );
+    }
+    const curSym = await runGit(worktreePath, ['symbolic-ref', '-q', 'HEAD'], 8_000);
+    const curSymRef = !curSym.executionError && curSym.exitCode === 0 ? curSym.stdout.trim() : '';
+    if (!curSymRef || curSymRef !== expectedBranchRef) {
+      throw createHttpError(
+        `${phaseLabel}检测到当前分支已变化（期望 ${actualBranch}，实际 ${curSymRef || '游离 HEAD'}），为避免改写其他本地分支已中止操作`,
+        409
+      );
+    }
+  };
 
   const statusRes = await runGit(worktreePath, [
     'status',
@@ -200,30 +297,6 @@ export async function commitAndPushWorktree(
     );
   }
   if (statusRes.stdout.trim()) {
-    const unmergedRes = await runGit(worktreePath, ['ls-files', '-u', '-z'], 10_000);
-    if (unmergedRes.exitCode !== 0) {
-      throw new Error(
-        `核验工作区未解决冲突状态失败，已中止自动暂存与提交：${formatGitFailureOutput(unmergedRes) || unmergedRes.stderr}`
-      );
-    }
-    if (unmergedRes.stdout) {
-      const conflictFiles = Array.from(
-        new Set(
-          unmergedRes.stdout
-            .split('\0')
-            .map((entry) => entry.split('\t')[1]?.trim() || '')
-            .filter(Boolean)
-        )
-      );
-      if (conflictFiles.length > 0) {
-        const preview = conflictFiles.slice(0, 6).join('、');
-        const suffix = conflictFiles.length > 6 ? ` 等共 ${conflictFiles.length} 个文件` : '';
-        throw new Error(
-          `硬护栏拦截：检测到存在尚未解决的 Git 合并冲突（${preview}${suffix}），已中止自动暂存与提交。请先手动解决冲突后再提交。`
-        );
-      }
-    }
-
     const beforeStashRes = await runGit(worktreePath, [
       'stash',
       'list',
@@ -233,13 +306,20 @@ export async function commitAndPushWorktree(
     ]);
     const beforeStashTop = beforeStashRes.exitCode === 0 ? beforeStashRes.stdout.trim() : '';
 
+    await assertDeliveryWorktreeStable(branchRef, headBeforeSha, '暂存改动前', !headBeforeSha);
     const addRes = await runGit(worktreePath, ['add', '-A'], 60_000);
     if (addRes.exitCode !== 0) {
       throw new Error(`git add 失败：${formatGitFailureOutput(addRes) || addRes.stderr}`);
     }
+    const writeTreeRes = await runGit(worktreePath, ['write-tree'], 10_000);
+    const preCommitTreeSha =
+      !writeTreeRes.executionError && writeTreeRes.exitCode === 0
+        ? writeTreeRes.stdout.trim()
+        : '';
 
     // Allow up to 5 minutes for repos with heavy husky pre-commit hooks (typecheck + lint-staged)
     const cleanMessage = commitMessage.trim();
+    await assertDeliveryWorktreeStable(branchRef, headBeforeSha, '执行提交前', !headBeforeSha);
     const commitRes = await runGit(
       worktreePath,
       ['commit', '-m', cleanMessage],
@@ -257,6 +337,7 @@ export async function commitAndPushWorktree(
             'git commit 失败：该仓库 commit-msg 钩子因硬编码 .git/COMMIT_EDITMSG 不兼容 Git Worktree，且当前 Commit Message 不符合 Conventional Commits 格式（如 fix(模块): 说明），请调整提交信息后重试。'
           );
         }
+        await assertDeliveryWorktreeStable(branchRef, headBeforeSha, '兼容重试提交前', !headBeforeSha);
         const retryRes = await runGit(
           worktreePath,
           ['commit', '--no-verify', '-m', cleanMessage],
@@ -281,22 +362,83 @@ export async function commitAndPushWorktree(
             runGit(worktreePath, ['status', '--porcelain']),
             runGit(worktreePath, ['stash', 'list', '-n', '1', '--format=%H %gs']),
           ]);
-          const afterStatus = afterStatusRes.stdout.trim();
+          const afterStatusOk = !afterStatusRes.executionError && afterStatusRes.exitCode === 0;
+          const afterStatus = afterStatusOk ? afterStatusRes.stdout.trim() : '';
           const afterStashTop =
-            afterStashRes.exitCode === 0 ? afterStashRes.stdout.trim() : '';
+            !afterStashRes.executionError && afterStashRes.exitCode === 0
+              ? afterStashRes.stdout.trim()
+              : '';
           if (
+            afterStatusOk &&
             !afterStatus &&
             afterStashTop &&
             afterStashTop !== beforeStashTop &&
             /lint-staged/i.test(afterStashTop)
           ) {
-            const popRes = await runGit(worktreePath, ['stash', 'pop'], 60_000);
-            if (popRes.exitCode === 0) {
+            // R2-P1-06: Cryptographically verify stash ownership BEFORE applying:
+            // 1. Stash first parent (`^1`) MUST match `headBeforeSha`, AND stash index/worktree
+            //    tree (`^2^{tree}` or `^{tree}`) MUST match our exact `preCommitTreeSha` (prevents
+            //    picking up a sibling worktree's stash created on the same base commit!).
+            // 2. Run `assertDeliveryWorktreeStable` AFTER all probe queries, immediately prior to `apply`.
+            // 3. Use exact-OID `git stash apply <oid>` and NEVER call racy `git stash drop stash@{0}`.
+            const newStashSha = afterStashTop.split(/\s+/)[0] || '';
+            let stashProvenOwned = false;
+            if (/^[0-9a-f]{40}$/i.test(newStashSha) && headBeforeSha && preCommitTreeSha) {
+              try {
+                const EMPTY_GIT_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+                const [stashParentRes, stashIdxTreeRes, stashWtTreeRes, stashUntrackedTreeRes] =
+                  await Promise.all([
+                    runGit(worktreePath, ['rev-parse', '--verify', `${newStashSha}^1`], 8_000),
+                    runGit(worktreePath, ['rev-parse', '--verify', `${newStashSha}^2^{tree}`], 8_000),
+                    runGit(worktreePath, ['rev-parse', '--verify', `${newStashSha}^{tree}`], 8_000),
+                    runGit(
+                      worktreePath,
+                      ['rev-parse', '--verify', '--quiet', `${newStashSha}^3^{tree}`],
+                      8_000
+                    ),
+                  ]);
+                const parentMatches =
+                  !stashParentRes.executionError &&
+                  stashParentRes.exitCode === 0 &&
+                  stashParentRes.stdout.trim() === headBeforeSha;
+                const bothTreesMatch =
+                  !stashIdxTreeRes.executionError &&
+                  stashIdxTreeRes.exitCode === 0 &&
+                  stashIdxTreeRes.stdout.trim() === preCommitTreeSha &&
+                  !stashWtTreeRes.executionError &&
+                  stashWtTreeRes.exitCode === 0 &&
+                  stashWtTreeRes.stdout.trim() === preCommitTreeSha;
+                const noExtraUntrackedFiles =
+                  !stashUntrackedTreeRes.executionError &&
+                  !stashUntrackedTreeRes.timedOut &&
+                  (stashUntrackedTreeRes.exitCode === 1 ||
+                    (stashUntrackedTreeRes.exitCode === 0 &&
+                      stashUntrackedTreeRes.stdout.trim() === EMPTY_GIT_TREE_SHA));
+                if (parentMatches && bothTreesMatch && noExtraUntrackedFiles) {
+                  await assertDeliveryWorktreeStable(
+                    branchRef,
+                    headBeforeSha,
+                    '自动还原 lint-staged stash 前',
+                    false
+                  );
+                  stashProvenOwned = true;
+                }
+              } catch {
+                stashProvenOwned = false;
+              }
+            }
+            if (!stashProvenOwned) {
               recoveryNote =
-                '\n\n[工作台安全保护] 检测到 pre-commit (lint-staged) 失败/中断后将改动留在了 git stash，已自动无损还原回工作区，代码未丢失。';
+                `\n\n[工作台安全保护] 检测到 lint-staged 生成了新的 git stash（${afterStashTop}），因无法完全确认与当前工作区快照归属一致未自动恢复，stash 已安全保留，请核对分支后手动恢复。`;
             } else {
-              recoveryNote =
-                `\n\n[工作台安全保护] 检测到改动被 lint-staged 备份在 git stash（${afterStashTop}），自动 pop 未成功，请勿删除 stash，可在终端手动执行 git stash pop 恢复。`;
+              const applyRes = await runGit(worktreePath, ['stash', 'apply', newStashSha], 60_000);
+              if (applyRes.exitCode === 0) {
+                recoveryNote =
+                  '\n\n[工作台安全保护] 检测到 pre-commit (lint-staged) 失败/中断后将改动留在了 git stash，已自动无损还原回工作区，代码未丢失（原 stash 副本亦保留备查）。';
+              } else {
+                recoveryNote =
+                  `\n\n[工作台安全保护] 检测到改动被 lint-staged 备份在 git stash（${afterStashTop}），自动 apply 未成功，stash 已完整保留，请在终端手动执行 git stash apply ${newStashSha.slice(0, 10)} 恢复。`;
+              }
             }
           }
         } catch {
@@ -311,6 +453,20 @@ export async function commitAndPushWorktree(
       committed = true;
       logs.push(redactSecretsInGitText(commitRes.stdout.trim()));
     }
+    // R2-P1-06: Catch post-commit hooks that switch branches even for local-only commits (and early for push)
+    if (committed) {
+      const postCommitSym = await runGit(worktreePath, ['symbolic-ref', '-q', 'HEAD'], 8_000);
+      const postCommitRef =
+        !postCommitSym.executionError && postCommitSym.exitCode === 0
+          ? postCommitSym.stdout.trim()
+          : '';
+      if (!postCommitRef || postCommitRef !== branchRef) {
+        throw createHttpError(
+          `提交完成后检测到当前分支已变化（期望 ${actualBranch}，实际 ${postCommitRef || '游离 HEAD'}），为避免继续向错误分支推送已中止操作`,
+          409
+        );
+      }
+    }
   } else {
     logs.push('工作区无新未提交改动，跳过 git commit');
   }
@@ -321,11 +477,26 @@ export async function commitAndPushWorktree(
   let pushed = false;
   let pushedHeadSha: string | undefined;
   if (shouldPush) {
-    const branchRef = `refs/heads/${actualBranch}`;
+    const preFetchHeadRes = await runGit(worktreePath, ['rev-parse', '--verify', 'HEAD^{commit}'], 8_000);
+    const expectedPreFetchHeadSha =
+      !preFetchHeadRes.executionError && preFetchHeadRes.exitCode === 0
+        ? preFetchHeadRes.stdout.trim()
+        : '';
+    if (!expectedPreFetchHeadSha) {
+      throw createHttpError(
+        `推送前无法读取当前分支 HEAD 提交 SHA（${preFetchHeadRes.executionError || formatGitFailureOutput(preFetchHeadRes) || `exit=${preFetchHeadRes.exitCode}`}），已中止推送以防跳过分支稳定性校验`,
+        409
+      );
+    }
     // Sync remote branch before pushing so direct-mode shared branches (e.g. develop behind origin/develop)
     // automatically rebase cleanly onto latest remote commits without creating noisy merge commits.
     const remoteRef = `refs/remotes/origin/${actualBranch}`;
-    const fetchBeforePush = await runGit(worktreePath, ['fetch', 'origin', actualBranch], 60_000);
+    const fetchBeforePush = await runGit(
+      worktreePath,
+      ['fetch', 'origin', `+${branchRef}:${remoteRef}`],
+      60_000
+    );
+    await assertDeliveryWorktreeStable(branchRef, expectedPreFetchHeadSha, '拉取远端后');
     if (fetchBeforePush.executionError || fetchBeforePush.exitCode !== 0) {
       // Only allow skipping pre-push sync when ls-remote strictly certifies the remote branch does not exist yet
       const remoteProbe = await queryRemoteRefExact(worktreePath, branchRef, 12_000);
@@ -382,6 +553,7 @@ export async function commitAndPushWorktree(
               );
             }
             if (headInRemote === 'yes') {
+              await assertDeliveryWorktreeStable(branchRef, preSyncHeadSha, '快进同步');
               const ffRes = await runGit(
                 worktreePath,
                 ['merge', '--ff-only', '--no-overwrite-ignore', remoteRef],
@@ -413,7 +585,12 @@ export async function commitAndPushWorktree(
               const localMergeCount = Number.parseInt(mergeCountRaw, 10);
 
               if (localMergeCount === 0) {
-                const rebaseRes = await runGit(worktreePath, ['rebase', remoteRef], 60_000);
+                await assertDeliveryWorktreeStable(branchRef, preSyncHeadSha, '自动 rebase');
+                const rebaseRes = await runGit(
+                  worktreePath,
+                  ['-c', 'rebase.updateRefs=false', '-c', 'rebase.autoStash=false', 'rebase', remoteRef],
+                  60_000
+                );
                 if (rebaseRes.executionError || rebaseRes.exitCode !== 0) {
                   await runGit(worktreePath, ['rebase', '--abort'], 30_000);
                   const restored = await verifyWorktreeRestoredTo(
@@ -430,6 +607,7 @@ export async function commitAndPushWorktree(
                 }
                 logs.push(`已自动同步远程 origin/${actualBranch} 最新提交（rebase，无多余 merge commit）`);
               } else {
+                await assertDeliveryWorktreeStable(branchRef, preSyncHeadSha, '自动合并远端');
                 const mergeRes = await runGit(
                   worktreePath,
                   ['merge', '--no-edit', '--no-overwrite-ignore', remoteRef],

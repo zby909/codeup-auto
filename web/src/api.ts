@@ -298,15 +298,39 @@ export const api = {
       `/api/yunxiao/workitems/${encodeURIComponent(workitemId)}/prefs`,
       { method: 'PUT', body: JSON.stringify(payload) }
     ),
-  updateWorkitemStatus: (workitemId: string, statusId: string) =>
+  updateWorkitemStatus: (
+    workitemId: string,
+    statusId: string,
+    expected?: { expectedProfileId?: string; expectedOrgId?: string; expectedUserId?: string }
+  ) =>
     request<{ ok: boolean }>(
       `/api/yunxiao/workitems/${encodeURIComponent(workitemId)}/status`,
-      { method: 'PUT', body: JSON.stringify({ statusId }) }
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          statusId,
+          ...(expected?.expectedProfileId ? { expectedProfileId: expected.expectedProfileId } : {}),
+          ...(expected?.expectedOrgId ? { expectedOrgId: expected.expectedOrgId } : {}),
+          ...(expected?.expectedUserId ? { expectedUserId: expected.expectedUserId } : {}),
+        }),
+      }
     ),
-  postWorkitemComment: (workitemId: string, content: string) =>
+  postWorkitemComment: (
+    workitemId: string,
+    content: string,
+    expected?: { expectedProfileId?: string; expectedOrgId?: string; expectedUserId?: string }
+  ) =>
     request<{ ok: boolean }>(
       `/api/yunxiao/workitems/${encodeURIComponent(workitemId)}/comments`,
-      { method: 'POST', body: JSON.stringify({ content }) }
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          content,
+          ...(expected?.expectedProfileId ? { expectedProfileId: expected.expectedProfileId } : {}),
+          ...(expected?.expectedOrgId ? { expectedOrgId: expected.expectedOrgId } : {}),
+          ...(expected?.expectedUserId ? { expectedUserId: expected.expectedUserId } : {}),
+        }),
+      }
     ),
   createLocalTask: (subject: string, description: string, category: string) =>
     request<{ task: { id: string } }>('/api/yunxiao/local-tasks', {
@@ -518,6 +542,10 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(payload),
       }
+    ),
+  getRunQueue: (runId: string) =>
+    request<{ queue: QueuedFollowupItem[] }>(
+      `/api/runs/${encodeURIComponent(runId)}/queue`
     ),
   enqueueRunFollowup: (
     runId: string,

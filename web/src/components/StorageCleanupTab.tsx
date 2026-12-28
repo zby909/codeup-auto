@@ -48,7 +48,11 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
   const [deletingName, setDeletingName] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [lastResult, setLastResult] = useState<StorageCleanupResult | null>(null);
-  const [manualResult, setManualResult] = useState<{ name: string; freedBytes: number } | null>(null);
+  const [manualResult, setManualResult] = useState<{
+    name: string;
+    freedBytes: number;
+    metadataOnly?: boolean;
+  } | null>(null);
   const [mergeSweepMsg, setMergeSweepMsg] = useState('');
 
   const [optWorktrees, setOptWorktrees] = useState(true);
@@ -92,7 +96,9 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
       canVacuumDb);
 
   const handleCleanup = async () => {
-    if (!overview || cleaning || !hasSelectedAction) return;
+    if (!overview || cleaning || cleaningMergeOrphans || deletingName !== null || !hasSelectedAction) {
+      return;
+    }
     const summaryParts: string[] = [];
     if (optWorktrees && overview.worktrees.cleanableCount > 0) {
       summaryParts.push(
@@ -151,7 +157,7 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
   };
 
   const handleRemoveWorktree = async (item: StorageWorktreeItem) => {
-    if (!item.canManualForceDelete || cleaning || deletingName !== null) return;
+    if (!item.canManualForceDelete || cleaning || cleaningMergeOrphans || deletingName !== null) return;
     const hasUncommittedWarning =
       item.protectionCode === 'dirty' ||
       item.protectionCode === 'waiting_review' ||
@@ -206,12 +212,23 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
         metadataOnly: Boolean(item.metadataOnly),
       });
       setOverview(res.overview);
-      setManualResult({ name: res.name, freedBytes: res.freedBytes });
+      setManualResult({
+        name: res.name,
+        freedBytes: res.freedBytes,
+        metadataOnly: Boolean(item.metadataOnly),
+      });
       if (onCleaned) {
         await onCleaned();
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+      const status = (e as { status?: number })?.status;
+      if (status === 404 || status === 409) {
+        void api
+          .getStorageOverview()
+          .then((fresh) => setOverview(fresh))
+          .catch(() => {});
+      }
     } finally {
       setDeletingName(null);
     }
@@ -278,7 +295,7 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
           </div>
           <button
             type="button"
-            disabled={loading || cleaning || deletingName !== null}
+            disabled={loading || cleaning || cleaningMergeOrphans || deletingName !== null}
             onClick={() => void fetchOverview()}
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white hover:bg-[#F4F4F5] border border-[#E4E4E7] text-[11px] font-medium text-[#111113] cursor-pointer transition disabled:opacity-50"
           >
@@ -356,9 +373,20 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900 flex items-center gap-2 font-medium">
           <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
           <span>
-            已手动清理目录{' '}
-            <code className="font-mono text-[11.5px]">{manualResult.name}</code>，释放{' '}
-            <strong className="font-mono tabular-nums">{formatBytes(manualResult.freedBytes)}</strong>
+            {manualResult.metadataOnly ? (
+              <>
+                已清理残留 Git 元数据{' '}
+                <code className="font-mono text-[11.5px]">{manualResult.name}</code>
+              </>
+            ) : (
+              <>
+                已手动清理目录{' '}
+                <code className="font-mono text-[11.5px]">{manualResult.name}</code>，释放{' '}
+                <strong className="font-mono tabular-nums">
+                  {formatBytes(manualResult.freedBytes)}
+                </strong>
+              </>
+            )}
           </span>
         </div>
       )}
@@ -435,14 +463,16 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
                   {overview.worktreeItems.map((item) => {
                     const isDeletingThis = deletingName === item.name;
                     const statusLabel = formatRunStatusLabel(item.runStatus);
-                    const badgeClass =
-                      item.protectionCode === 'cleanable'
+                    const badgeClass = item.metadataOnly
+                      ? 'bg-amber-50 border-amber-200 text-amber-800'
+                      : item.protectionCode === 'cleanable'
                         ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
                         : !item.canManualForceDelete
                           ? 'bg-[#F4F4F5] border-[#E4E4E7] text-[#52525B]'
                           : 'bg-amber-50 border-amber-200 text-amber-800';
-                    const badgeText =
-                      item.protectionCode === 'cleanable'
+                    const badgeText = item.metadataOnly
+                      ? '元数据残留'
+                      : item.protectionCode === 'cleanable'
                         ? '可自动清理'
                         : !item.canManualForceDelete
                           ? '安全保护'
@@ -486,12 +516,12 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
 
                         <div className="flex items-center gap-2.5 shrink-0">
                           <span className="text-xs font-mono tabular-nums font-medium text-[#171717]">
-                            {formatBytes(item.bytes)}
+                            {item.metadataOnly ? '元数据' : formatBytes(item.bytes)}
                           </span>
                           {item.canManualForceDelete ? (
                             <button
                               type="button"
-                              disabled={cleaning || deletingName !== null}
+                              disabled={cleaning || cleaningMergeOrphans || deletingName !== null}
                               onClick={() => void handleRemoveWorktree(item)}
                               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-rose-50 hover:border-rose-200 hover:text-rose-700 text-[11px] font-medium text-[#52525B] cursor-pointer transition disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap"
                             >
@@ -500,7 +530,13 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
                               ) : (
                                 <Trash2 className="w-3 h-3" />
                               )}
-                              <span>{isDeletingThis ? '清理中...' : '手动清理'}</span>
+                              <span>
+                                {isDeletingThis
+                                  ? '清理中...'
+                                  : item.metadataOnly
+                                    ? '重试清理元数据'
+                                    : '手动清理'}
+                              </span>
                             </button>
                           ) : (
                             <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#F4F4F5] text-[10.5px] text-[#71717A] whitespace-nowrap">
@@ -735,7 +771,7 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
         </div>
         <button
           type="button"
-          disabled={cleaning || deletingName !== null || !hasSelectedAction}
+          disabled={cleaning || cleaningMergeOrphans || deletingName !== null || !hasSelectedAction}
           onClick={() => void handleCleanup()}
           className="btn-jdix-primary px-4 py-2 text-xs disabled:opacity-45"
         >

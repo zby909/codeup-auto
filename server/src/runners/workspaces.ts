@@ -25,6 +25,7 @@ import {
   hasDirtyWorktree,
   inspectGitRepo,
   isSameOrChildPath,
+  matchesRepoIdentityFingerprint,
   runGit,
 } from '../git/service.js';
 import {
@@ -1479,6 +1480,44 @@ export async function computeShouldAutoCompleteRun(
     const wtPath = getEffectiveWorkspacePath(ws);
     if (!wtPath || !fs.existsSync(wtPath)) {
       if (!isSettled) return false;
+      // R2-P1-01: Even when a worktree was cleaned up, fail closed unless we positively verify
+      // the bound branch in the identity-verified main repo either matches `effectiveDeliveredOid`
+      // or has genuinely been deleted (`git rev-parse --verify --quiet` exitCode === 1).
+      if (effectiveStatus !== 'skipped' && ws.branch_name && effectiveDeliveredOid) {
+        const repo = ws.repo_id ? getRepoById(ws.repo_id) : undefined;
+        if (!repo?.local_path || !fs.existsSync(repo.local_path)) {
+          return false;
+        }
+        const expectedFp = ws.repo_common_dir || (ws.role === 'primary' ? run.repo_common_dir : '');
+        if (!expectedFp) {
+          return false;
+        }
+        let repoMatches = false;
+        try {
+          repoMatches = await matchesRepoIdentityFingerprint(expectedFp, repo.local_path);
+        } catch {
+          repoMatches = false;
+        }
+        if (!repoMatches) {
+          return false;
+        }
+        const branchRefRes = await runGit(
+          repo.local_path,
+          ['rev-parse', '--verify', '--quiet', `refs/heads/${ws.branch_name}`],
+          6_000
+        ).catch(() => null);
+        if (!branchRefRes || branchRefRes.executionError || branchRefRes.timedOut) {
+          return false;
+        }
+        if (branchRefRes.exitCode === 0) {
+          if (branchRefRes.stdout.trim() !== effectiveDeliveredOid) {
+            return false;
+          }
+        } else if (branchRefRes.exitCode !== 1) {
+          // Non-1 exit code indicates a Git/repo error rather than a genuinely deleted branch -> fail closed
+          return false;
+        }
+      }
       continue;
     }
     try {

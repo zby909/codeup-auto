@@ -322,6 +322,42 @@ if (!runCols.has('test_executed_at')) {
   }
 }
 
+// R2-P1-02: Atomic schema migration + one-time conservative backfill for `session_has_rotated_secrets`
+// tracked by a completion marker in `settings`, so a crash mid-migration can NEVER leave legacy runs unbackfilled.
+{
+  const migratedMarker = db
+    .prepare(`SELECT value FROM settings WHERE key = 'migration_v0611_rotated_secrets_backfill'`)
+    .get() as { value?: string } | undefined;
+  const needsColumn = !runCols.has('session_has_rotated_secrets');
+  const needsBackfill = needsColumn || migratedMarker?.value !== '1';
+  if (needsBackfill) {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      if (needsColumn) {
+        db.exec(
+          `ALTER TABLE runs ADD COLUMN session_has_rotated_secrets INTEGER NOT NULL DEFAULT 0;`
+        );
+      }
+      db.exec(`
+        UPDATE runs
+        SET session_has_rotated_secrets = 1
+        WHERE session_id != ''
+          AND test_env_id != ''
+          AND test_env_updated_at > 0;
+      `);
+      db.exec(`
+        INSERT INTO settings (key, value)
+        VALUES ('migration_v0611_rotated_secrets_backfill', '1')
+        ON CONFLICT(key) DO UPDATE SET value = '1';
+      `);
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+}
+
 const prefCols = new Set(
   (db.prepare('PRAGMA table_info(workitem_prefs)').all() as Array<{ name: string }>).map(
     (c) => c.name
@@ -929,6 +965,7 @@ export interface RunRecord {
   test_executed_at?: number;
   test_env_snapshot?: string;
   test_env_updated_at?: number;
+  session_has_rotated_secrets?: number;
   retest_of_run_id?: string;
   summary: string;
   error_message: string;
@@ -960,9 +997,9 @@ function insertRunRecordStatement(run: RunRecord): RunRecord {
       user_notes, user_images, user_attachments, runtime_revision, context_revision, verdict_revision,
       synced_user_notes, synced_user_images, synced_user_attachments, synced_yunxiao_state, cross_state,
       repo_common_dir, test_env_id, test_env_name, test_verdict, test_verdict_source,
-      test_executed_at, test_env_snapshot, test_env_updated_at, retest_of_run_id,
+      test_executed_at, test_env_snapshot, test_env_updated_at, session_has_rotated_secrets, retest_of_run_id,
       summary, error_message, mr_url, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     run.id,
     run.workitem_id,
@@ -1004,6 +1041,7 @@ function insertRunRecordStatement(run: RunRecord): RunRecord {
     run.test_executed_at ?? 0,
     run.test_env_snapshot ?? '',
     run.test_env_updated_at ?? 0,
+    run.session_has_rotated_secrets ?? 0,
     run.retest_of_run_id ?? '',
     run.summary,
     run.error_message,
@@ -1532,7 +1570,7 @@ function writeRunUpdateStatement(id: string, next: RunRecord): void {
       synced_user_notes = ?, synced_user_images = ?, synced_user_attachments = ?,
       synced_yunxiao_state = ?, cross_state = ?, repo_common_dir = ?, test_env_id = ?, test_env_name = ?,
       test_verdict = ?, test_verdict_source = ?, test_executed_at = ?, test_env_snapshot = ?,
-      test_env_updated_at = ?, retest_of_run_id = ?,
+      test_env_updated_at = ?, session_has_rotated_secrets = ?, retest_of_run_id = ?,
       summary = ?, error_message = ?, mr_url = ?,
       runner = ?, model = ?, effort = ?, actual_model = ?, actual_effort = ?, last_usage = ?,
       permission_mode = ?, updated_at = ?
@@ -1565,6 +1603,7 @@ function writeRunUpdateStatement(id: string, next: RunRecord): void {
     next.test_executed_at ?? 0,
     next.test_env_snapshot ?? '',
     next.test_env_updated_at ?? 0,
+    next.session_has_rotated_secrets ?? 0,
     next.retest_of_run_id ?? '',
     next.summary,
     next.error_message,

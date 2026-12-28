@@ -647,6 +647,19 @@ yunxiaoRouter.get('/workitems/:workitemId/files/:fileId', async (req, res, next)
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, max-age=300');
 
+    // Pi P2-06: Handle HTTP 416 explicitly — preserve Content-Range, never forward a non-zero
+    // upstream Content-Length when sending an empty body, and cancel the unread upstream stream!
+    if (response.status === 416) {
+      await response.body?.cancel().catch(() => {});
+      const contentRange416 = response.headers.get('content-range');
+      if (contentRange416) {
+        res.setHeader('Content-Range', contentRange416);
+      }
+      res.setHeader('Content-Length', '0');
+      res.status(416).end();
+      return;
+    }
+
     const acceptRanges = response.headers.get('accept-ranges');
     if (acceptRanges) {
       res.setHeader('Accept-Ranges', acceptRanges);
@@ -678,9 +691,9 @@ yunxiaoRouter.get('/workitems/:workitemId/files/:fileId', async (req, res, next)
       );
     }
 
-    res.status(response.status === 206 || response.status === 416 ? response.status : 200);
+    res.status(response.status === 206 ? 206 : 200);
 
-    if (!response.body || response.status === 416) {
+    if (!response.body) {
       res.end();
       return;
     }
@@ -717,10 +730,23 @@ yunxiaoRouter.put('/workitems/:workitemId/status', async (req, res, next) => {
       res.status(400).json({ error: '缺少目标 statusId' });
       return;
     }
+    const expectedProfileId =
+      typeof req.body?.expectedProfileId === 'string' ? req.body.expectedProfileId.trim() : undefined;
+    const expectedOrgId =
+      typeof req.body?.expectedOrgId === 'string' ? req.body.expectedOrgId.trim() : undefined;
+    const expectedUserId =
+      typeof req.body?.expectedUserId === 'string' ? req.body.expectedUserId.trim() : undefined;
+    const isNonRemoteItem =
+      req.params.workitemId.startsWith('local-') || req.params.workitemId.startsWith('mock-');
     const releaseExternalWrite = beginExternalWrite();
     try {
       assertUpdateIdle();
-      await updateWorkitemStatus(req.params.workitemId, statusId);
+      await updateWorkitemStatus(req.params.workitemId, statusId, {
+        ...(expectedProfileId ? { expectedProfileId } : {}),
+        ...(expectedOrgId ? { expectedOrgId } : {}),
+        ...(expectedUserId ? { expectedUserId } : {}),
+        requireExpectedIdentity: !isNonRemoteItem,
+      });
       res.json({ ok: true });
     } finally {
       releaseExternalWrite();
@@ -741,10 +767,23 @@ yunxiaoRouter.post('/workitems/:workitemId/comments', async (req, res, next) => 
       res.status(400).json({ error: '评论内容不能为空' });
       return;
     }
+    const expectedProfileId =
+      typeof req.body?.expectedProfileId === 'string' ? req.body.expectedProfileId.trim() : undefined;
+    const expectedOrgId =
+      typeof req.body?.expectedOrgId === 'string' ? req.body.expectedOrgId.trim() : undefined;
+    const expectedUserId =
+      typeof req.body?.expectedUserId === 'string' ? req.body.expectedUserId.trim() : undefined;
+    const isNonRemoteItem =
+      req.params.workitemId.startsWith('local-') || req.params.workitemId.startsWith('mock-');
     const releaseExternalWrite = beginExternalWrite();
     try {
       assertUpdateIdle();
-      const result = await postWorkitemComment(req.params.workitemId, content);
+      const result = await postWorkitemComment(req.params.workitemId, content, {
+        ...(expectedProfileId ? { expectedProfileId } : {}),
+        ...(expectedOrgId ? { expectedOrgId } : {}),
+        ...(expectedUserId ? { expectedUserId } : {}),
+        requireExpectedIdentity: !isNonRemoteItem,
+      });
       res.json({ ok: true, result });
     } finally {
       releaseExternalWrite();

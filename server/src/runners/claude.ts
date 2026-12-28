@@ -13,7 +13,7 @@ import { readClaudeConfigDefaults } from './models.js';
 import type { RunnerExecutionParams, RunningHandle } from './types.js';
 
 const CLAUDE_WORKSPACE_TOOLS =
-  'Read,Glob,Grep,Edit,Write,MultiEdit,NotebookEdit,Bash,LS,WebFetch,WebSearch';
+  'Read,Glob,Grep,Edit,Write,MultiEdit,NotebookEdit,Bash,PowerShell,LS,WebFetch,WebSearch,mcp__*';
 const CLAUDE_READONLY_DISALLOWED_TOOLS = 'Edit,Write,MultiEdit,NotebookEdit,Bash,PowerShell';
 const CLAUDE_REVIEW_VERIFY_ALLOWED_TOOLS =
   'Read,Glob,Grep,LS,Bash,PowerShell,WebFetch,WebSearch,mcp__*';
@@ -277,6 +277,8 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
   let sessionReported = false;
   let streamingAcc = '';
   const seenToolIds = new Set<string>();
+  const toolNameById = new Map<string, string>();
+  const seenToolResultIds = new Set<string>();
   const seenAssistantBlockKeys = new Set<string>();
   let lastAnonymousThinking = '';
   let lastAnonymousText = '';
@@ -380,9 +382,10 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
           if (toolId && seenToolIds.has(toolId)) continue;
           if (toolId) seenToolIds.add(toolId);
           const toolName = String(b.name || 'Tool');
+          if (toolId) toolNameById.set(toolId, toolName);
           const redact = params.redactText || ((s: string) => s);
           const target = summarizeClaudeToolInput(toolName, b.input, redact);
-          const isCmd = toolName === 'Bash';
+          const isCmd = toolName === 'Bash' || toolName === 'PowerShell';
           params.onEvent({
             kind: isCmd ? 'command' : 'tool_call',
             title: isCmd
@@ -419,6 +422,52 @@ export function startClaudeRun(params: RunnerExecutionParams): RunningHandle {
             content: text,
           });
         }
+      }
+      return;
+    }
+
+    if (type === 'user') {
+      const msg = (ev.message || {}) as Record<string, unknown>;
+      const blocks = Array.isArray(msg.content) ? msg.content : [];
+      const redact = params.redactText || ((s: string) => s);
+      for (const rawBlock of blocks) {
+        if (!rawBlock || typeof rawBlock !== 'object') continue;
+        const b = rawBlock as Record<string, unknown>;
+        if (String(b.type || '') !== 'tool_result') continue;
+        const toolUseId = typeof b.tool_use_id === 'string' ? b.tool_use_id.trim() : '';
+        if (toolUseId && seenToolResultIds.has(toolUseId)) continue;
+        if (toolUseId) seenToolResultIds.add(toolUseId);
+        const toolName = (toolUseId && toolNameById.get(toolUseId)) || 'Tool';
+        const isError = Boolean(b.is_error);
+        let rawContent = '';
+        if (typeof b.content === 'string') {
+          rawContent = b.content;
+        } else if (Array.isArray(b.content)) {
+          rawContent = b.content
+            .map((part) => {
+              if (typeof part === 'string') return part;
+              if (part && typeof part === 'object') {
+                const rec = part as Record<string, unknown>;
+                if (typeof rec.text === 'string') return rec.text;
+              }
+              return '';
+            })
+            .filter(Boolean)
+            .join('\n');
+        } else if (b.content && typeof b.content === 'object') {
+          rawContent = JSON.stringify(b.content);
+        }
+        const safeText = redact(rawContent).slice(0, 3000);
+        params.onEvent({
+          kind: 'tool_result',
+          title: `${toolName} ${isError ? '失败' : '完成'}`,
+          content: safeText,
+          meta: {
+            toolName,
+            ...(toolUseId ? { toolUseId } : {}),
+            isToolError: isError,
+          },
+        });
       }
       return;
     }

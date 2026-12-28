@@ -109,8 +109,11 @@ export interface YunxiaoWorkitemDetail extends YunxiaoWorkitemSummary {
   descriptionHtml?: string;
   images: YunxiaoImageRef[];
   comments: YunxiaoComment[];
+  commentsLoadFailed?: boolean;
+  commentsPartial?: boolean;
   activities?: YunxiaoActivity[];
   attachments: YunxiaoAttachment[];
+  attachmentsLoadFailed?: boolean;
   workflowStatuses: YunxiaoWorkflowStatus[];
   // Optional structured fields populated when this item originates from Testhub
   isTestcase?: boolean;

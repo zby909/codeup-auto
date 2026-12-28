@@ -626,8 +626,10 @@ export default function App() {
   runQueueRef.current = runQueue;
   const optimisticHiddenQueueIdsRef = useRef<Map<string, Set<string>>>(new Map());
   const latestQueueSnapshotRef = useRef<{ runId: string; queue: QueuedFollowupItem[] } | null>(null);
+  const idleQueueFetchSeqRef = useRef(0);
 
   const applyServerQueue = useCallback((runId: string, incoming: QueuedFollowupItem[]) => {
+    idleQueueFetchSeqRef.current += 1;
     latestQueueSnapshotRef.current = { runId, queue: incoming };
     const hidden = optimisticHiddenQueueIdsRef.current.get(runId);
     if (!hidden || hidden.size === 0) {
@@ -1802,6 +1804,26 @@ export default function App() {
         // or reports unknown active runs — even if the new instance has 0 active runs!
         if (hasConnectedOnce || hasUnknownActive || helloInstanceOutcome === 'switched') {
           void refreshAllRuns({ timeoutMs: 8_000 });
+          // Pi P2-04: On global SSE reconnect, also reconcile queue for an idle viewed run so
+          // queue deletions made in another tab while disconnected are never missed.
+          const curIdleRunId = activeRunIdRef.current;
+          if (curIdleRunId && prevStreamingRunIdRef.current !== curIdleRunId) {
+            const reqSeq = ++idleQueueFetchSeqRef.current;
+            const snapBefore = latestQueueSnapshotRef.current;
+            void api
+              .getRunQueue(curIdleRunId)
+              .then((res) => {
+                if (
+                  reqSeq === idleQueueFetchSeqRef.current &&
+                  activeRunIdRef.current === curIdleRunId &&
+                  latestQueueSnapshotRef.current === snapBefore &&
+                  Array.isArray(res.queue)
+                ) {
+                  applyServerQueue(curIdleRunId, res.queue);
+                }
+              })
+              .catch(() => {});
+          }
         }
         hasConnectedOnce = true;
       } catch {
@@ -1910,8 +1932,41 @@ export default function App() {
         // ignore parse error
       }
     });
+    es.addEventListener('queue_changed', (e) => {
+      try {
+        lastSuccessfulSyncPerfMsRef.current = performance.now();
+        if (serverSyncDegradedRef.current) setServerSyncDegraded(false);
+        const data = JSON.parse((e as MessageEvent).data) as { runId?: string };
+        const changedRunId = typeof data?.runId === 'string' ? data.runId : '';
+        if (
+          changedRunId &&
+          activeRunIdRef.current === changedRunId &&
+          prevStreamingRunIdRef.current !== changedRunId
+        ) {
+          // Pi P2-04: Monotonic sequence + snapshot guard prevents out-of-order GET /queue responses
+          // from overwriting newer cross-tab queue mutations.
+          const reqSeq = ++idleQueueFetchSeqRef.current;
+          const snapBefore = latestQueueSnapshotRef.current;
+          void api
+            .getRunQueue(changedRunId)
+            .then((res) => {
+              if (
+                reqSeq === idleQueueFetchSeqRef.current &&
+                activeRunIdRef.current === changedRunId &&
+                latestQueueSnapshotRef.current === snapBefore &&
+                Array.isArray(res.queue)
+              ) {
+                applyServerQueue(changedRunId, res.queue);
+              }
+            })
+            .catch(() => {});
+        }
+      } catch {
+        // ignore parse error
+      }
+    });
     return () => es.close();
-  }, [mergeIncomingRun, observeRunStatus, observeServerInstanceId, refreshAllRuns]);
+  }, [applyServerQueue, mergeIncomingRun, observeRunStatus, observeServerInstanceId, refreshAllRuns]);
 
   // Safety net for throttled/slept tabs: re-check background runs & notification permission on tab wake-up
   useEffect(() => {
@@ -1945,7 +2000,17 @@ export default function App() {
       return;
     }
     let lastSyncDispatchMono = performance.now();
-    recomputeStalledRuns(allRunsRef.current, serverSyncDegradedRef.current);
+    // Frontend P2-7: When transitioning from idle (0 running) to running after >90s of quiet,
+    // trigger a fresh calibration instead of immediately flagging serverSyncDegraded on an old idle timestamp.
+    const syncAgeMs =
+      lastSuccessfulSyncPerfMsRef.current > 0
+        ? lastSyncDispatchMono - lastSuccessfulSyncPerfMsRef.current
+        : 0;
+    if (syncAgeMs >= RUN_SYNC_STALE_MS) {
+      void refreshAllRuns({ timeoutMs: 8_000 });
+    } else {
+      recomputeStalledRuns(allRunsRef.current, serverSyncDegradedRef.current);
+    }
     const tickTimer = setInterval(() => {
       const nowMono = performance.now();
       const isVisible = document.visibilityState === 'visible';
@@ -2300,6 +2365,8 @@ export default function App() {
 
   const syncRunSnapshotToLists = useCallback(
     (incoming: RunRecord, opts?: { authoritativeSnapshot?: boolean }): RunRecord | null => {
+      lastSuccessfulSyncPerfMsRef.current = performance.now();
+      if (serverSyncDegradedRef.current) setServerSyncDegraded(false);
       const updated = mergeIncomingRun(incoming, {
         recordObserved: true,
         authoritativeSnapshot: opts?.authoritativeSnapshot,
@@ -2366,6 +2433,7 @@ export default function App() {
       resyncPendingRef.current.delete(reqRunId);
       try {
         const queueBeforeFetch = latestQueueSnapshotRef.current;
+        const queueSeqBeforeFetch = idleQueueFetchSeqRef.current;
         const runReqEpoch = serverInstanceTrackerRef.current.epoch;
         const res = await api.getRun(reqRunId);
         const runInstanceOutcome = observeServerInstanceId(
@@ -2397,8 +2465,12 @@ export default function App() {
         setRunLoadError('');
         setLoadingActiveRun(false);
         setServerCrossCheckpoint({ runId: mergedRun.id, cp: res.crossCheckpoint ?? null });
-        // A slow detail request may predate a queue update or a completed run-now request.
-        if (latestQueueSnapshotRef.current === queueBeforeFetch) {
+        // R2-P2-04: A slow detail request may predate a newer `queue_changed` GET or mutation —
+        // check BOTH snapshot identity AND monotonic queue fetch sequence before writing queue!
+        if (
+          latestQueueSnapshotRef.current === queueBeforeFetch &&
+          idleQueueFetchSeqRef.current === queueSeqBeforeFetch
+        ) {
           applyServerQueue(reqRunId, Array.isArray(res.queue) ? res.queue : []);
         }
         if (mergedRun.status !== 'running') {
@@ -3409,11 +3481,25 @@ export default function App() {
   const handleStatusChange = async (newStatusId: string) => {
     if (!detail || !newStatusId) return;
     const targetWid = detail.id;
+    const isRealYunxiaoItem = !detail.isLocal && !targetWid.startsWith('local-');
+    if (
+      isRealYunxiaoItem &&
+      (!identity || (identity.mode !== 'mock' && (!identity.user?.id || !identity.orgId)))
+    ) {
+      setBannerError('云效账号身份信息尚未加载完成，无法校验操作人归属，请稍候刷新页面后再试');
+      return;
+    }
+    const expectedContext = {
+      expectedProfileId:
+        identity?.mode === 'mock' ? 'mock' : identity?.profileId || undefined,
+      expectedOrgId: identity?.orgId || undefined,
+      expectedUserId: identity?.user?.id || undefined,
+    };
     if (updatingStatusIdsRef.current.has(targetWid)) return;
     updatingStatusIdsRef.current.add(targetWid);
     setUpdatingStatusIds(Array.from(updatingStatusIdsRef.current));
     try {
-      await api.updateWorkitemStatus(targetWid, newStatusId);
+      await api.updateWorkitemStatus(targetWid, newStatusId, expectedContext);
       if (selectedWorkitemIdRef.current === targetWid) {
         await loadWorkitemDetail(targetWid);
       }
@@ -3431,12 +3517,25 @@ export default function App() {
   const handlePostComment = useCallback(
     async (targetWorkitemId: string, content: string) => {
       if (!targetWorkitemId) return;
-      await api.postWorkitemComment(targetWorkitemId, content);
+      const isRealYunxiaoItem = !targetWorkitemId.startsWith('local-');
+      if (
+        isRealYunxiaoItem &&
+        (!identity || (identity.mode !== 'mock' && (!identity.user?.id || !identity.orgId)))
+      ) {
+        throw new Error('云效账号身份信息尚未加载完成，无法校验操作人归属，请稍候刷新页面后再试');
+      }
+      const expectedContext = {
+        expectedProfileId:
+          identity?.mode === 'mock' ? 'mock' : identity?.profileId || undefined,
+        expectedOrgId: identity?.orgId || undefined,
+        expectedUserId: identity?.user?.id || undefined,
+      };
+      await api.postWorkitemComment(targetWorkitemId, content, expectedContext);
       if (selectedWorkitemIdRef.current === targetWorkitemId) {
         await loadWorkitemDetail(targetWorkitemId);
       }
     },
-    [loadWorkitemDetail]
+    [identity, loadWorkitemDetail]
   );
 
   const handleContinueRun = useCallback(
@@ -5610,6 +5709,12 @@ export default function App() {
                         repos={repos}
                         workitem={detail}
                         workitemPrefs={workitemPrefs}
+                        yunxiaoProfileId={
+                          identity?.mode === 'mock' ? 'mock' : identity?.profileId || undefined
+                        }
+                        yunxiaoOrgId={identity?.orgId || undefined}
+                        yunxiaoUserId={identity?.user?.id || undefined}
+                        missingWorkspaceIds={activeRunMissingWorkspaceIds}
                         events={runEvents}
                         crossStreamingLabel={
                           streamingDelta?.crossSessionId
@@ -5692,6 +5797,7 @@ export default function App() {
         runs={allRuns}
         repos={repos}
         activeRunId={activeRunId}
+        stalledByRunId={stalledByRunId}
         onClose={handleCloseRunsDrawer}
         onRefresh={handleRefreshRunsDrawer}
         onSelectRun={handleSelectRunFromDrawer}

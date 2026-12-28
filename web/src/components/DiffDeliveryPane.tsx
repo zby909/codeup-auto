@@ -39,7 +39,7 @@ import { api } from '../api';
 import { copyTextSafe } from '../utils/clipboard';
 import { confirmDialog } from './ConfirmDialogHost';
 import { ImageLightbox } from './ImageLightbox';
-import { MarkdownView } from './MarkdownView';
+import { MarkdownView, extractPreviewImagesFromMarkdown } from './MarkdownView';
 import {
   buildMergeResultState,
   clearRunDeliveryDraft,
@@ -95,6 +95,10 @@ interface DiffDeliveryPaneProps {
   repos?: RepoRecord[];
   workitem: WorkitemDetail;
   workitemPrefs: WorkitemPrefs | null;
+  yunxiaoProfileId?: string;
+  yunxiaoOrgId?: string;
+  yunxiaoUserId?: string;
+  missingWorkspaceIds?: string[];
   events: RunEventRecord[];
   crossStreamingLabel: string | null;
   crossCheckpoint?: CrossReviewCheckpoint | null;
@@ -122,6 +126,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   repos = [],
   workitem,
   workitemPrefs,
+  yunxiaoProfileId,
+  yunxiaoOrgId,
+  yunxiaoUserId,
+  missingWorkspaceIds = [],
   events,
   crossStreamingLabel,
   crossCheckpoint = null,
@@ -148,7 +156,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const [aggregatedDiffFingerprint, setAggregatedDiffFingerprint] = useState('');
   const [aggregatedFpStatus, setAggregatedFpStatus] = useState<'idle' | 'checking' | 'ready' | 'error'>('idle');
   const [previewImg, setPreviewImg] = useState<string | null>(null);
-  const [openingTarget, setOpeningTarget] = useState<OpenWorktreeTarget | null>(null);
+  const [openingTargetState, setOpeningTargetState] = useState<{
+    runId: string;
+    target: OpenWorktreeTarget;
+  } | null>(null);
+  const openingTarget =
+    run && openingTargetState?.runId === run.id ? openingTargetState.target : null;
   const [revertingPath, setRevertingPath] = useState<string | null>(null);
 
   const boundWorkspaces = useMemo(() => run?.workspaces || [], [run?.workspaces]);
@@ -234,11 +247,23 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const [copiedReview, setCopiedReview] = useState(false);
   const [sendingFix, setSendingFix] = useState(false);
   const [showReviewPreview, setShowReviewPreview] = useState(false);
+  const [markingCompleteRunId, setMarkingCompleteRunId] = useState<string | null>(null);
+  const isMarkingComplete = Boolean(run?.id && markingCompleteRunId === run.id);
   const reviewPromptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingReviewPromptRef = useRef<{ wid: string; val: string } | null>(null);
+  const lastFlushedReviewPromptRef = useRef<{ wid: string; val: string } | null>(null);
   const onSaveReviewPrefsRef = useRef(onSaveReviewPrefs);
   onSaveReviewPrefsRef.current = onSaveReviewPrefs;
   const hydratedHistoryRunRef = useRef<string>('');
+
+  // Clear flushed cache once parent props catch up or workitem changes
+  useEffect(() => {
+    const flushed = lastFlushedReviewPromptRef.current;
+    if (!flushed) return;
+    if (flushed.wid !== workitem.id || (workitemPrefs?.review_custom_prompt ?? '') === flushed.val) {
+      lastFlushedReviewPromptRef.current = null;
+    }
+  }, [workitem.id, workitemPrefs?.review_custom_prompt]);
 
   // Flush any pending review prompt edit on unmount, workitem switch, OR run switch so rapid switching never reverts text
   useEffect(() => {
@@ -250,6 +275,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       if (pendingReviewPromptRef.current) {
         const { wid, val } = pendingReviewPromptRef.current;
         pendingReviewPromptRef.current = null;
+        lastFlushedReviewPromptRef.current = { wid, val };
         onSaveReviewPrefsRef.current(wid, { review_custom_prompt: val });
       }
     };
@@ -587,7 +613,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       setReviewCustomPrompt(
         pendingReviewPromptRef.current?.wid === workitem.id
           ? pendingReviewPromptRef.current.val
-          : workitemPrefs?.review_custom_prompt || ''
+          : lastFlushedReviewPromptRef.current?.wid === workitem.id
+            ? lastFlushedReviewPromptRef.current.val
+            : workitemPrefs?.review_custom_prompt || ''
       );
       setReviewScope(crossCheckpoint?.reviewScope === 'uncommitted' ? 'uncommitted' : 'full');
       setReviewExecOverride(null);
@@ -1459,8 +1487,21 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       const doneNotes: string[] = [];
       let postedCommentText = lastPostedComment;
       let didPostComment = commentSynced;
+      const expectedContext = {
+        expectedProfileId: yunxiaoProfileId,
+        expectedOrgId: yunxiaoOrgId,
+        expectedUserId: yunxiaoUserId,
+      };
+      if (
+        !workitem.isLocal &&
+        (shouldPostComment || Boolean(nextStatusId)) &&
+        yunxiaoProfileId !== 'mock' &&
+        (!yunxiaoUserId || !yunxiaoOrgId)
+      ) {
+        throw new Error('云效账号身份信息尚未加载完成，无法校验操作人归属，请稍候刷新页面后再试');
+      }
       if (shouldPostComment) {
-        await api.postWorkitemComment(targetWorkitemId, trimmedComment);
+        await api.postWorkitemComment(targetWorkitemId, trimmedComment, expectedContext);
         didPostComment = true;
         postedCommentText = trimmedComment;
         doneNotes.push('已发表云效评论');
@@ -1471,7 +1512,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         });
       }
       if (nextStatusId && !workitem.isLocal) {
-        await api.updateWorkitemStatus(targetWorkitemId, nextStatusId);
+        await api.updateWorkitemStatus(targetWorkitemId, nextStatusId, expectedContext);
         doneNotes.push('已更新云效任务状态');
       }
       patchRunDeliveryState(requestRunId, {
@@ -1545,22 +1586,23 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   const handleMarkCompleted = async () => {
     const requestRunId = run.id;
     const requestKey = deliveryKey;
-    patchRunDeliveryState(requestKey, { submitting: 'complete', feedback: null });
+    setMarkingCompleteRunId(requestRunId);
+    patchRunDeliveryState(requestKey, { feedback: null });
     try {
       await api.completeRun(requestRunId);
       patchRunDeliveryState(requestKey, {
         feedback: { type: 'ok', text: '已标记本轮任务为已完成' },
-        submitting: null,
       });
       await onRunUpdated();
     } catch (e) {
       patchRunDeliveryState(requestKey, {
         feedback: { type: 'err', text: e instanceof Error ? e.message : String(e) },
-        submitting: null,
       });
       if ((e as { status?: number })?.status === 409) {
         void onRunUpdated();
       }
+    } finally {
+      setMarkingCompleteRunId((prev) => (prev === requestRunId ? null : prev));
     }
   };
 
@@ -1623,7 +1665,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     const requestRunId = run.id;
     const requestWsId =
       target === 'vscode' && isMultiWorkspace ? undefined : effectiveWorkspaceId || undefined;
-    setOpeningTarget(target);
+    setOpeningTargetState({ runId: requestRunId, target });
     setFeedback(null);
     try {
       const res = await api.openRunWorktree(requestRunId, target, requestWsId);
@@ -1643,9 +1685,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       if (activeRunIdRef.current !== requestRunId) return;
       setFeedback({ type: 'err', text: e instanceof Error ? e.message : String(e) });
     } finally {
-      if (activeRunIdRef.current === requestRunId) {
-        setOpeningTarget(null);
-      }
+      setOpeningTargetState((prev) => (prev?.runId === requestRunId ? null : prev));
     }
   };
 
@@ -1657,12 +1697,14 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     }
     if (immediate) {
       pendingReviewPromptRef.current = null;
+      lastFlushedReviewPromptRef.current = { wid, val };
       onSaveReviewPrefs(wid, { review_custom_prompt: val });
     } else {
       pendingReviewPromptRef.current = { wid, val };
       reviewPromptTimerRef.current = setTimeout(() => {
         reviewPromptTimerRef.current = null;
         pendingReviewPromptRef.current = null;
+        lastFlushedReviewPromptRef.current = { wid, val };
         onSaveReviewPrefsRef.current(wid, { review_custom_prompt: val });
       }, 350);
     }
@@ -1678,6 +1720,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       reviewPromptTimerRef.current = null;
     }
     pendingReviewPromptRef.current = null;
+    lastFlushedReviewPromptRef.current = { wid: workitem.id, val: reviewCustomPrompt };
     onSaveReviewPrefs(workitem.id, {
       review_runner: reviewRunner,
       review_model: reviewModel,
@@ -2341,18 +2384,18 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
             <button
               type="button"
               disabled={
-                submitting === 'complete' || run.status === 'running' || run.status === 'queued'
+                isMarkingComplete || run.status === 'running' || run.status === 'queued'
               }
               onClick={() => void handleMarkCompleted()}
               className="inline-flex items-center gap-1 h-6 px-2 rounded border border-[var(--success-border)] bg-[var(--success-soft)] hover:brightness-95 text-[11px] font-medium text-[var(--success)] disabled:opacity-40 cursor-pointer transition"
               title="若已在终端或 VS Code 手动提交代码，可一键标记本轮为已完成"
             >
-              {submitting === 'complete' ? (
+              {isMarkingComplete ? (
                 <Loader2 className="w-3 h-3 animate-spin" />
               ) : (
                 <CheckCircle2 className="w-3 h-3" />
               )}
-              <span>{submitting === 'complete' ? '标记中...' : '标记完成'}</span>
+              <span>{isMarkingComplete ? '标记中...' : '标记完成'}</span>
             </button>
           )}
 
@@ -3712,7 +3755,19 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                     type="button"
                     disabled={
                       startingReview ||
-                      (!activeWorktreePath && !run.worktree_path) ||
+                      !(isMultiGit
+                        ? aggregatedFpStatus !== 'checking' &&
+                          aggregatedFpStatus !== 'error' &&
+                          workspaceDiffSummaries.length > 0 &&
+                          writableGitWorkspaces.every((w) => {
+                            if (missingWorkspaceIds.includes(w.id)) return false;
+                            const s = workspaceDiffSummaries.find((x) => x.workspaceId === w.id);
+                            return Boolean(s && s.exists);
+                          })
+                        : Boolean(activeWorktreePath || run.worktree_path) &&
+                          diff?.exists === true &&
+                          (!effectiveWorkspaceId ||
+                            !missingWorkspaceIds.includes(effectiveWorkspaceId))) ||
                       (!diff && workspaceDiffSummaries.length === 0) ||
                       reviewScopeFileCount === 0 ||
                       run.status === 'running'
@@ -3883,41 +3938,67 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
                         {!isCrossRunning &&
                           crossCheckpoint &&
                           !crossCheckpoint.integrityViolation &&
-                          onResumeCrossReview && (
-                          <button
-                            type="button"
-                            disabled={startingReview || run.status === 'running'}
-                            onClick={async () => {
-                              const requestRunId = run.id;
-                              setStartingReview(true);
-                              setFeedback(null);
-                              try {
-                                await onResumeCrossReview();
-                                if (activeRunIdRef.current !== requestRunId) return;
-                                onGoToStream();
-                              } catch (e) {
-                                if (activeRunIdRef.current === requestRunId) {
-                                  setFeedback({
-                                    type: 'err',
-                                    text: e instanceof Error ? e.message : String(e),
-                                  });
+                          onResumeCrossReview && (() => {
+                            const canResumeAllWritableGit = isMultiGit
+                              ? aggregatedFpStatus !== 'checking' &&
+                                aggregatedFpStatus !== 'error' &&
+                                workspaceDiffSummaries.length > 0 &&
+                                writableGitWorkspaces.every((w) => {
+                                  if (missingWorkspaceIds.includes(w.id)) return false;
+                                  const s = workspaceDiffSummaries.find(
+                                    (x) => x.workspaceId === w.id
+                                  );
+                                  return Boolean(s && s.exists);
+                                })
+                              : Boolean(activeWorktreePath || run.worktree_path) &&
+                                diff?.exists === true &&
+                                (!effectiveWorkspaceId ||
+                                  !missingWorkspaceIds.includes(effectiveWorkspaceId));
+                            return (
+                              <button
+                                type="button"
+                                disabled={
+                                  startingReview ||
+                                  run.status === 'running' ||
+                                  !canResumeAllWritableGit
                                 }
-                              } finally {
-                                if (activeRunIdRef.current === requestRunId) {
-                                  setStartingReview(false);
+                                title={
+                                  !canResumeAllWritableGit
+                                    ? '部分可写工作区目录已缺失，请先恢复缺失的 Worktree 后再断点续跑'
+                                    : undefined
                                 }
-                              }
-                            }}
-                            className="btn-primary h-7 px-2.5 text-[11px]"
-                          >
-                            {startingReview ? (
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                            ) : (
-                              <Play className="w-3 h-3 fill-current" />
-                            )}
-                            <span>断点续跑 R{crossCheckpoint.pass}</span>
-                          </button>
-                        )}
+                                onClick={async () => {
+                                  const requestRunId = run.id;
+                                  setStartingReview(true);
+                                  setFeedback(null);
+                                  try {
+                                    await onResumeCrossReview();
+                                    if (activeRunIdRef.current !== requestRunId) return;
+                                    onGoToStream();
+                                  } catch (e) {
+                                    if (activeRunIdRef.current === requestRunId) {
+                                      setFeedback({
+                                        type: 'err',
+                                        text: e instanceof Error ? e.message : String(e),
+                                      });
+                                    }
+                                  } finally {
+                                    if (activeRunIdRef.current === requestRunId) {
+                                      setStartingReview(false);
+                                    }
+                                  }
+                                }}
+                                className="btn-primary h-7 px-2.5 text-[11px]"
+                              >
+                                {startingReview ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Play className="w-3 h-3 fill-current" />
+                                )}
+                                <span>断点续跑 R{crossCheckpoint.pass}</span>
+                              </button>
+                            );
+                          })()}
 
                         <button
                           type="button"
@@ -4003,7 +4084,15 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         </div>
       </div>
 
-      <ImageLightbox src={previewImg} onClose={() => setPreviewImg(null)} />
+      <ImageLightbox
+        src={previewImg}
+        items={
+          previewImg && crossSummary.latestReviewerMarkdown
+            ? extractPreviewImagesFromMarkdown(crossSummary.latestReviewerMarkdown, run.id)
+            : []
+        }
+        onClose={() => setPreviewImg(null)}
+      />
     </div>
   );
 });

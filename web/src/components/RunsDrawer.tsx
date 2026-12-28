@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
   Code2,
@@ -16,12 +17,19 @@ import {
 import { api } from '../api';
 import { confirmDialog } from './ConfirmDialogHost';
 import { SCRATCH_REPO_ID, type RepoRecord, type RunRecord } from '../types';
+import {
+  formatSilentBadgeShort,
+  formatSilentDurationZh,
+  RUN_STALL_WARN_MS,
+  type StalledRunInfo,
+} from '../utils/runStall';
 
 interface RunsDrawerProps {
   open: boolean;
   runs: RunRecord[];
   repos: RepoRecord[];
   activeRunId: string | null;
+  stalledByRunId?: Record<string, StalledRunInfo>;
   onClose: () => void;
   onRefresh: () => Promise<void>;
   onSelectRun: (run: RunRecord, tab: 'stream' | 'diff') => void;
@@ -86,6 +94,7 @@ export function RunsDrawer({
   runs,
   repos,
   activeRunId,
+  stalledByRunId,
   onClose,
   onRefresh,
   onSelectRun,
@@ -486,6 +495,8 @@ export function RunsDrawer({
                 : primaryRepoName;
               const isCurrent = run.id === activeRunId;
               const isBusy = busyId === run.id;
+              const stallInfo = run.status === 'running' ? stalledByRunId?.[run.id] : undefined;
+              const isStalled = Boolean(stallInfo && stallInfo.silentMs >= RUN_STALL_WARN_MS);
 
               return (
                 <div
@@ -514,6 +525,15 @@ export function RunsDrawer({
                           {run.status === 'failed' && <XCircle className="w-2.5 h-2.5" />}
                           <span>{st.label}</span>
                         </span>
+                        {isStalled && stallInfo && (
+                          <span
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-800 text-[10px] font-medium tabular-nums"
+                            title={`已连续 ${formatSilentDurationZh(stallInfo.silentMs)} 无新输出${stallInfo.lastEventTitle ? `（最后动态：${stallInfo.lastEventTitle}）` : ''}`}
+                          >
+                            <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                            <span>静默 {formatSilentBadgeShort(stallInfo.silentMs)}</span>
+                          </span>
+                        )}
                         <span className="text-[10.5px] text-[var(--ink-muted)] font-mono">
                           {run.mode === 'plan' ? 'Plan' : 'Execute'}
                         </span>

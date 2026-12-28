@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { ROOT_DIR } from '../config.js';
+import { DATA_DIR, DB_PATH, normalizePathForCompare, ROOT_DIR } from '../config.js';
 import {
   killChildProcessTree,
   resolveCliSpawnSpec,
@@ -233,21 +233,58 @@ function readReleaseMeta(): ReleaseMetaFile {
 }
 
 function runGitSyncQuiet(args: string[]): string {
+  const res = runGitSyncChecked(args);
+  return res.ok ? res.stdout : '';
+}
+
+export function runGitSyncChecked(
+  args: string[],
+  cwd = ROOT_DIR
+): { ok: boolean; stdout: string; stderr: string; exitCode: number | null; error?: string } {
   try {
     const res = spawnSync('git', args, {
-      cwd: ROOT_DIR,
+      cwd,
       encoding: 'utf8',
       windowsHide: true,
-      timeout: 5_000,
+      timeout: 8_000,
       env: getUpdaterChildEnv(),
     });
-    if (res.status === 0 && res.stdout) {
-      return res.stdout.trim();
+    const stdout = typeof res.stdout === 'string' ? res.stdout.trim() : '';
+    const stderr = typeof res.stderr === 'string' ? res.stderr.trim() : '';
+    if (res.error) {
+      return {
+        ok: false,
+        stdout,
+        stderr,
+        exitCode: res.status ?? null,
+        error: res.error.message || String(res.error),
+      };
     }
-  } catch {
-    // ignore
+    if (res.signal) {
+      return {
+        ok: false,
+        stdout,
+        stderr,
+        exitCode: res.status ?? null,
+        error: `git 被信号 ${res.signal} 中止`,
+      };
+    }
+    return {
+      ok: res.status === 0,
+      stdout,
+      stderr,
+      exitCode: res.status ?? null,
+      ...(res.status !== 0 ? { error: stderr || `git exit ${res.status}` } : {}),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      stdout: '',
+      stderr: '',
+      exitCode: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
-  return '';
 }
 
 async function runGitAsyncQuiet(args: string[], timeoutMs = 8_000): Promise<string> {
@@ -1797,15 +1834,99 @@ class UpdaterSecurityError extends Error {
   }
 }
 
-function assertSafeSyncTargetPath(targetPath: string): void {
-  const realRoot = fs.realpathSync(ROOT_DIR);
+export function isPortableRuntimeInstall(rootDir = ROOT_DIR): boolean {
+  return fs.existsSync(path.join(rootDir, '.runtime', 'node'));
+}
+
+function resolvePathBestEffortReal(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    // Walk upward until an existing ancestor is found so symlinks above non-existent files still resolve
+    const tail: string[] = [];
+    let cur = abs;
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      tail.unshift(path.basename(cur));
+      cur = parent;
+      try {
+        const realParent = fs.realpathSync(cur);
+        return path.join(realParent, ...tail);
+      } catch {
+        // continue upward
+      }
+    }
+  }
+}
+
+function isSameOrNestedPath(childPath: string, parentPath: string): boolean {
+  const rel = path.relative(
+    normalizePathForCompare(parentPath),
+    normalizePathForCompare(childPath)
+  );
+  // R2-P1-05: Only treat standalone `..` or `..<sep>` as parent traversal — never misclassify
+  // legal directory names starting with two dots like `..runtime-data`!
+  return (
+    rel === '' ||
+    (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+  );
+}
+
+/**
+ * Pi P1-05: Refuse updater file sync/prune whenever configured `DATA_DIR` or `DB_PATH`
+ * (including WAL/SHM/lock sidecars) overlaps with any directory/file the updater will write or prune.
+ */
+export function assertUpdaterProtectedPathsSafe(opts: {
+  targetPaths: string[];
+  dataDir?: string;
+  dbPath?: string;
+}): void {
+  const dataDir = (opts.dataDir ?? DATA_DIR).trim();
+  const dbPath = (opts.dbPath ?? DB_PATH).trim();
+  const rawProtected = [
+    dataDir,
+    dbPath,
+    dbPath ? `${dbPath}-wal` : '',
+    dbPath ? `${dbPath}-shm` : '',
+    dbPath ? `${dbPath}.instance.lock` : '',
+  ].filter(Boolean);
+
+  const protectedVariants = rawProtected.map((p) => ({
+    display: p,
+    lexical: path.resolve(p),
+    real: resolvePathBestEffortReal(p),
+  }));
+
+  for (const rawTarget of opts.targetPaths) {
+    if (!rawTarget) continue;
+    const targetLex = path.resolve(rawTarget);
+    const targetReal = resolvePathBestEffortReal(rawTarget);
+    for (const prot of protectedVariants) {
+      const overlaps =
+        isSameOrNestedPath(prot.lexical, targetLex) ||
+        isSameOrNestedPath(targetLex, prot.lexical) ||
+        isSameOrNestedPath(prot.real, targetReal) ||
+        isSameOrNestedPath(targetReal, prot.real);
+      if (overlaps) {
+        throw new UpdaterSecurityError(
+          `安全护栏拦截：检测到数据目录或数据库路径（${prot.display}）与待更新路径（${rawTarget}）存在重叠，为防止覆盖或误删本地数据已中止更新。请将 CODEUP_DATA_DIR / CODEUP_DB_PATH 移至安装目录外或默认 .data 目录后重试。`
+        );
+      }
+    }
+  }
+}
+
+function assertSafeSyncTargetPath(targetPath: string, rootDir = ROOT_DIR): void {
+  const realRoot = fs.realpathSync(rootDir);
   const resolved = path.resolve(targetPath);
-  const rel = path.relative(ROOT_DIR, resolved);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+  const rel = path.relative(rootDir, resolved);
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     throw new UpdaterSecurityError(`安全护栏拦截：更新目标路径越出安装目录 (${resolved})`);
   }
   const parts = rel.split(path.sep).filter(Boolean);
-  let cursor = ROOT_DIR;
+  let cursor = rootDir;
   for (const part of parts) {
     cursor = path.join(cursor, part);
     let st: fs.Stats;
@@ -1837,8 +1958,8 @@ function assertSafeSyncTargetPath(targetPath: string): void {
   }
 }
 
-function assertDirectoryTreeNoSymlinks(dirPath: string): void {
-  assertSafeSyncTargetPath(dirPath);
+function assertDirectoryTreeNoSymlinks(dirPath: string, rootDir = ROOT_DIR): void {
+  assertSafeSyncTargetPath(dirPath, rootDir);
   let rootStat: fs.Stats;
   try {
     rootStat = fs.lstatSync(dirPath);
@@ -1867,10 +1988,123 @@ function assertDirectoryTreeNoSymlinks(dirPath: string): void {
   }
 }
 
-function syncDirectoryTree(srcDir: string, dstDir: string, pruneStale: boolean): void {
-  assertSafeSyncTargetPath(dstDir);
+interface ArchiveRollbackJournal {
+  backupRoot: string;
+  seq: number;
+  recordedTargets: Set<string>;
+  ops: Array<
+    | { kind: 'created_file'; dstPath: string }
+    | { kind: 'created_dir'; dstPath: string }
+    | { kind: 'restored_file'; dstPath: string; backupPath: string }
+    | { kind: 'restored_dir'; dstPath: string; backupPath: string }
+    | { kind: 'restored_symlink'; dstPath: string; linkTarget: string }
+  >;
+}
+
+function lexicalPathKey(p: string): string {
+  const abs = path.resolve(p);
+  return process.platform === 'win32' ? abs.toLowerCase() : abs;
+}
+
+function recordArchiveRollbackBeforeWrite(
+  journal: ArchiveRollbackJournal | undefined,
+  dstPath: string,
+  opKind: 'write_file' | 'mkdir' | 'delete_entry'
+): void {
+  if (!journal) return;
+  // R2-P1-08: Use lexical directory-entry path (NEVER `realpathSync`) as the dedup key so pruning
+  // an obsolete symlink `old-start.mjs -> start.mjs` NEVER skips backing up the real `start.mjs`!
+  const key = lexicalPathKey(dstPath);
+  if (journal.recordedTargets.has(key)) return;
+  let st: fs.Stats | null = null;
+  try {
+    st = fs.lstatSync(dstPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
+  journal.recordedTargets.add(key);
+  if (!st) {
+    if (opKind === 'mkdir') {
+      journal.ops.push({ kind: 'created_dir', dstPath });
+    } else if (opKind === 'write_file') {
+      journal.ops.push({ kind: 'created_file', dstPath });
+    }
+    return;
+  }
+  if (opKind === 'mkdir') {
+    // Existing directory untouched
+    return;
+  }
+  const backupPath = path.join(journal.backupRoot, `entry-${++journal.seq}`);
+  if (st.isSymbolicLink()) {
+    const linkTarget = fs.readlinkSync(dstPath);
+    journal.ops.push({ kind: 'restored_symlink', dstPath, linkTarget });
+  } else if (st.isDirectory()) {
+    fs.cpSync(dstPath, backupPath, { recursive: true, force: true, verbatimSymlinks: true });
+    journal.ops.push({ kind: 'restored_dir', dstPath, backupPath });
+  } else {
+    fs.copyFileSync(dstPath, backupPath);
+    journal.ops.push({ kind: 'restored_file', dstPath, backupPath });
+  }
+}
+
+function replayArchiveRollbackJournal(journal: ArchiveRollbackJournal): string[] {
+  const errors: string[] = [];
+  for (const op of [...journal.ops].reverse()) {
+    try {
+      if (op.kind === 'created_file') {
+        if (fs.existsSync(op.dstPath)) fs.rmSync(op.dstPath, { force: true });
+      } else if (op.kind === 'created_dir') {
+        if (fs.existsSync(op.dstPath)) {
+          fs.rmSync(op.dstPath, { recursive: true, force: true });
+        }
+      } else if (op.kind === 'restored_file') {
+        fs.mkdirSync(path.dirname(op.dstPath), { recursive: true });
+        fs.copyFileSync(op.backupPath, op.dstPath);
+      } else if (op.kind === 'restored_dir') {
+        if (fs.existsSync(op.dstPath)) {
+          fs.rmSync(op.dstPath, { recursive: true, force: true });
+        }
+        fs.mkdirSync(path.dirname(op.dstPath), { recursive: true });
+        fs.cpSync(op.backupPath, op.dstPath, {
+          recursive: true,
+          force: true,
+          verbatimSymlinks: true,
+        });
+      } else if (op.kind === 'restored_symlink') {
+        if (fs.existsSync(op.dstPath)) fs.unlinkSync(op.dstPath);
+        fs.symlinkSync(op.linkTarget, op.dstPath);
+      }
+    } catch (rbErr) {
+      errors.push(`${op.dstPath}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
+    }
+  }
+  return errors;
+}
+
+function syncDirectoryTree(
+  srcDir: string,
+  dstDir: string,
+  pruneStale: boolean,
+  opts?: {
+    rootDir?: string;
+    dataDir?: string;
+    dbPath?: string;
+    journal?: ArchiveRollbackJournal;
+    copyFileSyncImpl?: typeof fs.copyFileSync;
+  }
+): void {
+  const rootDir = opts?.rootDir ?? ROOT_DIR;
+  const copyFileFn = opts?.copyFileSyncImpl ?? fs.copyFileSync;
+  assertSafeSyncTargetPath(dstDir, rootDir);
+  assertUpdaterProtectedPathsSafe({
+    targetPaths: [dstDir],
+    dataDir: opts?.dataDir,
+    dbPath: opts?.dbPath,
+  });
+  recordArchiveRollbackBeforeWrite(opts?.journal, dstDir, 'mkdir');
   fs.mkdirSync(dstDir, { recursive: true });
-  assertSafeSyncTargetPath(dstDir);
+  assertSafeSyncTargetPath(dstDir, rootDir);
   const srcEntries = fs.readdirSync(srcDir, { withFileTypes: true });
   const srcNames = new Set(srcEntries.map((e) => e.name));
 
@@ -1880,9 +2114,16 @@ function syncDirectoryTree(srcDir: string, dstDir: string, pruneStale: boolean):
       if (!srcNames.has(existing.name)) {
         const stalePath = path.join(dstDir, existing.name);
         if (existing.isSymbolicLink()) {
+          recordArchiveRollbackBeforeWrite(opts?.journal, stalePath, 'delete_entry');
           fs.unlinkSync(stalePath);
         } else {
-          assertSafeSyncTargetPath(stalePath);
+          assertSafeSyncTargetPath(stalePath, rootDir);
+          assertUpdaterProtectedPathsSafe({
+            targetPaths: [stalePath],
+            dataDir: opts?.dataDir,
+            dbPath: opts?.dbPath,
+          });
+          recordArchiveRollbackBeforeWrite(opts?.journal, stalePath, 'delete_entry');
           fs.rmSync(stalePath, { recursive: true, force: true });
         }
       }
@@ -1894,10 +2135,16 @@ function syncDirectoryTree(srcDir: string, dstDir: string, pruneStale: boolean):
     const srcPath = path.join(srcDir, entry.name);
     const dstPath = path.join(dstDir, entry.name);
     if (entry.isDirectory()) {
-      syncDirectoryTree(srcPath, dstPath, pruneStale);
+      syncDirectoryTree(srcPath, dstPath, pruneStale, opts);
     } else if (entry.isFile()) {
-      assertSafeSyncTargetPath(dstPath);
-      fs.copyFileSync(srcPath, dstPath);
+      assertSafeSyncTargetPath(dstPath, rootDir);
+      assertUpdaterProtectedPathsSafe({
+        targetPaths: [dstPath],
+        dataDir: opts?.dataDir,
+        dbPath: opts?.dbPath,
+      });
+      recordArchiveRollbackBeforeWrite(opts?.journal, dstPath, 'write_file');
+      copyFileFn(srcPath, dstPath);
       if (
         process.platform !== 'win32' &&
         (entry.name.endsWith('.command') || entry.name.endsWith('.sh'))
@@ -1912,46 +2159,314 @@ function syncDirectoryTree(srcDir: string, dstDir: string, pruneStale: boolean):
   }
 }
 
-function applyArchiveDirectory(extractedRoot: string, includeDist = false): void {
-  const topEntries = fs.readdirSync(extractedRoot, { withFileTypes: true });
-  const PRUNE_DIRS = new Set(['scripts']);
+function sleepSyncUpdater(ms: number): void {
+  const sab = new SharedArrayBuffer(4);
+  Atomics.wait(new Int32Array(sab), 0, 0, ms);
+}
 
+function renameSyncWithRetry(fromPath: string, toPath: string, renameFn = fs.renameSync): void {
+  const retryCodes = new Set(['EBUSY', 'EPERM', 'EACCES']);
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      renameFn(fromPath, toPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException)?.code || '';
+      if (!retryCodes.has(code) || attempt === 3) {
+        throw err;
+      }
+      sleepSyncUpdater(60 * (attempt + 1));
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * Backend P1-5: Stage new `dist` directories into sibling `.next-*` folders, then swap live
+ * directories via `.bak-*` with automatic reverse rollback if any copy or rename fails.
+ */
+export function replaceDistDirectoriesWithRollback(
+  pairs: Array<{ srcDir: string; dstDir: string; label?: string }>,
+  opts?: {
+    rootDir?: string;
+    dataDir?: string;
+    dbPath?: string;
+    renameSyncImpl?: typeof fs.renameSync;
+    /** Optional hook run AFTER all dist swaps succeed and BEFORE `.bak-*` backups are removed.
+     * Throwing here rolls back EVERY swapped dist directory to its original `.bak-*` backup! */
+    afterSwapBeforeCleanup?: () => void;
+  }
+): void {
+  const rootDir = opts?.rootDir ?? ROOT_DIR;
+  const renameFn = opts?.renameSyncImpl ?? fs.renameSync;
+  const suffix = `${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+
+  // Phase 0: Pre-validate all sources, targets, symlinks, and protected data/DB paths BEFORE mutating anything
+  for (const pair of pairs) {
+    if (!fs.existsSync(pair.srcDir)) {
+      throw new Error(`预编译目录缺失：${pair.label || pair.srcDir}`);
+    }
+    assertSafeSyncTargetPath(pair.dstDir, rootDir);
+    assertDirectoryTreeNoSymlinks(pair.dstDir, rootDir);
+    assertUpdaterProtectedPathsSafe({
+      targetPaths: [pair.dstDir],
+      dataDir: opts?.dataDir,
+      dbPath: opts?.dbPath,
+    });
+  }
+
+  const staged: Array<{
+    dstDir: string;
+    stageDir: string;
+    backupDir: string;
+    label: string;
+    hadOriginal: boolean;
+    swapped: boolean;
+  }> = [];
+
+  // Phase 1: Stage complete copies into sibling `.next-*` dirs (live dirs untouched!)
+  try {
+    for (const pair of pairs) {
+      const parentDir = path.dirname(pair.dstDir);
+      fs.mkdirSync(parentDir, { recursive: true });
+      const base = path.basename(pair.dstDir);
+      const stageDir = path.join(parentDir, `.${base}.next-${suffix}`);
+      const backupDir = path.join(parentDir, `.${base}.bak-${suffix}`);
+      staged.push({
+        dstDir: pair.dstDir,
+        stageDir,
+        backupDir,
+        label: pair.label || base,
+        hadOriginal: false,
+        swapped: false,
+      });
+      syncDirectoryTree(pair.srcDir, stageDir, false, {
+        rootDir,
+        dataDir: opts?.dataDir,
+        dbPath: opts?.dbPath,
+      });
+    }
+  } catch (stageErr) {
+    for (const item of staged) {
+      try {
+        fs.rmSync(item.stageDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup error
+      }
+    }
+    throw stageErr;
+  }
+
+  // Phase 2: Swap live dirs -> `.bak-*` and `.next-*` -> live dirs; run optional post-swap hook
+  // (e.g. syncing remaining source/package files) while backups are still intact; rollback on any failure.
+  try {
+    for (const item of staged) {
+      if (fs.existsSync(item.dstDir)) {
+        renameSyncWithRetry(item.dstDir, item.backupDir, renameFn);
+        item.hadOriginal = true;
+      }
+      renameSyncWithRetry(item.stageDir, item.dstDir, renameFn);
+      item.swapped = true;
+    }
+    opts?.afterSwapBeforeCleanup?.();
+  } catch (swapErr) {
+    const rollbackErrors: string[] = [];
+    for (const item of [...staged].reverse()) {
+      try {
+        if (item.swapped && fs.existsSync(item.dstDir)) {
+          fs.rmSync(item.dstDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+        }
+        if (item.hadOriginal && fs.existsSync(item.backupDir)) {
+          renameSyncWithRetry(item.backupDir, item.dstDir);
+        }
+      } catch (rbErr) {
+        rollbackErrors.push(
+          `${item.label}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`
+        );
+      }
+      try {
+        if (fs.existsSync(item.stageDir)) {
+          fs.rmSync(item.stageDir, { recursive: true, force: true });
+        }
+      } catch {
+        // ignore stage cleanup error
+      }
+    }
+    const detail = swapErr instanceof Error ? swapErr.message : String(swapErr);
+    const survivingBackups = staged
+      .filter((item) => item.hadOriginal && fs.existsSync(item.backupDir))
+      .map((item) => `${item.label}: ${item.backupDir}`);
+    const rbNote =
+      rollbackErrors.length === 0
+        ? '已自动回滚至原有构建产物，当前服务不受影响'
+        : `⚠️ 自动回滚部分失败（${rollbackErrors.join('；')}）${
+            survivingBackups.length > 0 ? `；未恢复备份目录保留于：${survivingBackups.join('、')}` : ''
+          }`;
+    const wrappedMsg = `替换构建产物失败（${detail}）；${rbNote}`;
+    // R2-P1-08: Preserve `UpdaterSecurityError` AND promote any failed dist rollback (`rollbackErrors.length > 0`)
+    // to `UpdaterSecurityError` so outer update orchestration NEVER falls back to archive overwrite/rebuild!
+    if (swapErr instanceof UpdaterSecurityError || rollbackErrors.length > 0) {
+      throw new UpdaterSecurityError(wrappedMsg);
+    }
+    throw new Error(wrappedMsg);
+  }
+
+  // Phase 3: Best-effort cleanup of `.bak-*` directories after ALL swaps succeeded
+  for (const item of staged) {
+    if (item.hadOriginal && fs.existsSync(item.backupDir)) {
+      try {
+        fs.rmSync(item.backupDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {
+        // leave harmless backup for next cleanup if briefly locked
+      }
+    }
+  }
+}
+
+export function collectArchiveTargetPaths(
+  extractedRoot: string,
+  includeDist = false,
+  rootDir = ROOT_DIR
+): string[] {
+  const topEntries = fs.readdirSync(extractedRoot, { withFileTypes: true });
+  const plannedTargets: string[] = [];
   for (const entry of topEntries) {
     if (PROTECTED_TOP_ENTRIES.has(entry.name)) continue;
     const srcPath = path.join(extractedRoot, entry.name);
-    const dstPath = path.join(ROOT_DIR, entry.name);
+    const dstPath = path.join(rootDir, entry.name);
+    if (entry.isDirectory() && (entry.name === 'server' || entry.name === 'web')) {
+      for (const sub of fs.readdirSync(srcPath, { withFileTypes: true })) {
+        if (PROTECTED_NESTED_NAMES.has(sub.name)) continue;
+        if (sub.name === 'dist' && !includeDist) continue;
+        plannedTargets.push(path.join(dstPath, sub.name));
+      }
+    } else {
+      plannedTargets.push(dstPath);
+    }
+  }
+  return plannedTargets;
+}
 
-    if (entry.isDirectory()) {
-      if (entry.name === 'server' || entry.name === 'web') {
-        assertSafeSyncTargetPath(dstPath);
-        fs.mkdirSync(dstPath, { recursive: true });
-        for (const sub of fs.readdirSync(srcPath, { withFileTypes: true })) {
-          if (PROTECTED_NESTED_NAMES.has(sub.name)) continue;
-          if (sub.name === 'dist' && !includeDist) continue;
-          const subSrc = path.join(srcPath, sub.name);
-          const subDst = path.join(dstPath, sub.name);
-          if (sub.isDirectory()) {
-            syncDirectoryTree(subSrc, subDst, sub.name === 'src' || sub.name === 'dist');
-          } else if (sub.isFile()) {
-            assertSafeSyncTargetPath(subDst);
-            fs.copyFileSync(subSrc, subDst);
+/**
+ * R2-P1-08: Transactional archive sync — snapshots every modified/pruned source & manifest entry
+ * into a temporary backup folder and automatically restores ALL touched files on any mid-sync failure.
+ */
+export function applyArchiveDirectory(
+  extractedRoot: string,
+  includeDist = false,
+  opts?: {
+    rootDir?: string;
+    dataDir?: string;
+    dbPath?: string;
+    copyFileSyncImpl?: typeof fs.copyFileSync;
+  }
+): void {
+  const rootDir = opts?.rootDir ?? ROOT_DIR;
+  const copyFileFn = opts?.copyFileSyncImpl ?? fs.copyFileSync;
+  const topEntries = fs.readdirSync(extractedRoot, { withFileTypes: true });
+  const PRUNE_DIRS = new Set(['scripts']);
+
+  // Pi P1-05: Upfront check ALL target paths against configured DATA_DIR / DB_PATH BEFORE writing anything
+  assertUpdaterProtectedPathsSafe({
+    targetPaths: collectArchiveTargetPaths(extractedRoot, includeDist, rootDir),
+    dataDir: opts?.dataDir,
+    dbPath: opts?.dbPath,
+  });
+
+  const backupRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-src-bak-'));
+  const journal: ArchiveRollbackJournal = {
+    backupRoot,
+    seq: 0,
+    recordedTargets: new Set<string>(),
+    ops: [],
+  };
+  let preserveBackupOnRollbackFailure = false;
+
+  try {
+    for (const entry of topEntries) {
+      if (PROTECTED_TOP_ENTRIES.has(entry.name)) continue;
+      const srcPath = path.join(extractedRoot, entry.name);
+      const dstPath = path.join(rootDir, entry.name);
+
+      if (entry.isDirectory()) {
+        if (entry.name === 'server' || entry.name === 'web') {
+          assertSafeSyncTargetPath(dstPath, rootDir);
+          recordArchiveRollbackBeforeWrite(journal, dstPath, 'mkdir');
+          fs.mkdirSync(dstPath, { recursive: true });
+          for (const sub of fs.readdirSync(srcPath, { withFileTypes: true })) {
+            if (PROTECTED_NESTED_NAMES.has(sub.name)) continue;
+            if (sub.name === 'dist' && !includeDist) continue;
+            const subSrc = path.join(srcPath, sub.name);
+            const subDst = path.join(dstPath, sub.name);
+            if (sub.isDirectory()) {
+              syncDirectoryTree(subSrc, subDst, sub.name === 'src' || sub.name === 'dist', {
+                rootDir,
+                dataDir: opts?.dataDir,
+                dbPath: opts?.dbPath,
+                journal,
+                copyFileSyncImpl: copyFileFn,
+              });
+            } else if (sub.isFile()) {
+              assertSafeSyncTargetPath(subDst, rootDir);
+              assertUpdaterProtectedPathsSafe({
+                targetPaths: [subDst],
+                dataDir: opts?.dataDir,
+                dbPath: opts?.dbPath,
+              });
+              recordArchiveRollbackBeforeWrite(journal, subDst, 'write_file');
+              copyFileFn(subSrc, subDst);
+            }
+          }
+        } else {
+          syncDirectoryTree(srcPath, dstPath, PRUNE_DIRS.has(entry.name), {
+            rootDir,
+            dataDir: opts?.dataDir,
+            dbPath: opts?.dbPath,
+            journal,
+            copyFileSyncImpl: copyFileFn,
+          });
+        }
+      } else if (entry.isFile()) {
+        assertSafeSyncTargetPath(dstPath, rootDir);
+        assertUpdaterProtectedPathsSafe({
+          targetPaths: [dstPath],
+          dataDir: opts?.dataDir,
+          dbPath: opts?.dbPath,
+        });
+        recordArchiveRollbackBeforeWrite(journal, dstPath, 'write_file');
+        copyFileFn(srcPath, dstPath);
+        if (
+          process.platform !== 'win32' &&
+          (entry.name.endsWith('.command') || entry.name.endsWith('.sh'))
+        ) {
+          try {
+            fs.chmodSync(dstPath, 0o755);
+          } catch {
+            // ignore chmod errors on exotic filesystems
           }
         }
-      } else {
-        syncDirectoryTree(srcPath, dstPath, PRUNE_DIRS.has(entry.name));
       }
-    } else if (entry.isFile()) {
-      assertSafeSyncTargetPath(dstPath);
-      fs.copyFileSync(srcPath, dstPath);
-      if (
-        process.platform !== 'win32' &&
-        (entry.name.endsWith('.command') || entry.name.endsWith('.sh'))
-      ) {
-        try {
-          fs.chmodSync(dstPath, 0o755);
-        } catch {
-          // ignore chmod errors on exotic filesystems
-        }
+    }
+  } catch (syncErr) {
+    const rbErrors = replayArchiveRollbackJournal(journal);
+    if (rbErrors.length > 0) {
+      // R2-P1-08: When rollback itself partially fails, KEEP `backupRoot` intact for manual recovery
+      // and throw `UpdaterSecurityError` so callers NEVER auto-fallback to archive rebuild!
+      preserveBackupOnRollbackFailure = true;
+      const baseMsg = syncErr instanceof Error ? syncErr.message : String(syncErr);
+      throw new UpdaterSecurityError(
+        `${baseMsg}（源码回滚部分失败：${rbErrors.join('；')}；原始文件备份已保留于 ${backupRoot} 供人工恢复）`
+      );
+    }
+    throw syncErr;
+  } finally {
+    if (!preserveBackupOnRollbackFailure) {
+      try {
+        fs.rmSync(backupRoot, { recursive: true, force: true });
+      } catch {
+        // ignore backup cleanup error
       }
     }
   }
@@ -2058,13 +2573,35 @@ async function applyPrebuiltReleaseZip(
         throw new Error('预编译包校验失败：缺少核心 package.json 文件');
       }
       verifyExtractedPackageVersion(extractedRoot, check.latestVersion, check.currentVersion);
-      applyArchiveDirectory(extractedRoot, true);
+      // Pi P1-09: Preflight ALL source/scripts/dist target paths BEFORE mutating ANY file,
+      // then keep `.bak-*` dist backups intact until `applyArchiveDirectory` finishes cleanly so
+      // any error during source sync automatically rolls back `server/dist` and `web/dist`!
+      assertUpdaterProtectedPathsSafe({
+        targetPaths: [
+          ...collectArchiveTargetPaths(extractedRoot, false),
+          path.join(ROOT_DIR, 'server', 'dist'),
+          path.join(ROOT_DIR, 'web', 'dist'),
+        ],
+      });
+      replaceDistDirectoriesWithRollback(
+        [
+          { srcDir: serverDist, dstDir: path.join(ROOT_DIR, 'server', 'dist'), label: 'server/dist' },
+          { srcDir: webDist, dstDir: path.join(ROOT_DIR, 'web', 'dist'), label: 'web/dist' },
+        ],
+        {
+          afterSwapBeforeCleanup: () => {
+            applyArchiveDirectory(extractedRoot, false);
+          },
+        }
+      );
     } else {
       if (fs.existsSync(path.join(extractedRoot, 'package.json'))) {
         verifyExtractedPackageVersion(extractedRoot, check.latestVersion, check.currentVersion);
       }
-      syncDirectoryTree(serverDist, path.join(ROOT_DIR, 'server', 'dist'), true);
-      syncDirectoryTree(webDist, path.join(ROOT_DIR, 'web', 'dist'), true);
+      replaceDistDirectoriesWithRollback([
+        { srcDir: serverDist, dstDir: path.join(ROOT_DIR, 'server', 'dist'), label: 'server/dist' },
+        { srcDir: webDist, dstDir: path.join(ROOT_DIR, 'web', 'dist'), label: 'web/dist' },
+      ]);
     }
 
     appendLog('预编译产物已就绪，将跳过本机重新编译步骤。');
@@ -2118,17 +2655,29 @@ async function applyGitUpdate(check: UpdateCheckResult): Promise<void> {
     throw new Error('更新校验失败：目标提交 SHA 无效，已拒绝执行 Git 更新。');
   }
   const targetSha = check.latestCommit.trim();
-  verifyGitOriginMatchesTargetRepo(runGitSyncQuiet(['remote', 'get-url', 'origin']), check.githubRepo);
+  const originRes = runGitSyncChecked(['remote', 'get-url', 'origin']);
+  if (!originRes.ok) {
+    throw new Error(
+      `更新前无法读取本地 origin 远端地址（${originRes.error || originRes.stderr || 'git 执行失败'}），已中止自动更新。`
+    );
+  }
+  verifyGitOriginMatchesTargetRepo(originRes.stdout, check.githubRepo);
   setPhase('downloading', `正在从远端拉取 Git 更新（origin/${check.branch} · ${targetSha.slice(0, 7)}）...`);
-  const currentBranch = runGitSyncQuiet(['symbolic-ref', '--short', 'HEAD']);
+  const branchRes = runGitSyncChecked(['symbolic-ref', '--short', 'HEAD']);
+  const currentBranch = branchRes.ok ? branchRes.stdout : '';
   if (!currentBranch || currentBranch !== check.branch) {
     throw new Error(
       `当前工作台仓库位于分支 "${currentBranch || '游离 HEAD'}"，与更新目标分支 "${check.branch}" 不一致；请先切换回 "${check.branch}" 后再执行在线更新。`
     );
   }
-  const dirty = runGitSyncQuiet(['status', '--porcelain', '--untracked-files=no']);
-  if (dirty) {
-    const preview = dirty
+  const dirtyRes = runGitSyncChecked(['status', '--porcelain', '--untracked-files=no']);
+  if (!dirtyRes.ok) {
+    throw new Error(
+      `更新前检查本地 Git 工作区状态失败（${dirtyRes.error || dirtyRes.stderr || `exit=${dirtyRes.exitCode}`}），为防止覆盖未提交改动已中止自动更新。`
+    );
+  }
+  if (dirtyRes.stdout) {
+    const preview = dirtyRes.stdout
       .split(/\r?\n/)
       .slice(0, 5)
       .join('、');
@@ -2227,6 +2776,33 @@ export async function startApplyUpdate(opts?: {
     throw eligErr;
   }
 
+  // Pi P1-01: Pre-check build output directories (`server/dist`, `web/dist`) against configured
+  // `DATA_DIR` / `DB_PATH` BEFORE starting any update mutation (Vite's `emptyOutDir` cleans `web/dist`!).
+  try {
+    assertUpdaterProtectedPathsSafe({
+      targetPaths: [path.join(ROOT_DIR, 'server', 'dist'), path.join(ROOT_DIR, 'web', 'dist')],
+    });
+  } catch (protErr) {
+    const msg = redactGithubToken(protErr instanceof Error ? protErr.message : String(protErr));
+    updateJob.phase = 'failed';
+    updateJob.error = msg;
+    updateJob.message = msg;
+    updateJob.finishedAt = Date.now();
+    throw Object.assign(new Error(msg), { status: 409 });
+  }
+
+  // Backend P1-5: Fail fast for portable runtime installs when prebuilt release package is not ready,
+  // before mutating `.codeup-update-pending.json` or falling back to `pnpm install && pnpm build`.
+  const isPortableInstall = isPortableRuntimeInstall();
+  if (check.installMode !== 'git' && isPortableInstall && !check.prebuiltReady) {
+    const msg = `便携免安装版仅支持通过 GitHub 预编译 Release 包更新；当前目标版本（${check.latestVersion || check.latestCommitShort}）的预编译包尚未就绪，请等待 GitHub Actions 构建完成后重试。`;
+    updateJob.phase = 'failed';
+    updateJob.error = msg;
+    updateJob.message = msg;
+    updateJob.finishedAt = Date.now();
+    throw Object.assign(new Error(msg), { status: 409 });
+  }
+
   updateJob.targetVersion = check.latestVersion;
   updateJob.targetCommit = check.latestCommitShort;
 
@@ -2297,17 +2873,27 @@ export async function startApplyUpdate(opts?: {
         } catch (prebuiltErr) {
           if (prebuiltErr instanceof UpdaterSecurityError) throw prebuiltErr;
           const detail = prebuiltErr instanceof Error ? prebuiltErr.message : String(prebuiltErr);
+          if (isPortableInstall) {
+            throw new Error(
+              `便携免安装版预编译包更新失败（${detail}），为防止缺少编译环境导致运行目录损坏已中止更新（不回退本地 pnpm 构建），请稍后重试。`
+            );
+          }
           appendLog(`预编译包下载/校验失败（${detail}），自动回退为源码包 + 本机 pnpm build...`);
           await applyArchiveUpdate(check);
         }
       } else {
+        if (isPortableInstall) {
+          throw new Error(
+            '便携免安装版不支持无预编译包的源码覆盖构建，请等待 GitHub Actions 发布预编译 Release 包后重试。'
+          );
+        }
         await applyArchiveUpdate(check);
       }
 
       const depsAfter = hashDependencyManifests();
       const serverDepsAfter = serverRuntimeDeps();
       const isPortableRuntime =
-        fs.existsSync(path.join(ROOT_DIR, '.runtime', 'node')) ||
+        isPortableInstall ||
         (prebuiltApplied && !fs.existsSync(path.join(ROOT_DIR, 'web', 'node_modules')));
 
       if (prebuiltApplied && isPortableRuntime) {
@@ -2360,6 +2946,12 @@ export async function startApplyUpdate(opts?: {
         }
 
         if (!prebuiltApplied) {
+          assertUpdaterProtectedPathsSafe({
+            targetPaths: [
+              path.join(ROOT_DIR, 'server', 'dist'),
+              path.join(ROOT_DIR, 'web', 'dist'),
+            ],
+          });
           assertDirectoryTreeNoSymlinks(path.join(ROOT_DIR, 'server', 'dist'));
           assertDirectoryTreeNoSymlinks(path.join(ROOT_DIR, 'web', 'dist'));
           setPhase('building', '正在重新构建前后端（pnpm build）...');

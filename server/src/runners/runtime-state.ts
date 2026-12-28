@@ -39,6 +39,93 @@ export const runControlLocks = new Set<string>();
 export const steeringRuns = new Set<string>();
 export const steeredAbortHandles = new WeakSet<RunningHandle>();
 
+interface RunSessionSecretPoolEntry {
+  runner: string;
+  sessionId?: string;
+  secrets: Set<string>;
+}
+
+const MAX_RUN_SESSION_SECRET_POOLS = 200;
+const runSessionSecretPools = new Map<string, RunSessionSecretPoolEntry>();
+
+export function getRunSessionSecretPool(
+  runId: string,
+  runner: string,
+  sessionId?: string
+): Set<string> | null {
+  const entry = runSessionSecretPools.get(runId);
+  if (!entry || entry.runner !== runner) return null;
+  if (sessionId && entry.sessionId && entry.sessionId !== sessionId) return null;
+  // Refresh LRU recency
+  runSessionSecretPools.delete(runId);
+  runSessionSecretPools.set(runId, entry);
+  return entry.secrets;
+}
+
+export function recordRunSessionSecrets(
+  runId: string,
+  runner: string,
+  secrets: string[],
+  opts?: { sessionId?: string; reset?: boolean }
+): Set<string> {
+  const clean = secrets.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean);
+  let entry = runSessionSecretPools.get(runId);
+  if (
+    opts?.reset ||
+    !entry ||
+    entry.runner !== runner ||
+    (opts?.sessionId && entry.sessionId && entry.sessionId !== opts.sessionId)
+  ) {
+    entry = {
+      runner,
+      ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+      secrets: new Set<string>(),
+    };
+  }
+  if (opts?.sessionId) {
+    entry.sessionId = opts.sessionId;
+  }
+  for (const s of clean) {
+    entry.secrets.add(s);
+  }
+  // Re-insert for LRU order and evict ONLY oldest INACTIVE pools beyond cap (R2-P1-03: never evict
+  // an active/steering/locked run such as a Coder session mid cross-review!).
+  runSessionSecretPools.delete(runId);
+  runSessionSecretPools.set(runId, entry);
+  if (runSessionSecretPools.size > MAX_RUN_SESSION_SECRET_POOLS) {
+    for (const candidateKey of Array.from(runSessionSecretPools.keys())) {
+      if (runSessionSecretPools.size <= MAX_RUN_SESSION_SECRET_POOLS) break;
+      if (
+        candidateKey === runId ||
+        activeHandles.has(candidateKey) ||
+        steeringRuns.has(candidateKey) ||
+        runControlLocks.has(candidateKey)
+      ) {
+        continue;
+      }
+      runSessionSecretPools.delete(candidateKey);
+    }
+  }
+  return entry.secrets;
+}
+
+export function bindRunSessionSecretPoolSessionId(
+  runId: string,
+  runner: string,
+  sessionId: string
+): void {
+  const sid = sessionId.trim();
+  if (!sid) return;
+  const entry = runSessionSecretPools.get(runId);
+  if (entry && entry.runner === runner && !entry.sessionId) {
+    entry.sessionId = sid;
+  }
+}
+
+export function clearRunSessionSecretPool(runId: string): void {
+  runSessionSecretPools.delete(runId);
+}
+
 let serverShuttingDown = false;
 let pendingMergeSeq = 0;
 let sharedMetaOpSeq = 0;

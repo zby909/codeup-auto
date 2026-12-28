@@ -2089,6 +2089,7 @@ export function NewRunModal(props: NewRunModalProps) {
                 disableFull={linkedWorkspaces.some((w) => w.access === 'readonly')}
                 size="sm"
                 popoverDirection="up"
+                popoverAlign={selectedRunnerEfforts.length > 0 ? 'right' : 'left'}
               />
             </div>
           </div>

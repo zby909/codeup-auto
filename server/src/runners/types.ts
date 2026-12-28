@@ -143,6 +143,7 @@ export interface RunningHandle {
     summary: string;
     error?: string;
     orphanedPipeAfterExit?: boolean;
+    outputTruncated?: boolean;
   }>;
   failedBeforeSpawn?: boolean;
 }

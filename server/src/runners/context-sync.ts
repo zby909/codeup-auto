@@ -640,22 +640,45 @@ export interface SyncedYunxiaoState {
 
 export function buildYunxiaoStateSnapshot(
   detail: YunxiaoWorkitemDetail,
-  syncedImageFileIds: string[]
+  syncedImageFileIds: string[],
+  prevState?: SyncedYunxiaoState | null,
+  opts?: { onlySyncCommentIds?: Set<string> }
 ): SyncedYunxiaoState {
-  const commentHashes: Record<string, string> = {};
+  // Backend P1-4 / Pi P2-02 / Pi P2-03:
+  // - When `/comments` failed OR pagination was partial (duplicate page echo / maxPages cap),
+  //   preserve previously synced hashes from `prevState` instead of wiping the baseline.
+  // - When `onlySyncCommentIds` is provided (because >10 new comments exceeded the per-turn prompt
+  //   budget), preserve `prevState.commentHashes` and ONLY record hashes for actually injected IDs.
+  const preservePrevComments = Boolean(
+    prevState &&
+      (detail.commentsLoadFailed || detail.commentsPartial || opts?.onlySyncCommentIds)
+  );
+  const commentHashes: Record<string, string> = preservePrevComments
+    ? { ...prevState!.commentHashes }
+    : {};
   for (const c of detail.comments || []) {
-    if (c.id) {
-      commentHashes[c.id] = hashYunxiaoComment(c);
+    if (!c.id) continue;
+    if (opts?.onlySyncCommentIds && !opts.onlySyncCommentIds.has(c.id)) {
+      continue;
     }
+    commentHashes[c.id] = hashYunxiaoComment(c);
   }
   const nonImageAttIds = listNonImageYunxiaoAttachments(detail).map((a) => a.id);
+  const mergedAttIds =
+    detail.attachmentsLoadFailed && prevState
+      ? [...prevState.attachmentIds, ...nonImageAttIds]
+      : nonImageAttIds;
+  const mergedImageIds =
+    detail.attachmentsLoadFailed && prevState
+      ? [...prevState.imageFileIds, ...syncedImageFileIds]
+      : syncedImageFileIds;
   return {
     subject: (detail.subject || '').trim(),
     descriptionHash: contentFingerprint((detail.descriptionMarkdown || '').trim()),
     descriptionLen: (detail.descriptionMarkdown || '').trim().length,
     commentHashes,
-    imageFileIds: Array.from(new Set(syncedImageFileIds.filter(Boolean))),
-    attachmentIds: Array.from(new Set(nonImageAttIds)),
+    imageFileIds: Array.from(new Set(mergedImageIds.filter(Boolean))),
+    attachmentIds: Array.from(new Set(mergedAttIds.filter(Boolean))),
     updatedAt: detail.updatedAt || undefined,
   };
 }

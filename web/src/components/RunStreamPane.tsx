@@ -938,19 +938,43 @@ const RunComposer = memo(function RunComposer({
           </div>
         )}
 
-        {!isRunning &&
-          Boolean(crossCheckpoint) &&
-          (Boolean(crossCheckpoint?.integrityViolation) ||
-            (Boolean(onResumeCrossReview) &&
-              (run.workspaces && run.workspaces.length > 0
-                ? run.workspaces.some(
-                    (w) =>
-                      w.access === 'write' &&
-                      w.is_git &&
-                      Boolean(w.workspace_mode === 'worktree' ? w.worktree_path : w.worktree_path || w.source_path) &&
-                      !missingWorkspaceIds.includes(w.id)
-                  )
-                : Boolean(run.worktree_path) && worktreeExists !== false))) && (
+        {!isRunning && (() => {
+          const writableGitWs = (run.workspaces || []).filter(
+            (w) => w.access === 'write' && w.is_git
+          );
+          const hasAllWritableGitForCross =
+            run.workspaces && run.workspaces.length > 0
+              ? writableGitWs.length > 0 &&
+                writableGitWs.every(
+                  (w) =>
+                    Boolean(
+                      w.workspace_mode === 'worktree'
+                        ? w.worktree_path
+                        : w.worktree_path || w.source_path
+                    ) && !missingWorkspaceIds.includes(w.id)
+                )
+              : Boolean(run.worktree_path) && worktreeExists !== false;
+          const canShowCrossCheckpointBanner =
+            Boolean(crossCheckpoint) &&
+            (Boolean(crossCheckpoint?.integrityViolation) || Boolean(onResumeCrossReview));
+          const hasUsableWorkspaceForRetry =
+            run.repo_id === SCRATCH_REPO_ID ||
+            (run.workspaces && run.workspaces.length > 0
+              ? run.workspaces.some(
+                  (w) =>
+                    w.access === 'write' &&
+                    Boolean(
+                      w.workspace_mode === 'worktree' ? w.worktree_path : w.worktree_path || w.source_path
+                    ) &&
+                    !missingWorkspaceIds.includes(w.id)
+                )
+              : Boolean(run.worktree_path) && worktreeExists !== false);
+          const canShowFailedOrAbortedBanner =
+            !crossCheckpoint &&
+            (run.status === 'failed' || run.status === 'aborted') &&
+            (wasCrossInterrupted || hasUsableWorkspaceForRetry);
+          if (!canShowCrossCheckpointBanner && !canShowFailedOrAbortedBanner) return null;
+          return (
           <div
             className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 flex-wrap ${
               crossCheckpoint?.integrityViolation
@@ -1034,10 +1058,13 @@ const RunComposer = memo(function RunComposer({
                     」处中断
                   </span>
                   <span className="text-amber-800/90">
-                    （已保留代码改动与双方会话，续跑将自动衔接后续复核轮次）。
+                    {hasAllWritableGitForCross
+                      ? '（已保留代码改动与双方会话，续跑将自动衔接后续复核轮次）。'
+                      : '（部分可写工作区目录已缺失，请先在上方重建缺失的 Worktree 后再续跑）。'}
                   </span>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
+                  {hasAllWritableGitForCross && (
                   <button
                     type="button"
                     disabled={resumingCross || Boolean(sending)}
@@ -1070,6 +1097,7 @@ const RunComposer = memo(function RunComposer({
                     )}
                     <span>{resumingCross ? '续跑中...' : '一键断点续跑'}</span>
                   </button>
+                  )}
                   <button
                     type="button"
                     onClick={onGoToDiff}
@@ -1130,7 +1158,8 @@ const RunComposer = memo(function RunComposer({
               </>
             )}
           </div>
-        )}
+          );
+        })()}
 
         {((!isCrossReviewRunning && willSwitchRunner) ||
           hasPendingContextSync ||
@@ -1801,10 +1830,20 @@ export const RunStreamPane = memo(function RunStreamPane({
   visible = true,
 }: RunStreamPaneProps) {
   const streamingText = streamingDelta?.text || '';
-  const [openingTarget, setOpeningTarget] = useState<OpenWorktreeTarget | null>(null);
-  const [savingVerdict, setSavingVerdict] = useState(false);
-  const [retesting, setRetesting] = useState(false);
-  const [abortingStalled, setAbortingStalled] = useState(false);
+  const [openingTargetState, setOpeningTargetState] = useState<{
+    runId: string;
+    target: OpenWorktreeTarget;
+  } | null>(null);
+  const [savingVerdictRunId, setSavingVerdictRunId] = useState<string | null>(null);
+  const [retestingRunId, setRetestingRunId] = useState<string | null>(null);
+  const [abortingStalledRunId, setAbortingStalledRunId] = useState<string | null>(null);
+  const openingTarget =
+    run && openingTargetState?.runId === run.id ? openingTargetState.target : null;
+  const savingVerdict = Boolean(run && savingVerdictRunId === run.id);
+  const retesting = Boolean(run && retestingRunId === run.id);
+  const abortingStalled = Boolean(run && abortingStalledRunId === run.id);
+  const currentRunIdRef = useRef<string | null>(run?.id ?? null);
+  currentRunIdRef.current = run?.id ?? null;
   const [openToast, setOpenToast] = useState('');
   const [openErr, setOpenErr] = useState('');
   const [expandAllProcess, setExpandAllProcess] = useState(false);
@@ -2152,11 +2191,13 @@ export const RunStreamPane = memo(function RunStreamPane({
 
   const handleOpenExternal = async (target: OpenWorktreeTarget, workspaceId?: string) => {
     if (!hasAnyOpenablePath) return;
-    setOpeningTarget(target);
+    const reqRunId = run.id;
+    setOpeningTargetState({ runId: reqRunId, target });
     setOpenErr('');
     setOpenToast('');
     try {
-      const res = await api.openRunWorktree(run.id, target, workspaceId);
+      const res = await api.openRunWorktree(reqRunId, target, workspaceId);
+      if (currentRunIdRef.current !== reqRunId) return;
       const label =
         target === 'vscode'
           ? res.multiRoot
@@ -2169,9 +2210,11 @@ export const RunStreamPane = memo(function RunStreamPane({
       if (openToastTimerRef.current) clearTimeout(openToastTimerRef.current);
       openToastTimerRef.current = setTimeout(() => setOpenToast(''), 2500);
     } catch (e) {
-      setOpenErr(e instanceof Error ? e.message : String(e));
+      if (currentRunIdRef.current === reqRunId) {
+        setOpenErr(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setOpeningTarget(null);
+      setOpeningTargetState((prev) => (prev?.runId === reqRunId ? null : prev));
     }
   };
 
@@ -2497,11 +2540,12 @@ export const RunStreamPane = memo(function RunStreamPane({
                       disabled={savingVerdict}
                       onClick={async () => {
                         if (savingVerdict) return;
-                        setSavingVerdict(true);
+                        const reqRunId = run.id;
+                        setSavingVerdictRunId(reqRunId);
                         try {
-                          await onUpdateVerdict(run.id, active ? '' : id);
+                          await onUpdateVerdict(reqRunId, active ? '' : id);
                         } finally {
-                          setSavingVerdict(false);
+                          setSavingVerdictRunId((prev) => (prev === reqRunId ? null : prev));
                         }
                       }}
                       className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium transition cursor-pointer disabled:opacity-50 ${
@@ -2526,11 +2570,12 @@ export const RunStreamPane = memo(function RunStreamPane({
                 disabled={retesting}
                 onClick={async () => {
                   if (retesting) return;
-                  setRetesting(true);
+                  const reqRunId = run.id;
+                  setRetestingRunId(reqRunId);
                   try {
                     await onRetest(run);
                   } finally {
-                    setRetesting(false);
+                    setRetestingRunId((prev) => (prev === reqRunId ? null : prev));
                   }
                 }}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[#111113] text-[11px] font-medium mr-1 transition cursor-pointer shrink-0 disabled:opacity-50"
@@ -2929,11 +2974,12 @@ export const RunStreamPane = memo(function RunStreamPane({
                     disabled={abortingStalled}
                     onClick={async () => {
                       if (abortingStalled) return;
-                      setAbortingStalled(true);
+                      const reqRunId = run.id;
+                      setAbortingStalledRunId(reqRunId);
                       try {
                         await onAbort();
                       } finally {
-                        setAbortingStalled(false);
+                        setAbortingStalledRunId((prev) => (prev === reqRunId ? null : prev));
                       }
                     }}
                     className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11.5px] font-medium transition cursor-pointer shrink-0 disabled:opacity-50"

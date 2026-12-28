@@ -69,13 +69,17 @@ import {
   acquireWorkspaceWriteLocks,
   activeHandles,
   beginRunRuntimeSession,
+  bindRunSessionSecretPoolSessionId,
+  clearRunSessionSecretPool,
   createPendingHandle,
   endRunRuntimeSession,
+  getRunSessionSecretPool,
   hasActiveDirectRunOnPath,
   hasActiveDirectRunOnRepo,
   isRepoCommonMergeActive,
   isRepoMergeActive,
   markRunSessionProgress,
+  recordRunSessionSecrets,
   SCRATCH_REPO_ID,
   steeredAbortHandles,
   steeringRuns,
@@ -774,6 +778,8 @@ async function launchCrossReviewLoop(
   const autoFix = initialCheckpoint.autoFix === true;
   const untilPass = autoFix && initialCheckpoint.untilPass === true;
   const maxFixRounds = clampFixRounds(autoFix, untilPass, initialCheckpoint.maxFixRounds);
+  const baseMaxReviewPasses = autoFix ? maxFixRounds + 1 : 1;
+  const hardMaxPasses = baseMaxReviewPasses + 3;
   const reviewScope: CrossReviewScope =
     initialCheckpoint.reviewScope === 'uncommitted' ? 'uncommitted' : 'full';
   const reviewExecutionMode: CrossReviewExecutionMode =
@@ -1073,6 +1079,18 @@ async function launchCrossReviewLoop(
         if (interruptCurrent && resteerRequested) {
           throw Object.assign(new Error('正在打断当前棒并重新交接，请稍候片刻'), { status: 409 });
         }
+        // Pi P2-01 / P2-02: Compute actual interrupt capability (`currentChild` present) BEFORE
+        // checking the hard pass ceiling so an interrupt request during post-turn verification
+        // (`currentChild === null`) cannot bypass the ceiling and degrade into an undeliverable `next_handoff`.
+        const shouldInterruptNow = Boolean(interruptCurrent && currentChild);
+        if (!shouldInterruptNow && currentStage !== 'brief' && currentPass >= hardMaxPasses) {
+          throw Object.assign(
+            new Error(
+              `本轮双 AI 互审已达安全轮次上限（第 ${hardMaxPasses} 轮），无法追加下一棒插话；请等待本轮结束后重新发起互审`
+            ),
+            { status: 409 }
+          );
+        }
         const item: CrossUserInterjection = {
           id: `xi-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
           message: message || '请查看我附带的截图并按图调整。',
@@ -1083,7 +1101,6 @@ async function launchCrossReviewLoop(
         };
         userInterjections.push(item);
 
-        const shouldInterruptNow = Boolean(interruptCurrent && currentChild);
         const stageLabel =
           currentStage === 'brief'
             ? '上下文交底'
@@ -1242,6 +1259,86 @@ async function launchCrossReviewLoop(
 
     try {
       stepTurn = countUserEventsExec(existing.id) + 1;
+      // R2-P1-03: Keep a loop-scoped Coder secret snapshot independent of global Map LRU eviction
+      // so historical Coder credentials stay redacted for the entire lifetime of this cross-review.
+      const coderCrossSecretSnapshot = new Set<string>();
+      const initialCoderPool = getRunSessionSecretPool(
+        existing.id,
+        existing.runner,
+        coderSessionId || undefined
+      );
+      if (initialCoderPool) {
+        for (const s of initialCoderPool) coderCrossSecretSnapshot.add(s);
+      }
+      // Pi P1-01: Also protect resumed Coder sessions inside cross-review against unredacted
+      // historical test-env secrets after server restart!
+      if (coderSessionId && existing.test_env_id) {
+        const hadCoderSecrets =
+          (existing.test_env_updated_at || 0) > 0 || (existing.test_executed_at || 0) > 0;
+        const coderMemPool = getRunSessionSecretPool(existing.id, existing.runner, coderSessionId);
+        if (hadCoderSecrets && !coderMemPool) {
+          const curCoderEnv = getTestEnvProfileById(existing.test_env_id) || null;
+          const curTs = curCoderEnv?.updated_at || 0;
+          const prevTs = existing.test_env_updated_at || 0;
+          if (
+            Boolean(existing.session_has_rotated_secrets) ||
+            !curCoderEnv ||
+            prevTs === 0 ||
+            curTs !== prevTs
+          ) {
+            coderSessionId = '';
+            coderCrossSecretSnapshot.clear();
+            clearRunSessionSecretPool(existing.id);
+            updateAndBroadcastRun(existing.id, {
+              session_id: '',
+              session_has_rotated_secrets: 0,
+            });
+            recordAndEmit(existing.id, {
+              kind: 'system',
+              title: '检测到重启后测试环境凭据状态可能变更，已重置 Coder 会话以防旧凭据回显',
+              content: '互审期间 Coder 将开启新会话并继承完整任务与审查上下文。',
+              meta: { isCrossDialogue: true, crossSessionId },
+            });
+          } else {
+            // Pi P1-03: Immediately anchor the verified pre-async credentials into BOTH the global
+            // session pool and our loop-local snapshot so concurrent rotation or eviction cannot
+            // drop redaction for credentials already present in the resumed Coder session.
+            const anchoredSecrets = collectTestEnvSecrets(curCoderEnv);
+            for (const s of anchoredSecrets) coderCrossSecretSnapshot.add(s);
+            recordRunSessionSecrets(
+              existing.id,
+              existing.runner,
+              anchoredSecrets,
+              { sessionId: coderSessionId }
+            );
+          }
+        }
+      }
+      const collectCoderRedactSecrets = (): string[] => {
+        const set = new Set<string>(dispatchedSecretPool);
+        for (const s of coderCrossSecretSnapshot) set.add(s);
+        const coderMemPool = getRunSessionSecretPool(
+          existing.id,
+          existing.runner,
+          coderSessionId || undefined
+        );
+        if (coderMemPool) {
+          for (const s of coderMemPool) {
+            set.add(s);
+            coderCrossSecretSnapshot.add(s);
+          }
+        }
+        if (existing.test_env_id) {
+          const curEnv = getTestEnvProfileById(existing.test_env_id) || null;
+          if (curEnv) {
+            for (const s of collectTestEnvSecrets(curEnv)) {
+              set.add(s);
+              coderCrossSecretSnapshot.add(s);
+            }
+          }
+        }
+        return Array.from(set);
+      };
       // P1-04: Session-scoped in-memory secret pool survives pause/resume in the same server process;
       // if the server restarted (pool absent) and testEnv rotated since last turn, drop old reviewerSessionId
       // so an un-redactable historical session is never resumed!
@@ -1272,6 +1369,12 @@ async function launchCrossReviewLoop(
             content: '本轮续跑将使用最新测试环境配置重新建立 Reviewer 实测会话。',
             meta: { isCrossDialogue: true, crossSessionId },
           });
+        } else if (!hadInMemoryPool && currentEnvOnResume) {
+          // Pi P1-03: Anchor verified pre-async credentials into the Reviewer session pool immediately
+          // so concurrent credential rotation during async diff/Yunxiao setup stays redacted.
+          for (const s of collectTestEnvSecrets(currentEnvOnResume)) {
+            dispatchedSecretPool.add(s);
+          }
         }
       }
 
@@ -1302,6 +1405,7 @@ async function launchCrossReviewLoop(
       durationMs: number;
       integrityViolation?: string;
       integrityIncomplete?: string;
+      outputTruncated?: boolean;
     }> => {
       await getRunnerModelsCatalog().catch(() => {});
       if (aborted) {
@@ -1488,6 +1592,7 @@ async function launchCrossReviewLoop(
           onSessionId: (sid) => {
             if (cfg.persistCoderSession) {
               coderSessionId = sid;
+              bindRunSessionSecretPoolSessionId(existing.id, cfg.runner, sid);
               updateAndBroadcastRun(existing.id, { session_id: sid });
             } else {
               reviewerSessionId = sid;
@@ -1545,6 +1650,7 @@ async function launchCrossReviewLoop(
           summary: string;
           error?: string;
           orphanedPipeAfterExit?: boolean;
+          outputTruncated?: boolean;
         };
         try {
           res = await handle.done;
@@ -1744,6 +1850,7 @@ async function launchCrossReviewLoop(
           actualModel,
           durationMs: Date.now() - t0,
           ...(reviewerIntegrityIncomplete ? { integrityIncomplete: reviewerIntegrityIncomplete } : {}),
+          ...(res.outputTruncated ? { outputTruncated: true } : {}),
         };
       } finally {
         releaseActorWriteLock?.();
@@ -1883,6 +1990,7 @@ async function launchCrossReviewLoop(
           provider: coderProvider,
           permissionMode: 'readonly',
           mode: 'plan',
+          redactSecrets: collectCoderRedactSecrets(),
           prompt: buildCoderContextBriefPrompt({
             run: existing,
             diff: initialDiff,
@@ -2026,8 +2134,6 @@ async function launchCrossReviewLoop(
         }
       }
 
-      const baseMaxReviewPasses = autoFix ? maxFixRounds + 1 : 1;
-      const hardMaxPasses = baseMaxReviewPasses + 3;
       let effectiveMaxPasses = Math.min(
         hardMaxPasses,
         Math.max(baseMaxReviewPasses, checkpoint.effectiveMaxPasses || 0, checkpoint.pass || 1)
@@ -2396,6 +2502,35 @@ async function launchCrossReviewLoop(
               ? { lastDiffHashes: curPerWorkspaceHashes }
               : {}),
           });
+          // Pi P2-01: Never auto-declare PASS (or auto-advance with partial checklist) when Reviewer
+          // output was truncated by max output tokens (`stopReason === 'length'`). Preserve checkpoint
+          // and output so the user can inspect and resume cleanly!
+          if (revRes.outputTruncated) {
+            const truncMsg =
+              'Reviewer 本轮输出因达到模型最大长度上限而被截断，已停止自动判定 PASS/自动修复；请查看上方已输出内容，点击「一键断点续跑」或重新发起审查。';
+            recordAndEmit(existing.id, {
+              kind: 'done',
+              title: `双 AI 互审已暂停（第 ${pass} 轮 Reviewer 输出被截断）`,
+              content: truncMsg,
+              meta: {
+                isCrossDialogue: true,
+                crossSessionId,
+                verdict: 'NEEDS_FIX',
+                reviewScope,
+                reviewExecutionMode,
+                outputTruncated: true,
+              },
+            });
+            persistCheckpoint(
+              { pass, stage: 'reviewer', status: 'interrupted', interruptedReason: truncMsg },
+              { status: 'waiting_review', error_message: '' }
+            );
+            // Pi P1-04: Do NOT set `completedNormally = true` when pausing with a resumable checkpoint,
+            // so `finally` keeps the Reviewer secret pool intact and NEVER auto-drains the normal queue
+            // (which would wipe `cross_state` and lose the checkpoint!).
+            resolveLoopDone({ exitCode: 0, summary: lastSummary });
+            return;
+          }
           const verdict = parseReviewVerdict(revRes.summary);
           const brandNewInterjections = getBrandNewInterjections();
 
@@ -2468,24 +2603,28 @@ async function launchCrossReviewLoop(
               continue;
             }
 
+            const hasUnconsumedHardLimitInterjections = effectiveNewInterjections.length > 0;
             recordAndEmit(existing.id, {
               kind: 'done',
               title: `交叉 Code Review 完成（${initialCheckpoint.reviewerRunner.toUpperCase()} / ${revRes.actualModel} · ${(revRes.durationMs / 1000).toFixed(1)}s）`,
               content:
-                verdict === 'PASS'
+                (verdict === 'PASS'
                   ? reviewerIntegrityIncomplete
                     ? '结论：PASS（⚠️ 注意：实测期间部分受保护目录未能完整核验，请人工确认工作区后再提交）'
                     : staleVerdict
                       ? '结论：PASS（⚠️ 注意：审查期间工作区发生了新改动，该结论仅针对送审前快照，建议核对或重新审查）'
                       : '结论：PASS（未发现阻塞问题，可直接验收提交）'
-                  : '结论：NEEDS_FIX（发现待修复项，可一键交由 Coder 自动修复）',
+                  : '结论：NEEDS_FIX（发现待修复项，可一键交由 Coder 自动修复）') +
+                (hasUnconsumedHardLimitInterjections
+                  ? '\n\n⚠️ 注意：本轮已达到安全轮次上限，你刚发送的插话未能继续投递，已保留断点以便后续核对或重新发起互审。'
+                  : ''),
               meta: {
                 isCrossDialogue: true,
                 crossSessionId,
-                verdict,
+                ...(hasUnconsumedHardLimitInterjections ? {} : { verdict }),
                 reviewScope,
                 reviewExecutionMode,
-                ...(verdict === 'PASS' && passDiffFingerprint
+                ...(verdict === 'PASS' && !hasUnconsumedHardLimitInterjections && passDiffFingerprint
                   ? {
                       diffFingerprint: passDiffFingerprint,
                       ...(passFullDiffFingerprint ? { fullDiffFingerprint: passFullDiffFingerprint } : {}),
@@ -2493,14 +2632,27 @@ async function launchCrossReviewLoop(
                   : {}),
                 ...(staleVerdict ? { staleVerdict: true } : {}),
                 ...(reviewerIntegrityIncomplete ? { integrityIncomplete: true } : {}),
+                ...(hasUnconsumedHardLimitInterjections ? { hasUndeliveredInterjections: true } : {}),
               },
             });
-            updateAndBroadcastRun(existing.id, {
-              status: 'waiting_review',
-              error_message: '',
-              cross_state: '',
-            });
-            completedNormally = true;
+            if (hasUnconsumedHardLimitInterjections) {
+              persistCheckpoint(
+                {
+                  pass,
+                  stage: 'reviewer',
+                  status: 'interrupted',
+                  interruptedReason: '已达互审轮次上限，仍有未投递的开发者插话',
+                },
+                { status: 'waiting_review', error_message: '' }
+              );
+            } else {
+              updateAndBroadcastRun(existing.id, {
+                status: 'waiting_review',
+                error_message: '',
+                cross_state: '',
+              });
+              completedNormally = true;
+            }
             resolveLoopDone({ exitCode: 0, summary: lastSummary });
             return;
           }
@@ -2524,6 +2676,7 @@ async function launchCrossReviewLoop(
                 },
               });
             } else {
+              const hasUnconsumedHardLimitInterjections = effectiveNewInterjections.length > 0;
               recordAndEmit(existing.id, {
                 kind: 'done',
                 title: reviewerIntegrityIncomplete
@@ -2531,29 +2684,50 @@ async function launchCrossReviewLoop(
                   : staleVerdict
                     ? `双 AI 交叉验证通过（第 ${pass} 轮 PASS · 审查期间工作区有新改动）`
                     : `双 AI 交叉验证通过（第 ${pass} 轮 Reviewer 复核 PASS）`,
-                content: reviewerIntegrityIncomplete
-                  ? `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 给出了 PASS，但实测期间部分受保护目录未能完整核验，请人工确认工作区无意外改动后再提交。`
-                  : staleVerdict
-                    ? `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 对送审快照给出了 PASS，但审查期间工作区产生了新修改，建议核对后再提交。`
-                    : `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 确认无阻塞问题，代码已可验收提交。`,
+                content:
+                  (reviewerIntegrityIncomplete
+                    ? `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 给出了 PASS，但实测期间部分受保护目录未能完整核验，请人工确认工作区无意外改动后再提交。`
+                    : staleVerdict
+                      ? `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 对送审快照给出了 PASS，但审查期间工作区产生了新修改，建议核对后再提交。`
+                      : `Reviewer (${initialCheckpoint.reviewerRunner.toUpperCase()}) 确认无阻塞问题，代码已可验收提交。`) +
+                  (hasUnconsumedHardLimitInterjections
+                    ? '\n\n⚠️ 注意：本轮已达到安全轮次上限，你刚发送的插话未能继续投递，已保留断点以便后续核对或重新发起互审。'
+                    : ''),
                 meta: {
                   isCrossDialogue: true,
                   crossSessionId,
-                  verdict: 'PASS',
+                  ...(hasUnconsumedHardLimitInterjections ? {} : { verdict: 'PASS' }),
                   reviewScope,
                   reviewExecutionMode,
-                  ...(passDiffFingerprint ? { diffFingerprint: passDiffFingerprint } : {}),
-                  ...(passFullDiffFingerprint ? { fullDiffFingerprint: passFullDiffFingerprint } : {}),
+                  ...(!hasUnconsumedHardLimitInterjections && passDiffFingerprint
+                    ? { diffFingerprint: passDiffFingerprint }
+                    : {}),
+                  ...(!hasUnconsumedHardLimitInterjections && passFullDiffFingerprint
+                    ? { fullDiffFingerprint: passFullDiffFingerprint }
+                    : {}),
                   ...(staleVerdict ? { staleVerdict: true } : {}),
                   ...(reviewerIntegrityIncomplete ? { integrityIncomplete: true } : {}),
+                  ...(hasUnconsumedHardLimitInterjections ? { hasUndeliveredInterjections: true } : {}),
                 },
               });
-              updateAndBroadcastRun(existing.id, {
-                status: 'waiting_review',
-                error_message: '',
-                cross_state: '',
-              });
-              completedNormally = true;
+              if (hasUnconsumedHardLimitInterjections) {
+                persistCheckpoint(
+                  {
+                    pass,
+                    stage: 'reviewer',
+                    status: 'interrupted',
+                    interruptedReason: '已达互审轮次上限，仍有未投递的开发者插话',
+                  },
+                  { status: 'waiting_review', error_message: '' }
+                );
+              } else {
+                updateAndBroadcastRun(existing.id, {
+                  status: 'waiting_review',
+                  error_message: '',
+                  cross_state: '',
+                });
+                completedNormally = true;
+              }
               resolveLoopDone({ exitCode: 0, summary: lastSummary });
               return;
             }
@@ -2582,20 +2756,42 @@ async function launchCrossReviewLoop(
                 effectiveMaxPasses = Math.min(hardMaxPasses, pass + 1);
                 persistCheckpoint({ effectiveMaxPasses });
               } else {
+                const hasUnconsumedHardLimitInterjections = effectiveNewInterjections.length > 0;
                 recordAndEmit(existing.id, {
                   kind: 'done',
                   title: untilPass
                     ? `双 AI「直至可提交」已触发安全上限（已完成 ${maxFixRounds} 轮自动修复 + 最终复核）`
                     : `双 AI 互审已达上限（已完成 ${maxFixRounds} 轮自动修复 + 最终复核）`,
-                  content: 'Reviewer 仍提示有剩余建议，请审阅上方完整双 AI 对话后决定是否继续修复或直接提交。',
-                  meta: { isCrossDialogue: true, crossSessionId, verdict: 'NEEDS_FIX' },
+                  content:
+                    'Reviewer 仍提示有剩余建议，请审阅上方完整双 AI 对话后决定是否继续修复或直接提交。' +
+                    (hasUnconsumedHardLimitInterjections
+                      ? '\n\n⚠️ 注意：本轮已达到安全轮次上限，你刚发送的插话未能继续投递，已保留断点以便后续核对或重新发起互审。'
+                      : ''),
+                  meta: {
+                    isCrossDialogue: true,
+                    crossSessionId,
+                    verdict: 'NEEDS_FIX',
+                    ...(hasUnconsumedHardLimitInterjections ? { hasUndeliveredInterjections: true } : {}),
+                  },
                 });
-                updateAndBroadcastRun(existing.id, {
-                  status: 'waiting_review',
-                  error_message: '',
-                  cross_state: '',
-                });
-                completedNormally = true;
+                if (hasUnconsumedHardLimitInterjections) {
+                  persistCheckpoint(
+                    {
+                      pass,
+                      stage: 'reviewer',
+                      status: 'interrupted',
+                      interruptedReason: '已达互审轮次上限，仍有未投递的开发者插话',
+                    },
+                    { status: 'waiting_review', error_message: '' }
+                  );
+                } else {
+                  updateAndBroadcastRun(existing.id, {
+                    status: 'waiting_review',
+                    error_message: '',
+                    cross_state: '',
+                  });
+                  completedNormally = true;
+                }
                 resolveLoopDone({ exitCode: 0, summary: lastSummary });
                 return;
               }
@@ -2766,7 +2962,7 @@ async function launchCrossReviewLoop(
             provider: coderProvider,
             permissionMode: coderPerm,
             mode: 'execute',
-            redactSecrets: Array.from(dispatchedSecretPool),
+            redactSecrets: collectCoderRedactSecrets(),
             prompt: coderPrompt,
             imagePaths: [...coderDeltaImages, ...coderInterjectionImages],
             attachmentPaths: coderDeltaAttachments.map((a) => a.localPath),

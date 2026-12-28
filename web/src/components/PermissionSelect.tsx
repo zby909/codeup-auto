@@ -239,12 +239,12 @@ export function PermissionSelect({
 
       {open && (
         <div
-          className={`absolute z-50 w-[min(316px,calc(100vw-24px))] rounded-xl border border-[var(--line)] bg-[var(--surface-raised)] shadow-xl p-4 space-y-2.5 text-left ${
-            popoverDirection === 'up' ? 'bottom-full mb-2' : 'top-full mt-2'
+          className={`max-sm:fixed max-sm:inset-x-3 max-sm:bottom-4 sm:absolute z-50 sm:w-[min(316px,calc(100vw-24px))] max-h-[75dvh] overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--surface-raised)] shadow-xl p-4 space-y-2.5 text-left ${
+            popoverDirection === 'up' ? 'sm:bottom-full sm:mb-2' : 'sm:top-full sm:mt-2'
           } ${
             (popoverAlign ?? (popoverDirection === 'up' ? 'left' : 'right')) === 'right'
-              ? 'right-0'
-              : 'left-0'
+              ? 'sm:right-0'
+              : 'sm:left-0'
           }`}
         >
           <div className="flex items-center justify-between gap-2 border-b border-[#F0F0F2] pb-2.5">

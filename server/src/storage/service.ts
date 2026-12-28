@@ -102,6 +102,7 @@ import {
   acquireRepoSharedMetaOp,
   acquireRunControlLock,
   acquireWorkspaceWriteLock,
+  clearRunSessionSecretPool,
   getPendingRunStartCount,
   isRepoCommonMergeActive,
   SCRATCH_REPO_ID,
@@ -2036,7 +2037,8 @@ export async function cleanupStorage(
           if (item.runId) {
             const latest = getRunById(item.runId);
             if (latest && latest.runner === 'pi' && latest.session_id) {
-              updateRunRecord(latest.id, { session_id: '' });
+              updateRunRecord(latest.id, { session_id: '', session_has_rotated_secrets: 0 });
+              clearRunSessionSecretPool(latest.id);
             }
           }
         } catch {

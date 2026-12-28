@@ -231,24 +231,42 @@ export function broadcastToRun(runId: string, eventName: string, payload: unknow
   }
   const set = subscribers.get(runId);
   const hasRunSubs = Boolean(set && set.size > 0);
-  const hasGlobalSubs = eventName === 'run_status' && globalSubscribers.size > 0;
+  const hasGlobalStatusSubs = eventName === 'run_status' && globalSubscribers.size > 0;
+  const hasGlobalQueueSubs = eventName === 'queue_update' && globalSubscribers.size > 0;
   // Skip JSON serialization entirely when nobody is subscribed to this frame
-  if (!hasRunSubs && !hasGlobalSubs) {
+  if (!hasRunSubs && !hasGlobalStatusSubs && !hasGlobalQueueSubs) {
     return;
   }
-  const data = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
-  const bytes = Buffer.byteLength(data, 'utf8');
-  if (set && hasRunSubs) {
-    for (const entry of Array.from(set)) {
-      entry.send(eventName, data, bytes);
+  if (hasRunSubs || hasGlobalStatusSubs) {
+    const data = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    const bytes = Buffer.byteLength(data, 'utf8');
+    if (set && hasRunSubs) {
+      for (const entry of Array.from(set)) {
+        entry.send(eventName, data, bytes);
+      }
+      if (set.size === 0) {
+        subscribers.delete(runId);
+      }
     }
-    if (set.size === 0) {
-      subscribers.delete(runId);
+    if (hasGlobalStatusSubs) {
+      for (const entry of Array.from(globalSubscribers)) {
+        entry.send(eventName, data, bytes);
+      }
     }
   }
-  if (hasGlobalSubs) {
+  if (hasGlobalQueueSubs) {
+    const queueArr =
+      payload && typeof payload === 'object' && Array.isArray((payload as { queue?: unknown }).queue)
+        ? (payload as { queue: unknown[] }).queue
+        : [];
+    const lightData = `event: queue_changed\ndata: ${JSON.stringify({
+      runId,
+      count: queueArr.length,
+      updatedAt: Date.now(),
+    })}\n\n`;
+    const lightBytes = Buffer.byteLength(lightData, 'utf8');
     for (const entry of Array.from(globalSubscribers)) {
-      entry.send(eventName, data, bytes);
+      entry.send('queue_changed', lightData, lightBytes);
     }
   }
 }

@@ -85,6 +85,7 @@ import {
   deriveCliWritableRootsWithScreenshots,
   ensureRunScreenshotsDir,
   launchRunnerProcess,
+  parseSyncedYunxiaoState,
   parseUploadFilenames,
   resolveModelAndProvider,
   resolveTaskWorkitemDetail,
@@ -121,9 +122,12 @@ import {
   acquireWorkspaceWriteLocks,
   activeHandles,
   beginRunRuntimeSession,
+  bindRunSessionSecretPoolSessionId,
+  clearRunSessionSecretPool,
   createPendingHandle,
   endRunRuntimeSession,
   getActiveRunIds,
+  getRunSessionSecretPool,
   getWorkspaceWriteLockOwner,
   hasActiveDirectRunOnRepo,
   hasActiveRunForRepo,
@@ -134,6 +138,7 @@ import {
   normalizePhysicalRepoKey,
   pendingDirectRepos,
   pendingRunStarts,
+  recordRunSessionSecrets,
   SCRATCH_REPO_ID,
   sleepMs,
   steeredAbortHandles,
@@ -359,6 +364,9 @@ async function drainNextQueuedFollowup(runId: string): Promise<void> {
   if (activeHandles.has(runId) || steeringRuns.has(runId) || drainingQueueRuns.has(runId)) return;
   const curRun = getRunById(runId);
   if (!curRun || curRun.status === 'completed') return;
+  // Pi P1-04: Never auto-drain normal follow-up queue while a resumable cross-review checkpoint is
+  // preserved on the run (e.g. after Reviewer output truncation or hard-limit undelivered interjection).
+  if (getResumableCrossCheckpoint(curRun)) return;
   const next = peekQueuedFollowup(runId);
   if (!next) return;
 
@@ -1350,6 +1358,14 @@ export async function startNewTaskRun(input: {
         meta: validUserImageFiles.length > 0 ? { userImageFiles: validUserImageFiles } : undefined,
       });
 
+      const initialTurnSecrets =
+        input.mode === 'execute' && testEnv ? collectTestEnvSecrets(testEnv) : [];
+      if (initialTurnSecrets.length > 0) {
+        recordRunSessionSecrets(runId, input.runner, initialTurnSecrets, { reset: true });
+      } else {
+        clearRunSessionSecretPool(runId);
+      }
+
       await executeTurn({
         runId,
         turnIndex: 1,
@@ -1367,7 +1383,7 @@ export async function startNewTaskRun(input: {
         prompt,
         imagePaths,
         attachmentPaths: attachments.map((a) => a.localPath),
-        redactSecrets: input.mode === 'execute' && testEnv ? collectTestEnvSecrets(testEnv) : [],
+        redactSecrets: initialTurnSecrets,
         expectedPending: pending,
         onLaunched: () => {
           const yunxiaoStateJson =
@@ -1383,6 +1399,7 @@ export async function startNewTaskRun(input: {
             synced_user_notes: initialUserNotes,
             synced_user_images: JSON.stringify(userImgCopy.copiedFilenames),
             synced_user_attachments: JSON.stringify(userAttCopy.copiedFilenames),
+            session_has_rotated_secrets: 0,
             ...(input.mode === 'execute' && testEnv
               ? { test_env_updated_at: testEnv.updated_at }
               : {}),
@@ -1617,7 +1634,6 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       nextRunner === 'pi' &&
       Boolean(existing.session_id) &&
       !hasPiSessionTranscriptFile(existing.session_id);
-    const needsHandoff = switchingRunner || !existing.session_id || piSessionMissing;
     const prevSyncedImages = parseUploadFilenames(contextRun.synced_user_images);
     const prevSyncedAttachments = parseUploadFilenames(contextRun.synced_user_attachments);
 
@@ -1636,6 +1652,30 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       Boolean(latestTestEnvForContinue) &&
       (isPlanToExecuteTest ||
         (latestTestEnvForContinue!.updated_at || 0) > (existing.test_env_updated_at || 0));
+    const hadDispatchedTestSecrets = Boolean(
+      existing.test_env_id &&
+        ((existing.test_env_updated_at || 0) > 0 || (existing.test_executed_at || 0) > 0)
+    );
+    const existingInMemorySecretPool =
+      !switchingRunner && existing.session_id
+        ? getRunSessionSecretPool(existing.id, nextRunner, existing.session_id)
+        : null;
+    // Pi P1-01: After server restart (in-memory historical secret pool lost), fail closed and force
+    // a clean handoff session if we cannot positively prove the resumed CLI session holds ONLY the
+    // current DB test-env credentials (prevents echoing rotated historical secrets unredacted!).
+    const sessionSecretResetNeeded = Boolean(
+      !switchingRunner &&
+        !piSessionMissing &&
+        existing.session_id &&
+        hadDispatchedTestSecrets &&
+        !existingInMemorySecretPool &&
+        (Boolean(existing.session_has_rotated_secrets) ||
+          !latestTestEnvForContinue ||
+          (existing.test_env_updated_at || 0) === 0 ||
+          (latestTestEnvForContinue.updated_at || 0) !== (existing.test_env_updated_at || 0))
+    );
+    const needsHandoff =
+      switchingRunner || !existing.session_id || piSessionMissing || sessionSecretResetNeeded;
     const allowAutoVerdictContinue =
       nextMode === 'execute' &&
       isTestRunContinue &&
@@ -1654,12 +1694,18 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       permission_mode: nextPerm,
       actual_model: model || (switchingRunner ? '' : existing.actual_model),
       actual_effort: nextEffort || (switchingRunner ? '' : existing.actual_effort),
-      ...(switchingRunner || piSessionMissing ? { session_id: '' } : {}),
+      ...(switchingRunner || piSessionMissing || sessionSecretResetNeeded
+        ? { session_id: '', session_has_rotated_secrets: 0 }
+        : {}),
       ...(isPlanToExecuteTest
         ? {
             test_executed_at: Date.now(),
-            // Clear any legacy unconfirmed Plan timestamp before spawn; confirmed strictly in onLaunched
-            test_env_updated_at: 0,
+            // R2-P1-04: Preserve the last confirmed `test_env_updated_at` while staying in the same
+            // CLI session (only reset to 0 when starting fresh / never dispatched secrets before) so an
+            // aborted Plan->Execute launch never erases rotation provenance for the next retry!
+            ...(!hadDispatchedTestSecrets || switchingRunner || piSessionMissing || sessionSecretResetNeeded
+              ? { test_env_updated_at: 0 }
+              : {}),
             ...(latestTestEnvForContinue
               ? {
                   test_env_name: latestTestEnvForContinue.name,
@@ -1673,6 +1719,15 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
       error_message: '',
     })!;
     markedRunning = true;
+
+    if (sessionSecretResetNeeded) {
+      clearRunSessionSecretPool(existing.id);
+      recordAndEmit(existing.id, {
+        kind: 'system',
+        title: '检测到重启后测试环境凭据状态可能变更，已开启新会话交接以防历史凭据回显',
+        content: '工作台将以最新测试环境配置开启新的 CLI 会话并自动继承历史任务上下文。',
+      });
+    }
 
     if (branchMismatchWarning) {
       recordAndEmit(existing.id, {
@@ -1956,6 +2011,16 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             },
           });
 
+          const handoffTurnSecrets =
+            nextMode === 'execute' && handoffTestEnv ? collectTestEnvSecrets(handoffTestEnv) : [];
+          if (handoffTurnSecrets.length > 0) {
+            recordRunSessionSecrets(capturedExisting.id, nextRunner, handoffTurnSecrets, {
+              reset: true,
+            });
+          } else {
+            clearRunSessionSecretPool(capturedExisting.id);
+          }
+
           await executeTurn({
             runId: capturedExisting.id,
             turnIndex,
@@ -1973,8 +2038,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             prompt,
             imagePaths: allImagePaths,
             attachmentPaths: allAttachments.map((a) => a.localPath),
-            redactSecrets:
-              nextMode === 'execute' && handoffTestEnv ? collectTestEnvSecrets(handoffTestEnv) : [],
+            redactSecrets: handoffTurnSecrets,
             resumeSessionId: undefined,
             expectedPending: capturedPending,
             onLaunched: () => {
@@ -1982,11 +2046,26 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
               input.finishQueueDispatch?.('delivered');
               const yunxiaoPatch: Partial<RunRecord> = {};
               if (workitem && !workitem.isLocal && !workitem.id.startsWith('mock-')) {
+                const prevYunxiaoState = parseSyncedYunxiaoState(capturedExisting.synced_yunxiao_state);
+                // R2-P2-01: `prompt.ts` handoff injects `workitemComments.slice(-10)`. When >10 comments
+                // exist, only stamp the actually injected comments so omitted comments remain eligible
+                // for delta sync on the next follow-up turn!
+                const allHandoffComments = workitem.comments || [];
+                const injectedHandoffComments = allHandoffComments.slice(-10);
+                const handoffOnlySyncIds =
+                  allHandoffComments.length > injectedHandoffComments.length
+                    ? new Set(injectedHandoffComments.map((c) => c.id).filter(Boolean))
+                    : undefined;
                 yunxiaoPatch.synced_yunxiao_state = JSON.stringify(
-                  buildYunxiaoStateSnapshot(workitem, [
-                    ...handoffYunxiaoImgRes.downloadedFileIds,
-                    ...handoffYunxiaoImgRes.skippedOverflowIds,
-                  ])
+                  buildYunxiaoStateSnapshot(
+                    workitem,
+                    [
+                      ...handoffYunxiaoImgRes.downloadedFileIds,
+                      ...handoffYunxiaoImgRes.skippedOverflowIds,
+                    ],
+                    prevYunxiaoState,
+                    { ...(handoffOnlySyncIds ? { onlySyncCommentIds: handoffOnlySyncIds } : {}) }
+                  )
                 );
                 if (workitem.subject?.trim() && workitem.subject.trim() !== capturedExisting.workitem_subject) {
                   yunxiaoPatch.workitem_subject = workitem.subject.trim();
@@ -1994,6 +2073,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
               }
               updateAndBroadcastRun(capturedExisting.id, {
                 ...yunxiaoPatch,
+                session_has_rotated_secrets: 0,
                 ...(nextMode === 'execute' && handoffTestEnv
                   ? {
                       test_env_name: handoffTestEnv.name,
@@ -2065,6 +2145,14 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
                 yxDelta.newNonImageAttachments.length > 0 ||
                 yxDownloadedImgPaths.length > 0)
           );
+          const injectedYunxiaoComments =
+            yxDelta && yxDelta.newOrUpdatedComments.length > 0
+              ? yxDelta.newOrUpdatedComments.slice(-10)
+              : [];
+          const omittedYunxiaoCommentsCount =
+            yxDelta && yxDelta.newOrUpdatedComments.length > injectedYunxiaoComments.length
+              ? yxDelta.newOrUpdatedComments.length - injectedYunxiaoComments.length
+              : 0;
           if (hasYunxiaoPromptDelta && yxDelta) {
             const yxParts: string[] = [];
             if (yxDelta.subjectChanged) yxParts.push('原单标题已更新');
@@ -2076,7 +2164,11 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
               );
             }
             if (yxDelta.newOrUpdatedComments.length > 0) {
-              yxParts.push(`新增/更新 ${yxDelta.newOrUpdatedComments.length} 条云效评论`);
+              yxParts.push(
+                omittedYunxiaoCommentsCount > 0
+                  ? `新增/更新 ${yxDelta.newOrUpdatedComments.length} 条云效评论（本轮先同步最新 ${injectedYunxiaoComments.length} 条，其余 ${omittedYunxiaoCommentsCount} 条留待下轮补齐）`
+                  : `新增/更新 ${yxDelta.newOrUpdatedComments.length} 条云效评论`
+              );
             }
             if (yxDownloadedImgPaths.length > 0) {
               yxParts.push(`新增 ${yxDownloadedImgPaths.length} 张原单截图`);
@@ -2174,6 +2266,31 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
           });
 
           const resumeExecRoots = resolveRunExecutionRoots(capturedExisting);
+          // Pi P1-01: Merge historical session-dispatched secrets + current testEnv secrets so
+          // rotated credentials remain redacted across resumed turns (even if switching to plan mode!).
+          const currentResumeSecrets =
+            latestTestEnvForContinue && (nextMode === 'execute' || hadDispatchedTestSecrets)
+              ? collectTestEnvSecrets(latestTestEnvForContinue)
+              : [];
+          const priorPoolSecrets = existingInMemorySecretPool
+            ? Array.from(existingInMemorySecretPool)
+            : [];
+          const mergedResumeSecrets = Array.from(
+            new Set([...priorPoolSecrets, ...currentResumeSecrets])
+          );
+          const rotatedInThisSession = Boolean(
+            hadDispatchedTestSecrets &&
+              testEnvUpdatedForContinue &&
+              ((capturedExisting.test_env_updated_at || 0) === 0 ||
+                (latestTestEnvForContinue?.updated_at || 0) !==
+                  (capturedExisting.test_env_updated_at || 0))
+          );
+          if (mergedResumeSecrets.length > 0) {
+            recordRunSessionSecrets(capturedExisting.id, nextRunner, mergedResumeSecrets, {
+              sessionId: capturedExisting.session_id || undefined,
+            });
+          }
+
           await executeTurn({
             runId: capturedExisting.id,
             turnIndex,
@@ -2191,10 +2308,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             prompt,
             imagePaths: allImagePaths,
             attachmentPaths: allAttachments.map((a) => a.localPath),
-            redactSecrets:
-              nextMode === 'execute' && latestTestEnvForContinue
-                ? collectTestEnvSecrets(latestTestEnvForContinue)
-                : [],
+            redactSecrets: mergedResumeSecrets,
             resumeSessionId: capturedExisting.session_id || undefined,
             expectedPending: capturedPending,
             onLaunched: () => {
@@ -2202,11 +2316,21 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
               input.finishQueueDispatch?.('delivered');
               const yunxiaoPatch: Partial<RunRecord> = {};
               if (latestWorkitem && yxDelta && !latestWorkitem.isLocal && !latestWorkitem.id.startsWith('mock-')) {
+                const prevYunxiaoState = parseSyncedYunxiaoState(capturedExisting.synced_yunxiao_state);
                 const mergedSyncedImgIds = Array.from(
                   new Set([...yxDelta.syncedImageFileIdsBefore, ...yxHandledFileIds])
                 );
+                // Pi P2-02: When >10 new comments exist (`prompt.ts` injects `.slice(-10)`),
+                // ONLY mark the actually injected comment IDs as synced so older omitted comments
+                // remain eligible for sync on the next follow-up turn instead of being dropped forever.
+                const onlySyncCommentIds =
+                  omittedYunxiaoCommentsCount > 0
+                    ? new Set(injectedYunxiaoComments.map((c) => c.id).filter(Boolean))
+                    : undefined;
                 yunxiaoPatch.synced_yunxiao_state = JSON.stringify(
-                  buildYunxiaoStateSnapshot(latestWorkitem, mergedSyncedImgIds)
+                  buildYunxiaoStateSnapshot(latestWorkitem, mergedSyncedImgIds, prevYunxiaoState, {
+                    ...(onlySyncCommentIds ? { onlySyncCommentIds } : {}),
+                  })
                 );
                 if (yxDelta.subjectChanged && yxDelta.latestSubject) {
                   yunxiaoPatch.workitem_subject = yxDelta.latestSubject;
@@ -2214,6 +2338,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
               }
               updateAndBroadcastRun(capturedExisting.id, {
                 ...yunxiaoPatch,
+                ...(rotatedInThisSession ? { session_has_rotated_secrets: 1 } : {}),
                 ...(testEnvUpdatedForContinue && latestTestEnvForContinue
                   ? {
                       test_env_name: latestTestEnvForContinue.name,
@@ -2504,6 +2629,7 @@ async function executeTurn(opts: {
           }
         },
         onSessionId: (sid) => {
+          bindRunSessionSecretPoolSessionId(opts.runId, opts.runner, sid);
           updateAndBroadcastRun(opts.runId, { session_id: sid });
         },
         onEvent: (ev) => {
@@ -2635,6 +2761,7 @@ async function executeTurn(opts: {
       const canAutoVerdict =
         Boolean(opts.allowAutoVerdict) &&
         opts.mode === 'execute' &&
+        !result.outputTruncated &&
         doneRun?.test_verdict_source !== 'manual' &&
         (isDoneTestcase || isDoneScratch || Boolean(doneRun?.test_env_id));
       const extractedVerdict = canAutoVerdict && turnSummary ? extractTestVerdict(turnSummary) : '';
@@ -2803,11 +2930,15 @@ export async function steerTaskRun(input: ContinueTaskInput): Promise<{
       if (handle) {
         steeredAbortHandles.add(handle);
         handle.abort('steer');
+        const steerDeadline = Date.now() + 8_000;
         await waitForExit(handle.done, 8_000);
         const steerLockPaths = getRunWritableLockPaths(existing);
         const hasAnySteerLock = () =>
           steerLockPaths.some((p) => Boolean(getWorkspaceWriteLockOwner(p)));
-        for (let i = 0; i < 20 && (activeHandles.has(input.runId) || hasAnySteerLock()); i++) {
+        while (
+          Date.now() < steerDeadline &&
+          (activeHandles.has(input.runId) || hasAnySteerLock())
+        ) {
           await sleepMs(50);
         }
         // NEVER forcibly drop a still-running CLI handle or launch a second writer into the same worktree
@@ -3382,6 +3513,7 @@ export async function recreateRunWorktree(
           const nextCommitted = commitRecreatedWorkspaces(existing.id, patches, {
             workspace_root_path: multiRes.containerDir,
             session_id: '',
+            session_has_rotated_secrets: 0,
             cross_state: '',
             status: 'waiting_review',
             error_message: '',
@@ -3389,6 +3521,7 @@ export async function recreateRunWorktree(
           if (!nextCommitted) {
             throw Object.assign(new Error('重建提交失败：执行记录已不存在'), { status: 404 });
           }
+          clearRunSessionSecretPool(existing.id);
           committed = nextCommitted;
           dbCommitted = true;
         } catch (dbErr) {
@@ -3485,6 +3618,7 @@ export async function recreateRunWorktree(
           ],
           {
             session_id: '',
+            session_has_rotated_secrets: 0,
             cross_state: '',
             status: 'waiting_review',
             error_message: '',
@@ -3493,6 +3627,7 @@ export async function recreateRunWorktree(
         if (!nextCommitted) {
           throw Object.assign(new Error('重建提交失败：执行记录已不存在'), { status: 404 });
         }
+        clearRunSessionSecretPool(existing.id);
         committedSingle = nextCommitted;
         dbCommittedSingle = true;
       } catch (dbErr) {
@@ -3617,6 +3752,7 @@ export async function recreateRunWorktree(
           ],
           {
             session_id: '',
+            session_has_rotated_secrets: 0,
             cross_state: '',
             status: 'waiting_review',
             error_message: '',
@@ -3630,6 +3766,7 @@ export async function recreateRunWorktree(
           base_branch: wt.baseBranch,
           repo_common_dir: repoFingerprint || existing.repo_common_dir,
           session_id: '',
+          session_has_rotated_secrets: 0,
           cross_state: '',
           mr_url: '',
           status: 'waiting_review',
@@ -3638,6 +3775,7 @@ export async function recreateRunWorktree(
       if (!finalUpdated) {
         throw Object.assign(new Error('重建提交失败：执行记录已不存在'), { status: 404 });
       }
+      clearRunSessionSecretPool(existing.id);
       updated = finalUpdated;
       dbCommittedSolo = true;
     } catch (dbErr) {

@@ -463,6 +463,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
 
   let buffer = '';
   let lastSummary = '';
+  let lastReplyTruncated = false;
   let stderrText = '';
   let aborted = false;
   let terminalError = '';
@@ -588,8 +589,11 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
       }
       if (text) {
         lastSummary = text;
+        lastReplyTruncated = Boolean(!endState.isError && endState.isLengthTruncated);
         params.onSummary(text);
         params.onEvent({ kind: 'message', title: 'Pi 回复', content: text });
+      } else if (!endState.isError && endState.isLengthTruncated) {
+        lastReplyTruncated = true;
       }
       return;
     }
@@ -695,6 +699,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
     summary: string;
     error?: string;
     orphanedPipeAfterExit?: boolean;
+    outputTruncated?: boolean;
   }>((resolve) => {
     let settled = false;
     const exitGuard = attachProcessExitCloseFallback(child, (code, { orphanedPipeAfterExit }) => {
@@ -717,6 +722,7 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
       }
       const exitCode = code ?? 1;
       const orphanFlag = orphanedPipeAfterExit ? { orphanedPipeAfterExit: true } : {};
+      const truncatedFlag = lastReplyTruncated ? { outputTruncated: true } : {};
       if (aborted) {
         resolve({ exitCode: 130, summary: lastSummary, error: '已手动中止执行', ...orphanFlag });
       } else if (terminalError || exitCode !== 0) {
@@ -725,9 +731,10 @@ export function startPiRun(params: RunnerExecutionParams): RunningHandle {
           summary: lastSummary,
           error: terminalError || stderrText.trim().slice(0, 1200) || `Pi 退出码 ${exitCode}`,
           ...orphanFlag,
+          ...truncatedFlag,
         });
       } else {
-        resolve({ exitCode: 0, summary: lastSummary, ...orphanFlag });
+        resolve({ exitCode: 0, summary: lastSummary, ...orphanFlag, ...truncatedFlag });
       }
     });
 
