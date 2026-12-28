@@ -519,6 +519,7 @@ test('P1-06 + P1-07: attachProcessExitCloseFallback preserves full grace period 
   assert.equal(destroyed, false);
 
   // 2. Synchronous `close` emitted inside `stdout.destroy()` during drain timeout MUST STILL report orphanedPipeAfterExit=true
+  //    Keep a ref'd guard timer while awaiting the unref'd drainTimer on a pure fake EventEmitter so Node 22 does not exit the event loop early!
   const syncCloseChild = new EventEmitter();
   syncCloseChild.stdout = new EventEmitter();
   syncCloseChild.stderr = new EventEmitter();
@@ -526,10 +527,14 @@ test('P1-06 + P1-07: attachProcessExitCloseFallback preserves full grace period 
     syncCloseChild.emit('close', 0);
   };
   syncCloseChild.stderr.destroy = () => {};
-  const syncCloseOutcome = await new Promise((resolve) => {
+  const syncCloseOutcome = await new Promise((resolve, reject) => {
+    const keepAlive = setTimeout(() => reject(new Error('syncCloseChild drain timeout')), 5_000);
     detect.attachProcessExitCloseFallback(
       syncCloseChild,
-      (code, info) => resolve({ code, ...info }),
+      (code, info) => {
+        clearTimeout(keepAlive);
+        resolve({ code, ...info });
+      },
       { graceMs: 60, maxWaitMs: 200 }
     );
     syncCloseChild.emit('exit', 0);
@@ -562,10 +567,14 @@ test('P1-06 + P1-07: attachProcessExitCloseFallback preserves full grace period 
     stdout += chunk;
   });
 
-  const outcome = await new Promise((resolve) => {
+  const outcome = await new Promise((resolve, reject) => {
+    const keepAlive = setTimeout(() => reject(new Error('grandchild exit-close drain timeout')), 10_000);
     detect.attachProcessExitCloseFallback(
       child,
-      (code, info) => resolve({ code, ...info }),
+      (code, info) => {
+        clearTimeout(keepAlive);
+        resolve({ code, ...info });
+      },
       { graceMs: 120, maxWaitMs: 350 }
     );
   });
