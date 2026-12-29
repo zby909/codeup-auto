@@ -46,8 +46,8 @@ import {
   resolveValidUploadImageFilenames,
 } from './context-sync.js';
 import {
+  ensureRunnerModelsCatalog,
   getPreferredPiDefaultModel,
-  getRunnerModelsCatalog,
   resolveEffectiveEffort,
 } from './models.js';
 import {
@@ -773,6 +773,7 @@ async function launchCrossReviewLoop(
   testHooks?: {
     countUserEventsFn?: typeof countRunUserEvents;
     getWritableGitWorkspacesFn?: typeof getWritableGitRunWorkspaces;
+    ensureModelsCatalogFn?: (runner: RunnerType) => Promise<unknown>;
   }
 ): Promise<{ run: RunRecord; crossSessionId: string }> {
   const autoFix = initialCheckpoint.autoFix === true;
@@ -1407,7 +1408,19 @@ async function launchCrossReviewLoop(
       integrityIncomplete?: string;
       outputTruncated?: boolean;
     }> => {
-      await getRunnerModelsCatalog().catch(() => {});
+      // Warm only the active actor's runner catalog (never block Codex/Claude/Pi on `agy models`),
+      // race with crossAbortController so abort is instant, and skip real CLI probing in mock-runner tests.
+      if (testHooks?.ensureModelsCatalogFn) {
+        await raceCrossAbort(
+          testHooks.ensureModelsCatalogFn(cfg.runner).catch(() => undefined),
+          undefined
+        );
+      } else if (launchRunnerFn === launchRunnerProcess) {
+        await raceCrossAbort(
+          ensureRunnerModelsCatalog(cfg.runner).catch(() => undefined),
+          undefined
+        );
+      }
       if (aborted) {
         return {
           exitCode: 130,
@@ -3276,6 +3289,7 @@ export async function startCrossReviewLoopSession(
   testHooks?: {
     countUserEventsFn?: typeof countRunUserEvents;
     getWritableGitWorkspacesFn?: typeof getWritableGitRunWorkspaces;
+    ensureModelsCatalogFn?: (runner: RunnerType) => Promise<unknown>;
   }
 ): Promise<{ run: RunRecord; crossSessionId: string }> {
   if (isUpdateInProgress()) {
@@ -3366,6 +3380,7 @@ export async function resumeCrossReviewLoopSession(
   testHooks?: {
     countUserEventsFn?: typeof countRunUserEvents;
     getWritableGitWorkspacesFn?: typeof getWritableGitRunWorkspaces;
+    ensureModelsCatalogFn?: (runner: RunnerType) => Promise<unknown>;
   }
 ): Promise<{ run: RunRecord; crossSessionId: string }> {
   if (isUpdateInProgress()) {

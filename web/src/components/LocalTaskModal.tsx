@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
+import { api } from '../api';
 import { X } from 'lucide-react';
 import type { LocalTaskInput, WorkitemDetail } from '../types';
 
@@ -6,12 +7,17 @@ interface LocalTaskModalProps {
   initialTask?: WorkitemDetail;
   onClose: () => void;
   onSave: (input: LocalTaskInput) => Promise<void>;
+  onPatch: (id: string, patch: Partial<LocalTaskInput> & { expectedUpdatedAt: number }) => Promise<void>;
+  onReload: (task: WorkitemDetail) => void;
 }
 
 const categories = { Task: '任务', Bug: '缺陷', Req: '需求' } as const;
 const priorities = ['高', '中', '低'] as const;
 
-export function LocalTaskModal({ initialTask, onClose, onSave }: LocalTaskModalProps) {
+export function LocalTaskModal({ initialTask, onClose, onSave, onPatch, onReload }: LocalTaskModalProps) {
+  const formRef = useRef<HTMLFormElement>(null);
+  const titleRef = useRef<HTMLInputElement>(null);
+  const [conflict, setConflict] = useState(false);
   const [subject, setSubject] = useState(initialTask?.subject ?? '');
   const [description, setDescription] = useState(initialTask?.descriptionMarkdown ?? '');
   const [category, setCategory] = useState<LocalTaskInput['category']>(
@@ -24,22 +30,70 @@ export function LocalTaskModal({ initialTask, onClose, onSave }: LocalTaskModalP
   const [err, setErr] = useState('');
   const descriptionRef = useRef<HTMLTextAreaElement>(null);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing && !saving) onClose();
+  useLayoutEffect(() => {
+    const opener = document.activeElement;
+    titleRef.current?.focus();
+    return () => {
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  useLayoutEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!saving) onClose();
+      }
+      const form = formRef.current;
+      if (e.key !== 'Tab' || !form) return;
+      const controls = form.querySelectorAll<HTMLElement>('button:enabled,input:enabled,textarea:enabled');
+      const edge = e.shiftKey ? controls[0] : controls[controls.length - 1];
+      if (!controls.length || !form.contains(document.activeElement) || document.activeElement === edge || document.activeElement === form) {
+        e.preventDefault();
+        (e.shiftKey ? controls[controls.length - 1] : controls[0])?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [onClose, saving]);
 
+  const reload = async () => {
+    if (!initialTask || saving) return;
+    setSaving(true);
+    try {
+      const { workitem } = await api.getWorkitemDetail(initialTask.id);
+      onReload(workitem);
+      setConflict(false);
+      setErr('');
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSubmit = async () => {
-    if (saving || !subject.trim()) return;
+    if (saving || conflict || !subject.trim()) return;
     setSaving(true);
     setErr('');
     try {
-      await onSave({ subject: subject.trim(), description, category, priority });
+      if (initialTask) {
+        const patch: Partial<LocalTaskInput> = {};
+        if (subject.trim() !== initialTask.subject) patch.subject = subject.trim();
+        if (description !== initialTask.descriptionMarkdown) patch.description = description;
+        if (category !== initialTask.category) patch.category = category;
+        if (priority !== initialTask.priority) patch.priority = priority;
+        if (Object.keys(patch).length) {
+          await onPatch(initialTask.id, { ...patch, expectedUpdatedAt: initialTask.updatedAt });
+        }
+      } else {
+        await onSave({ subject: subject.trim(), description, category, priority });
+      }
       onClose();
     } catch (e) {
+      setConflict(Boolean(initialTask && (e as { status?: number })?.status === 409));
       setErr(e instanceof Error ? e.message : String(e));
       setSaving(false);
     }
@@ -52,6 +106,8 @@ export function LocalTaskModal({ initialTask, onClose, onSave }: LocalTaskModalP
       onClick={(e) => { if (!saving && e.target === e.currentTarget) onClose(); }}
     >
       <form
+        ref={formRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby="local-task-title"
@@ -102,7 +158,7 @@ export function LocalTaskModal({ initialTask, onClose, onSave }: LocalTaskModalP
           </div>
           <label className="block font-medium">
             标题
-            <input type="text" value={subject} maxLength={200} required autoFocus
+            <input type="text" value={subject} maxLength={200} required ref={titleRef}
               onChange={(e) => setSubject(e.target.value)}
               placeholder="例如：排查导出 CSV 中文乱码问题"
               className="wb-input block mt-1.5 w-full rounded-md px-3 py-2 text-[13px] font-normal" />
@@ -114,12 +170,22 @@ export function LocalTaskModal({ initialTask, onClose, onSave }: LocalTaskModalP
               placeholder="补充预期行为、涉及页面或复现步骤，支持 Markdown"
               className="wb-input block mt-1.5 w-full rounded-md px-3 py-2 text-[13px] font-normal leading-relaxed resize-y" />
           </label>
-          {err && <div role="alert" className="text-[var(--danger)]">{err}</div>}
         </fieldset>
+        {err && (
+          <div role="alert" className="px-4 pb-2 text-xs text-[var(--danger)]">
+            {err}
+            {conflict && (
+              <div className="mt-1">
+                任务已在别处更新。加载将替换当前草稿，请先复制需要保留的内容。
+                <button type="button" disabled={saving} className="ml-2 underline" onClick={() => void reload()}>加载最新内容</button>
+              </div>
+            )}
+          </div>
+        )}
         <div className="px-4 sm:px-5 py-3 border-t border-[var(--line)] flex flex-wrap items-center gap-2 shrink-0">
           <span className="mr-auto text-[11px] text-[var(--ink-muted)]">Ctrl / ⌘ + Enter 提交</span>
           <button type="button" disabled={saving} onClick={onClose} className="btn-secondary px-3 py-1.5 text-xs">取消</button>
-          <button type="submit" disabled={saving || !subject.trim()} className="btn-primary px-3.5 py-1.5 text-xs">
+          <button type="submit" disabled={saving || conflict || !subject.trim()} className="btn-primary px-3.5 py-1.5 text-xs">
             {saving ? '保存中…' : initialTask ? '保存修改' : '创建任务'}
           </button>
         </div>

@@ -253,6 +253,32 @@ export function mergeWorkitemRefreshItem<
   };
 }
 
+/**
+ * Stable scope key for the currently committed workitem list (profile/mode + project + sprint).
+ */
+export function makeWorkitemScopeKey(
+  profileScope: string,
+  projectId: string,
+  sprintId: string
+): string {
+  return `${profileScope}\0${projectId}\0${sprintId}`;
+}
+
+/**
+ * When a same-scope workitem refresh returns a partial page or Yunxiao error, retain previously
+ * loaded remote items not present in the truncated batch while still letting local tasks reflect
+ * the authoritative SQLite response. Never mix remote items across different scopes.
+ */
+export function preservePartialRefreshWorkitems<T extends { id: string; isLocal?: boolean }>(
+  prev: T[],
+  refreshed: T[],
+  opts?: { partial?: boolean; yunxiaoError?: string; sameScope?: boolean }
+): T[] {
+  if (opts?.sameScope === false || (!opts?.partial && !opts?.yunxiaoError)) return refreshed;
+  const present = new Set(refreshed.map((item) => item.id));
+  return refreshed.concat(prev.filter((item) => !item.isLocal && !present.has(item.id)));
+}
+
 export function resolveRetestTestEnvChoice(params: {
   workitemPrefs?: WorkitemPrefs | null;
   sourceRun: Pick<RunRecord, 'test_env_id' | 'test_env_name'>;

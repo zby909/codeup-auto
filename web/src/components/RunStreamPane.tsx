@@ -37,7 +37,8 @@ import { api } from '../api';
 import { copyTextSafe } from '../utils/clipboard';
 import { readFileAsDataUrl } from '../utils/format';
 import { confirmDialog } from './ConfirmDialogHost';
-import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
+import { samePaneProps } from '../utils/runEvents';
+import { ImageLightbox, type LightboxImageItem } from './LazyImageLightbox';
 import {
   SCRATCH_REPO_ID,
   type CliInfo,
@@ -2868,7 +2869,7 @@ export const RunStreamPane = memo(function RunStreamPane({
             />
 
             {/* Live streaming Markdown preview while AI is typing */}
-            {isRunning && streamingText.trim() && (
+            {visible && isRunning && streamingText.trim() && (
               <div
                 className="animate-msg-enter w-full max-w-[920px] overflow-hidden rounded-lg"
                 style={
@@ -3042,4 +3043,4 @@ export const RunStreamPane = memo(function RunStreamPane({
       />
     </div>
   );
-});
+}, samePaneProps<RunStreamPaneProps>);

@@ -23,6 +23,9 @@ import type { LiveRunRuntimeSnapshot } from './types.js';
 
 export const DEFAULT_MAX_SSE_QUEUE_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_MAX_SSE_STALL_MS = 15_000;
+const SSE_HEARTBEAT_INTERVAL_MS = 20_000;
+const SSE_PING_FRAME = 'event: ping\ndata: {}\n\n';
+const SSE_PING_BYTES = Buffer.byteLength(SSE_PING_FRAME, 'utf8');
 
 interface QueuedSseFrame {
   eventName: string;
@@ -50,6 +53,52 @@ interface SseClientEntry {
 
 const subscribers = new Map<string, Set<SseClientEntry>>();
 const globalSubscribers = new Set<SseClientEntry>();
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+function hasAnySseSubscriber(): boolean {
+  if (globalSubscribers.size > 0) return true;
+  for (const set of subscribers.values()) {
+    if (set.size > 0) return true;
+  }
+  return false;
+}
+
+function sendHeartbeatToEntry(entry: SseClientEntry): void {
+  // Respect backpressure: never pile keep-alive frames onto a draining or queued socket
+  if (entry.closed || entry.draining || entry.queue.length > 0) return;
+  entry.send('ping', SSE_PING_FRAME, SSE_PING_BYTES);
+}
+
+function ensureHeartbeatTimer(): void {
+  if (heartbeatTimer || !hasAnySseSubscriber()) return;
+  heartbeatTimer = setInterval(() => {
+    if (!hasAnySseSubscriber()) {
+      stopHeartbeatTimer();
+      return;
+    }
+    for (const set of Array.from(subscribers.values())) {
+      for (const entry of Array.from(set)) {
+        sendHeartbeatToEntry(entry);
+      }
+    }
+    for (const entry of Array.from(globalSubscribers)) {
+      sendHeartbeatToEntry(entry);
+    }
+  }, SSE_HEARTBEAT_INTERVAL_MS);
+  heartbeatTimer.unref?.();
+}
+
+function stopHeartbeatTimer(): void {
+  if (!heartbeatTimer) return;
+  clearInterval(heartbeatTimer);
+  heartbeatTimer = null;
+}
+
+function stopHeartbeatTimerIfEmpty(): void {
+  if (!hasAnySseSubscriber()) {
+    stopHeartbeatTimer();
+  }
+}
 
 function createSseClientEntry(
   res: Response,
@@ -332,6 +381,7 @@ export function broadcastStreamDelta(
  * restart never waits on open browser EventSource connections (avoiding EADDRINUSE races).
  */
 export function closeAllSseStreams(): void {
+  stopHeartbeatTimer();
   cancelAllCoalescedDeltas();
   const closeEntry = (entry: SseClientEntry) => {
     entry.cleanup();
@@ -374,10 +424,12 @@ export function subscribeRunStream(
         subscribers.delete(runId);
         cancelCoalescedDeltasForRun(runId);
       }
+      stopHeartbeatTimerIfEmpty();
     },
     opts
   );
   set.add(entry);
+  ensureHeartbeatTimer();
   return () => {
     entry.cleanup();
   };
@@ -388,10 +440,12 @@ export function subscribeGlobalStream(res: Response, opts?: SseClientOptions): (
     res,
     (target) => {
       globalSubscribers.delete(target);
+      stopHeartbeatTimerIfEmpty();
     },
     opts
   );
   globalSubscribers.add(entry);
+  ensureHeartbeatTimer();
   return () => {
     entry.cleanup();
   };

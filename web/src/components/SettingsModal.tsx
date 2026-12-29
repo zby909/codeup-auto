@@ -34,13 +34,14 @@ import {
   DEFAULT_RELEASE_BRANCH_SPEC,
   REVIEW_PROMPT_PRESETS,
 } from './diff/deliveryHelpers';
-import { YUNXIAO_PAT_URL, type HelpGuideSection } from './HelpGuideModal';
+import type { HelpGuideSection } from './HelpGuideModal';
+import { YUNXIAO_PAT_URL } from '../utils/constants';
 import { StorageCleanupTab } from './StorageCleanupTab';
 import {
   DEFAULT_QUICK_PROMPT_PRESETS,
   DEFAULT_TESTCASE_QUICK_PROMPT_PRESETS,
   QA_WORKITEM_QUICK_PROMPT_PRESETS,
-} from './TaskDetailPane';
+} from '../utils/quickPrompts';
 import { TestEnvSettingsTab } from './TestEnvSettingsTab';
 import type {
   CliInfo,

@@ -204,23 +204,17 @@ runsRouter.get('/stream', (req, res) => {
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
   // Subscribe BEFORE writing `hello` so no global `run_status` event can be missed between hello and subscription.
+  // Heartbeats are centrally managed by `stream-hub.ts` with backpressure protection and `.unref()`.
   const unsub = subscribeGlobalStream(res);
   let cleaned = false;
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
-    clearInterval(heartbeat);
     unsub();
   };
-  const heartbeat = setInterval(() => {
-    try {
-      res.write(': ping\n\n');
-    } catch {
-      cleanup();
-    }
-  }, 20_000);
 
   req.on('close', cleanup);
+  res.on('close', cleanup);
   res.on('error', cleanup);
 
   try {
@@ -405,23 +399,17 @@ runsRouter.get('/:id/stream', (req, res) => {
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
   // Subscribe BEFORE writing initial run snapshot so no event can drop between snapshot write and subscription.
+  // Heartbeats are centrally managed by `stream-hub.ts` with backpressure protection and `.unref()`.
   const unsub = subscribeRunStream(run.id, res);
   let cleaned = false;
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
-    clearInterval(heartbeat);
     unsub();
   };
-  const heartbeat = setInterval(() => {
-    try {
-      res.write(': ping\n\n');
-    } catch {
-      cleanup();
-    }
-  }, 20_000);
 
   req.on('close', cleanup);
+  res.on('close', cleanup);
   res.on('error', cleanup);
 
   try {
@@ -641,13 +629,47 @@ runsRouter.get('/:id/diffs', async (req, res, next) => {
     }
     const rawScope = typeof req.query.scope === 'string' ? req.query.scope.trim() : 'full';
     const scope = rawScope === 'uncommitted' ? 'uncommitted' : 'full';
+    const includeWorkspaceId = parseOptionalWorkspaceId(req.query.includeWorkspaceId) || '';
     const workspaces = resolveRunWorkspaces(run);
+    let activeDiff: Awaited<ReturnType<typeof getWorktreeDiff>> | undefined;
+    let activeWorkspaceId: string | undefined;
+    let activeRepoName: string | undefined;
     const summaries = await Promise.all(
       workspaces.map(async (ws) => {
         const wsPath = getEffectiveWorkspacePath(ws);
         const exists = Boolean(wsPath && fs.existsSync(wsPath));
         const git = isWorkspaceGit(ws);
+        const isIncludedTarget = Boolean(includeWorkspaceId && ws.id === includeWorkspaceId && ws.access !== 'readonly');
         if (!git || ws.access === 'readonly' || !exists) {
+          if (isIncludedTarget && !git) {
+            activeWorkspaceId = ws.id;
+            activeRepoName = ws.repo_name;
+            activeDiff = {
+              exists,
+              isNonGit: true,
+              branchName: '',
+              hasUncommitted: false,
+              commitCountAhead: 0,
+              scope,
+              files: [],
+              patch: '',
+              statusText: '',
+            };
+          } else if (isIncludedTarget && !exists) {
+            activeWorkspaceId = ws.id;
+            activeRepoName = ws.repo_name;
+            activeDiff = {
+              exists: false,
+              branchName: ws.branch_name,
+              hasUncommitted: false,
+              uncommittedFileCount: 0,
+              commitCountAhead: 0,
+              scope,
+              files: [],
+              patch: '',
+              statusText: '',
+            };
+          }
           return {
             workspaceId: ws.id,
             repoId: ws.repo_id,
@@ -670,6 +692,11 @@ runsRouter.get('/:id/diffs', async (req, res, next) => {
           };
         }
         const diff = await getWorktreeDiff(wsPath, ws.base_branch || 'develop', { scope });
+        if (isIncludedTarget) {
+          activeDiff = diff;
+          activeWorkspaceId = ws.id;
+          activeRepoName = ws.repo_name;
+        }
         const uncommittedFileCount =
           typeof diff.uncommittedFileCount === 'number'
             ? diff.uncommittedFileCount
@@ -715,7 +742,18 @@ runsRouter.get('/:id/diffs', async (req, res, next) => {
       orderedWritable.map((w) => w.id),
       fpById
     );
-    res.json({ scope, workspaces: summaries, aggregatedFingerprint });
+    res.json({
+      scope,
+      workspaces: summaries,
+      aggregatedFingerprint,
+      ...(activeDiff !== undefined
+        ? {
+            activeDiff,
+            activeWorkspaceId,
+            activeRepoName,
+          }
+        : {}),
+    });
   } catch (err) {
     next(err);
   }
@@ -1495,14 +1533,29 @@ runsRouter.post('/:id/create-mr', async (req, res, next) => {
         }
       }
 
-      const mr = await createCodeupChangeRequest({
-        codeupRepoId,
-        sourceBranch,
-        targetBranch,
-        title: title || `[${run.workitem_serial}] ${run.workitem_subject}`,
-        description: description || run.summary,
-        workitemId: run.workitem_id,
-      });
+      const expectedProfileId =
+        typeof req.body?.expectedProfileId === 'string' ? req.body.expectedProfileId.trim() : undefined;
+      const expectedOrgId =
+        typeof req.body?.expectedOrgId === 'string' ? req.body.expectedOrgId.trim() : undefined;
+      const expectedUserId =
+        typeof req.body?.expectedUserId === 'string' ? req.body.expectedUserId.trim() : undefined;
+
+      const mr = await createCodeupChangeRequest(
+        {
+          codeupRepoId,
+          sourceBranch,
+          targetBranch,
+          title: title || `[${run.workitem_serial}] ${run.workitem_subject}`,
+          description: description || run.summary,
+          workitemId: run.workitem_id,
+        },
+        {
+          ...(expectedProfileId ? { expectedProfileId } : {}),
+          ...(expectedOrgId ? { expectedOrgId } : {}),
+          ...(expectedUserId ? { expectedUserId } : {}),
+          requireExpectedIdentity: true,
+        }
+      );
 
       const latestRun = getRunById(run.id) || run;
       const stillIdle = !isRunActive(run.id) && latestRun.status !== 'running' && latestRun.status !== 'queued';

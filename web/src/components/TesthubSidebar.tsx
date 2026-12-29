@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type RefObject } from 'react';
+import { memo, useEffect, useMemo, useState, type RefObject } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -158,7 +158,7 @@ function renderRunBadge(latestRun?: RunRecord | null, latestTestRun?: RunRecord 
   return null;
 }
 
-export function TesthubSidebar({
+export const TesthubSidebar = memo(function TesthubSidebar({
   active,
   selectedTestRepoId,
   directories,
@@ -747,4 +747,4 @@ export function TesthubSidebar({
       )}
     </div>
   );
-}
+});

@@ -12,9 +12,10 @@ import {
   getLocalTaskById,
   LOCAL_TASK_STATUSES,
   localTaskStatusById,
-  listLocalTasks,
+  listLocalTaskSummaries,
   updateLocalTask,
   type LocalTaskRecord,
+  type LocalTaskSummaryRecord,
   listYunxiaoProfiles,
   saveSettings,
   upsertYunxiaoProfile,
@@ -223,6 +224,7 @@ async function fetchSameOriginAuthed(
     });
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location');
+      await res.body?.cancel().catch(() => {});
       if (!loc) {
         throw new Error(`云效接口返回异常重定向 (${res.status})，缺少 Location 头`);
       }
@@ -706,7 +708,7 @@ export function parseTimestampMs(val: unknown): number {
   return 0;
 }
 
-export function localTaskSummary(t: LocalTaskRecord) {
+export function localTaskSummary(t: LocalTaskSummaryRecord | LocalTaskRecord) {
   const status = LOCAL_TASK_STATUSES.find((s) => s.name === t.status_name) ?? LOCAL_TASK_STATUSES[0];
   return {
     id: t.id,
@@ -742,10 +744,12 @@ export async function listWorkitems(
   items: YunxiaoWorkitemSummary[];
   total: number;
   mode: 'live' | 'mock';
+  partial?: boolean;
   yunxiaoError?: string;
 }> {
-  const currentLocalItems = () => listLocalTasks().map(localTaskSummary);
+  const currentLocalItems = () => listLocalTaskSummaries().map(localTaskSummary);
 
+  const auth = resolveYunxiaoAuth();
   let id: Awaited<ReturnType<typeof getIdentity>>;
   try {
     id = await getIdentity();
@@ -757,6 +761,7 @@ export async function listWorkitems(
         items: localItems,
         total: localItems.length,
         mode: 'live',
+        partial: true,
         yunxiaoError: errMsg,
       };
     }
@@ -773,6 +778,7 @@ export async function listWorkitems(
     return { items: localItems, total: localItems.length, mode: 'live' };
   }
 
+  const authSnap = { token: auth.token, domain: auth.domain };
   const conditions = sprintId
     ? JSON.stringify({
         conditionGroups: [
@@ -790,6 +796,7 @@ export async function listWorkitems(
       })
     : undefined;
 
+  const PAGE_SIZE = 200;
   const fetchPage = async (page: number) =>
     yunxiaoFetch<Array<Record<string, unknown>>>(
       'POST',
@@ -799,9 +806,10 @@ export async function listWorkitems(
         spaceType: 'Project',
         category: 'Req,Bug,Task',
         page,
-        perPage: 200,
+        perPage: PAGE_SIZE,
         ...(conditions ? { conditions } : {}),
-      }
+      },
+      authSnap
     );
 
   let first: Awaited<ReturnType<typeof fetchPage>>;
@@ -814,24 +822,67 @@ export async function listWorkitems(
         items: localItems,
         total: localItems.length,
         mode: 'live',
+        partial: true,
         yunxiaoError: err instanceof Error ? err.message : String(err),
       };
     }
     throw err;
   }
-  const rawList = Array.isArray(first.data) ? [...first.data] : [];
-  const totalHeader = Number(first.headers.get('x-total') || rawList.length);
+  const firstPageRows = Array.isArray(first.data) ? first.data : [];
+  const rawHeader = first.headers.get('x-total');
+  const parsedTotalHeader = rawHeader !== null && rawHeader.trim() !== '' ? Number(rawHeader) : NaN;
+  const hasKnownTotal = Number.isFinite(parsedTotalHeader) && parsedTotalHeader >= 0;
+
+  const rawList: Array<Record<string, unknown>> = [];
+  const seenRemoteIds = new Set<string>();
+  const appendUnique = (rows: Array<Record<string, unknown>>): number => {
+    let added = 0;
+    for (const row of rows) {
+      const wid = String(row?.id || row?.identifier || '').trim();
+      if (wid) {
+        if (seenRemoteIds.has(wid)) continue;
+        seenRemoteIds.add(wid);
+      }
+      rawList.push(row);
+      added += 1;
+    }
+    return added;
+  };
+  appendUnique(firstPageRows);
 
   const MAX_PAGES = 5;
-  for (let page = 2; page <= MAX_PAGES && rawList.length < totalHeader; page++) {
+  let partial = false;
+  let pageErrorMsg = '';
+  let lastPageFull = firstPageRows.length >= PAGE_SIZE;
+
+  for (let page = 2; page <= MAX_PAGES; page++) {
+    if (hasKnownTotal && rawList.length >= parsedTotalHeader) break;
+    if (!hasKnownTotal && !lastPageFull) break;
     try {
       const next = await fetchPage(page);
-      if (!Array.isArray(next.data) || next.data.length === 0) break;
-      rawList.push(...next.data);
-      if (next.data.length < 200) break;
-    } catch {
+      if (!Array.isArray(next.data) || next.data.length === 0) {
+        lastPageFull = false;
+        break;
+      }
+      const added = appendUnique(next.data);
+      lastPageFull = next.data.length >= PAGE_SIZE;
+      if (added === 0) {
+        partial = hasKnownTotal && rawList.length < parsedTotalHeader;
+        break;
+      }
+      if (!lastPageFull) break;
+    } catch (err) {
+      partial = true;
+      pageErrorMsg = err instanceof Error ? err.message : String(err);
       break;
     }
+  }
+
+  if (
+    !partial &&
+    ((hasKnownTotal && rawList.length < parsedTotalHeader) || (!hasKnownTotal && lastPageFull))
+  ) {
+    partial = true;
   }
 
   // Read local state after remote pagination, which may overlap local edits.
@@ -840,8 +891,17 @@ export async function listWorkitems(
     ...localItems,
     ...rawList.map((r) => normalizeWorkitemSummary(r, id.user.id)),
   ];
+  const remoteTotal = hasKnownTotal ? Math.max(parsedTotalHeader, rawList.length) : rawList.length;
 
-  return { items, total: totalHeader + localItems.length, mode: 'live' };
+  return {
+    items,
+    total: remoteTotal + localItems.length,
+    mode: 'live',
+    ...(partial ? { partial: true } : {}),
+    ...(pageErrorMsg
+      ? { yunxiaoError: `云效工作项分页拉取未完整（已加载 ${rawList.length} 条）：${pageErrorMsg}` }
+      : {}),
+  };
 }
 
 async function getWorkflowStatuses(
@@ -940,7 +1000,7 @@ export async function getWorkitemDetail(
       .then((res) => ({ data: Array.isArray(res.data) ? res.data : [], failed: false }))
       .catch(() => ({ data: [] as Array<Record<string, unknown>>, failed: true })),
     includeActivities
-      ? fetchWorkitemActivitiesRaw(orgSeg, wiSeg)
+      ? fetchWorkitemActivitiesRaw(orgSeg, wiSeg, authSnap)
       : Promise.resolve([] as Array<Record<string, unknown>>),
   ]);
 
@@ -1217,7 +1277,8 @@ const ACTIVITIES_TOTAL_BUDGET_MS = 3_500;
 
 async function fetchWorkitemActivitiesRaw(
   orgSeg: string,
-  wiSeg: string
+  wiSeg: string,
+  authSnap?: { token: string; domain: string }
 ): Promise<Array<Record<string, unknown>>> {
   const deadline = Date.now() + ACTIVITIES_TOTAL_BUDGET_MS;
   const primaryPath = `/oapi/v1/projex/organizations/${orgSeg}/workitems/${wiSeg}/activities`;
@@ -1226,7 +1287,7 @@ async function fetchWorkitemActivitiesRaw(
     if (remaining <= 0) {
       return [];
     }
-    const res = await yunxiaoFetch<unknown>('GET', primaryPath, undefined, undefined, {
+    const res = await yunxiaoFetch<unknown>('GET', primaryPath, undefined, authSnap, {
       timeoutMs: remaining,
     });
     const extracted = extractActivityListPayload(res.data);
@@ -1248,7 +1309,7 @@ async function fetchWorkitemActivitiesRaw(
       'GET',
       `/oapi/v1/projex/organizations/${orgSeg}/workitems/${wiSeg}/getActivity`,
       undefined,
-      undefined,
+      authSnap,
       { timeoutMs: remainingForFallback }
     );
     return extractActivityListPayload(res.data).list;
@@ -2292,15 +2353,18 @@ export async function getCodeupRepositoryIdentity(codeupRepoId: string): Promise
   }
 }
 
-export async function createCodeupChangeRequest(input: {
-  codeupRepoId: string;
-  sourceBranch: string;
-  targetBranch: string;
-  title: string;
-  description: string;
-  workitemId?: string;
-}): Promise<{ webUrl: string; localId?: number; sourceCommitSha?: string; raw: unknown }> {
-  const id = await getIdentity();
+export async function createCodeupChangeRequest(
+  input: {
+    codeupRepoId: string;
+    sourceBranch: string;
+    targetBranch: string;
+    title: string;
+    description: string;
+    workitemId?: string;
+  },
+  expectation?: YunxiaoIdentityExpectation
+): Promise<{ webUrl: string; localId?: number; sourceCommitSha?: string; raw: unknown }> {
+  const { id, authSnap } = await resolveVerifiedYunxiaoWriteContext(expectation);
   if (id.mode === 'mock') {
     throw new Error('演示模式无法在 Codeup 创建真实 MR');
   }
@@ -2328,7 +2392,8 @@ export async function createCodeupChangeRequest(input: {
     const { data } = await yunxiaoFetch<Record<string, unknown>>(
       'POST',
       `/oapi/v1/codeup/organizations/${encodeURIComponent(id.orgId)}/repositories/${encodedRepo}/changeRequests`,
-      body
+      body,
+      authSnap
     );
     const rawCommitCandidate =
       data?.sourceCommitId ??
@@ -2601,7 +2666,7 @@ export async function getProjectBugMeta(projectId: string): Promise<{
     ...(fieldsError ? { fieldsError } : {}),
     members,
     sprints,
-    profileId: id.profileId,
+    profileId: id.mode === 'mock' ? 'mock' : id.profileId,
     orgId: id.orgId,
     mode: id.mode,
   };
@@ -2780,6 +2845,8 @@ export async function createYunxiaoBugWorkitem(input: {
   }>;
   expectedProfileId?: string;
   expectedOrgId?: string;
+  expectedUserId?: string;
+  requireExpectedIdentity?: boolean;
 }): Promise<YunxiaoCreatedBugResult> {
   const spaceId = input.spaceId.trim();
   const workitemTypeId = input.workitemTypeId.trim();
@@ -2820,25 +2887,13 @@ export async function createYunxiaoBugWorkitem(input: {
     });
   }
 
-  // Capture a single immutable auth snapshot for the entire create + detail + relationRecords flow
-  const auth = resolveYunxiaoAuth();
-  const id = await getIdentity();
-  if (
-    input.expectedProfileId &&
-    id.profileId &&
-    input.expectedProfileId !== id.profileId
-  ) {
-    throw Object.assign(
-      new Error('当前云效连接主体已切换，为避免提交到错误公司/组织，请关闭并重新打开提缺陷弹窗后再提交'),
-      { status: 409 }
-    );
-  }
-  if (input.expectedOrgId && id.orgId && input.expectedOrgId !== id.orgId) {
-    throw Object.assign(
-      new Error('当前云效组织上下文已变化，请关闭并重新打开提缺陷弹窗后再提交'),
-      { status: 409 }
-    );
-  }
+  // Capture & verify a single immutable auth snapshot + user identity before any write or mock branch
+  const { id, authSnap } = await resolveVerifiedYunxiaoWriteContext({
+    expectedProfileId: input.expectedProfileId,
+    expectedOrgId: input.expectedOrgId,
+    expectedUserId: input.expectedUserId,
+    requireExpectedIdentity: input.requireExpectedIdentity,
+  });
 
   if (id.mode === 'mock' || spaceId.startsWith('mock-')) {
     const shortId = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
@@ -2856,7 +2911,6 @@ export async function createYunxiaoBugWorkitem(input: {
     };
   }
 
-  const authSnap = { token: auth.token, domain: auth.domain };
   const inlineImages = Array.isArray(input.inlineImages) ? input.inlineImages : [];
   let finalDescription = input.description || '';
   let formatType: 'MARKDOWN' | 'RICHTEXT' = 'MARKDOWN';

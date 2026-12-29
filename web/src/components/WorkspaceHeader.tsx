@@ -269,7 +269,8 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
               }}
             >
               <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-              <span>{deletingRun ? '正在删除会话...' : '正在删除任务...'}</span>
+              <span className="sm:hidden">删除中…</span>
+              <span className="hidden sm:inline">{deletingRun ? '正在删除会话...' : '正在删除任务...'}</span>
             </span>
           )}
 
@@ -279,6 +280,8 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
               type="button"
               onClick={() => setMoreOpen((v) => !v)}
               aria-label="更多任务信息与操作"
+              aria-expanded={moreOpen}
+              aria-haspopup="menu"
               title="查看更多元信息与删除操作"
               className="h-7 w-7 inline-flex items-center justify-center rounded-md transition-colors cursor-pointer hover:bg-[var(--surface-hover)]"
               style={{

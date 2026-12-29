@@ -19,10 +19,9 @@ import {
 } from 'lucide-react';
 
 import { copyTextSafe } from '../utils/clipboard';
+import { YUNXIAO_PAT_URL } from '../utils/constants';
 
 export type HelpGuideSection = 'quickstart' | 'yunxiao' | 'workflow' | 'cli' | 'faq';
-
-export const YUNXIAO_PAT_URL = 'https://account-devops.aliyun.com/settings/personalAccessToken';
 
 interface HelpGuideModalProps {
   open: boolean;

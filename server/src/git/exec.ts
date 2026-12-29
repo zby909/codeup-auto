@@ -75,7 +75,7 @@ export function shouldDisableOptionalLocks(args: string[]): boolean {
 export function isGitIndexLockError(res: GitCommandResult): boolean {
   if (res.exitCode === 0 || res.executionError) return false;
   const combined = `${res.stderr}\n${res.stdout}`;
-  return /Unable to create .*index\.lock['"]?:\s*File exists|index\.lock['"]?:\s*File exists/i.test(
+  return /Unable to create .*index\.lock['"]?:\s*(?:File exists|文件已存在)|index\.lock['"]?:\s*(?:File exists|文件已存在)/i.test(
     combined
   );
 }

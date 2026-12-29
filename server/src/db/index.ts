@@ -30,8 +30,17 @@ fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 const db = new DatabaseSync(dbPath);
 
 db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA synchronous = NORMAL;');
 db.exec('PRAGMA busy_timeout = 5000;');
 db.exec('PRAGMA foreign_keys = ON;');
+
+function safeRollback(): void {
+  try {
+    db.exec('ROLLBACK');
+  } catch {
+    // Ignore rollback error if SQLite already auto-aborted the transaction so the original error surfaces
+  }
+}
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS settings (
@@ -312,7 +321,7 @@ if (
     }
     db.exec('COMMIT;');
   } catch (err) {
-    db.exec('ROLLBACK;');
+    safeRollback();
     throw err;
   }
 }
@@ -331,7 +340,7 @@ if (!runCols.has('test_executed_at')) {
     `);
     db.exec('COMMIT;');
   } catch (err) {
-    db.exec('ROLLBACK;');
+    safeRollback();
     throw err;
   }
 }
@@ -366,7 +375,7 @@ if (!runCols.has('test_executed_at')) {
       `);
       db.exec('COMMIT;');
     } catch (err) {
-      db.exec('ROLLBACK;');
+      safeRollback();
       throw err;
     }
   }
@@ -468,7 +477,7 @@ if (!runWsCols.has('delivered_head_oid')) {
       }
       db.exec('COMMIT;');
     } catch (err) {
-      db.exec('ROLLBACK;');
+      safeRollback();
       throw err;
     }
   }
@@ -480,10 +489,28 @@ if (!prefCols.has('test_env_id_set')) {
     db.exec(`UPDATE workitem_prefs SET test_env_id_set = 1 WHERE test_env_id != '';`);
     db.exec('COMMIT;');
   } catch (err) {
-    db.exec('ROLLBACK;');
+    safeRollback();
     throw err;
   }
 }
+
+// Targeted hot-path indexes created AFTER all column migrations complete
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_runs_updated_at
+    ON runs (updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_runs_status_updated
+    ON runs (status, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_runs_repo_id
+    ON runs (repo_id);
+  CREATE INDEX IF NOT EXISTS idx_runs_test_executed
+    ON runs (workitem_id, test_executed_at DESC, created_at DESC, id DESC)
+    WHERE test_executed_at > 0;
+  CREATE INDEX IF NOT EXISTS idx_run_workspaces_repo_id
+    ON run_workspaces (repo_id);
+  CREATE INDEX IF NOT EXISTS idx_run_events_user_kind
+    ON run_events (run_id, seq)
+    WHERE kind = 'user';
+`);
 
 export interface AppSettings {
   active_yunxiao_profile_id: string;
@@ -571,13 +598,23 @@ export function getSettings(): AppSettings {
 }
 
 export function saveSettings(partial: Partial<AppSettings>): AppSettings {
-  const stmt = db.prepare(
-    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  const entries = Object.entries(partial).filter(
+    ([key, val]) => val !== undefined && key in DEFAULT_SETTINGS
   );
-  for (const [key, val] of Object.entries(partial)) {
-    if (val === undefined) continue;
-    if (!(key in DEFAULT_SETTINGS)) continue;
-    stmt.run(key, String(val));
+  if (entries.length > 0) {
+    const stmt = db.prepare(
+      'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+    );
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      for (const [key, val] of entries) {
+        stmt.run(key, String(val));
+      }
+      db.exec('COMMIT;');
+    } catch (err) {
+      safeRollback();
+      throw err;
+    }
   }
   return getSettings();
 }
@@ -836,11 +873,7 @@ export function deleteTestEnvProfile(id: string): void {
     db.prepare("UPDATE settings SET value = '' WHERE key = 'last_used_test_env_id' AND value = ?").run(id);
     db.exec('COMMIT');
   } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignore
-    }
+    safeRollback();
     throw err;
   }
 }
@@ -1087,7 +1120,7 @@ export function createRunWithWorkspaces(
     db.exec('COMMIT;');
     return run;
   } catch (err) {
-    db.exec('ROLLBACK;');
+    safeRollback();
     throw err;
   }
 }
@@ -1234,7 +1267,7 @@ export function replaceRunWorkspaces(runId: string, workspaces: RunWorkspaceReco
     }
     db.exec('COMMIT;');
   } catch (err) {
-    db.exec('ROLLBACK;');
+    safeRollback();
     throw err;
   }
 }
@@ -1292,7 +1325,7 @@ export function updateRunWorkspace(
     }
     db.exec('COMMIT;');
   } catch (err) {
-    db.exec('ROLLBACK;');
+    safeRollback();
     throw err;
   }
   return next;
@@ -1318,7 +1351,7 @@ export function commitRecreatedWorkspaces(
   try {
     const existing = getRunById(runId);
     if (!existing) {
-      db.exec('ROLLBACK;');
+      safeRollback();
       return undefined;
     }
     let primaryMirror: Partial<RunRecord> = {};
@@ -1414,7 +1447,7 @@ export function commitRecreatedWorkspaces(
     db.exec('COMMIT;');
     return nextRun;
   } catch (err) {
-    db.exec('ROLLBACK;');
+    safeRollback();
     throw err;
   }
 }
@@ -1451,20 +1484,20 @@ export function persistVerifiedRepoCommonDirForWorktree(
   try {
     const run = getRunById(runId);
     if (!run) {
-      db.exec('ROLLBACK;');
+      safeRollback();
       return false;
     }
     const allWs = listRunWorkspaces(runId);
     if (allWs.length > 0 && opts?.workspaceId) {
       const ws = allWs.find((w) => w.id === opts.workspaceId);
       if (!ws) {
-        db.exec('ROLLBACK;');
+        safeRollback();
         return false;
       }
       const wsNorm = ws.worktree_path ? normalizePathForCompare(ws.worktree_path) : '';
       // R11-P1-04: Strictly require non-empty matching DB worktree_path (never match already-cleared path!)
       if (!wsNorm || wsNorm !== expectedNorm) {
-        db.exec('ROLLBACK;');
+        safeRollback();
         return false;
       }
       if (!isCanonicalFp(ws.repo_common_dir)) {
@@ -1487,7 +1520,7 @@ export function persistVerifiedRepoCommonDirForWorktree(
         (w) => w.worktree_path && normalizePathForCompare(w.worktree_path) === expectedNorm
       );
       if (!matchedWs) {
-        db.exec('ROLLBACK;');
+        safeRollback();
         return false;
       }
       if (!isCanonicalFp(matchedWs.repo_common_dir)) {
@@ -1509,7 +1542,7 @@ export function persistVerifiedRepoCommonDirForWorktree(
     const runNorm = run.worktree_path ? normalizePathForCompare(run.worktree_path) : '';
     // R11-P1-04: Strictly require non-empty matching DB worktree_path
     if (!runNorm || runNorm !== expectedNorm) {
-      db.exec('ROLLBACK;');
+      safeRollback();
       return false;
     }
     if (!isCanonicalFp(run.repo_common_dir)) {
@@ -1520,7 +1553,7 @@ export function persistVerifiedRepoCommonDirForWorktree(
     db.exec('COMMIT;');
     return true;
   } catch (err) {
-    db.exec('ROLLBACK;');
+    safeRollback();
     throw err;
   }
 }
@@ -1542,7 +1575,7 @@ export function clearRunWorkspaceWorktreePathIfMatches(
   try {
     const ws = getRunWorkspaceById(runId, workspaceId);
     if (!ws || !ws.worktree_path || normalizePathForCompare(ws.worktree_path) !== expectedNorm) {
-      db.exec('ROLLBACK;');
+      safeRollback();
       return false;
     }
     db.prepare("UPDATE run_workspaces SET worktree_path = '' WHERE run_id = ? AND id = ?").run(
@@ -1570,7 +1603,7 @@ export function clearRunWorkspaceWorktreePathIfMatches(
     db.exec('COMMIT;');
     return true;
   } catch (err) {
-    db.exec('ROLLBACK;');
+    safeRollback();
     throw err;
   }
 }
@@ -1722,14 +1755,14 @@ export function updateRunContextRecordAtomic(
   try {
     const existing = getRunById(id);
     if (!existing) {
-      db.exec('ROLLBACK;');
+      safeRollback();
       return { status: 'not_found' };
     }
     if (
       patch.expected_context_revision !== undefined &&
       (Number(existing.context_revision) || 0) !== patch.expected_context_revision
     ) {
-      db.exec('ROLLBACK;');
+      safeRollback();
       return { status: 'conflict', run: existing };
     }
     if (
@@ -1738,7 +1771,7 @@ export function updateRunContextRecordAtomic(
       (existing.user_notes || '') !== patch.base_user_notes &&
       (existing.user_notes || '') !== patch.user_notes
     ) {
-      db.exec('ROLLBACK;');
+      safeRollback();
       return { status: 'conflict', run: existing };
     }
 
@@ -1785,7 +1818,7 @@ export function updateRunContextRecordAtomic(
     db.exec('COMMIT;');
     return { status: 'ok', run: next };
   } catch (err) {
-    db.exec('ROLLBACK;');
+    safeRollback();
     throw err;
   }
 }
@@ -1815,7 +1848,7 @@ export function updateRunRecord(
   try {
     const existing = getRunById(id);
     if (!existing) {
-      db.exec('ROLLBACK;');
+      safeRollback();
       return undefined;
     }
     const existingRuntimeRev = Number(existing.runtime_revision) || 0;
@@ -1897,7 +1930,7 @@ export function updateRunRecord(
     db.exec('COMMIT;');
     return next;
   } catch (err) {
-    db.exec('ROLLBACK;');
+    safeRollback();
     throw err;
   }
 }
@@ -1947,7 +1980,38 @@ export function listRunsWithWorktree(): RunRecord[] {
     .all() as unknown as RunRecord[];
 }
 
-export function getLatestRunsByWorkitem(): Map<string, RunRecord> {
+const SQLITE_IN_CHUNK_SIZE = 450;
+
+function dedupeNonEmptyIds(ids: string[]): string[] {
+  return Array.from(new Set(ids.map((id) => (id || '').trim()).filter(Boolean)));
+}
+
+export function getLatestRunsByWorkitem(workitemIds?: string[]): Map<string, RunRecord> {
+  const map = new Map<string, RunRecord>();
+  if (workitemIds) {
+    const unique = dedupeNonEmptyIds(workitemIds);
+    if (unique.length === 0) return map;
+    for (let i = 0; i < unique.length; i += SQLITE_IN_CHUNK_SIZE) {
+      const chunk = unique.slice(i, i + SQLITE_IN_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = db
+        .prepare(
+          `SELECT r.* FROM runs r
+           INNER JOIN (
+             SELECT workitem_id, MAX(updated_at) AS max_u
+             FROM runs
+             WHERE workitem_id IN (${placeholders})
+             GROUP BY workitem_id
+           ) latest ON r.workitem_id = latest.workitem_id AND r.updated_at = latest.max_u
+           ORDER BY r.updated_at DESC, r.created_at DESC, r.id DESC`
+        )
+        .all(...chunk) as unknown as RunRecord[];
+      for (const r of rows) {
+        if (!map.has(r.workitem_id)) map.set(r.workitem_id, r);
+      }
+    }
+    return map;
+  }
   const rows = db
     .prepare(
       `SELECT r.* FROM runs r
@@ -1959,16 +2023,37 @@ export function getLatestRunsByWorkitem(): Map<string, RunRecord> {
        ORDER BY r.updated_at DESC, r.created_at DESC, r.id DESC`
     )
     .all() as unknown as RunRecord[];
-  const map = new Map<string, RunRecord>();
   for (const r of rows) {
     if (!map.has(r.workitem_id)) map.set(r.workitem_id, r);
   }
   return map;
 }
 
-export function getLatestTestRunsByWorkitem(): Map<string, RunRecord> {
+export function getLatestTestRunsByWorkitem(workitemIds?: string[]): Map<string, RunRecord> {
   // Exclude in-progress retests that have not yet produced a verdict so the sidebar can display
   // "复测中 · 上次失败/通过" instead of immediately masking the previous completed verdict.
+  const map = new Map<string, RunRecord>();
+  if (workitemIds) {
+    const unique = dedupeNonEmptyIds(workitemIds);
+    if (unique.length === 0) return map;
+    for (let i = 0; i < unique.length; i += SQLITE_IN_CHUNK_SIZE) {
+      const chunk = unique.slice(i, i + SQLITE_IN_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = db
+        .prepare(
+          `SELECT * FROM runs
+           WHERE workitem_id IN (${placeholders})
+             AND test_executed_at > 0
+             AND NOT (status IN ('running', 'queued') AND test_verdict = '')
+           ORDER BY test_executed_at DESC, created_at DESC, id DESC`
+        )
+        .all(...chunk) as unknown as RunRecord[];
+      for (const r of rows) {
+        if (!map.has(r.workitem_id)) map.set(r.workitem_id, r);
+      }
+    }
+    return map;
+  }
   const rows = db
     .prepare(
       `SELECT * FROM runs
@@ -1977,7 +2062,6 @@ export function getLatestTestRunsByWorkitem(): Map<string, RunRecord> {
        ORDER BY test_executed_at DESC, created_at DESC, id DESC`
     )
     .all() as unknown as RunRecord[];
-  const map = new Map<string, RunRecord>();
   for (const r of rows) {
     if (!map.has(r.workitem_id)) map.set(r.workitem_id, r);
   }
@@ -2038,7 +2122,7 @@ export function deleteRunRecord(id: string): void {
     db.prepare('DELETE FROM runs WHERE id = ?').run(id);
     db.exec('COMMIT');
   } catch (err) {
-    db.exec('ROLLBACK');
+    safeRollback();
     throw err;
   }
 }
@@ -2055,7 +2139,9 @@ export function recoverStaleRunningRuns(): number {
   const lastEventStmt = db.prepare(
     'SELECT meta FROM run_events WHERE run_id = ? ORDER BY seq DESC LIMIT 1'
   );
-  for (const r of stale) {
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    for (const r of stale) {
     const lastEv = lastEventStmt.get(r.id) as { meta?: string } | undefined;
     let wasCross = false;
     let unverifiedReviewerVerify = false;
@@ -2122,6 +2208,11 @@ export function recoverStaleRunningRuns(): number {
         : '{}',
       created_at: now,
     });
+  }
+    db.exec('COMMIT;');
+  } catch (err) {
+    safeRollback();
+    throw err;
   }
   return stale.length;
 }
@@ -2545,11 +2636,24 @@ function validateLocalTaskFields(fields: LocalTaskPatch): void {
   }
 }
 
+export type LocalTaskSummaryRecord = Omit<LocalTaskRecord, 'description'>;
+
 export function listLocalTasks(): LocalTaskRecord[] {
   return db
     .prepare(`SELECT * FROM local_tasks ORDER BY pinned DESC,
       CASE WHEN updated_at > 0 THEN updated_at ELSE created_at END DESC, created_at DESC`)
     .all() as unknown as LocalTaskRecord[];
+}
+
+export function listLocalTaskSummaries(): LocalTaskSummaryRecord[] {
+  return db
+    .prepare(
+      `SELECT id, serial_number, subject, category, status_name, priority, pinned, created_at, updated_at
+       FROM local_tasks
+       ORDER BY pinned DESC,
+         CASE WHEN updated_at > 0 THEN updated_at ELSE created_at END DESC, created_at DESC`
+    )
+    .all() as unknown as LocalTaskSummaryRecord[];
 }
 
 export function createLocalTask(
@@ -2566,13 +2670,27 @@ export function createLocalTask(
   return task;
 }
 
-export function updateLocalTask(id: string, patch: LocalTaskPatch): LocalTaskRecord {
+export function updateLocalTask(
+  id: string,
+  patch: LocalTaskPatch,
+  opts?: { expectedUpdatedAt?: number }
+): LocalTaskRecord {
   validateLocalTaskFields(patch);
   db.exec('BEGIN IMMEDIATE');
   try {
     const current = getLocalTaskById(id);
     if (!current) throw Object.assign(new Error('本地任务不存在或已被删除'), { status: 404 });
-    const next = { ...current, ...patch, updated_at: Date.now() };
+    const currentUpdatedAt = current.updated_at || current.created_at;
+    if (
+      opts?.expectedUpdatedAt !== undefined &&
+      currentUpdatedAt !== opts.expectedUpdatedAt
+    ) {
+      throw Object.assign(
+        new Error('该本地任务已在其他窗口或设备更新，请先加载最新内容后再保存，避免覆盖他人或另一端的修改'),
+        { status: 409, code: 'LOCAL_TASK_CONFLICT' }
+      );
+    }
+    const next = { ...current, ...patch, updated_at: Math.max(Date.now(), currentUpdatedAt + 1) };
     if (patch.subject !== undefined) next.subject = patch.subject.trim();
     db.prepare(`UPDATE local_tasks SET subject = ?, description = ?, category = ?, priority = ?,
       status_name = ?, pinned = ?, updated_at = ? WHERE id = ?`)
@@ -2581,14 +2699,15 @@ export function updateLocalTask(id: string, patch: LocalTaskPatch): LocalTaskRec
     if (next.subject !== current.subject) {
       db.prepare('UPDATE runs SET workitem_subject = ? WHERE workitem_id = ?').run(next.subject, id);
     }
+    if (next.category !== current.category) {
+      const nextWorkitemType =
+        next.category === 'Bug' ? '缺陷' : next.category === 'Req' ? '需求' : '任务';
+      db.prepare('UPDATE runs SET workitem_type = ? WHERE workitem_id = ?').run(nextWorkitemType, id);
+    }
     db.exec('COMMIT');
     return next;
   } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignore rollback error if SQLite already aborted the transaction
-    }
+    safeRollback();
     throw err;
   }
 }
@@ -2619,14 +2738,14 @@ export function deleteLocalTask(id: string): 'deleted' | 'not_found' | 'has_runs
       | { id: string }
       | undefined;
     if (!existing) {
-      db.exec('ROLLBACK');
+      safeRollback();
       return 'not_found';
     }
     const runCountRow = db
       .prepare('SELECT COUNT(*) AS cnt FROM runs WHERE workitem_id = ?')
       .get(id) as { cnt: number } | undefined;
     if (Number(runCountRow?.cnt || 0) > 0) {
-      db.exec('ROLLBACK');
+      safeRollback();
       return 'has_runs';
     }
     db.prepare('DELETE FROM workitem_prefs WHERE workitem_id = ?').run(id);
@@ -2634,11 +2753,7 @@ export function deleteLocalTask(id: string): 'deleted' | 'not_found' | 'has_runs
     db.exec('COMMIT');
     return 'deleted';
   } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignore
-    }
+    safeRollback();
     throw err;
   }
 }
@@ -2760,6 +2875,37 @@ export function getWorkitemPrefs(workitemId: string): WorkitemPrefsRecord | unde
 
 export function listAllWorkitemPrefs(): WorkitemPrefsRecord[] {
   return db.prepare('SELECT * FROM workitem_prefs').all() as unknown as WorkitemPrefsRecord[];
+}
+
+export interface WorkitemPrefsListSummary {
+  workitem_id: string;
+  repo_id: string;
+  user_notes: string;
+  user_images: string;
+  user_attachments: string;
+}
+
+export function listWorkitemSummaryPrefsForIds(
+  workitemIds: string[]
+): Map<string, WorkitemPrefsListSummary> {
+  const map = new Map<string, WorkitemPrefsListSummary>();
+  const unique = dedupeNonEmptyIds(workitemIds);
+  if (unique.length === 0) return map;
+  for (let i = 0; i < unique.length; i += SQLITE_IN_CHUNK_SIZE) {
+    const chunk = unique.slice(i, i + SQLITE_IN_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `SELECT workitem_id, repo_id, user_notes, user_images, user_attachments
+         FROM workitem_prefs
+         WHERE workitem_id IN (${placeholders})`
+      )
+      .all(...chunk) as unknown as WorkitemPrefsListSummary[];
+    for (const row of rows) {
+      map.set(row.workitem_id, row);
+    }
+  }
+  return map;
 }
 
 export function upsertWorkitemPrefs(

@@ -1,5 +1,11 @@
 import type { RunRecord, WorkitemSummary } from '../types';
 
+const CLOSED_KEYWORDS = ['已关闭', '暂不修复', '已完成', 'Closed', "Won't Fix"];
+
+export function isClosedStatus(name: string): boolean {
+  return CLOSED_KEYWORDS.some(keyword => name.includes(keyword));
+}
+
 export function groupSidebarTasks(items: WorkitemSummary[], filtered: WorkitemSummary[]) {
   const localItems = items.filter((item) => item.isLocal);
   const visibleLocal = filtered.filter((item) => item.isLocal).sort((a, b) =>

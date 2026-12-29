@@ -1234,6 +1234,34 @@ async function scanStorageInternals() {
   }
 
   // 1. Worktrees (never scan/delete through a symlinked or junctioned WORKTREES_DIR root)
+  const allRegisteredRepos = listRepos();
+  const repoByIdMap = new Map(allRegisteredRepos.map((r) => [r.id, r]));
+  const linkedWorktreesByRepoCache = new Map<string, Set<string>>();
+  const isRegisteredWorktreeCached = async (
+    repoLocalPath: string,
+    worktreePath: string
+  ): Promise<boolean> => {
+    if (!repoLocalPath || !worktreePath) return false;
+    const repoKey = normPath(repoLocalPath);
+    let linkedSet = linkedWorktreesByRepoCache.get(repoKey);
+    if (!linkedSet) {
+      linkedSet = new Set<string>();
+      if (fs.existsSync(repoLocalPath)) {
+        try {
+          const entries = await listGitWorktrees(repoLocalPath);
+          for (const wt of entries) {
+            if (!wt.isMain && wt.path) {
+              linkedSet.add(normPath(wt.path));
+            }
+          }
+        } catch {
+          // leave empty on error (fail closed)
+        }
+      }
+      linkedWorktreesByRepoCache.set(repoKey, linkedSet);
+    }
+    return linkedSet.has(normPath(worktreePath));
+  };
   const registeredRepoPaths = collectRegisteredRepoPaths();
   const worktrees: ScannedWorktree[] = [];
   const wtRootCheck = isWorktreesRootSafeDirectory();
@@ -1376,14 +1404,14 @@ async function scanStorageInternals() {
         let verifiedOwner = false;
         const ownerRepoId = matchedWs?.repo_id || matchedRun?.repo_id || '';
         if (ownerRepoId) {
-          const ownerRepo = getRepoById(ownerRepoId);
+          const ownerRepo = repoByIdMap.get(ownerRepoId) || getRepoById(ownerRepoId);
           if (ownerRepo?.local_path) {
-            verifiedOwner = await isRegisteredWorktreeOfRepo(ownerRepo.local_path, fullPath);
+            verifiedOwner = await isRegisteredWorktreeCached(ownerRepo.local_path, fullPath);
           }
         }
         if (!verifiedOwner) {
-          for (const repo of listRepos()) {
-            if (repo.local_path && (await isRegisteredWorktreeOfRepo(repo.local_path, fullPath))) {
+          for (const repo of allRegisteredRepos) {
+            if (repo.local_path && (await isRegisteredWorktreeCached(repo.local_path, fullPath))) {
               verifiedOwner = true;
               break;
             }
@@ -1605,7 +1633,6 @@ async function scanStorageInternals() {
         matchedRun ? [matchedRun] : [],
         { isContainerChild: segs.length === 2, targetNorm: regNorm }
       );
-      const allRegisteredReposForOverview = listRepos();
       const repoCommons = await getRepoCommonDirs();
       let matchedOnlineRepo = false;
       for (const rc of repoCommons) {
@@ -1632,7 +1659,7 @@ async function scanStorageInternals() {
           (!effectiveRepoFp && Boolean(regEntry.adminDir)) ||
           (await isPathInsideUnavailableRegisteredRepo(
             regEntry.adminDir,
-            allRegisteredReposForOverview
+            allRegisteredRepos
           )))
       ) {
         // Owning main repo is currently offline/unverified: keep visible so user knows metadata is unverified!
@@ -2055,11 +2082,13 @@ export async function cleanupStorage(
         warnings.push('安全拦截：上传素材根目录校验失败（可能为符号链接或目录联接），已跳过上传素材清理');
       }
     } else {
+      // Rebuild one fresh reference snapshot synchronously right before the synchronous unlink loop,
+      // closing scan-to-delete races without 4×N per-file SQLite LIKE scans.
+      const referencedUploadsNow = collectReferencedUploadFilenames(listAllRuns());
       for (const item of scanned.uploads) {
         if (item.protected) continue;
-        // Synchronously re-check all 4 reference tables right before unlink to close scan-to-delete races
         const baseName = getBaseUploadFilename(item.name);
-        if (isUploadFilenameReferenced(baseName)) {
+        if (referencedUploadsNow.has(normUploadKey(baseName))) {
           continue;
         }
         let liveStat: fs.Stats;

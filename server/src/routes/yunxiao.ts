@@ -11,9 +11,9 @@ import {
   getRepoById,
   getRunById,
   getWorkitemPrefs,
-  listAllWorkitemPrefs,
   listRunBugsByWorkitemId,
   listRuns,
+  listWorkitemSummaryPrefsForIds,
   localTaskStatusById,
   recordRunBug,
   saveSettings,
@@ -179,6 +179,8 @@ yunxiaoRouter.post('/bugs', async (req, res, next) => {
       typeof body.expectedProfileId === 'string' ? body.expectedProfileId.trim() : undefined;
     const expectedOrgId =
       typeof body.expectedOrgId === 'string' ? body.expectedOrgId.trim() : undefined;
+    const expectedUserId =
+      typeof body.expectedUserId === 'string' ? body.expectedUserId.trim() : undefined;
     const embedImagePaths = Array.isArray(body.embedImagePaths)
       ? body.embedImagePaths.filter((p): p is string => typeof p === 'string' && Boolean(p.trim()))
       : [];
@@ -211,6 +213,8 @@ yunxiaoRouter.post('/bugs', async (req, res, next) => {
       relatedWorkitems,
       expectedProfileId,
       expectedOrgId,
+      expectedUserId,
+      requireExpectedIdentity: !spaceId.startsWith('mock-'),
     });
 
     let storageWarning: string | undefined;
@@ -282,11 +286,10 @@ yunxiaoRouter.get('/workitems', async (req, res, next) => {
         : auth.sprintId;
 
     const result = await listWorkitems(projectId, sprintId || undefined);
-    const latestRunByWorkitem = getLatestRunsByWorkitem();
-    const latestTestRunByWorkitem = getLatestTestRunsByWorkitem();
-
-    const allPrefs = listAllWorkitemPrefs();
-    const prefsByWorkitem = new Map(allPrefs.map((p) => [p.workitem_id, p]));
+    const itemIds = result.items.map((item) => item.id);
+    const latestRunByWorkitem = getLatestRunsByWorkitem(itemIds);
+    const latestTestRunByWorkitem = getLatestTestRunsByWorkitem(itemIds);
+    const prefsByWorkitem = listWorkitemSummaryPrefsForIds(itemIds);
 
     const runsToSanitize: Array<NonNullable<ReturnType<typeof latestRunByWorkitem.get>>> = [];
     const seenRunIds = new Set<string>();
@@ -323,6 +326,7 @@ yunxiaoRouter.get('/workitems', async (req, res, next) => {
       items,
       total: result.total,
       mode: result.mode,
+      ...(result.partial ? { partial: true } : {}),
       ...(result.yunxiaoError ? { yunxiaoError: result.yunxiaoError } : {}),
     });
   } catch (err) {
@@ -381,10 +385,10 @@ yunxiaoRouter.get('/testhub/repos/:repoId/testcases', async (req, res, next) => 
       page,
       perPage,
     });
-    const latestRunByWorkitem = getLatestRunsByWorkitem();
-    const latestTestRunByWorkitem = getLatestTestRunsByWorkitem();
-    const allPrefs = listAllWorkitemPrefs();
-    const prefsByWorkitem = new Map(allPrefs.map((p) => [p.workitem_id, p]));
+    const tcWorkitemIds = result.items.map((item) => item.workitemId);
+    const latestRunByWorkitem = getLatestRunsByWorkitem(tcWorkitemIds);
+    const latestTestRunByWorkitem = getLatestTestRunsByWorkitem(tcWorkitemIds);
+    const prefsByWorkitem = listWorkitemSummaryPrefsForIds(tcWorkitemIds);
 
     const tcRunsToSanitize: Array<NonNullable<ReturnType<typeof latestRunByWorkitem.get>>> = [];
     const seenTcRunIds = new Set<string>();
@@ -437,7 +441,7 @@ yunxiaoRouter.get('/workitems/:workitemId', async (req, res, next) => {
           await getTestcaseDetail(tcRef.testRepoId, tcRef.testcaseId)
         )
       : await getWorkitemDetail(req.params.workitemId);
-    const runs = listRuns(req.params.workitemId).map(sanitizeRunForClient);
+    const runs = sanitizeRunsForClient(listRuns(req.params.workitemId));
     const rawPrefs = getWorkitemPrefs(req.params.workitemId);
     const prefs = rawPrefs
       ? {
@@ -815,7 +819,16 @@ yunxiaoRouter.post('/local-tasks', (req, res) => {
 
 yunxiaoRouter.patch('/local-tasks/:id', (req, res) => {
   const body = req.body;
-  const allowed = ['subject', 'description', 'category', 'priority', 'statusName', 'statusId', 'pinned'];
+  const allowed = [
+    'subject',
+    'description',
+    'category',
+    'priority',
+    'statusName',
+    'statusId',
+    'pinned',
+    'expectedUpdatedAt',
+  ];
   const fields = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
   if (!fields.length || fields.some((key) => !allowed.includes(key))) {
     res.status(400).json({ error: '请提供有效的本地任务更新字段' });
@@ -837,7 +850,27 @@ yunxiaoRouter.patch('/local-tasks/:id', (req, res) => {
     }
     patch.status_name = status.name;
   }
-  const task = updateLocalTask(req.params.id, patch);
+  let expectedUpdatedAt: number | undefined;
+  if ('expectedUpdatedAt' in body && body.expectedUpdatedAt !== undefined) {
+    if (
+      typeof body.expectedUpdatedAt !== 'number' ||
+      !Number.isFinite(body.expectedUpdatedAt) ||
+      body.expectedUpdatedAt < 0
+    ) {
+      res.status(400).json({ error: 'expectedUpdatedAt 参数无效' });
+      return;
+    }
+    expectedUpdatedAt = body.expectedUpdatedAt;
+  }
+  if (Object.keys(patch).length === 0) {
+    res.status(400).json({ error: '请至少提供一个需要更新的字段' });
+    return;
+  }
+  const task = updateLocalTask(
+    req.params.id,
+    patch,
+    expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : undefined
+  );
   res.json({ task, workitem: localTaskSummary(task) });
 });
 

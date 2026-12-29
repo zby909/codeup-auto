@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Bot,
   FlaskConical,
@@ -9,33 +9,30 @@ import {
 import { api } from './api';
 import { ActivityRail, MobileBottomNav } from './components/ActivityRail';
 import { confirmDialog } from './components/ConfirmDialogHost';
-import { CreateBugModal } from './components/CreateBugModal';
-import { clearRunDeliveryDraft, DiffDeliveryPane } from './components/DiffDeliveryPane';
-import { HelpGuideModal, type HelpGuideSection } from './components/HelpGuideModal';
-import { LocalTaskModal } from './components/LocalTaskModal';
-import { createLocalTaskListSync, mergeLocalTask, syncTaskTitle } from './utils/localTasks';
+import { clearRunDeliveryDraft } from './components/diff/deliveryHelpers';
+import { clearRunComposerDraft } from './components/stream/streamHelpers';
+import type { HelpGuideSection } from './components/HelpGuideModal';
+import { createLocalTaskListSync, isClosedStatus, mergeLocalTask, syncTaskTitle } from './utils/localTasks';
 import { ResourceSidebar } from './components/ResourceSidebar';
 import {
-  NewRunModal,
   StepOneCommandBody,
   StepOneCommandFooter,
   type LaunchConfigProps,
 } from './components/RunLaunchControls';
-import { RunsDrawer } from './components/RunsDrawer';
-import { clearRunComposerDraft, RunStreamPane } from './components/RunStreamPane';
-import { SettingsModal, type PresetGroupType, type SettingsTab } from './components/SettingsModal';
+import type { PresetGroupType, SettingsTab } from './components/SettingsModal';
 import { TaskDetailPane } from './components/TaskDetailPane';
 import { TaskSidebar } from './components/TaskSidebar';
-import { TesthubSidebar, type SidebarMode } from './components/TesthubSidebar';
+import type { SidebarMode } from './components/TesthubSidebar';
 import { TopBar } from './components/TopBar';
-import { UpdateModal } from './components/UpdateModal';
 import { WorkspaceHeader } from './components/WorkspaceHeader';
 import { contiguousWindowEnd, mergeEventsBySeq } from './utils/runEvents';
 import {
   applyRunUpdateToListItem,
   evictDeletedRunFromListItem,
+  makeWorkitemScopeKey,
   mergeSameIdRunSnapshots,
   mergeWorkitemRefreshItem,
+  preservePartialRefreshWorkitems,
   pickNextLatestRun,
   pickNextLatestTestRun,
   resolveRetestTestEnvChoice,
@@ -126,6 +123,54 @@ import {
   type YunxiaoTestRepo,
   type YunxiaoTestcaseSummary,
 } from './types';
+
+const SettingsModal = lazy(() => import('./components/SettingsModal').then(m => ({ default: m.SettingsModal })));
+const CreateBugModal = lazy(() => import('./components/CreateBugModal').then(m => ({ default: m.CreateBugModal })));
+const HelpGuideModal = lazy(() => import('./components/HelpGuideModal').then(m => ({ default: m.HelpGuideModal })));
+const UpdateModal = lazy(() => import('./components/UpdateModal').then(m => ({ default: m.UpdateModal })));
+const LocalTaskModal = lazy(() => import('./components/LocalTaskModal').then(m => ({ default: m.LocalTaskModal })));
+const NewRunModal = lazy(() => import('./components/NewRunModal').then(m => ({ default: m.NewRunModal })));
+const RunsDrawer = lazy(() => import('./components/RunsDrawer').then(m => ({ default: m.RunsDrawer })));
+const TesthubSidebar = lazy(() => import('./components/TesthubSidebar').then(m => ({ default: m.TesthubSidebar })));
+const DiffDeliveryPane = lazy(() => import('./components/DiffDeliveryPane').then(m => ({ default: m.DiffDeliveryPane })));
+const RunStreamPane = lazy(() => import('./components/RunStreamPane').then(m => ({ default: m.RunStreamPane })));
+
+const loadingPanel = <div role="status" className="p-3 text-xs text-[var(--ink-muted)]">加载中…</div>;
+const loadingDialog = <div role="status" className="fixed inset-0 z-50 grid place-items-center bg-black/35 text-sm text-white">加载中…</div>;
+
+function useOnceVisible(visible: boolean) {
+  const [visited, setVisited] = useState(visible);
+  useEffect(() => { if (visible) setVisited(true); }, [visible]);
+  return visible || visited;
+}
+
+function mapIfChanged<T>(list: T[], transform: (item: T) => T): T[] {
+  let result: T[] | undefined;
+  for (let i = 0; i < list.length; i++) {
+    const next = transform(list[i]);
+    if (next !== list[i]) {
+      result ??= list.slice();
+      result[i] = next;
+    }
+  }
+  return result ?? list;
+}
+
+function stableList<T>(prev: T[], next: T[]) {
+  return prev.length === next.length && prev.every((item, index) => item === next[index]) ? prev : next;
+}
+
+function stableIds(prev: string[], incoming: string[]) {
+  if (prev.length !== incoming.length) return incoming;
+  const ids = new Set(incoming);
+  return prev.every(id => ids.has(id)) ? prev : incoming;
+}
+
+function firstProjectItem(items: WorkitemSummary[]) {
+  const cloud = items.filter(item => !item.isLocal);
+  return cloud.find(item => item.isMine && !isClosedStatus(item.statusName))?.id
+    ?? cloud[0]?.id ?? items[0]?.id ?? null;
+}
 
 function readStoredBool(key: string, fallback: boolean): boolean {
   try {
@@ -646,7 +691,16 @@ export default function App() {
     }
     setRunQueue(incoming.filter((it) => !hidden.has(it.id)));
   }, []);
-  const [streamingDelta, setStreamingDelta] = useState<StreamDeltaState | null>(null);
+  const [streamingDelta, publishDelta] = useState<StreamDeltaState | null>(null);
+  const latestDeltaRef = useRef<StreamDeltaState | null>(null);
+  const streamVisibleRef = useRef(false);
+  const setStreamingDelta = useCallback((next: StreamDeltaState | null) => {
+    const previous = latestDeltaRef.current;
+    latestDeltaRef.current = next;
+    if (streamVisibleRef.current || !next || previous?.crossSessionId !== next.crossSessionId || previous?.label !== next.label) {
+      publishDelta(next);
+    }
+  }, []);
   const [diffRefreshSeq, setDiffRefreshSeq] = useState(0);
   const [allRuns, setAllRuns] = useState<RunRecord[]>([]);
   const allRunsRef = useRef<RunRecord[]>(allRuns);
@@ -690,6 +744,10 @@ export default function App() {
   >({});
   const [launching, setLaunching] = useState(false);
   const [workspaceTab, setWorkspaceTab] = useState<'context' | 'stream' | 'diff'>('context');
+  useLayoutEffect(() => {
+    streamVisibleRef.current = workspaceTab === 'stream';
+    if (streamVisibleRef.current) publishDelta(latestDeltaRef.current);
+  }, [workspaceTab]);
   const [newRunModalOpen, setNewRunModalOpen] = useState(false);
   const [newRunModalError, setNewRunModalError] = useState('');
   const [bugModalState, setBugModalState] = useState<{
@@ -718,6 +776,8 @@ export default function App() {
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateJob, setUpdateJob] = useState<UpdateJobState | null>(null);
   const [localTaskEditor, setLocalTaskEditor] = useState<'create' | WorkitemDetail | null>(null);
+  const localTaskEditorRef = useRef(localTaskEditor);
+  localTaskEditorRef.current = localTaskEditor;
   const [bannerError, setBannerError] = useState('');
   const [stalledByRunId, setStalledByRunId] = useState<Record<string, StalledRunInfo>>({});
   const [serverSyncDegraded, setServerSyncDegraded] = useState(false);
@@ -748,6 +808,13 @@ export default function App() {
     bugModalState.open;
 
   // Keep refs to latest settings/repos/filters for clean hydration & stable callbacks
+  const identityScopeRef = useRef('');
+  identityScopeRef.current = identity
+    ? identity.mode === 'mock'
+      ? 'mock'
+      : `${identity.profileId || ''}:${identity.orgId || ''}`
+    : '';
+  const committedWorkitemsScopeRef = useRef<string | null>(null);
   const projectIdRef = useRef(projectId);
   projectIdRef.current = projectId;
   const sprintIdRef = useRef(sprintId);
@@ -1251,7 +1318,7 @@ export default function App() {
           overlayUnsaved: (confirmed) =>
             applyUnsavedRunContext(confirmed, runContextWriter.unsaved(confirmed.id)),
         });
-        setAllRuns(reconciledRuns);
+        setAllRuns(prev => stableList(prev, reconciledRuns));
         const nextActiveIds = reconcileActiveRunIds({
           incomingActiveIds: runsRes.activeRunIds,
           mergedRuns: reconciledRuns,
@@ -1260,7 +1327,7 @@ export default function App() {
           confirmedCache: confirmedRunCacheRef.current,
           deletedIds: recentlyDeletedRunIdsRef.current,
         });
-        setGlobalRunningIds(nextActiveIds);
+        setGlobalRunningIds(prev => stableIds(prev, nextActiveIds));
         const activeIdSet = new Set(nextActiveIds);
         const seenIds = new Set<string>(activeIdSet);
         const latestByWorkitem = new Map<string, RunRecord>();
@@ -1306,12 +1373,12 @@ export default function App() {
                 if (!bestTest) return;
                 const resolvedBest = bestTest;
                 setWorkitems((prev) =>
-                  prev.map((it) =>
+                  mapIfChanged(prev, (it) =>
                     it.id === wid ? applyRunUpdateToListItem(it, resolvedBest, mergedFull) : it
                   )
                 );
                 setTestcases((prev) =>
-                  prev.map((it) =>
+                  mapIfChanged(prev, (it) =>
                     it.workitemId === wid
                       ? applyRunUpdateToListItem(it, resolvedBest, mergedFull)
                       : it
@@ -1349,8 +1416,8 @@ export default function App() {
           }
           return nextItem;
         };
-        setWorkitems((prev) => prev.map((item) => mergeRefreshItem(item, item.id)));
-        setTestcases((prev) => prev.map((item) => mergeRefreshItem(item, item.workitemId)));
+        setWorkitems((prev) => mapIfChanged(prev, (item) => mergeRefreshItem(item, item.id)));
+        setTestcases((prev) => mapIfChanged(prev, (item) => mergeRefreshItem(item, item.workitemId)));
         const curWid = selectedWorkitemIdRef.current;
         if (curWid) {
           const nextTaskRuns = reconcileTaskRunsFromList(
@@ -1359,7 +1426,7 @@ export default function App() {
             curWid,
             recentlyDeletedRunIdsRef.current
           );
-          setTaskRuns(nextTaskRuns);
+          setTaskRuns(prev => stableList(prev, nextTaskRuns));
           const byId = new Map(nextTaskRuns.map((r) => [r.id, r]));
           if (!activeRunIdRef.current && nextTaskRuns.length > 0) {
             setActiveRunId(nextTaskRuns[0].id);
@@ -1611,7 +1678,7 @@ export default function App() {
           confirmedCache: confirmedRunCacheRef.current,
           deletedIds: recentlyDeletedRunIdsRef.current,
         });
-        setGlobalRunningIds(nextBootActiveIds);
+        setGlobalRunningIds(prev => stableIds(prev, nextBootActiveIds));
         const statusMap: Record<string, RunStatus> = {};
         for (const r of mergedBootRuns) statusMap[r.id] = r.status;
         for (const id of nextBootActiveIds) {
@@ -1722,11 +1789,21 @@ export default function App() {
         }
       }
 
+      const bootIdentityScope = idRes
+        ? idRes.mode === 'mock'
+          ? 'mock'
+          : `${idRes.profileId || ''}:${idRes.orgId || ''}`
+        : '';
       if (targetProj && sprintsOk) {
         const wiRes = await taskListSync.load(targetProj, targetSprint);
         if (bootSeq !== bootstrapSeqRef.current || seq !== listReqSeqRef.current) return;
         lastWorkitemsSyncAtRef.current = Date.now();
         const mergedWi = wiRes.items.map((item) => mergeIncomingListItemRuns(item, item.id));
+        committedWorkitemsScopeRef.current = makeWorkitemScopeKey(
+          bootIdentityScope,
+          targetProj,
+          targetSprint
+        );
         setWorkitems(mergedWi);
         if (wiRes.yunxiaoError) setListError(wiRes.yunxiaoError);
         if (sidebarModeRef.current === 'projex') {
@@ -1748,6 +1825,7 @@ export default function App() {
           if (bootSeq !== bootstrapSeqRef.current || seq !== listReqSeqRef.current) return;
           lastWorkitemsSyncAtRef.current = Date.now();
           const mergedWi = wiRes.items.map((item) => mergeIncomingListItemRuns(item, item.id));
+          committedWorkitemsScopeRef.current = makeWorkitemScopeKey(bootIdentityScope, '', '');
           setWorkitems(mergedWi);
           if (yunxiaoBootError || wiRes.yunxiaoError) {
             setListError(yunxiaoBootError || wiRes.yunxiaoError || '');
@@ -1792,6 +1870,9 @@ export default function App() {
   useEffect(() => {
     const es = new EventSource('/api/runs/stream');
     let hasConnectedOnce = false;
+    es.addEventListener('ping', () => {
+      lastSuccessfulSyncPerfMsRef.current = performance.now();
+    });
     es.addEventListener('hello', (e) => {
       try {
         lastSuccessfulSyncPerfMsRef.current = performance.now();
@@ -1805,7 +1886,8 @@ export default function App() {
           : 'unchanged';
         let hasUnknownActive = false;
         if (Array.isArray(data.activeRunIds)) {
-          setGlobalRunningIds(data.activeRunIds);
+          const activeIds = data.activeRunIds;
+          setGlobalRunningIds(prev => stableIds(prev, activeIds));
           for (const activeId of data.activeRunIds) {
             if (!runStatusMapRef.current[activeId]) {
               runStatusMapRef.current[activeId] = 'running';
@@ -1864,19 +1946,19 @@ export default function App() {
         setAllRuns((prev) => {
           const exists = prev.some((r) => r.id === updated.id);
           if (exists) {
-            return prev.map((r) => (r.id === updated.id ? updated : r));
+            return mapIfChanged(prev, (r) => (r.id === updated.id ? updated : r));
           }
           return [updated, ...prev];
         });
         setWorkitems((prev) =>
-          prev.map((item) =>
+          mapIfChanged(prev, (item) =>
             item.id === updated.workitem_id
               ? applyRunUpdateToListItem(item, updated, allRunsRef.current)
               : item
           )
         );
         setTestcases((prev) =>
-          prev.map((item) =>
+          mapIfChanged(prev, (item) =>
             item.workitemId === updated.workitem_id
               ? applyRunUpdateToListItem(item, updated, allRunsRef.current)
               : item
@@ -1941,7 +2023,7 @@ export default function App() {
           const set = new Set(prev);
           if (updated.status === 'running' || updated.status === 'queued') set.add(updated.id);
           else set.delete(updated.id);
-          return Array.from(set);
+          return set.size === prev.length ? prev : Array.from(set);
         });
       } catch {
         // ignore parse error
@@ -2396,20 +2478,20 @@ export default function App() {
       observeRunStatus(updated);
       setAllRuns((prev) =>
         prev.some((r) => r.id === updated.id)
-          ? prev.map((r) => (r.id === updated.id ? updated : r))
+          ? mapIfChanged(prev, (r) => (r.id === updated.id ? updated : r))
           : [updated, ...prev]
       );
       setTaskRuns((prev) => upsertTaskRunList(prev, updated, selectedWorkitemIdRef.current));
       setActiveRun((prev) => (prev?.id === updated.id ? updated : prev));
       setWorkitems((prev) =>
-        prev.map((item) =>
+        mapIfChanged(prev, (item) =>
           item.id === updated.workitem_id
             ? applyRunUpdateToListItem(item, updated, allRunsRef.current)
             : item
         )
       );
       setTestcases((prev) =>
-        prev.map((item) =>
+        mapIfChanged(prev, (item) =>
           item.workitemId === updated.workitem_id
             ? applyRunUpdateToListItem(item, updated, allRunsRef.current)
             : item
@@ -2419,7 +2501,7 @@ export default function App() {
         const set = new Set(prev);
         if (updated.status === 'running' || updated.status === 'queued') set.add(updated.id);
         else set.delete(updated.id);
-        return Array.from(set);
+        return set.size === prev.length ? prev : Array.from(set);
       });
       return updated;
     },
@@ -2660,6 +2742,10 @@ export default function App() {
         globalRunningIds.includes(activeRunId))
   );
 
+  const mountTesthub = useOnceVisible(sidebarMode === 'testhub');
+  const mountStream = useOnceVisible(workspaceTab === 'stream' || isActiveRunStreaming);
+  const mountDiff = useOnceVisible(workspaceTab === 'diff');
+
   // Effect 2: Subscribe to per-run SSE strictly while streaming (throttled stream_delta + O(1) batched event dedup)
   useEffect(() => {
     if (!activeRunId) return;
@@ -2741,6 +2827,10 @@ export default function App() {
       });
 
     const es = new EventSource(`/api/runs/${encodeURIComponent(activeRunId)}/stream`);
+    es.addEventListener('ping', () => {
+      lastActivityAt = Date.now();
+      lastSuccessfulSyncPerfMsRef.current = performance.now();
+    });
     let lastStreamDeltaText = '';
     es.onopen = () => {
       lastActivityAt = Date.now();
@@ -2830,8 +2920,11 @@ export default function App() {
             round: chunk.round,
             crossSessionId: chunk.crossSessionId,
           };
-          if (!deltaFlushTimer) {
-            deltaFlushTimer = setTimeout(flushPendingDelta, 100);
+          if (!streamVisibleRef.current) {
+            if (deltaFlushTimer) clearTimeout(deltaFlushTimer);
+            flushPendingDelta();
+          } else if (!deltaFlushTimer) {
+            deltaFlushTimer = setTimeout(flushPendingDelta, chunk.text.length > 4000 ? 275 : 100);
           }
         }
       } catch {
@@ -2892,7 +2985,7 @@ export default function App() {
           setActiveRunWorktreeExists(false);
         }
         setActiveRun(updated);
-        setTaskRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+        setTaskRuns((prev) => mapIfChanged(prev, (r) => (r.id === updated.id ? updated : r)));
         if (updated.status !== 'running') {
           if (deltaFlushTimer) {
             clearTimeout(deltaFlushTimer);
@@ -2906,17 +2999,43 @@ export default function App() {
       }
     });
 
-    // Self-healing watchdog while a run is active: if SSE goes quiet for >12s or tab wakes up, resync
+    // Named heartbeat every 20s. Quiet open streams get a small gap check before a full reload.
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible' && (currentRunStatus === 'running' || Date.now() - lastActivityAt > 8_000)) {
         triggerResync();
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
+    let checkingGap = false;
+    let lastGapCheckAt = 0;
     const watchdogTimer = setInterval(() => {
-      if (currentRunStatus === 'running' && Date.now() - lastActivityAt >= 12_000) {
+      if (document.visibilityState === 'hidden' || currentRunStatus !== 'running' || checkingGap) return;
+      const idleMs = Date.now() - lastActivityAt;
+      const open = es.readyState === EventSource.OPEN;
+      if (idleMs < (open ? 45_000 : 12_000)) return;
+      const cursor = open && runEventsRef.current.length > 0
+        ? contiguousWindowEnd(runEventsRef.current, runEventsMetaRef.current?.windowStartSeq ?? 0)
+        : 0;
+      if (!cursor || idleMs >= 90_000) {
         triggerResync();
+        return;
       }
+      if (Date.now() - lastGapCheckAt < 30_000) return;
+      lastGapCheckAt = Date.now();
+      checkingGap = true;
+      void api.getRunEventsAfter(activeRunId, cursor, 100).then(({ events, hasMoreAfter }) => {
+        if (cancelled || document.visibilityState === 'hidden' || activeRunIdRef.current !== activeRunId) return;
+        for (const event of events) {
+          if (seenSeqs.has(event.seq)) continue;
+          seenSeqs.add(event.seq);
+          pendingEvents.push(event);
+        }
+        if (eventsFlushTimer) clearTimeout(eventsFlushTimer);
+        flushPendingEvents();
+        if (hasMoreAfter || events.some(event => event.kind === 'done' || event.kind === 'error')) triggerResync();
+      }).catch(() => {
+        if (!cancelled && document.visibilityState !== 'hidden') triggerResync();
+      }).finally(() => { checkingGap = false; });
     }, 6_000);
 
     return () => {
@@ -2937,6 +3056,7 @@ export default function App() {
     testhubDirSeqRef.current += 1;
     testhubSearchSeqRef.current += 1;
     lastSelectedByModeRef.current = { projex: null, testhub: null };
+    committedWorkitemsScopeRef.current = null;
     setIdentity(null);
     setProjects([]);
     setSprints([]);
@@ -3023,10 +3143,15 @@ export default function App() {
       if (seq !== listReqSeqRef.current) return;
       lastWorkitemsSyncAtRef.current = Date.now();
       const mergedWi = wiRes.items.map((item) => mergeIncomingListItemRuns(item, item.id));
+      committedWorkitemsScopeRef.current = makeWorkitemScopeKey(
+        identityScopeRef.current,
+        nextProjId,
+        nextSprint
+      );
       setWorkitems(mergedWi);
       if (wiRes.yunxiaoError) setListError(wiRes.yunxiaoError);
       if (sidebarModeRef.current === 'projex') {
-        setSelectedWorkitemId(mergedWi[0]?.id || null);
+        setSelectedWorkitemId(firstProjectItem(mergedWi));
       }
     } catch (e) {
       if (seq !== listReqSeqRef.current) return;
@@ -3043,19 +3168,25 @@ export default function App() {
     setLoadingList(true);
     setListError('');
     try {
-      if (projectId) {
+      const targetProj = projectIdRef.current;
+      if (targetProj) {
         void api
-          .saveSettings({ yunxiao_project_id: projectId, yunxiao_sprint_id: nextSprintId })
+          .saveSettings({ yunxiao_project_id: targetProj, yunxiao_sprint_id: nextSprintId })
           .catch(() => {});
       }
-      const wiRes = await taskListSync.load(projectId, nextSprintId);
+      const wiRes = await taskListSync.load(targetProj, nextSprintId);
       if (seq !== listReqSeqRef.current) return;
       lastWorkitemsSyncAtRef.current = Date.now();
       const mergedWi = wiRes.items.map((item) => mergeIncomingListItemRuns(item, item.id));
+      committedWorkitemsScopeRef.current = makeWorkitemScopeKey(
+        identityScopeRef.current,
+        targetProj,
+        nextSprintId
+      );
       setWorkitems(mergedWi);
       if (wiRes.yunxiaoError) setListError(wiRes.yunxiaoError);
       if (sidebarModeRef.current === 'projex') {
-        setSelectedWorkitemId(mergedWi[0]?.id || null);
+        setSelectedWorkitemId(firstProjectItem(mergedWi));
       }
     } catch (e) {
       if (seq !== listReqSeqRef.current) return;
@@ -3115,13 +3246,18 @@ export default function App() {
       if (seq !== listReqSeqRef.current) return;
       lastWorkitemsSyncAtRef.current = Date.now();
       const mergedWi = wiRes.items.map((item) => mergeIncomingListItemRuns(item, item.id));
+      committedWorkitemsScopeRef.current = makeWorkitemScopeKey(
+        identityScopeRef.current,
+        nextProj,
+        resolvedSprint
+      );
       setWorkitems(mergedWi);
       if (wiRes.yunxiaoError) setListError(wiRes.yunxiaoError);
       if (parsed.workitemId) {
         setSelectedWorkitemId(parsed.workitemId);
         setMobilePane('workspace');
       } else {
-        setSelectedWorkitemId(mergedWi[0]?.id || null);
+        setSelectedWorkitemId(firstProjectItem(mergedWi));
       }
     } finally {
       if (seq === listReqSeqRef.current) setLoadingList(false);
@@ -3136,32 +3272,59 @@ export default function App() {
     }
   }, [loadWorkitemDetail]);
 
+  const mergeSameScopeRefresh = useCallback(
+    (
+      prev: WorkitemSummary[],
+      wiRes: { items: WorkitemSummary[]; partial?: boolean; yunxiaoError?: string },
+      sameScope: boolean
+    ): WorkitemSummary[] => {
+      const prevById = new Map(prev.map((item) => [item.id, item]));
+      const refreshed = wiRes.items.map((raw) => {
+        const fresh = mergeIncomingListItemRuns(raw, raw.id, {
+          preserveDeletedMarkers: true,
+        });
+        return mergeWorkitemRefreshItem(
+          fresh,
+          prevById.get(fresh.id),
+          recentlyDeletedRunIdsRef.current,
+          hasWorkitemPrefsSupplements(fresh.id)
+        );
+      });
+      return preservePartialRefreshWorkitems(prev, refreshed, {
+        partial: wiRes.partial,
+        yunxiaoError: wiRes.yunxiaoError,
+        sameScope,
+      });
+    },
+    [hasWorkitemPrefsSupplements, mergeIncomingListItemRuns]
+  );
+
   const handleRefreshWorkitems = useCallback(
     async (reloadDetail = true) => {
       if (sidebarModeRef.current === 'testhub') {
         setTesthubReloadTick((n) => n + 1);
       }
       const seq = ++listReqSeqRef.current;
+      const reqProfile = identityScopeRef.current;
+      const reqProj = projectIdRef.current;
+      const reqSprint = sprintIdRef.current;
+      const reqScope = makeWorkitemScopeKey(reqProfile, reqProj, reqSprint);
       setLoadingList(true);
       setListError('');
       try {
-        const wiRes = await taskListSync.load(projectIdRef.current, sprintIdRef.current);
-        if (seq !== listReqSeqRef.current) return;
+        const wiRes = await taskListSync.load(reqProj, reqSprint);
+        if (
+          seq !== listReqSeqRef.current ||
+          reqProfile !== identityScopeRef.current ||
+          reqProj !== projectIdRef.current ||
+          reqSprint !== sprintIdRef.current
+        ) {
+          return;
+        }
         lastWorkitemsSyncAtRef.current = Date.now();
-        setWorkitems((prev) => {
-          const prevById = new Map(prev.map((item) => [item.id, item]));
-          return wiRes.items.map((raw) => {
-            const fresh = mergeIncomingListItemRuns(raw, raw.id, {
-              preserveDeletedMarkers: true,
-            });
-            return mergeWorkitemRefreshItem(
-              fresh,
-              prevById.get(fresh.id),
-              recentlyDeletedRunIdsRef.current,
-              hasWorkitemPrefsSupplements(fresh.id)
-            );
-          });
-        });
+        const isSameScope = committedWorkitemsScopeRef.current === reqScope;
+        committedWorkitemsScopeRef.current = reqScope;
+        setWorkitems((prev) => mergeSameScopeRefresh(prev, wiRes, isSameScope));
         if (wiRes.yunxiaoError) setListError(wiRes.yunxiaoError);
         if (reloadDetail && selectedWorkitemIdRef.current) {
           await loadWorkitemDetail(selectedWorkitemIdRef.current);
@@ -3173,21 +3336,24 @@ export default function App() {
         if (seq === listReqSeqRef.current) setLoadingList(false);
       }
     },
-    [hasWorkitemPrefsSupplements, loadWorkitemDetail, mergeIncomingListItemRuns, taskListSync]
+    [loadWorkitemDetail, mergeSameScopeRefresh, taskListSync]
   );
 
   // Quietly refresh sidebar Yunxiao statuses when returning from an external tab/window (e.g. Yunxiao web UI)
   useEffect(() => {
-    const SILENT_REFRESH_COOLDOWN_MS = 5_000;
+    const SILENT_REFRESH_COOLDOWN_MS = 20_000;
     const triggerSilentRefresh = () => {
       if (document.visibilityState !== 'visible') return;
       if (silentWorkitemsRefreshInFlightRef.current || loadingListRef.current) return;
+      const reqProfile = identityScopeRef.current;
       const reqProj = projectIdRef.current;
       const reqSprint = sprintIdRef.current;
-      if (!reqProj) return;
+      const reqScope = makeWorkitemScopeKey(reqProfile, reqProj, reqSprint);
+      if (!reqProj && !detailRef.current?.isLocal) return;
       if (Date.now() - lastWorkitemsSyncAtRef.current < SILENT_REFRESH_COOLDOWN_MS) return;
 
       const seqAtStart = listReqSeqRef.current;
+      const detailSeqAtStart = detailReqSeqRef.current;
       lastWorkitemsSyncAtRef.current = Date.now();
       silentWorkitemsRefreshInFlightRef.current = true;
       void taskListSync
@@ -3195,28 +3361,19 @@ export default function App() {
         .then((wiRes) => {
           if (
             seqAtStart !== listReqSeqRef.current ||
+            reqProfile !== identityScopeRef.current ||
             reqProj !== projectIdRef.current ||
             reqSprint !== sprintIdRef.current
           ) {
             return;
           }
           lastWorkitemsSyncAtRef.current = Date.now();
-          setWorkitems((prev) => {
-            const prevById = new Map(prev.map((item) => [item.id, item]));
-            return wiRes.items.map((raw) => {
-              const fresh = mergeIncomingListItemRuns(raw, raw.id, {
-                preserveDeletedMarkers: true,
-              });
-              return mergeWorkitemRefreshItem(
-                fresh,
-                prevById.get(fresh.id),
-                recentlyDeletedRunIdsRef.current,
-                hasWorkitemPrefsSupplements(fresh.id)
-              );
-            });
-          });
+          const isSameScope = committedWorkitemsScopeRef.current === reqScope;
+          committedWorkitemsScopeRef.current = reqScope;
+          setWorkitems((prev) => mergeSameScopeRefresh(prev, wiRes, isSameScope));
           const curDetail = detailRef.current;
-          if (curDetail && !curDetail.isLocal) {
+          if (curDetail && detailSeqAtStart === detailReqSeqRef.current && !editsDuringLoadRef.current &&
+              curDetail.id === selectedWorkitemIdRef.current && !(curDetail.isLocal && localTaskEditorRef.current)) {
             const freshMatch = wiRes.items.find((i) => i.id === curDetail.id);
             if (
               freshMatch &&
@@ -3226,12 +3383,13 @@ export default function App() {
                 freshMatch.updatedAt !== curDetail.updatedAt)
             ) {
               const targetId = curDetail.id;
-              void api
-                .getWorkitemDetail(targetId)
-                .then((res) => {
-                  setDetail((prev) => (prev && prev.id === targetId ? res.workitem : prev));
-                })
-                .catch(() => {});
+              const detailSeq = ++detailReqSeqRef.current;
+              return api.getWorkitemDetail(targetId).then(({ workitem }) => {
+                if (detailReqSeqRef.current !== detailSeq || seqAtStart !== listReqSeqRef.current ||
+                    selectedWorkitemIdRef.current !== targetId || (curDetail.isLocal && localTaskEditorRef.current)) return;
+                setDetail(prev => prev === curDetail && (!prev.isLocal || workitem.updatedAt >= prev.updatedAt)
+                  ? workitem : prev);
+              });
             }
           }
         })
@@ -3305,7 +3463,9 @@ export default function App() {
   const handleCloseHelp = useCallback(() => setHelpOpen(false), []);
   const handleCloseLocalTask = useCallback(() => setLocalTaskEditor(null), []);
   const handleEditLocalTask = useCallback((task: WorkitemDetail) => {
-    if (task.isLocal && !deletingTaskIdsRef.current.has(task.id)) setLocalTaskEditor(task);
+    if (task.isLocal && !deletingTaskIdsRef.current.has(task.id) && !updatingStatusIdsRef.current.has(task.id)) {
+      setLocalTaskEditor(task);
+    }
   }, []);
   const handleRefreshRunsDrawer = useCallback(async () => {
     const curRunId = activeRunIdRef.current;
@@ -3542,6 +3702,13 @@ export default function App() {
     updatingStatusIdsRef.current.add(targetWid);
     setUpdatingStatusIds(Array.from(updatingStatusIdsRef.current));
     try {
+      if (detail.isLocal || targetWid.startsWith('local-')) {
+        // Use PATCH so the response carries the authoritative latest `task.description` along with
+        // the new `updatedAt`, preventing stale-body + new-timestamp hybrid detail state (P1-02).
+        const { task, workitem } = await api.updateLocalTask(targetWid, { statusId: newStatusId });
+        applyLocalTask(workitem, task.description);
+        return;
+      }
       const { workitem } = await api.updateWorkitemStatus(targetWid, newStatusId, expectedContext);
       if (workitem?.isLocal) {
         applyLocalTask(workitem);
@@ -4346,8 +4513,7 @@ export default function App() {
   }, [patchLocalTask, showNotifToast]);
 
   const handleSaveLocalTask = async (input: LocalTaskInput) => {
-    if (!localTaskEditor) return;
-    if (localTaskEditor !== 'create') return patchLocalTask(localTaskEditor.id, input);
+    if (localTaskEditor !== 'create') return;
     const { task, workitem } = await api.createLocalTask(input);
     applyLocalTask(workitem, task.description);
     setSidebarMode('projex');
@@ -4356,7 +4522,7 @@ export default function App() {
     setSearch('');
     setOnlyActiveRuns(false);
     if (categoryFilter !== input.category) setCategoryFilter('ALL');
-    if (!statusFilters.includes(workitem.statusName)) setStatusFilters([]);
+    if (statusFilters.length > 0 && !statusFilters.includes(workitem.statusName)) setStatusFilters([]);
     setSelectedWorkitemId(task.id);
     setMobilePane('workspace');
   };
@@ -5099,6 +5265,20 @@ export default function App() {
       )
   );
 
+  const busyTaskIds = useMemo(() => [...updatingStatusIds, ...deletingTaskIds], [updatingStatusIds, deletingTaskIds]);
+  const selectSidebarTask = useCallback((id: string) => {
+    setSelectedWorkitemId(id);
+    setMobilePane('workspace');
+  }, []);
+  const selectSidebarTestcase = useCallback((item: YunxiaoTestcaseSummary) => {
+    selectSidebarTask(item.workitemId);
+  }, [selectSidebarTask]);
+  const selectMobileMode = useCallback((mode: SidebarMode) => {
+    handleSwitchSidebarMode(mode);
+    setMobilePane('list');
+  }, [handleSwitchSidebarMode]);
+  const openMobileSettings = useCallback(() => onTopBarOpenSettings('repos'), [onTopBarOpenSettings]);
+
   const needsSetupDot =
     Boolean(identity) &&
     (identity?.mode === 'mock' ||
@@ -5306,12 +5486,10 @@ export default function App() {
             onOnlyActiveRunsChange={setOnlyActiveRuns}
             onNewLocalTask={onTopBarOpenNewLocalTask}
             onTogglePin={handleTogglePin}
-            busyTaskIds={[...updatingStatusIds, ...deletingTaskIds]}
-            onSelect={(id) => {
-              setSelectedWorkitemId(id);
-              setMobilePane('workspace');
-            }}
+            busyTaskIds={busyTaskIds}
+            onSelect={selectSidebarTask}
           />
+          {mountTesthub && <Suspense fallback={sidebarMode === 'testhub' ? loadingPanel : null}>
           <TesthubSidebar
             active={sidebarMode === 'testhub'}
             selectedTestRepoId={selectedTestRepoId}
@@ -5330,12 +5508,10 @@ export default function App() {
             onOnlyMineChange={handleTestcaseOnlyMineChange}
             onPageChange={setTestcasesPage}
             selectedWorkitemId={selectedWorkitemId || ''}
-            onSelectTestcase={(item) => {
-              setSelectedWorkitemId(item.workitemId);
-              setMobilePane('workspace');
-            }}
+            onSelectTestcase={selectSidebarTestcase}
             searchInputRef={testhubSearchInputRef}
           />
+          </Suspense>}
         </ResourceSidebar>
 
         {/* Primary Object Workspace (Container Query Root) */}
@@ -5663,6 +5839,7 @@ export default function App() {
                         onAddUserAttachments={handleAddUserAttachments}
                         onRemoveUserAttachment={handleRemoveUserAttachment}
                         onEditLocalTask={handleEditLocalTask}
+                        localBusy={busyTaskIds.includes(detail.id)}
                         onPostComment={handlePostComment}
                         onUploadingChange={setUploadingDetailFiles}
                         narrowSummaryLabel={
@@ -5718,6 +5895,7 @@ export default function App() {
                           : 'hidden'
                       }
                     >
+                      {mountStream && <Suspense fallback={loadingPanel}>
                       <RunStreamPane
                         run={activeRun}
                         worktreeExists={activeRunWorktreeExists}
@@ -5775,6 +5953,7 @@ export default function App() {
                         stalledInfo={activeRun ? stalledByRunId[activeRun.id] : undefined}
                         serverSyncDegraded={serverSyncDegraded}
                       />
+                      </Suspense>}
                     </div>
 
                     <div
@@ -5784,6 +5963,7 @@ export default function App() {
                           : 'hidden'
                       }
                     >
+                      {mountDiff && <Suspense fallback={loadingPanel}>
                       <DiffDeliveryPane
                         run={activeRun}
                         visible={workspaceTab === 'diff'}
@@ -5820,9 +6000,10 @@ export default function App() {
                         onGoToStream={handleGoToStream}
                         onSendReviewToFix={handleSendReviewToFix}
                       />
+                      </Suspense>}
                     </div>
 
-                    {newRunModalOpen && (
+                    {newRunModalOpen && <Suspense fallback={loadingDialog}>
                       <NewRunModal
                         key={detail.id}
                         {...launchConfig}
@@ -5849,7 +6030,7 @@ export default function App() {
                         onStashDraft={handleStashNewRunDraft}
                         onClose={handleCloseNewRunModal}
                       />
-                    )}
+                    </Suspense>}
                   </>
                 );
               })()}
@@ -5865,17 +6046,15 @@ export default function App() {
           activeRunCount={globalRunningIds.length}
           waitingReviewCount={waitingReviewCount}
           needsSetupDot={needsSetupDot}
-          onSelectMode={(mode) => {
-            handleSwitchSidebarMode(mode);
-            setMobilePane('list');
-          }}
+          onSelectMode={selectMobileMode}
           onOpenRunsDrawer={onTopBarOpenRunsDrawer}
-          onOpenSettings={() => onTopBarOpenSettings('repos')}
+          onOpenSettings={openMobileSettings}
         />
       )}
 
+      {runsDrawerOpen && <Suspense fallback={loadingDialog}>
       <RunsDrawer
-        open={runsDrawerOpen}
+        open
         runs={allRuns}
         repos={repos}
         activeRunId={activeRunId}
@@ -5884,8 +6063,9 @@ export default function App() {
         onRefresh={handleRefreshRunsDrawer}
         onSelectRun={handleSelectRunFromDrawer}
       />
+      </Suspense>}
 
-      {settingsOpen && (
+      {settingsOpen && <Suspense fallback={loadingDialog}>
         <SettingsModal
           open={settingsOpen}
           initialTab={settingsTab}
@@ -5908,35 +6088,45 @@ export default function App() {
           onModelsCatalogUpdated={setModelsCatalog}
           onStorageCleaned={handleStorageCleaned}
         />
-      )}
+      </Suspense>}
 
+      {updateModalOpen && <Suspense fallback={loadingDialog}>
       <UpdateModal
-        open={updateModalOpen}
+        open
         updateInfo={updateInfo}
         updateJob={updateJob}
         activeRunCount={globalRunningIds.length}
         onUpdateState={handleUpdateState}
         onClose={handleCloseUpdateModal}
       />
+      </Suspense>}
 
+      {helpOpen && <Suspense fallback={loadingDialog}>
       <HelpGuideModal
-        open={helpOpen}
+        open
         initialSection={helpSection}
         onClose={handleCloseHelp}
         onOpenSettings={onTopBarOpenSettings}
       />
+      </Suspense>}
 
-      {localTaskEditor && (
+      {localTaskEditor && <Suspense fallback={loadingDialog}>
         <LocalTaskModal
-          key={localTaskEditor === 'create' ? 'create' : localTaskEditor.id}
+          key={localTaskEditor === 'create' ? 'create' : `${localTaskEditor.id}:${localTaskEditor.updatedAt}`}
           initialTask={localTaskEditor === 'create' ? undefined : localTaskEditor}
           onClose={handleCloseLocalTask}
           onSave={handleSaveLocalTask}
+          onPatch={patchLocalTask}
+          onReload={(task) => {
+            setLocalTaskEditor(task);
+            applyLocalTask(task, task.descriptionMarkdown);
+          }}
         />
-      )}
+      </Suspense>}
 
+      {bugModalState.open && <Suspense fallback={loadingDialog}>
       <CreateBugModal
-        open={bugModalState.open}
+        open
         run={activeRun}
         workitem={detail}
         testEnv={
@@ -5971,6 +6161,7 @@ export default function App() {
           void handleRefreshWorkitems(false);
         }}
       />
+      </Suspense>}
 
       {notifToast && (
         <div

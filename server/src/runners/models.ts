@@ -30,8 +30,17 @@ export interface RunnerModelsCatalog {
 const EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ultra', 'max'];
 const AGY_SUFFIX_RE = /^(.+)-(minimal|low|medium|high|xhigh|ultra|max)$/i;
 
+const HEALTHY_CATALOG_TTL_MS = 5 * 60_000;
+const EMPTY_INSTALLED_BACKOFF_MS = 60_000;
+
 let cachedCatalog: { at: number; data: RunnerModelsCatalog } | null = null;
-let inFlightCatalogPromise: Promise<RunnerModelsCatalog> | null = null;
+let cachedAgyModels: ModelOption[] = [];
+let agyFetchedAt = 0;
+let agyInFlight: Promise<ModelOption[]> | null = null;
+
+let cachedPiModels: ModelOption[] = [];
+let piFetchedAt = 0;
+let piInFlight: Promise<ModelOption[]> | null = null;
 
 function sortEfforts(list: string[]): string[] {
   return Array.from(new Set(list)).sort((a, b) => {
@@ -524,75 +533,135 @@ function readCodexModelsFromCache(fallbackEfforts: string[], defaultModel: strin
   return results;
 }
 
+function isCliRunnerCacheFresh(
+  runner: 'agy' | 'pi',
+  fetchedAt: number,
+  models: ModelOption[]
+): boolean {
+  if (fetchedAt <= 0) return false;
+  const ttl =
+    models.length === 0 && Boolean(findCliExecutableSync(runner))
+      ? EMPTY_INSTALLED_BACKOFF_MS
+      : HEALTHY_CATALOG_TTL_MS;
+  return Date.now() - fetchedAt < ttl;
+}
+
+async function ensureAgyModels(force = false): Promise<ModelOption[]> {
+  if (!force && isCliRunnerCacheFresh('agy', agyFetchedAt, cachedAgyModels)) {
+    return cachedAgyModels;
+  }
+  if (!force && agyInFlight) {
+    return agyInFlight;
+  }
+  const p = fetchAgyModelsGrouped()
+    .then((fetched) => {
+      if (fetched.length > 0) {
+        cachedAgyModels = fetched;
+      }
+      agyFetchedAt = Date.now();
+      return cachedAgyModels;
+    })
+    .finally(() => {
+      if (agyInFlight === p) agyInFlight = null;
+    });
+  agyInFlight = p;
+  return p;
+}
+
+async function ensurePiModels(force = false): Promise<ModelOption[]> {
+  if (!force && isCliRunnerCacheFresh('pi', piFetchedAt, cachedPiModels)) {
+    return cachedPiModels;
+  }
+  if (!force && piInFlight) {
+    return piInFlight;
+  }
+  const p = fetchPiModels()
+    .then((fetched) => {
+      if (fetched.length > 0) {
+        cachedPiModels = fetched;
+      }
+      piFetchedAt = Date.now();
+      return cachedPiModels;
+    })
+    .finally(() => {
+      if (piInFlight === p) piInFlight = null;
+    });
+  piInFlight = p;
+  return p;
+}
+
+function buildCatalogSnapshot(
+  agyModels: ModelOption[],
+  rawPiModels: ModelOption[]
+): RunnerModelsCatalog {
+  const piDefaultId = resolvePiConfigDefaultModel(rawPiModels);
+  const piModels = piDefaultId
+    ? [
+        ...rawPiModels.filter((m) => m.id.toLowerCase() === piDefaultId.toLowerCase()),
+        ...rawPiModels.filter((m) => m.id.toLowerCase() !== piDefaultId.toLowerCase()),
+      ]
+    : rawPiModels;
+  const codexCfg = readCodexConfigDefaults();
+  const claudeCfg = readClaudeConfigDefaults();
+  const agyDefaultRaw = readAgyConfigDefaultModel();
+
+  const codexModels = readCodexModelsFromCache(codexCfg.efforts, codexCfg.model);
+  const claudeModels = buildClaudeModelOptions(claudeCfg.model, claudeCfg.efforts);
+
+  const agyAllEfforts = sortEfforts(agyModels.flatMap((m) => m.efforts || []));
+  const agyDefaultMatched = findAgyFamilyByRaw(agyModels, agyDefaultRaw) || agyModels[0];
+  const agyDefaultId = agyDefaultMatched?.id || agyDefaultRaw || '';
+
+  const data: RunnerModelsCatalog = {
+    models: {
+      agy: agyModels,
+      codex: codexModels,
+      claude: claudeModels,
+      pi: piModels,
+    },
+    defaults: {
+      agy: agyDefaultId,
+      codex: codexCfg.model || codexModels[0]?.id || '',
+      claude: claudeCfg.model || 'sonnet',
+      pi: piDefaultId || piModels[0]?.id || '',
+    },
+    efforts: {
+      agy: agyAllEfforts,
+      codex: codexCfg.efforts,
+      claude: claudeCfg.efforts,
+      pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    },
+  };
+
+  cachedCatalog = { at: Date.now(), data };
+  return data;
+}
+
+/**
+ * Runner-scoped model catalog warm-up:
+ * - `codex` / `claude`: reads fast local config/cache only (0 subprocesses).
+ * - `pi`: only probes `pi --list-models` when stale (never blocks on `agy models`).
+ * - `agy`: only probes `agy models` when stale (never blocks on `pi`).
+ */
+export async function ensureRunnerModelsCatalog(
+  runner: RunnerType,
+  force = false
+): Promise<RunnerModelsCatalog> {
+  if (runner === 'agy') {
+    const agyModels = await ensureAgyModels(force);
+    return buildCatalogSnapshot(agyModels, cachedPiModels);
+  }
+  if (runner === 'pi') {
+    const piModels = await ensurePiModels(force);
+    return buildCatalogSnapshot(cachedAgyModels, piModels);
+  }
+  return buildCatalogSnapshot(cachedAgyModels, cachedPiModels);
+}
+
 export async function getRunnerModelsCatalog(force = false): Promise<RunnerModelsCatalog> {
-  if (!force && cachedCatalog) {
-    const hasEmptyInstalledAgy =
-      cachedCatalog.data.models.agy.length === 0 && Boolean(findCliExecutableSync('agy'));
-    const hasEmptyInstalledPi =
-      cachedCatalog.data.models.pi.length === 0 && Boolean(findCliExecutableSync('pi'));
-    const ttl = hasEmptyInstalledAgy || hasEmptyInstalledPi ? 10_000 : 5 * 60_000;
-    if (Date.now() - cachedCatalog.at < ttl) {
-      return cachedCatalog.data;
-    }
-  }
-
-  if (inFlightCatalogPromise) {
-    return inFlightCatalogPromise;
-  }
-
-  inFlightCatalogPromise = (async () => {
-    const [fetchedAgyModels, fetchedPiModels] = await Promise.all([
-      fetchAgyModelsGrouped(),
-      fetchPiModels(),
-    ]);
-    const agyModels =
-      fetchedAgyModels.length > 0 ? fetchedAgyModels : cachedCatalog?.data.models.agy || [];
-    const rawPiModels =
-      fetchedPiModels.length > 0 ? fetchedPiModels : cachedCatalog?.data.models.pi || [];
-    const piDefaultId = resolvePiConfigDefaultModel(rawPiModels);
-    const piModels = piDefaultId
-      ? [
-          ...rawPiModels.filter((m) => m.id.toLowerCase() === piDefaultId.toLowerCase()),
-          ...rawPiModels.filter((m) => m.id.toLowerCase() !== piDefaultId.toLowerCase()),
-        ]
-      : rawPiModels;
-    const codexCfg = readCodexConfigDefaults();
-    const claudeCfg = readClaudeConfigDefaults();
-    const agyDefaultRaw = readAgyConfigDefaultModel();
-
-    const codexModels = readCodexModelsFromCache(codexCfg.efforts, codexCfg.model);
-    const claudeModels = buildClaudeModelOptions(claudeCfg.model, claudeCfg.efforts);
-
-    const agyAllEfforts = sortEfforts(agyModels.flatMap((m) => m.efforts || []));
-    const agyDefaultMatched = findAgyFamilyByRaw(agyModels, agyDefaultRaw) || agyModels[0];
-    const agyDefaultId = agyDefaultMatched?.id || agyDefaultRaw || '';
-
-    const data: RunnerModelsCatalog = {
-      models: {
-        agy: agyModels,
-        codex: codexModels,
-        claude: claudeModels,
-        pi: piModels,
-      },
-      defaults: {
-        agy: agyDefaultId,
-        codex: codexCfg.model || codexModels[0]?.id || '',
-        claude: claudeCfg.model || 'sonnet',
-        pi: piDefaultId || piModels[0]?.id || '',
-      },
-      efforts: {
-        agy: agyAllEfforts,
-        codex: codexCfg.efforts,
-        claude: claudeCfg.efforts,
-        pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
-      },
-    };
-
-    cachedCatalog = { at: Date.now(), data };
-    return data;
-  })().finally(() => {
-    inFlightCatalogPromise = null;
-  });
-
-  return inFlightCatalogPromise;
+  const [agyModels, piModels] = await Promise.all([
+    ensureAgyModels(force),
+    ensurePiModels(force),
+  ]);
+  return buildCatalogSnapshot(agyModels, piModels);
 }

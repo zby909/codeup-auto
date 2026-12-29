@@ -38,7 +38,8 @@ import {
 import { api } from '../api';
 import { copyTextSafe } from '../utils/clipboard';
 import { confirmDialog } from './ConfirmDialogHost';
-import { ImageLightbox } from './ImageLightbox';
+import { samePaneProps } from '../utils/runEvents';
+import { ImageLightbox } from './LazyImageLightbox';
 import { MarkdownView, extractPreviewImagesFromMarkdown } from './MarkdownView';
 import {
   buildMergeResultState,
@@ -522,10 +523,12 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         setAggregatedDiffFingerprint('');
       }
       try {
-        const [res, summariesRes] = await Promise.all([
-          api.getRunDiff(runId, workspaceId ? { workspaceId } : undefined),
-          fetchAllSummaries ? api.getRunDiffs(runId).catch(() => null) : Promise.resolve(null),
-        ]);
+        const summariesRes = fetchAllSummaries
+          ? await api.getRunDiffs(runId, { scope: 'full', includeWorkspaceId: workspaceId }).catch(() => null)
+          : null;
+        if (seq !== diffReqSeqRef.current || activeRunIdRef.current !== runId) return;
+        const activeDiff = summariesRes?.activeDiff ??
+          (await api.getRunDiff(runId, { workspaceId, scope: 'full' })).diff;
         if (
           seq !== diffReqSeqRef.current ||
           activeRunIdRef.current !== runId ||
@@ -533,10 +536,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
         ) {
           return;
         }
-        setDiff(res.diff);
+        setDiff(activeDiff);
         if (fetchAllSummaries) {
           if (summariesRes) {
-            setWorkspaceDiffSummaries(summariesRes.workspaces || []);
+            setWorkspaceDiffSummaries(summariesRes.workspaces ?? summariesRes.diffs ?? []);
             setAggregatedDiffFingerprint(summariesRes.aggregatedFingerprint || '');
             setAggregatedFpStatus('ready');
           } else {
@@ -803,18 +806,15 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
     const nextSig = `${run?.id || ''}|${workspacesTopologySig}`;
     const prevSig = prevTopologySigRef.current;
     prevTopologySigRef.current = nextSig;
-    if (!prevSig || !run || !prevSig.startsWith(`${run.id}|`) || prevSig === nextSig) return;
-    setAggregatedDiffFingerprint('');
-    setAggregatedFpStatus('idle');
-    setWorkspaceDiffSummaries([]);
-    loadedDiffKeyRef.current = '';
-    if (visible) {
-      void loadDiff(run.id, effectiveWorkspaceId || undefined, isMultiWorkspace);
+    if (run && prevSig.startsWith(`${run.id}|`) && prevSig !== nextSig) {
+      ++diffReqSeqRef.current;
+      setDiff(null);
+      setLoadingDiff(false);
+      setAggregatedDiffFingerprint('');
+      setAggregatedFpStatus('idle');
+      setWorkspaceDiffSummaries([]);
+      loadedDiffKeyRef.current = '';
     }
-  }, [run?.id, workspacesTopologySig, visible, effectiveWorkspaceId, isMultiWorkspace, loadDiff]);
-
-  // Lazy-fetch diff when Tab 03 becomes visible or active workspace switches
-  useEffect(() => {
     if (!visible || !run) return;
     const reqKey = `${run.id}:${effectiveWorkspaceId}`;
     if (loadedDiffKeyRef.current !== reqKey || diffRefreshSeq !== lastHandledDiffSeqRef.current) {
@@ -822,7 +822,7 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       lastHandledDiffSeqRef.current = diffRefreshSeq;
       void loadDiff(run.id, effectiveWorkspaceId || undefined, isMultiWorkspace);
     }
-  }, [visible, run?.id, effectiveWorkspaceId, isMultiWorkspace, diffRefreshSeq, loadDiff]);
+  }, [visible, run?.id, workspacesTopologySig, effectiveWorkspaceId, isMultiWorkspace, diffRefreshSeq, loadDiff]);
 
   // Fallback hydration from legacy cross-review banner if no saved review_runner in SQLite yet
   useEffect(() => {
@@ -1542,6 +1542,10 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
   };
 
   const handleCreateMr = async () => {
+    if (yunxiaoProfileId !== 'mock' && (!yunxiaoUserId || !yunxiaoOrgId)) {
+      setMrResult({ type: 'err', text: '云效身份尚未就绪，请刷新页面并确认账号后再创建 MR。' });
+      return;
+    }
     if (!mrTitle.trim()) {
       setMrResult({ type: 'err', text: '请先填写 MR 标题' });
       return;
@@ -1557,6 +1561,9 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
           ? effectiveTargetBranch
           : activeBaseBranch;
       const { mr } = await api.createMr(requestRunId, {
+        expectedProfileId: yunxiaoProfileId,
+        expectedOrgId: yunxiaoOrgId,
+        expectedUserId: yunxiaoUserId,
         title: mrTitle.trim(),
         description: commentBody,
         sourceBranch: mrSource,
@@ -4095,4 +4102,4 @@ export const DiffDeliveryPane = memo(function DiffDeliveryPane({
       />
     </div>
   );
-});
+}, samePaneProps<DiffDeliveryPaneProps>);

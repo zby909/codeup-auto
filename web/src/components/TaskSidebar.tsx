@@ -17,7 +17,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { SCRATCH_REPO_ID, type RepoRecord, type RunRecord, type WorkitemSummary } from '../types';
-import { groupSidebarTasks } from '../utils/localTasks';
+import { groupSidebarTasks, isClosedStatus } from '../utils/localTasks';
 import {
   formatCompactDate,
   formatItemTimestampsTooltip,
@@ -47,12 +47,6 @@ interface TaskSidebarProps {
   onNewLocalTask: () => void;
   onTogglePin: (item: WorkitemSummary) => void;
   busyTaskIds: string[];
-}
-
-const CLOSED_KEYWORDS = ['已关闭', '暂不修复', '已完成', 'Closed', "Won't Fix"];
-
-function isClosedStatus(name: string): boolean {
-  return CLOSED_KEYWORDS.some((k) => name.includes(k));
 }
 
 function getStatusColor(name: string): string {
@@ -363,6 +357,7 @@ export const TaskSidebar = memo(function TaskSidebar({
           <div className="flex items-center gap-1 whitespace-nowrap task-filter-buttons">
             <button
               type="button"
+              aria-pressed={onlyMine}
               onClick={() => onOnlyMineChange(!onlyMine)}
               title="仅显示我是负责人、参与者或验证者的工作项"
               className="inline-flex h-6 items-center gap-1 px-2 rounded-md text-[11.5px] font-medium transition cursor-pointer"
@@ -389,6 +384,7 @@ export const TaskSidebar = memo(function TaskSidebar({
             </button>
             <button
               type="button"
+              aria-pressed={hideClosed}
               onClick={() => onHideClosedChange(!hideClosed)}
               className="inline-flex h-6 items-center px-2 rounded-md text-[11.5px] font-medium transition cursor-pointer"
               style={
@@ -413,6 +409,7 @@ export const TaskSidebar = memo(function TaskSidebar({
             </button>
             <button
               type="button"
+              aria-pressed={onlyActiveRuns}
               onClick={() => onOnlyActiveRunsChange(!onlyActiveRuns)}
               className="inline-flex h-6 items-center gap-1 px-2 rounded-md text-[11.5px] font-medium transition cursor-pointer"
               style={
@@ -457,6 +454,7 @@ export const TaskSidebar = memo(function TaskSidebar({
               <button
                 key={c.id}
                 type="button"
+                aria-pressed={categoryFilter === c.id}
                 onClick={() => onCategoryChange(c.id)}
                 className={`h-full px-2 rounded-[4px] transition cursor-pointer ${
                   categoryFilter === c.id
@@ -480,6 +478,8 @@ export const TaskSidebar = memo(function TaskSidebar({
             >
               <button
                 type="button"
+                aria-expanded={statusMenuOpen}
+                aria-haspopup="listbox"
                 onClick={() => setStatusMenuOpen((v) => !v)}
                 className="flex-1 min-w-0 h-full flex items-center justify-between gap-1 pl-2 pr-1.5 text-[11px] cursor-pointer"
                 title={
@@ -544,7 +544,7 @@ export const TaskSidebar = memo(function TaskSidebar({
                   </div>
                 </div>
 
-                <div className="max-h-64 overflow-y-auto p-1 space-y-0.5">
+                <div role="listbox" aria-label="工作项状态" aria-multiselectable="true" className="max-h-64 overflow-y-auto p-1 space-y-0.5">
                   {statusOptions.length === 0 ? (
                     <div className="px-2 py-3 text-center text-[11px] text-[#71717A]">
                       暂无状态选项
@@ -555,6 +555,8 @@ export const TaskSidebar = memo(function TaskSidebar({
                       return (
                         <button
                           key={st.name}
+                          role="option"
+                          aria-selected={checked}
                           type="button"
                           onClick={() => toggleStatus(st.name)}
                           className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-md text-left transition cursor-pointer ${
@@ -699,7 +701,7 @@ export const TaskSidebar = memo(function TaskSidebar({
                     style={{ backgroundColor: 'var(--accent)' }}
                   />
                 )}
-                <div className={`flex items-center justify-between gap-1 min-w-0 ${item.isLocal ? 'pr-5' : ''}`}>
+                <div className={`flex items-center justify-between gap-1 min-w-0 ${item.isLocal ? 'pr-7' : ''}`}>
                   <div className="flex items-center gap-1.5 min-w-0">
                     {isBug ? (
                       <Bug className="w-3 h-3 text-rose-500 shrink-0" />

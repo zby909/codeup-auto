@@ -232,6 +232,7 @@ export const api = {
     workitemId?: string;
     expectedProfileId?: string;
     expectedOrgId?: string;
+    expectedUserId?: string;
     embedImagePaths?: string[];
     relatedWorkitems?: Array<{
       workitemId: string;
@@ -252,6 +253,7 @@ export const api = {
       total: number;
       mode: 'live' | 'mock';
       yunxiaoError?: string;
+      partial?: boolean;
     }>(`/api/yunxiao/workitems?${q.toString()}`);
   },
   listTestRepos: () =>
@@ -341,7 +343,7 @@ export const api = {
     }),
   updateLocalTask: (
     id: string,
-    patch: Partial<LocalTaskInput> & { statusId?: string; statusName?: string; pinned?: boolean }
+    patch: Partial<LocalTaskInput> & { expectedUpdatedAt?: number; statusId?: string; statusName?: string; pinned?: boolean }
   ) =>
     request<LocalTaskResult>(`/api/yunxiao/local-tasks/${encodeURIComponent(id)}`, {
       method: 'PATCH',
@@ -624,13 +626,18 @@ export const api = {
       `/api/runs/${encodeURIComponent(runId)}/abort`,
       { method: 'POST' }
     ),
-  getRunDiffs: (runId: string, scope?: CrossReviewScope) => {
-    const qs = scope ? `?scope=${encodeURIComponent(scope)}` : '';
+  getRunDiffs: (runId: string, opts?: { scope?: CrossReviewScope; includeWorkspaceId?: string }) => {
+    const params = new URLSearchParams();
+    if (opts?.scope) params.set('scope', opts.scope);
+    if (opts?.includeWorkspaceId) params.set('includeWorkspaceId', opts.includeWorkspaceId);
+    const qs = params.toString();
     return request<{
       scope: CrossReviewScope;
-      workspaces: RunWorkspaceDiffSummary[];
+      workspaces?: RunWorkspaceDiffSummary[];
+      diffs?: RunWorkspaceDiffSummary[];
+      activeDiff?: WorktreeDiffResult | null;
       aggregatedFingerprint?: string;
-    }>(`/api/runs/${encodeURIComponent(runId)}/diffs${qs}`);
+    }>(`/api/runs/${encodeURIComponent(runId)}/diffs${qs ? `?${qs}` : ''}`);
   },
   getRunDiff: (runId: string, opts?: { workspaceId?: string; scope?: CrossReviewScope }) => {
     const q = new URLSearchParams();
@@ -711,6 +718,9 @@ export const api = {
       title: string;
       description: string;
       codeupRepoId?: string;
+      expectedProfileId?: string;
+      expectedOrgId?: string;
+      expectedUserId?: string;
       sourceBranch?: string;
       targetBranch?: string;
       workspaceId?: string;

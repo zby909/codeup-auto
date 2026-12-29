@@ -182,11 +182,12 @@ function extractFlagValues(args, flag) {
 }
 
 async function waitForRunIdle(runId, timeoutMs = 25000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
     if (!activeHandles.has(runId) && !isCrossReviewActive(runId)) return;
     await new Promise((r) => setTimeout(r, 25));
   }
+  if (!activeHandles.has(runId) && !isCrossReviewActive(runId)) return;
   const evs = listRunEvents(runId).map((e) => `${e.kind}:${e.title}:${e.content.slice(0, 80)}`);
   throw new Error(`Timed out waiting for run ${runId} to become idle. Events: ${JSON.stringify(evs)}`);
 }

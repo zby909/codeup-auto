@@ -51,7 +51,7 @@ import {
   reconcileRescannedBugScreenshots,
 } from '../utils/runListSync';
 import { formatBytes } from '../utils/format';
-import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
+import { ImageLightbox, type LightboxImageItem } from './LazyImageLightbox';
 import { MarkdownView } from './MarkdownView';
 
 interface CreateBugModalProps {
@@ -904,8 +904,9 @@ export function CreateBugModal({
         customFieldValues: visibleCustomPayload,
         runId: run?.id,
         workitemId: workitem?.id,
-        expectedProfileId: meta?.profileId,
+        expectedProfileId: meta?.mode === 'mock' ? 'mock' : meta?.profileId,
         expectedOrgId: meta?.orgId,
+        expectedUserId: currentUserId || undefined,
         embedImagePaths: embedPaths.length > 0 ? embedPaths : undefined,
         relatedWorkitems:
           relatedWorkitems.length > 0

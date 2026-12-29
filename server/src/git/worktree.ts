@@ -126,10 +126,15 @@ function filterPathsIgnoredInWorktree(
 ): Promise<Set<string>> {
   if (relPosixPaths.length === 0) return Promise.resolve(new Set());
   return new Promise((resolve) => {
-    const child = spawn('git', ['check-ignore', '--stdin', '-z'], {
+    const args =
+      process.platform === 'win32'
+        ? ['-c', 'core.longpaths=true', 'check-ignore', '--stdin', '-z']
+        : ['check-ignore', '--stdin', '-z'];
+    const child = spawn('git', args, {
       cwd: worktreePath,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'ignore'],
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
     });
     const chunks: Buffer[] = [];
     let settled = false;

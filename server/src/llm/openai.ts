@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { validateOptionalCliArg } from '../runners/context-sync.js';
 import { killChildProcessTree, resolveCliSpawnSpec, shouldHideChildWindow, type CliSpawnSpec } from '../runners/detect.js';
-import { getRunnerModelsCatalog } from '../runners/models.js';
+import { ensureRunnerModelsCatalog } from '../runners/models.js';
 import { resolveSystemProxyEnv } from '../runners/proxy.js';
 
 export type DraftDeliveryTarget = 'commit' | 'comment' | 'all';
@@ -182,7 +182,7 @@ function runDraftCli(
 async function runPiDraftLlm(prompt: string): Promise<Partial<DraftDeliveryOutput> | null> {
   const spec = resolveCliSpawnSpec('pi');
   if (!spec || spec.shell) return null;
-  const catalog = await getRunnerModelsCatalog().catch(() => null);
+  const catalog = await ensureRunnerModelsCatalog('pi').catch(() => null);
   const piModels = catalog?.models?.pi || [];
   // Prefer faster light model for quick delivery draft if available, else default
   const rawFastModel =

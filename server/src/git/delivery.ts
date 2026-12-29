@@ -6,7 +6,11 @@ import {
   normalizeBranchName,
   type BranchProtectionRules,
 } from '../config.js';
-import { killChildProcessTree, shouldHideChildWindow } from '../runners/detect.js';
+import {
+  attachProcessExitCloseFallback,
+  killChildProcessTree,
+  shouldHideChildWindow,
+} from '../runners/detect.js';
 import {
   createHttpError,
   formatGitFailureOutput,
@@ -47,6 +51,7 @@ export async function runCheckCommand(
     });
     let output = '';
     let settled = false;
+    let timedOut = false;
     let forceCloseTimer: NodeJS.Timeout | undefined;
     const cap = 120_000;
     child.stdout.setEncoding('utf8');
@@ -64,24 +69,40 @@ export async function runCheckCommand(
       settled = true;
       clearTimeout(timer);
       if (forceCloseTimer) clearTimeout(forceCloseTimer);
+      exitFallback.cancel();
       resolve({
-        exitCode,
+        exitCode: timedOut ? 124 : exitCode,
         output,
         durationMs: Date.now() - started,
       });
     };
 
+    const exitFallback = attachProcessExitCloseFallback(
+      child,
+      (code, info) => {
+        if (info.orphanedPipeAfterExit && !timedOut) {
+          output += '\n[检测到后台子进程占用输出通道，校验主命令已退出并自动收尾]';
+        }
+        finish(code ?? 1);
+      },
+      {
+        graceMs: 2_500,
+        maxWaitMs: 6_000,
+      }
+    );
+
     const timer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
       output += '\n[执行超时已中止]';
       killChildProcessTree(child);
       forceCloseTimer = setTimeout(() => {
         finish(124);
       }, 3_000);
+      forceCloseTimer.unref?.();
     }, timeoutMs);
+    timer.unref?.();
 
-    child.on('close', (code) => {
-      finish(code ?? 1);
-    });
     child.on('error', (err) => {
       output += `\n${err.message}`;
       finish(1);
@@ -106,6 +127,18 @@ export function isWorktreeCommitEditMsgHookError(output: string): boolean {
 export function isValidConventionalCommitMessage(message: string): boolean {
   const firstLine = (message || '').trim().split(/\r?\n/, 1)[0]?.trim() || '';
   return CONVENTIONAL_COMMIT_RE.test(firstLine);
+}
+
+let beforeCommitAttemptHookForTests:
+  | ((attempt: number, stage: 'before' | 'after-lock-fail') => Promise<void> | void)
+  | null = null;
+
+export function setBeforeCommitAttemptHookForTests(
+  hook:
+    | ((attempt: number, stage: 'before' | 'after-lock-fail') => Promise<void> | void)
+    | null
+): void {
+  beforeCommitAttemptHookForTests = hook;
 }
 
 export async function commitAndPushWorktree(
@@ -334,14 +367,58 @@ export async function commitAndPushWorktree(
         ? writeTreeRes.stdout.trim()
         : '';
 
-    // Allow up to 5 minutes for repos with heavy husky pre-commit hooks (typecheck + lint-staged)
+    // Allow up to 5 minutes for repos with heavy husky pre-commit hooks (typecheck + lint-staged).
+    // If `git commit` immediately fails with transient `index.lock` (e.g. VS Code refreshing right
+    // after `git add -A`), wait FIRST and then re-verify staged tree + stash + worktree stability
+    // right before the retry attempt so external staging edits during backoff can NEVER be committed.
     const cleanMessage = commitMessage.trim();
-    await assertDeliveryWorktreeStable(branchRef, headBeforeSha, '执行提交前', !headBeforeSha);
-    const commitRes = await runGit(
-      worktreePath,
-      ['commit', '-m', cleanMessage],
-      300_000
-    );
+    const canSafelyRetryCommitAfterLock = async (): Promise<boolean> => {
+      if (!preCommitTreeSha) return false;
+      const [curTreeRes, curStashRes, curInProg] = await Promise.all([
+        runGit(worktreePath, ['write-tree'], 10_000),
+        runGit(worktreePath, ['stash', 'list', '-n', '1', '--format=%H %gs'], 8_000),
+        detectInProgressGitOperation(worktreePath),
+      ]);
+      if (curInProg) return false;
+      const curTree = !curTreeRes.executionError && curTreeRes.exitCode === 0 ? curTreeRes.stdout.trim() : '';
+      const curStash = !curStashRes.executionError && curStashRes.exitCode === 0 ? curStashRes.stdout.trim() : '';
+      return curTree === preCommitTreeSha && curStash === beforeStashTop;
+    };
+
+    const runCommitWithLockRetry = async (
+      commitArgs: string[],
+      timeoutMs: number,
+      phaseLabel: string,
+      verifyInitialSnapshot = false
+    ): Promise<Awaited<ReturnType<typeof runGit>>> => {
+      let res: Awaited<ReturnType<typeof runGit>> = { stdout: '', stderr: '', exitCode: 1 };
+      for (let attempt = 0; attempt <= indexLockRetryDelays.length; attempt++) {
+        if (attempt > 0) {
+          await new Promise((resolve) => setTimeout(resolve, indexLockRetryDelays[attempt - 1]));
+        }
+        if (attempt > 0 || verifyInitialSnapshot) {
+          if (!(await canSafelyRetryCommitAfterLock())) {
+            throw createHttpError(
+              `${phaseLabel}检测到暂存区或工作区快照已变化，为避免误提交非预期改动已中止提交，请核对暂存区后手动重试`,
+              409
+            );
+          }
+        }
+        await assertDeliveryWorktreeStable(branchRef, headBeforeSha, phaseLabel, !headBeforeSha);
+        if (beforeCommitAttemptHookForTests) {
+          await beforeCommitAttemptHookForTests(attempt, 'before');
+        }
+        res = await runGit(worktreePath, commitArgs, timeoutMs);
+        if (res.exitCode === 0) break;
+        if (!isGitIndexLockError(res) || attempt === indexLockRetryDelays.length) break;
+        if (beforeCommitAttemptHookForTests) {
+          await beforeCommitAttemptHookForTests(attempt, 'after-lock-fail');
+        }
+      }
+      return res;
+    };
+
+    const commitRes = await runCommitWithLockRetry(['commit', '-m', cleanMessage], 300_000, '执行提交前');
     if (commitRes.exitCode !== 0) {
       const rawCommitOutput = `${commitRes.stdout}\n${commitRes.stderr}`;
       const isLinkedWt = inspectWorktreeDotGit(worktreePath) === 'linked';
@@ -354,17 +431,22 @@ export async function commitAndPushWorktree(
             'git commit 失败：该仓库 commit-msg 钩子因硬编码 .git/COMMIT_EDITMSG 不兼容 Git Worktree，且当前 Commit Message 不符合 Conventional Commits 格式（如 fix(模块): 说明），请调整提交信息后重试。'
           );
         }
-        await assertDeliveryWorktreeStable(branchRef, headBeforeSha, '兼容重试提交前', !headBeforeSha);
-        const retryRes = await runGit(
-          worktreePath,
+        const retryRes = await runCommitWithLockRetry(
           ['commit', '--no-verify', '-m', cleanMessage],
-          60_000
+          60_000,
+          '兼容重试提交前',
+          true
         );
         if (retryRes.exitCode === 0) {
           committed = true;
           logs.push(redactSecretsInGitText(retryRes.stdout.trim()));
           logs.push(
             '[Worktree 兼容] pre-commit 校验已通过；检测到仓库 commit-msg 钩子硬编码 .git/COMMIT_EDITMSG（不兼容 Worktree），已在校验提交信息格式后自动完成提交。'
+          );
+        } else if (isGitIndexLockError(retryRes)) {
+          throw createHttpError(
+            `git commit Worktree 兼容重试失败（工作区索引被 index.lock 占用，已自动重试仍未释放；确认无 Git 进程运行后可删除提示中的 index.lock 再试）：${formatGitFailureOutput(retryRes) || '未知错误'}`,
+            409
           );
         } else {
           throw new Error(
@@ -461,11 +543,15 @@ export async function commitAndPushWorktree(
         } catch {
           // ignore recovery probe failures
         }
+        if (isGitIndexLockError(commitRes)) {
+          throw createHttpError(
+            `git commit 失败（工作区索引被 index.lock 占用，已自动重试仍未释放；确认无 Git 进程运行后可删除提示中的 index.lock 再试）：${detail || '未知错误'}${recoveryNote}`,
+            409
+          );
+        }
         const prefix = commitRes.timedOut
           ? 'git commit 超时（超过 5 分钟，可能被 pre-commit 钩子阻塞）'
-          : isGitIndexLockError(commitRes)
-            ? 'git commit 失败（工作区索引被 index.lock 占用；确认无 Git 进程运行后可删除提示中的 index.lock 再试）'
-            : 'git commit 失败';
+          : 'git commit 失败';
         throw new Error(`${prefix}：${detail || '未知错误'}${recoveryNote}`);
       }
     } else {
@@ -579,8 +665,15 @@ export async function commitAndPushWorktree(
                 60_000
               );
               if (ffRes.executionError || ffRes.exitCode !== 0) {
+                const ffDetail = formatGitFailureOutput(ffRes) || redactSecretsInGitText(ffRes.stderr);
+                if (isGitIndexLockError(ffRes)) {
+                  throw createHttpError(
+                    `推送前快进同步远程 origin/${actualBranch} 失败（工作区索引被 index.lock 占用，请稍后重试或确认无 Git 进程后清理锁文件）：${ffDetail}`,
+                    409
+                  );
+                }
                 throw new Error(
-                  `推送前快进同步远程 origin/${actualBranch} 失败：${formatGitFailureOutput(ffRes) || redactSecretsInGitText(ffRes.stderr)}`
+                  `推送前快进同步远程 origin/${actualBranch} 失败：${ffDetail}`
                 );
               }
               logs.push(`已快进同步远程 origin/${actualBranch} 最新提交`);
@@ -611,7 +704,10 @@ export async function commitAndPushWorktree(
                   60_000
                 );
                 if (rebaseRes.executionError || rebaseRes.exitCode !== 0) {
-                  await runGit(worktreePath, ['rebase', '--abort'], 30_000);
+                  const activeOp = await detectInProgressGitOperation(worktreePath);
+                  if (activeOp && activeOp.kind !== 'error') {
+                    await runGit(worktreePath, ['rebase', '--abort'], 30_000);
+                  }
                   const restored = await verifyWorktreeRestoredTo(
                     worktreePath,
                     branchRef,
@@ -619,7 +715,18 @@ export async function commitAndPushWorktree(
                   );
                   const rollbackNote = restored
                     ? '已自动取消 rebase 并核验工作区恢复至原有提交，你的本地提交未丢失'
-                    : '⚠️ 已尝试取消 rebase 但未能完全核验工作区已恢复原状，请先在终端执行 git status 检查现场';
+                    : '⚠️ 已尝试恢复现场但未能完全核验工作区状态，请先在终端执行 git status 检查现场';
+                  if (isGitIndexLockError(rebaseRes)) {
+                    throw createHttpError(
+                      `推送前同步远程 origin/${actualBranch} 失败（工作区索引被 index.lock 占用，${rollbackNote}；请稍后重试或确认无 Git 进程后清理锁文件）：\n${formatGitFailureOutput(rebaseRes)}`,
+                      409
+                    );
+                  }
+                  if (rebaseRes.executionError) {
+                    throw new Error(
+                      `推送前自动 rebase 远程 origin/${actualBranch} 执行异常（${rebaseRes.executionError}；${rollbackNote}）：\n${formatGitFailureOutput(rebaseRes)}`
+                    );
+                  }
                   throw new Error(
                     `推送前同步远程 origin/${actualBranch} 时发生代码冲突（${rollbackNote}）。请先在 VS Code 或终端手动执行 git pull --rebase origin ${actualBranch} 解决冲突后再推送。\n${formatGitFailureOutput(rebaseRes)}`
                   );
@@ -633,7 +740,10 @@ export async function commitAndPushWorktree(
                   60_000
                 );
                 if (mergeRes.executionError || mergeRes.exitCode !== 0) {
-                  await runGit(worktreePath, ['merge', '--abort'], 30_000);
+                  const activeOp = await detectInProgressGitOperation(worktreePath);
+                  if (activeOp && activeOp.kind !== 'error') {
+                    await runGit(worktreePath, ['merge', '--abort'], 30_000);
+                  }
                   const restored = await verifyWorktreeRestoredTo(
                     worktreePath,
                     branchRef,
@@ -641,7 +751,18 @@ export async function commitAndPushWorktree(
                   );
                   const rollbackNote = restored
                     ? '已自动取消 merge 并核验工作区恢复至原有提交，你的本地提交未丢失'
-                    : '⚠️ 已尝试取消 merge 但未能完全核验工作区已恢复原状，请先在终端执行 git status 检查现场';
+                    : '⚠️ 已尝试恢复现场但未能完全核验工作区状态，请先在终端执行 git status 检查现场';
+                  if (isGitIndexLockError(mergeRes)) {
+                    throw createHttpError(
+                      `推送前合并远程 origin/${actualBranch} 失败（工作区索引被 index.lock 占用，${rollbackNote}；请稍后重试或确认无 Git 进程后清理锁文件）：\n${formatGitFailureOutput(mergeRes)}`,
+                      409
+                    );
+                  }
+                  if (mergeRes.executionError) {
+                    throw new Error(
+                      `推送前自动合并远程 origin/${actualBranch} 执行异常（${mergeRes.executionError}；${rollbackNote}）：\n${formatGitFailureOutput(mergeRes)}`
+                    );
+                  }
                   throw new Error(
                     `推送前合并远程 origin/${actualBranch} 时发生代码冲突（${rollbackNote}）。请先手动解决冲突后再推送。\n${formatGitFailureOutput(mergeRes)}`
                   );

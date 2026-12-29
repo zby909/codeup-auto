@@ -218,7 +218,7 @@ export const TopBar = memo(function TopBar({
         <span className="hidden sm:inline-block h-3.5 w-px shrink-0" style={{ backgroundColor: 'var(--line)' }} />
 
         {/* Dynamic Source Breadcrumb (Projex: Profile/Project/Sprint | Testhub: Profile/TestRepo) */}
-        <div className="flex items-center gap-0.5 min-w-0 flex-1 sm:flex-initial">
+        <div className="flex items-center gap-0.5 min-w-0 flex-1 sm:flex-initial overflow-hidden">
           {yunxiaoProfiles.length > 1 && (
             <>
               <select
@@ -251,7 +251,7 @@ export const TopBar = memo(function TopBar({
                 value={selectedTestRepoId}
                 disabled={loadingTestRepos || testRepos.length === 0}
                 onChange={(e) => onSelectTestRepo(e.target.value)}
-                className="bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-1 sm:px-1.5 py-1 text-[12px] sm:text-[12.5px] font-medium focus:outline-none max-w-[165px] sm:max-w-[240px] truncate transition cursor-pointer disabled:opacity-50"
+                className="min-w-0 flex-1 sm:flex-initial bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-1 sm:px-1.5 py-1 text-[12px] sm:text-[12.5px] font-medium focus:outline-none max-w-[165px] sm:max-w-[240px] truncate transition cursor-pointer disabled:opacity-50"
                 style={{ color: 'var(--ink-primary)' }}
                 title="选择云效测试用例库"
               >
@@ -271,7 +271,7 @@ export const TopBar = memo(function TopBar({
               <select
                 value={projectId}
                 onChange={(e) => onChangeProject(e.target.value)}
-                className="bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-1 sm:px-2 py-1 text-[12px] sm:text-[12.5px] font-medium focus:outline-none max-w-[105px] sm:max-w-[175px] truncate transition cursor-pointer"
+                className="min-w-0 flex-1 sm:flex-initial bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-1 sm:px-2 py-1 text-[12px] sm:text-[12.5px] font-medium focus:outline-none max-w-[105px] sm:max-w-[175px] truncate transition cursor-pointer"
                 style={{ color: 'var(--ink-primary)' }}
                 title="选择云效项目"
               >
@@ -292,7 +292,7 @@ export const TopBar = memo(function TopBar({
               <select
                 value={sprintId}
                 onChange={(e) => onChangeSprint(e.target.value)}
-                className="bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-1 sm:px-2 py-1 text-[12px] sm:text-[12.5px] font-normal focus:outline-none max-w-[92px] sm:max-w-[170px] truncate transition cursor-pointer"
+                className="min-w-0 flex-1 sm:flex-initial bg-transparent hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] rounded-md px-1 sm:px-2 py-1 text-[12px] sm:text-[12.5px] font-normal focus:outline-none max-w-[92px] sm:max-w-[170px] truncate transition cursor-pointer"
                 style={{ color: 'var(--ink-secondary)' }}
                 title="选择云效迭代"
               >
@@ -543,7 +543,7 @@ export const TopBar = memo(function TopBar({
           <button
             type="button"
             onClick={onOpenUpdateModal}
-            className="inline-flex h-7 items-center gap-1.5 px-2 rounded-md text-[12px] font-medium transition cursor-pointer"
+            className="inline-flex h-7 items-center gap-1.5 px-1 sm:px-2 rounded-md text-[12px] font-medium transition cursor-pointer"
             style={{
               backgroundColor: 'var(--accent-soft)',
               color: 'var(--accent)',
@@ -565,7 +565,7 @@ export const TopBar = memo(function TopBar({
             <button
               type="button"
               onClick={() => setProfileMenuOpen((v) => !v)}
-              className="inline-flex h-7 items-center gap-1.5 pl-1 pr-1.5 rounded-md text-[12px] transition cursor-pointer hover:bg-[var(--surface-hover)]"
+              className="inline-flex h-7 items-center gap-1 sm:gap-1.5 px-0.5 sm:pl-1 sm:pr-1.5 rounded-md text-[12px] transition cursor-pointer hover:bg-[var(--surface-hover)]"
               style={{
                 backgroundColor: profileMenuOpen ? 'var(--surface-hover)' : 'transparent',
                 color: 'var(--ink-body)',
@@ -594,7 +594,7 @@ export const TopBar = memo(function TopBar({
                       : 'bg-rose-500'
                 }`}
               />
-              <ChevronDown className="w-3 h-3 shrink-0" style={{ color: 'var(--ink-muted)' }} />
+              <ChevronDown className="hidden sm:block w-3 h-3 shrink-0" style={{ color: 'var(--ink-muted)' }} />
             </button>
 
             {profileMenuOpen && (

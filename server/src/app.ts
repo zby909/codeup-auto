@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
 import cors from 'cors';
 import express from 'express';
 import {
@@ -40,6 +42,144 @@ const ALLOWED_ORIGINS = new Set([
   'http://127.0.0.1:5173',
   'http://localhost:5173',
 ]);
+
+const COMPRESSIBLE_STATIC_MIME: Record<string, string> = {
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.svg': 'image/svg+xml; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+};
+
+const MAX_COMPRESSED_STATIC_CACHE_ENTRIES = 64;
+
+function createCompressedStaticMiddleware(distDir: string): express.RequestHandler {
+  const rootResolved = path.resolve(distDir);
+  const cache = new Map<string, { stamp: string; etag: string; body: Buffer }>();
+
+  const setCacheHeaders = (res: express.Response, relPosix: string) => {
+    if (relPosix.startsWith('assets/')) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    } else if (relPosix === 'index.html' || relPosix.endsWith('.html')) {
+      res.setHeader('Cache-Control', 'no-cache');
+    }
+  };
+
+  return (req, res, next) => {
+    const method = req.method.toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      next();
+      return;
+    }
+    if (req.headers.range) {
+      next();
+      return;
+    }
+    const accept = String(req.headers['accept-encoding'] || '').toLowerCase();
+    const encoding: 'br' | 'gzip' | null = /\bbr\b/.test(accept)
+      ? 'br'
+      : /\bgzip\b/.test(accept)
+        ? 'gzip'
+        : null;
+    if (!encoding) {
+      next();
+      return;
+    }
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(req.path || '/');
+    } catch {
+      next();
+      return;
+    }
+    if (decodedPath.toLowerCase().startsWith('/api')) {
+      next();
+      return;
+    }
+    const relPath = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
+    const ext = path.extname(relPath).toLowerCase();
+    const mime = COMPRESSIBLE_STATIC_MIME[ext];
+    if (!mime) {
+      next();
+      return;
+    }
+    const candidate = path.resolve(rootResolved, relPath);
+    const relCheck = path.relative(rootResolved, candidate);
+    if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+      next();
+      return;
+    }
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(candidate);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        next();
+        return;
+      }
+      const realRoot = fs.realpathSync(rootResolved);
+      const realCand = fs.realpathSync(candidate);
+      const realRel = path.relative(realRoot, realCand);
+      if (!realRel || realRel.startsWith('..') || path.isAbsolute(realRel)) {
+        next();
+        return;
+      }
+    } catch {
+      next();
+      return;
+    }
+    if (stat.size < 1024 || stat.size > 5 * 1024 * 1024) {
+      next();
+      return;
+    }
+
+    const relPosix = relCheck.split(path.sep).join('/');
+    const stamp = `${Math.floor(stat.mtimeMs)}:${stat.size}`;
+    const cacheKey = `${relPosix}\0${encoding}`;
+    let cached = cache.get(cacheKey);
+    if (!cached || cached.stamp !== stamp) {
+      try {
+        const raw = fs.readFileSync(candidate);
+        const body =
+          encoding === 'br'
+            ? zlib.brotliCompressSync(raw, {
+                params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+              })
+            : zlib.gzipSync(raw, { level: 6 });
+        const etag = `W/"${stamp}-${encoding}"`;
+        cached = { stamp, etag, body };
+        cache.delete(cacheKey);
+        cache.set(cacheKey, cached);
+        if (cache.size > MAX_COMPRESSED_STATIC_CACHE_ENTRIES) {
+          const oldest = cache.keys().next().value;
+          if (oldest) cache.delete(oldest);
+        }
+      } catch {
+        next();
+        return;
+      }
+    }
+
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Content-Encoding', encoding);
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.setHeader('ETag', cached.etag);
+    setCacheHeaders(res, relPosix);
+
+    if (req.headers['if-none-match'] === cached.etag) {
+      res.status(304).end();
+      return;
+    }
+    res.setHeader('Content-Length', String(cached.body.length));
+    if (method === 'HEAD') {
+      res.status(200).end();
+      return;
+    }
+    res.status(200).end(cached.body);
+  };
+}
 
 export function createApp(): express.Express {
   const app = express();
@@ -117,14 +257,27 @@ export function createApp(): express.Express {
   app.use('/api/uploads', uploadsRouter);
   app.use('/api/updater', updaterRouter);
 
-  // Serve built frontend in production mode
+  // Serve built frontend in production mode with gzip/brotli compression and immutable /assets caching
   if (fs.existsSync(WEB_DIST_DIR)) {
-    app.use(express.static(WEB_DIST_DIR));
+    app.use(createCompressedStaticMiddleware(WEB_DIST_DIR));
+    app.use(
+      express.static(WEB_DIST_DIR, {
+        setHeaders(res, filePath) {
+          const relPosix = path.relative(WEB_DIST_DIR, filePath).split(path.sep).join('/');
+          if (relPosix.startsWith('assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (relPosix === 'index.html' || relPosix.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('/{*splat}', (req, res, next) => {
       if (req.path.toLowerCase().startsWith('/api')) {
         next();
         return;
       }
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile('index.html', { root: WEB_DIST_DIR, dotfiles: 'allow' });
     });
   }

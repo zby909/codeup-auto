@@ -100,8 +100,8 @@ import {
   startCrossReviewLoopSession,
 } from './cross-review.js';
 import {
+  ensureRunnerModelsCatalog,
   getPreferredPiDefaultModel,
-  getRunnerModelsCatalog,
   resolveEffectiveEffort,
 } from './models.js';
 import { buildFollowupPrompt, buildInitialPrompt, type PromptWorkspaceInfo } from './prompt.js';
@@ -438,8 +438,11 @@ async function fetchLatestYunxiaoWorkitemQuiet(
   workitemId: string,
   timeoutMs = 6_000
 ): Promise<YunxiaoWorkitemDetail | null> {
-  if (!workitemId || workitemId.startsWith('local-') || workitemId.startsWith('mock-')) {
+  if (!workitemId || workitemId.startsWith('mock-')) {
     return null;
+  }
+  if (workitemId.startsWith('local-')) {
+    return getWorkitemDetail(workitemId, { includeActivities: false }).catch(() => null);
   }
   let timer: NodeJS.Timeout | undefined;
   try {
@@ -1386,15 +1389,14 @@ export async function startNewTaskRun(input: {
         redactSecrets: initialTurnSecrets,
         expectedPending: pending,
         onLaunched: () => {
-          const yunxiaoStateJson =
-            !workitem.isLocal && !workitem.id.startsWith('mock-')
-              ? JSON.stringify(
-                  buildYunxiaoStateSnapshot(workitem, [
-                    ...yunxiaoImgRes.downloadedFileIds,
-                    ...yunxiaoImgRes.skippedOverflowIds,
-                  ])
-                )
-              : null;
+          const yunxiaoStateJson = !workitem.id.startsWith('mock-')
+            ? JSON.stringify(
+                buildYunxiaoStateSnapshot(workitem, [
+                  ...yunxiaoImgRes.downloadedFileIds,
+                  ...yunxiaoImgRes.skippedOverflowIds,
+                ])
+              )
+            : null;
           updateAndBroadcastRun(runId, {
             synced_user_notes: initialUserNotes,
             synced_user_images: JSON.stringify(userImgCopy.copiedFilenames),
@@ -2045,7 +2047,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
               emitUserBubbleOnce();
               input.finishQueueDispatch?.('delivered');
               const yunxiaoPatch: Partial<RunRecord> = {};
-              if (workitem && !workitem.isLocal && !workitem.id.startsWith('mock-')) {
+              if (workitem && !workitem.id.startsWith('mock-')) {
                 const prevYunxiaoState = parseSyncedYunxiaoState(capturedExisting.synced_yunxiao_state);
                 // R2-P2-01: `prompt.ts` handoff injects `workitemComments.slice(-10)`. When >10 comments
                 // exist, only stamp the actually injected comments so omitted comments remain eligible
@@ -2315,7 +2317,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
               emitUserBubbleOnce();
               input.finishQueueDispatch?.('delivered');
               const yunxiaoPatch: Partial<RunRecord> = {};
-              if (latestWorkitem && yxDelta && !latestWorkitem.isLocal && !latestWorkitem.id.startsWith('mock-')) {
+              if (latestWorkitem && yxDelta && !latestWorkitem.id.startsWith('mock-')) {
                 const prevYunxiaoState = parseSyncedYunxiaoState(capturedExisting.synced_yunxiao_state);
                 const mergedSyncedImgIds = Array.from(
                   new Set([...yxDelta.syncedImageFileIdsBefore, ...yxHandledFileIds])
@@ -2432,7 +2434,10 @@ async function executeTurn(opts: {
     finalizePendingAbort(opts.runId, opts.expectedPending, '用户中止');
     return;
   }
-  await raceWithAbortSignal(getRunnerModelsCatalog(), opts.expectedPending?.signal);
+  await raceWithAbortSignal(
+    ensureRunnerModelsCatalog(opts.runner).catch(() => undefined),
+    opts.expectedPending?.signal
+  );
   if (opts.expectedPending?.isAborted()) {
     finalizePendingAbort(opts.runId, opts.expectedPending, '用户中止');
     return;

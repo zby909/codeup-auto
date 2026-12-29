@@ -13,6 +13,15 @@ export function contiguousWindowEnd(events: RunEventRecord[], windowStartSeq: nu
   return end;
 }
 
+// Hidden panes keep their DOM and drafts. On reveal, always render the current event window.
+export function samePaneProps<T extends { visible?: boolean; events: RunEventRecord[] }>(prev: T, next: T): boolean {
+  const hidden = prev.visible === false && next.visible === false;
+  const keys = Object.keys(next) as (keyof T)[];
+  return keys.length === Object.keys(prev).length && keys.every(key =>
+    Object.hasOwn(prev, key) && ((hidden && (key === 'events' || key === 'eventsMeta')) || Object.is(prev[key], next[key]))
+  );
+}
+
 export function mergeEventsBySeq(
   runId: string,
   base: RunEventRecord[],

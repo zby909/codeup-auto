@@ -652,6 +652,7 @@ html.theme-switching * {
   /* --- Dark Accent & Status Surfaces --- */
   :where(html.dark) .bg-\[\#EFF6FF\],
   :where(html.dark) .bg-\[\#EFF6FF\]\/80,
+  :where(html.dark) .bg-\[\#EFF6FF\]\/40,
   :where(html.dark) .bg-\[\#EFF6FF\]\/70,
   :where(html.dark) .bg-\[\#EEF4FF\],
   :where(html.dark) .bg-\[\#EEF4FF\]\/95,
@@ -689,6 +690,7 @@ html.theme-switching * {
   :where(html.dark) .bg-amber-50,
   :where(html.dark) .bg-amber-50\/95,
   :where(html.dark) .bg-amber-50\/90,
+  :where(html.dark) .bg-amber-50\/85,
   :where(html.dark) .bg-amber-50\/80,
   :where(html.dark) .bg-amber-50\/75,
   :where(html.dark) .bg-amber-50\/70,
@@ -709,11 +711,17 @@ html.theme-switching * {
   :where(html.dark) .bg-violet-50 {
     background-color: var(--reviewer-soft);
   }
+  :where(html.dark) .bg-sky-50\/75,
+  :where(html.dark) .bg-sky-50\/70,
   :where(html.dark) .bg-sky-50 {
     background-color: var(--running-soft);
   }
 
   /* --- Interactive Hover & Focus Backgrounds --- */
+  html.dark .hover\:bg-emerald-50:hover { background-color: var(--success-soft); }
+  html.dark .hover\:bg-\[\#E0ECFF\]:hover { background-color: var(--accent-soft); }
+  html.dark .hover\:bg-\[\#E4E4E7\]\/60:hover { background-color: var(--surface-hover); }
+  html.dark .hover\:border-\[\#18181B\]:hover { border-color: var(--ink-primary); }
   :where(html.dark) .hover\:bg-white:hover,
   :where(html.dark) .hover\:bg-white\/80:hover,
   :where(html.dark) .hover\:bg-white\/75:hover {
@@ -788,6 +796,7 @@ html.theme-switching * {
   :where(html.dark) .border-\[\#F1F5F9\] {
     border-color: var(--line-subtle);
   }
+  :where(html.dark) .divide-\[\#F0F0F2\] > :not(:last-child),
   :where(html.dark) .divide-\[\#F4F4F5\] > :not(:last-child),
   :where(html.dark) .divide-\[\#F1F5F9\] > :not(:last-child),
   :where(html.dark) .divide-\[\#E4E4E7\] > :not(:last-child) {
@@ -938,6 +947,7 @@ html.theme-switching * {
   :where(html.dark) .text-amber-700,
   :where(html.dark) .text-amber-800,
   :where(html.dark) .text-amber-800\/90,
+  :where(html.dark) .text-amber-900\/85,
   :where(html.dark) .text-amber-900,
   :where(html.dark) .text-amber-950 {
     color: var(--warning);
@@ -945,6 +955,8 @@ html.theme-switching * {
   :where(html.dark) .text-rose-500,
   :where(html.dark) .text-rose-600,
   :where(html.dark) .text-rose-700,
+  :where(html.dark) .text-rose-950,
+  :where(html.dark) .text-rose-800\/90,
   :where(html.dark) .text-rose-800,
   :where(html.dark) .text-rose-900 {
     color: var(--danger);
@@ -953,6 +965,9 @@ html.theme-switching * {
   :where(html.dark) .text-violet-700 {
     color: var(--reviewer);
   }
+  :where(html.dark) .text-sky-900,
+  :where(html.dark) .text-sky-800\/95,
+  :where(html.dark) .text-sky-800\/90,
   :where(html.dark) .text-sky-600,
   :where(html.dark) .text-sky-700,
   :where(html.dark) .text-sky-800 {

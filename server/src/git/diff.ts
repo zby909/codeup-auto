@@ -80,7 +80,19 @@ export async function getWorktreeDiff(
     runGit(worktreePath, ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall']),
   ]);
 
-  const currentHeadOid = headRes.exitCode === 0 ? headRes.stdout.trim() : '';
+  const EMPTY_GIT_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+  const currentHeadOid = !headRes.executionError && headRes.exitCode === 0 ? headRes.stdout.trim() : '';
+  // Detect ANY legitimate unborn HEAD (both brand-new 0-commit repos AND orphan branches in repos
+  // that already have commits on other branches): symbolic HEAD points to refs/heads/* which does not exist yet.
+  let isUnbornHead = false;
+  if (!currentHeadOid && !headRes.executionError) {
+    const symRes = await runGit(worktreePath, ['symbolic-ref', '-q', 'HEAD'], 8_000);
+    const symRef = !symRes.executionError && symRes.exitCode === 0 ? symRes.stdout.trim() : '';
+    if (symRef.startsWith('refs/heads/')) {
+      const refCheck = await runGit(worktreePath, ['show-ref', '--verify', '--quiet', symRef], 8_000);
+      isUnbornHead = !refCheck.executionError && refCheck.exitCode === 1;
+    }
+  }
 
   // Parse NUL-delimited `git status --porcelain=v1 -z -uall` losslessly for Chinese/spaces/renames
   const statusLines: string[] = [];
@@ -113,30 +125,35 @@ export async function getWorktreeDiff(
   const hasUncommitted = uncommittedFileCount > 0;
 
   // Determine comparison ref & commit count ahead of baseBranch
-  let compareRef = currentHeadOid || 'HEAD';
+  let compareRef = currentHeadOid || (isUnbornHead ? EMPTY_GIT_TREE_SHA : 'HEAD');
   let commitCountAhead = 0;
-  for (const candidate of [`origin/${baseBranch}`, baseBranch]) {
-    const mb = await runGit(worktreePath, ['merge-base', candidate, 'HEAD']);
-    if (mb.exitCode === 0 && mb.stdout.trim()) {
-      const mergeBase = mb.stdout.trim();
-      const cnt = await runGit(worktreePath, ['rev-list', '--count', `${mergeBase}..HEAD`]);
-      if (cnt.exitCode === 0) commitCountAhead = Number(cnt.stdout.trim()) || 0;
-      if (scope === 'full') {
-        compareRef = mergeBase;
+  if (currentHeadOid) {
+    for (const candidate of [`origin/${baseBranch}`, baseBranch]) {
+      const mb = await runGit(worktreePath, ['merge-base', candidate, 'HEAD']);
+      if (mb.exitCode === 0 && mb.stdout.trim()) {
+        const mergeBase = mb.stdout.trim();
+        const cnt = await runGit(worktreePath, ['rev-list', '--count', `${mergeBase}..HEAD`]);
+        if (cnt.exitCode === 0) commitCountAhead = Number(cnt.stdout.trim()) || 0;
+        if (scope === 'full') {
+          compareRef = mergeBase;
+        }
+        break;
       }
-      break;
     }
   }
 
   const effectiveBaseHeadOid =
     scope === 'uncommitted' ? (options?.baseHeadOid?.trim() || currentHeadOid) : undefined;
   if (scope === 'uncommitted') {
-    compareRef = effectiveBaseHeadOid || 'HEAD';
+    compareRef = effectiveBaseHeadOid || (isUnbornHead ? EMPTY_GIT_TREE_SHA : 'HEAD');
   }
 
   // Tracked diff using NUL-delimited -z output so paths with spaces, Chinese UTF-8 chars,
-  // and renames are parsed losslessly.
-  const canDiffAgainstRef = Boolean(currentHeadOid || (scope === 'uncommitted' && effectiveBaseHeadOid));
+  // and renames are parsed losslessly. Also supports unborn HEADs (initial repo & orphan branches)
+  // via Git's canonical empty tree SHA.
+  const canDiffAgainstRef = Boolean(
+    currentHeadOid || isUnbornHead || (scope === 'uncommitted' && effectiveBaseHeadOid)
+  );
   const [numstatRes, nameStatusRes, diffRes] = canDiffAgainstRef
     ? await Promise.all([
         runGit(worktreePath, ['-c', 'core.quotepath=false', 'diff', '--numstat', '-z', compareRef, '--']),
@@ -222,7 +239,8 @@ export async function getWorktreeDiff(
   // same-size replacements or edits beyond 250KB reliably invalidate prior review verdicts.
   // When `git diff` or `git status` failed/exceeded buffer, leave fingerprint undefined so
   // callers never falsely treat an unverified diff as unchanged.
-  let fingerprintReliable = diffRes.exitCode === 0 && statusRes.exitCode === 0;
+  let fingerprintReliable =
+    canDiffAgainstRef && !headRes.executionError && diffRes.exitCode === 0 && statusRes.exitCode === 0;
   const fpHash = crypto.createHash('sha256');
   fpHash.update(`${scope}|${commitCountAhead}|${currentHeadOid}|${effectiveBaseHeadOid}\0`);
   fpHash.update(statusText.trim());
