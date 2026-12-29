@@ -345,6 +345,60 @@ html.theme-switching * {
 }
 }
 
+.task-sidebar {
+  container-type: inline-size;
+}
+@container (max-width: 280px) {
+  .task-filter-buttons > button {
+    padding-inline: 4px;
+  }
+}
+.local-task-group {
+  display: flex;
+  align-items: center;
+  color: var(--ink-secondary);
+  border-radius: 6px;
+}
+.local-task-group.is-selected {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 var(--accent);
+  color: var(--accent);
+}
+.local-task-pin {
+  color: var(--ink-muted);
+  transition: opacity 120ms, color 120ms;
+}
+.local-task-pin[aria-pressed='true'], .local-task-pin:hover {
+  color: var(--accent);
+}
+@media (hover: hover) and (pointer: fine) {
+  .group:not(:hover, :focus-within) > .local-task-pin[aria-pressed='false'] {
+    opacity: 0;
+  }
+}
+.local-task-segments {
+  display: flex;
+  border-radius: 7px;
+  padding: 3px;
+  background: var(--surface-subtle);
+}
+.local-task-segments button {
+  flex: 1;
+  height: 30px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.local-task-segments button:hover {
+  background: var(--surface-hover);
+}
+.local-task-segments button[aria-pressed='true'] {
+  background: var(--surface-editor);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+
 /* Diff semantic line styles */
 .diff-line-add {
   background-color: var(--diff-add-bg);

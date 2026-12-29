@@ -3526,3 +3526,70 @@ test('Round 2 fixes: relative remote URL, SCP SSH, post-rewrite rebase guard, no
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('read-only Git queries avoid optional index.lock contention and commitAndPushWorktree retries transient index.lock', async () => {
+  const { shouldDisableOptionalLocks } = await import('../dist/git/exec.js');
+  assert.equal(shouldDisableOptionalLocks(['status', '--porcelain']), true);
+  assert.equal(shouldDisableOptionalLocks(['-c', 'core.quotepath=false', 'diff', '--numstat']), true);
+  assert.equal(shouldDisableOptionalLocks(['ls-files', '-u', '-z']), true);
+  assert.equal(shouldDisableOptionalLocks(['add', '-A']), false);
+  assert.equal(shouldDisableOptionalLocks(['commit', '-m', 'feat: test']), false);
+  assert.equal(shouldDisableOptionalLocks(['merge', '--no-edit', 'develop']), false);
+
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-auto-indexlock-'));
+  try {
+    git(repoDir, ['init', '-b', 'develop']);
+    git(repoDir, ['config', 'user.email', 'test@example.com']);
+    git(repoDir, ['config', 'user.name', 'Test User']);
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'v1\n', 'utf8');
+    git(repoDir, ['add', '.']);
+    git(repoDir, ['commit', '-m', 'chore: init']);
+
+    git(repoDir, ['checkout', '-b', 'ai/lock-test']);
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'v2\n', 'utf8');
+
+    const indexLockPath = path.join(repoDir, '.git', 'index.lock');
+    fs.writeFileSync(indexLockPath, 'held', 'utf8');
+
+    // 1. Read-only diff/status succeed cleanly while index.lock is held (GIT_OPTIONAL_LOCKS=0)
+    const status = await inspectGitWorkspaceStatus(repoDir);
+    assert.equal(status.state, 'dirty');
+    assert.equal(status.files.length, 1);
+    const diff = await getWorktreeDiff(repoDir, 'develop');
+    assert.equal(diff.hasUncommitted, true);
+    assert.equal(diff.files.length, 1);
+    assert.equal(fs.existsSync(indexLockPath), true, 'read-only queries must not touch existing index.lock');
+
+    // 2. Transient index.lock cleared mid-retry allows commitAndPushWorktree to succeed seamlessly
+    const releaseTimer = setTimeout(() => {
+      try {
+        fs.unlinkSync(indexLockPath);
+      } catch {
+        // ignore
+      }
+    }, 350);
+    try {
+      const commitRes = await commitAndPushWorktree(repoDir, 'ai/lock-test', 'fix: recover from transient lock', false);
+      assert.equal(commitRes.committed, true);
+      assert.ok(commitRes.commitHash);
+    } finally {
+      clearTimeout(releaseTimer);
+    }
+
+    // 3. Persistent index.lock fails with HTTP 409 and actionable Chinese hint without deleting the lock file
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'v3\n', 'utf8');
+    fs.writeFileSync(indexLockPath, 'stuck', 'utf8');
+    await assert.rejects(
+      () => commitAndPushWorktree(repoDir, 'ai/lock-test', 'fix: stuck lock', false),
+      (err) => {
+        assert.equal(err?.status, 409);
+        assert.match(err?.message || '', /index\.lock.*自动重试仍未释放/);
+        return true;
+      }
+    );
+    assert.equal(fs.existsSync(indexLockPath), true, 'must NEVER auto-delete persistent index.lock');
+    fs.unlinkSync(indexLockPath);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});

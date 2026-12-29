@@ -101,6 +101,8 @@ export interface YunxiaoWorkitemSummary {
   updatedAt: number;
   isMine: boolean;
   isLocal?: boolean;
+  isPinned?: boolean;
+  workflowStatuses?: YunxiaoWorkflowStatus[];
   webUrl?: string;
 }
 

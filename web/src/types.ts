@@ -655,6 +655,25 @@ export interface StorageCleanupResult {
   overview: StorageOverview;
 }
 
+export interface LocalTaskInput {
+  subject: string;
+  description: string;
+  category: 'Task' | 'Bug' | 'Req';
+  priority: '高' | '中' | '低';
+}
+
+export interface LocalTaskResult {
+  task: LocalTaskInput & {
+    id: string;
+    serial_number: string;
+    status_name: string;
+    pinned: 0 | 1;
+    created_at: number;
+    updated_at: number;
+  };
+  workitem: WorkitemSummary;
+}
+
 export interface WorkitemSummary {
   id: string;
   serialNumber: string;
@@ -681,6 +700,8 @@ export interface WorkitemSummary {
   updatedAt: number;
   isMine: boolean;
   isLocal?: boolean;
+  isPinned?: boolean;
+  workflowStatuses?: YunxiaoWorkflowStatus[];
   webUrl?: string;
   latestRun?: RunRecord | null;
   latestTestRun?: RunRecord | null;

@@ -96,6 +96,9 @@ db.exec(`
     description TEXT NOT NULL DEFAULT '',
     category TEXT NOT NULL DEFAULT 'Task',
     status_name TEXT NOT NULL DEFAULT '待处理',
+    priority TEXT NOT NULL DEFAULT '中',
+    pinned INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
   );
 
@@ -206,6 +209,17 @@ db.exec(`
   CREATE TEMP VIEW pending_run_followups AS
     SELECT * FROM run_followup_queue WHERE id NOT IN (SELECT id FROM dispatching_followups);
 `);
+
+const localTaskCols = new Set(db.prepare('PRAGMA table_info(local_tasks)').all().map((c) => c.name));
+if (!localTaskCols.has('priority')) {
+  db.exec(`ALTER TABLE local_tasks ADD COLUMN priority TEXT NOT NULL DEFAULT '中'`);
+}
+if (!localTaskCols.has('pinned')) {
+  db.exec('ALTER TABLE local_tasks ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
+}
+if (!localTaskCols.has('updated_at')) {
+  db.exec('ALTER TABLE local_tasks ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0');
+}
 
 const repoCols = new Set(
   (db.prepare('PRAGMA table_info(repos)').all() as Array<{ name: string }>).map((c) => c.name)
@@ -2476,6 +2490,20 @@ export function vacuumDatabase(): void {
   db.exec('VACUUM;');
 }
 
+export const LOCAL_TASK_STATUSES = [
+  { id: 'local:todo', name: '待处理' },
+  { id: 'local:in_progress', name: '处理中' },
+  { id: 'local:waiting_review', name: '待验收' },
+  { id: 'local:done', name: '已完成' },
+  { id: 'local:closed', name: '已关闭' },
+] as const;
+
+export function localTaskStatusById(id: unknown) {
+  const status = LOCAL_TASK_STATUSES.find((s) => s.id === id);
+  if (!status) throw Object.assign(new Error('无效的本地任务状态 ID'), { status: 400 });
+  return status;
+}
+
 export interface LocalTaskRecord {
   id: string;
   serial_number: string;
@@ -2483,28 +2511,86 @@ export interface LocalTaskRecord {
   description: string;
   category: string;
   status_name: string;
+  priority: string;
+  pinned: number;
   created_at: number;
+  updated_at: number;
+}
+
+export type LocalTaskPatch = Partial<Pick<LocalTaskRecord,
+  'subject' | 'description' | 'category' | 'priority' | 'status_name' | 'pinned'
+>>;
+
+function validateLocalTaskFields(fields: LocalTaskPatch): void {
+  const invalid = (message: string): never => {
+    throw Object.assign(new Error(message), { status: 400 });
+  };
+  if ('subject' in fields && (typeof fields.subject !== 'string' || !fields.subject.trim() || fields.subject.length > 200)) {
+    invalid('任务标题不能为空且不能超过 200 字');
+  }
+  if ('description' in fields && (typeof fields.description !== 'string' || fields.description.length > 50000)) {
+    invalid('任务描述应为不超过 50000 字的文本');
+  }
+  if ('category' in fields && !['Task', 'Bug', 'Req'].includes(fields.category ?? '')) {
+    invalid('任务类型仅支持 Task、Bug 或 Req');
+  }
+  if ('priority' in fields && !['高', '中', '低'].includes(fields.priority ?? '')) {
+    invalid('优先级仅支持高、中或低');
+  }
+  if ('status_name' in fields && !LOCAL_TASK_STATUSES.some((s) => s.name === fields.status_name)) {
+    invalid('无效的本地任务状态');
+  }
+  if ('pinned' in fields && fields.pinned !== 0 && fields.pinned !== 1) {
+    invalid('置顶标记无效');
+  }
 }
 
 export function listLocalTasks(): LocalTaskRecord[] {
   return db
-    .prepare('SELECT * FROM local_tasks ORDER BY created_at DESC')
+    .prepare(`SELECT * FROM local_tasks ORDER BY pinned DESC,
+      CASE WHEN updated_at > 0 THEN updated_at ELSE created_at END DESC, created_at DESC`)
     .all() as unknown as LocalTaskRecord[];
 }
 
-export function createLocalTask(task: LocalTaskRecord): LocalTaskRecord {
-  db.prepare(
-    'INSERT INTO local_tasks (id, serial_number, subject, description, category, status_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-  ).run(
-    task.id,
-    task.serial_number,
-    task.subject,
-    task.description,
-    task.category,
-    task.status_name,
-    task.created_at
-  );
+export function createLocalTask(
+  input: Omit<LocalTaskRecord, 'priority' | 'pinned' | 'updated_at'> & { priority?: string }
+): LocalTaskRecord {
+  const task = { priority: '中', ...input, pinned: 0, updated_at: input.created_at };
+  validateLocalTaskFields(task);
+  task.subject = task.subject.trim();
+  db.prepare(`INSERT INTO local_tasks
+    (id, serial_number, subject, description, category, status_name, priority, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(task.id, task.serial_number, task.subject, task.description, task.category,
+    task.status_name, task.priority, task.created_at, task.updated_at);
   return task;
+}
+
+export function updateLocalTask(id: string, patch: LocalTaskPatch): LocalTaskRecord {
+  validateLocalTaskFields(patch);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const current = getLocalTaskById(id);
+    if (!current) throw Object.assign(new Error('本地任务不存在或已被删除'), { status: 404 });
+    const next = { ...current, ...patch, updated_at: Date.now() };
+    if (patch.subject !== undefined) next.subject = patch.subject.trim();
+    db.prepare(`UPDATE local_tasks SET subject = ?, description = ?, category = ?, priority = ?,
+      status_name = ?, pinned = ?, updated_at = ? WHERE id = ?`)
+      .run(next.subject, next.description, next.category, next.priority,
+        next.status_name, next.pinned, next.updated_at, id);
+    if (next.subject !== current.subject) {
+      db.prepare('UPDATE runs SET workitem_subject = ? WHERE workitem_id = ?').run(next.subject, id);
+    }
+    db.exec('COMMIT');
+    return next;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error if SQLite already aborted the transaction
+    }
+    throw err;
+  }
 }
 
 export function getLocalTaskById(id: string): LocalTaskRecord | undefined {

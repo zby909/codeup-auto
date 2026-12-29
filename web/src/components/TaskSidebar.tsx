@@ -5,8 +5,11 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   ClipboardList,
   Loader2,
+  Pin,
+  Plus,
   Search,
   Sparkles,
   Wrench,
@@ -14,6 +17,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { SCRATCH_REPO_ID, type RepoRecord, type RunRecord, type WorkitemSummary } from '../types';
+import { groupSidebarTasks } from '../utils/localTasks';
 import {
   formatCompactDate,
   formatItemTimestampsTooltip,
@@ -36,6 +40,13 @@ interface TaskSidebarProps {
   onCategoryChange: (v: string) => void;
   onStatusFiltersChange: (v: string[]) => void;
   onSelect: (id: string) => void;
+  localCollapsed: boolean;
+  onLocalCollapsedChange: (value: boolean) => void;
+  onlyActiveRuns: boolean;
+  onOnlyActiveRunsChange: (value: boolean) => void;
+  onNewLocalTask: () => void;
+  onTogglePin: (item: WorkitemSummary) => void;
+  busyTaskIds: string[];
 }
 
 const CLOSED_KEYWORDS = ['已关闭', '暂不修复', '已完成', 'Closed', "Won't Fix"];
@@ -48,7 +59,7 @@ function getStatusColor(name: string): string {
   if (name.includes('处理中') || name.includes('开发中')) {
     return 'bg-[#EFF6FF] text-[#2563EB]';
   }
-  if (name.includes('测试') || name.includes('验证')) {
+  if (name.includes('测试') || name.includes('验证') || name === '待验收') {
     return 'bg-emerald-50 text-emerald-700';
   }
   if (name.includes('已修复')) {
@@ -162,9 +173,21 @@ export const TaskSidebar = memo(function TaskSidebar({
   onCategoryChange,
   onStatusFiltersChange,
   onSelect,
+  localCollapsed,
+  onLocalCollapsedChange,
+  onlyActiveRuns,
+  onOnlyActiveRunsChange,
+  onNewLocalTask,
+  onTogglePin,
+  busyTaskIds,
 }: TaskSidebarProps) {
   const [statusMenuOpen, setStatusMenuOpen] = useState(false);
-  const [onlyActiveRuns, setOnlyActiveRuns] = useState(false);
+  const [searchCollapsed, setSearchCollapsed] = useState(false);
+  const selectedLocalRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    selectedLocalRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [selectedId]);
+  useEffect(() => setSearchCollapsed(false), [search]);
   const statusMenuRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -267,6 +290,15 @@ export const TaskSidebar = memo(function TaskSidebar({
     return list;
   }, [baseMatched, activeStatusFilters, hideClosed, onlyActiveRuns]);
 
+  const { localItems, visibleLocal, visibleCloud, running, reviewing } = useMemo(
+    () => groupSidebarTasks(items, filtered), [items, filtered]
+  );
+  const totalLocalCount = localItems.length;
+  const searchingLocal = Boolean(search.trim() && visibleLocal.length);
+  const collapsed = searchingLocal ? searchCollapsed : localCollapsed;
+  const highlightGroup = collapsed && localItems.some((item) => item.id === selectedId);
+  const displayed = collapsed ? visibleCloud : [...visibleLocal, ...visibleCloud];
+
   const toggleStatus = (name: string) => {
     if (activeStatusFilters.includes(name)) {
       onStatusFiltersChange(activeStatusFilters.filter((s) => s !== name));
@@ -276,7 +308,7 @@ export const TaskSidebar = memo(function TaskSidebar({
   };
 
   return (
-    <div className={`flex-1 flex flex-col min-h-0 ${active ? '' : 'hidden'}`}>
+    <div className={`task-sidebar flex-1 flex flex-col min-h-0 min-w-0 ${active ? '' : 'hidden'}`}>
       {/* Crisp Header + Filter Zone */}
       <div
         className="px-2.5 pt-2.5 pb-2 space-y-2 shrink-0"
@@ -328,7 +360,7 @@ export const TaskSidebar = memo(function TaskSidebar({
         </div>
 
         <div className="flex items-center justify-between gap-1.5 flex-wrap">
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 whitespace-nowrap task-filter-buttons">
             <button
               type="button"
               onClick={() => onOnlyMineChange(!onlyMine)}
@@ -381,7 +413,7 @@ export const TaskSidebar = memo(function TaskSidebar({
             </button>
             <button
               type="button"
-              onClick={() => setOnlyActiveRuns((v) => !v)}
+              onClick={() => onOnlyActiveRunsChange(!onlyActiveRuns)}
               className="inline-flex h-6 items-center gap-1 px-2 rounded-md text-[11.5px] font-medium transition cursor-pointer"
               style={
                 onlyActiveRuns
@@ -415,7 +447,7 @@ export const TaskSidebar = memo(function TaskSidebar({
         </div>
 
         <div className="flex items-center gap-1.5">
-          <div className="flex h-7 items-center rounded-md border border-[#E4E4E7] bg-[#F4F4F5] p-0.5 text-[11px] shrink-0">
+          <div className="task-filter-buttons flex h-7 items-center rounded-md border border-[#E4E4E7] bg-[#F4F4F5] p-0.5 text-[11px] shrink-0">
             {[
               { id: 'ALL', label: '全部' },
               { id: 'Req', label: '需求' },
@@ -453,7 +485,7 @@ export const TaskSidebar = memo(function TaskSidebar({
                 title={
                   activeStatusFilters.length > 0
                     ? `已选状态：${activeStatusFilters.join('、')}`
-                    : '点击多选云效任务状态'
+                    : '点击多选工作项状态'
                 }
               >
                 <span className="truncate">
@@ -483,7 +515,7 @@ export const TaskSidebar = memo(function TaskSidebar({
             </div>
 
             {statusMenuOpen && (
-              <div className="absolute right-0 top-full mt-1.5 w-60 rounded-xl border border-[#E4E4E7] bg-white shadow-xl z-40 overflow-hidden">
+              <div className="absolute right-0 top-full mt-1.5 w-60 max-w-[calc(100cqw-20px)] rounded-xl border border-[#E4E4E7] bg-white shadow-xl z-40 overflow-hidden">
                 <div className="px-3 py-2 border-b border-[#F0F0F2] flex items-center justify-between bg-[#FAFAFA]">
                   <span className="text-[11px] font-semibold text-[#111113]">
                     任务状态（多选）
@@ -590,6 +622,32 @@ export const TaskSidebar = memo(function TaskSidebar({
 
       {/* Crisp Flat Task List */}
       <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
+        {totalLocalCount > 0 && (
+          <div className={`local-task-group ${highlightGroup ? 'is-selected' : ''}`}>
+            <button type="button" aria-expanded={!collapsed}
+              onClick={() => searchingLocal ? setSearchCollapsed(!collapsed) : onLocalCollapsedChange(!collapsed)}
+              className="flex-1 min-w-0 flex items-center flex-wrap gap-x-1 gap-y-0.5 px-1.5 py-1.5 cursor-pointer rounded-md hover:bg-[var(--surface-hover)]">
+              <span className="inline-flex items-center gap-1 font-semibold text-[12px]">
+                {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                本地工作项
+                <span className="rounded px-1 bg-[var(--surface-subtle)] text-[var(--ink-muted)] font-mono text-[10.5px]">
+                  {visibleLocal.length === totalLocalCount ? totalLocalCount : `${visibleLocal.length}/${totalLocalCount}`}
+                </span>
+              </span>
+              {collapsed && (running > 0 || reviewing > 0) && (
+                <span className="inline-flex items-center gap-1 text-[10px] font-medium tabular-nums">
+                  {running > 0 && <span className="rounded px-1 bg-[var(--running-soft)] text-[var(--running)]">{running} 运行中</span>}
+                  {reviewing > 0 && <span className="rounded px-1 bg-[var(--success-soft)] text-[var(--success)]">{reviewing} 待验收</span>}
+                </span>
+              )}
+            </button>
+            <button type="button" title="新建本地任务" aria-label="新建本地任务"
+              className="shrink-0 p-1.5 rounded-md cursor-pointer hover:bg-[var(--surface-hover)] hover:text-[var(--accent)]"
+              onClick={(e) => { e.stopPropagation(); onNewLocalTask(); }}>
+              <Plus size={15} />
+            </button>
+          </div>
+        )}
         {loading && items.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-16 text-[#71717A] gap-2 text-xs">
             <Loader2 className="w-4 h-4 animate-spin text-[#2563EB]" />
@@ -620,13 +678,13 @@ export const TaskSidebar = memo(function TaskSidebar({
             </div>
           </div>
         ) : (
-          filtered.map((item) => {
+          displayed.map((item) => {
             const selected = item.id === selectedId;
             const isBug = item.category === 'Bug' || item.workitemTypeName.includes('缺陷');
             const isReq = item.category === 'Req' || item.workitemTypeName.includes('需求');
-            return (
+            const card = (
               <button
-                key={item.id}
+                ref={selected && item.isLocal ? selectedLocalRef : undefined}
                 type="button"
                 onClick={() => onSelect(item.id)}
                 className={`relative w-full text-left px-2.5 py-2 rounded-lg border transition-colors flex flex-col gap-1 cursor-pointer ${
@@ -641,7 +699,7 @@ export const TaskSidebar = memo(function TaskSidebar({
                     style={{ backgroundColor: 'var(--accent)' }}
                   />
                 )}
-                <div className="flex items-center justify-between gap-2">
+                <div className={`flex items-center justify-between gap-1 min-w-0 ${item.isLocal ? 'pr-5' : ''}`}>
                   <div className="flex items-center gap-1.5 min-w-0">
                     {isBug ? (
                       <Bug className="w-3 h-3 text-rose-500 shrink-0" />
@@ -651,20 +709,15 @@ export const TaskSidebar = memo(function TaskSidebar({
                       <Wrench className="w-3 h-3 text-[#71717A] shrink-0" />
                     )}
                     <span
-                      className={`font-mono text-[11px] shrink-0 ${
+                      className={`font-mono text-[11px] truncate ${
                         selected ? 'text-[#111113] font-semibold' : 'text-[#71717A] font-medium'
                       }`}
                     >
                       {item.serialNumber}
                     </span>
-                    {item.isLocal && (
-                      <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-medium">
-                        本地
-                      </span>
-                    )}
                   </div>
                   <span
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${getStatusColor(
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 max-w-[48%] truncate ${getStatusColor(
                       item.statusName
                     )}`}
                   >
@@ -673,7 +726,7 @@ export const TaskSidebar = memo(function TaskSidebar({
                 </div>
 
                 <div
-                  className={`text-[13px] line-clamp-2 leading-[1.42] ${
+                  className={`text-[13px] line-clamp-2 [overflow-wrap:anywhere] leading-[1.42] ${
                     selected ? 'font-semibold text-[#111113]' : 'font-medium text-[#27272A]'
                   }`}
                 >
@@ -682,7 +735,7 @@ export const TaskSidebar = memo(function TaskSidebar({
 
                 <div className="flex items-center justify-between gap-2 text-[11px] text-[#71717A]">
                   <div className="flex items-center gap-1.5 truncate">
-                    <span className={item.isMine ? 'text-[#3F3F46] font-medium' : ''}>
+                    <span className={`truncate ${item.isMine ? 'text-[#3F3F46] font-medium' : ''}`}>
                       {item.assignedToName}
                     </span>
                     {item.priority && item.priority !== '-' && (
@@ -717,6 +770,27 @@ export const TaskSidebar = memo(function TaskSidebar({
                   </div>
                 </div>
               </button>
+            );
+            return (
+              <div key={item.id}>
+                {totalLocalCount > 0 && item === visibleCloud[0] && (
+                  <div className="mt-1.5 border-t border-[var(--line)] px-2 py-1.5 text-[11px] font-medium text-[var(--ink-muted)]">
+                    云效工作项 · {visibleCloud.length}
+                  </div>
+                )}
+                <div className="relative group">
+                  {card}
+                  {item.isLocal && (
+                    <button type="button" aria-pressed={!!item.isPinned}
+                      title={item.isPinned ? '取消置顶' : '置顶'} aria-label={item.isPinned ? '取消置顶' : '置顶'}
+                      disabled={busyTaskIds.includes(item.id)}
+                      onClick={(e) => { e.stopPropagation(); onTogglePin(item); }}
+                      className="local-task-pin absolute top-1.5 right-1.5 p-1.5 rounded-md cursor-pointer hover:bg-[var(--surface-hover)] disabled:cursor-wait">
+                      <Pin size={12} fill={item.isPinned ? 'currentColor' : 'none'} />
+                    </button>
+                  )}
+                </div>
+              </div>
             );
           })
         )}

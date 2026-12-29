@@ -16,6 +16,7 @@ import {
   Loader2,
   Paperclip,
   PanelRightOpen,
+  Pencil,
   Send,
   SlidersHorizontal,
   Sparkles,
@@ -62,6 +63,7 @@ interface TaskDetailPaneProps {
   onAddUserAttachments: (scopeKey: string, files: UploadedAttachment[]) => void;
   onRemoveUserAttachment: (scopeKey: string, filename: string) => void;
   onPostComment: (workitemId: string, content: string) => Promise<void>;
+  onEditLocalTask: (detail: WorkitemDetail) => void;
   onUploadingChange?: (uploading: boolean) => void;
   commandDeckBody?: ReactNode;
   commandDeckFooter?: ReactNode;
@@ -535,9 +537,11 @@ const YunxiaoAttachmentsSection = memo(function YunxiaoAttachmentsSection({
 
 const DescriptionSection = memo(function DescriptionSection({
   detail,
+  onEditLocalTask,
   onPreviewImg,
 }: {
   detail: WorkitemDetail;
+  onEditLocalTask: (detail: WorkitemDetail) => void;
   onPreviewImg: (url: string) => void;
 }) {
   if (detail.isTestcase) {
@@ -652,10 +656,19 @@ const DescriptionSection = memo(function DescriptionSection({
     <section className="rounded-xl border border-[#E4E4E7] bg-white p-3.5 md:p-5 space-y-3.5">
       <div className="flex items-center justify-between gap-2 flex-wrap border-b border-[#F0F0F2] pb-2.5">
         <h3 className="text-[13.5px] font-semibold text-[#111113] tracking-[-0.01em]">
-          需求 / 缺陷描述
+          {detail.isLocal ? '本地任务描述' : '需求 / 缺陷描述'}
         </h3>
-        <div className="flex items-center gap-x-3 gap-y-1.5 flex-wrap text-xs text-[#71717A]">
-          <span>创建人：{detail.creatorName || '-'}</span>
+        <div className="flex items-center gap-x-3 gap-y-1.5 flex-wrap text-xs text-[var(--ink-muted)]">
+          {detail.isLocal ? (
+            <>
+              <span>优先级：{detail.priority}</span>
+              <span>更新 {formatDateTime(detail.updatedAt)}</span>
+              <button type="button" onClick={() => onEditLocalTask(detail)}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer">
+                <Pencil size={12} /> 编辑
+              </button>
+            </>
+          ) : <span>创建人：{detail.creatorName || '-'}</span>}
           {!detail.isLocal && (
             <span
               className={`inline-flex items-center gap-1 ${
@@ -671,7 +684,7 @@ const DescriptionSection = memo(function DescriptionSection({
               <span>验证人：{detail.verifierName || '未指定'}</span>
             </span>
           )}
-          {detail.participantNames && detail.participantNames.length > 0 && (
+          {!detail.isLocal && detail.participantNames && detail.participantNames.length > 0 && (
             <span
               className="inline-flex items-center gap-1 text-[#52525B]"
               title={`参与者：${detail.participantNames.join('、')}`}
@@ -696,8 +709,14 @@ const DescriptionSection = memo(function DescriptionSection({
         </div>
       </div>
 
-      {detail.descriptionMarkdown ? (
+      {detail.descriptionMarkdown.trim() ? (
         <MarkdownView content={detail.descriptionMarkdown} onPreviewImg={onPreviewImg} />
+      ) : detail.isLocal ? (
+        <div className="text-xs text-[var(--ink-muted)]">
+          暂无描述
+          <button type="button" onClick={() => onEditLocalTask(detail)}
+            className="ml-2 py-1 text-[var(--accent)] hover:underline cursor-pointer">补充描述</button>
+        </div>
       ) : (
         <div className="text-xs text-[#71717A] italic">
           该工作项正文为空，可查看下方评论或在上方「人工补充要求」中补充说明、粘贴截图或上传附件。
@@ -1022,6 +1041,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   onAddUserAttachments,
   onRemoveUserAttachment,
   onPostComment,
+  onEditLocalTask,
   onUploadingChange,
   commandDeckBody,
   commandDeckFooter,
@@ -1457,7 +1477,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
               )}
             </div>
 
-            {(detail.createdAt > 0 || detail.updatedAt > 0) && (
+            {!detail.isLocal && (detail.createdAt > 0 || detail.updatedAt > 0) && (
               <div
                 className="inline-flex items-center gap-2 text-[11px] font-normal font-mono tabular-nums flex-wrap"
                 style={{ color: 'var(--ink-muted)' }}
@@ -1478,7 +1498,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
 
           {/* Original Requirement / Testcase Steps */}
           <div ref={descAnchorRef}>
-            <DescriptionSection detail={detail} onPreviewImg={setPreviewImg} />
+            <DescriptionSection detail={detail} onPreviewImg={setPreviewImg} onEditLocalTask={onEditLocalTask} />
           </div>
 
           {/* Yunxiao Workitem Attachments (videos, images, audio, files) */}

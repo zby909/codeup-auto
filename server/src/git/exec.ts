@@ -19,6 +19,67 @@ export interface GitCommandResult {
   signal?: string;
 }
 
+const READONLY_GIT_SUBCOMMANDS = new Set([
+  'status',
+  'diff',
+  'diff-index',
+  'diff-files',
+  'diff-tree',
+  'ls-files',
+  'describe',
+  'rev-parse',
+  'rev-list',
+  'merge-base',
+  'show-ref',
+  'for-each-ref',
+  'symbolic-ref',
+  'log',
+  'show',
+  'ls-tree',
+  'cat-file',
+  'check-ignore',
+]);
+
+const GIT_OPTS_WITH_VALUE = new Set([
+  '-c',
+  '-C',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--super-prefix',
+  '--config-env',
+]);
+
+export function detectGitSubcommand(args: string[]): string {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!arg) continue;
+    if (arg === '--') return '';
+    if (GIT_OPTS_WITH_VALUE.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      continue;
+    }
+    return arg;
+  }
+  return '';
+}
+
+export function shouldDisableOptionalLocks(args: string[]): boolean {
+  const sub = detectGitSubcommand(args);
+  return READONLY_GIT_SUBCOMMANDS.has(sub);
+}
+
+export function isGitIndexLockError(res: GitCommandResult): boolean {
+  if (res.exitCode === 0 || res.executionError) return false;
+  const combined = `${res.stderr}\n${res.stdout}`;
+  return /Unable to create .*index\.lock['"]?:\s*File exists|index\.lock['"]?:\s*File exists/i.test(
+    combined
+  );
+}
+
 export async function runGit(
   cwd: string,
   args: string[],
@@ -31,13 +92,17 @@ export async function runGit(
     process.platform === 'win32' && args.length > 0
       ? ['-c', 'core.longpaths=true', ...args]
       : args;
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  if (shouldDisableOptionalLocks(args)) {
+    env.GIT_OPTIONAL_LOCKS = '0';
+  }
   try {
     const { stdout, stderr } = await execFileAsync('git', finalArgs, {
       cwd,
       timeout: timeoutMs,
       maxBuffer: 10 * 1024 * 1024,
       windowsHide: shouldHideChildWindow(),
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      env,
     });
     return { stdout: stdout.toString(), stderr: stderr.toString(), exitCode: 0, timedOut: false };
   } catch (err: unknown) {

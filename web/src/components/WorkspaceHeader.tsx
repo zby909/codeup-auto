@@ -6,6 +6,9 @@ import {
   Folder,
   Loader2,
   MoreHorizontal,
+  Pencil,
+  Pin,
+  PinOff,
   Plus,
   Trash2,
   UserCheck,
@@ -41,6 +44,8 @@ interface WorkspaceHeaderProps {
   deletingRun?: boolean;
   deletingLocalTask?: boolean;
   onDeleteRun: (runId: string) => void;
+  onEditLocalTask: (detail: WorkitemDetail) => void;
+  onTogglePin: (detail: WorkitemDetail) => void;
   onDeleteLocalTask: (detail: WorkitemDetail) => void;
 }
 
@@ -64,10 +69,14 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
   deletingRun = false,
   deletingLocalTask = false,
   onDeleteRun,
+  onEditLocalTask,
+  onTogglePin,
   onDeleteLocalTask,
 }: WorkspaceHeaderProps) {
   const [moreOpen, setMoreOpen] = useState(false);
   const moreRef = useRef<HTMLDivElement>(null);
+  const localBusy = updatingStatus || deletingLocalTask;
+  useEffect(() => setMoreOpen(false), [detail.id]);
 
   useEffect(() => {
     if (!moreOpen) return;
@@ -125,7 +134,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
           )}
 
           <span
-            className="inline-flex items-center gap-1.5 px-1.5 md:px-2 py-0.5 rounded font-mono text-[11px] md:text-[12px] font-semibold shrink-0"
+            className={`${detail.isLocal ? 'hidden sm:inline-flex' : 'inline-flex'} items-center gap-1.5 px-1.5 md:px-2 py-0.5 rounded font-mono text-[11px] md:text-[12px] font-semibold shrink-0`}
             style={{
               backgroundColor: 'var(--surface-subtle)',
               color: 'var(--ink-primary)',
@@ -181,23 +190,25 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
 
           {detail.isLocal && (
             <span
-              className="hidden sm:inline-flex h-7 items-center px-2.5 rounded-md text-[11.5px] font-medium"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium"
               style={{
                 backgroundColor: 'var(--accent-soft)',
                 color: 'var(--accent)',
               }}
+              title={detail.serialNumber}
             >
-              本地任务
+              {detail.isPinned && <Pin size={11} fill="currentColor" />}本地
             </span>
           )}
 
-          {!detail.isLocal && !detail.isTestcase && detail.workflowStatuses.length > 0 ? (
+          {!detail.isTestcase && detail.workflowStatuses.length > 0 ? (
             <select
               value={detail.statusId}
-              disabled={updatingStatus}
+              disabled={updatingStatus || deletingLocalTask}
+              aria-label="切换工作项状态"
               onChange={(e) => onChangeStatus(e.target.value)}
               className="h-7 max-w-[92px] sm:max-w-none truncate rounded-md px-1.5 sm:px-2 text-[11.5px] sm:text-[12px] font-medium cursor-pointer wb-input disabled:opacity-60 disabled:cursor-wait"
-              title={updatingStatus ? '正在同步云效任务状态...' : '直接切换云效任务状态'}
+              title={updatingStatus ? '正在更新…' : detail.isLocal ? '切换本地任务状态' : '直接切换云效任务状态'}
             >
               {detail.workflowStatuses.map((st) => (
                 <option key={st.id} value={st.id}>
@@ -220,6 +231,14 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
               {detail.statusName}
             </span>
           ) : null}
+
+          {detail.isLocal && (
+            <button type="button" disabled={localBusy} title="编辑本地任务" aria-label="编辑本地任务"
+              onClick={() => onEditLocalTask(detail)}
+              className="hidden sm:inline-flex items-center justify-center w-7 h-7 text-[var(--ink-secondary)] rounded-md hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-50">
+              <Pencil size={14} />
+            </button>
+          )}
 
           {detail.webUrl && (
             <a
@@ -355,6 +374,21 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
 
                 {(activeRunId || detail.isLocal) && (
                   <div className="p-1.5 space-y-0.5">
+                    {detail.isLocal && (
+                      <>
+                        <button type="button" disabled={localBusy}
+                          onClick={() => { setMoreOpen(false); onEditLocalTask(detail); }}
+                          className="w-full px-2.5 py-1.5 rounded-md text-xs inline-flex items-center gap-2 hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-50">
+                          <Pencil size={14} /> 编辑本地任务
+                        </button>
+                        <button type="button" disabled={localBusy}
+                          onClick={() => { setMoreOpen(false); onTogglePin(detail); }}
+                          className="w-full px-2.5 py-1.5 rounded-md text-xs inline-flex items-center gap-2 hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-50">
+                          {detail.isPinned ? <PinOff size={14} /> : <Pin size={14} />}
+                          {detail.isPinned ? '取消置顶' : '置顶'}
+                        </button>
+                      </>
+                    )}
                     {activeRunId && (
                       <button
                         type="button"
@@ -378,7 +412,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
                     {detail.isLocal && (
                       <button
                         type="button"
-                        disabled={deletingLocalTask}
+                        disabled={localBusy}
                         onClick={() => {
                           if (deletingLocalTask) return;
                           setMoreOpen(false);

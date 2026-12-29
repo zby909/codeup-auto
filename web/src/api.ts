@@ -7,6 +7,8 @@ import type {
   CrossUserInterjection,
   DeliveryDraft,
   LinkedWorkspaceDraft,
+  LocalTaskInput,
+  LocalTaskResult,
   OpenWorktreeTarget,
   PermissionMode,
   QueuedFollowupItem,
@@ -303,7 +305,7 @@ export const api = {
     statusId: string,
     expected?: { expectedProfileId?: string; expectedOrgId?: string; expectedUserId?: string }
   ) =>
-    request<{ ok: boolean }>(
+    request<{ ok: boolean; workitem?: WorkitemSummary }>(
       `/api/yunxiao/workitems/${encodeURIComponent(workitemId)}/status`,
       {
         method: 'PUT',
@@ -332,10 +334,18 @@ export const api = {
         }),
       }
     ),
-  createLocalTask: (subject: string, description: string, category: string) =>
-    request<{ task: { id: string } }>('/api/yunxiao/local-tasks', {
+  createLocalTask: (input: LocalTaskInput) =>
+    request<LocalTaskResult>('/api/yunxiao/local-tasks', {
       method: 'POST',
-      body: JSON.stringify({ subject, description, category }),
+      body: JSON.stringify(input),
+    }),
+  updateLocalTask: (
+    id: string,
+    patch: Partial<LocalTaskInput> & { statusId?: string; statusName?: string; pinned?: boolean }
+  ) =>
+    request<LocalTaskResult>(`/api/yunxiao/local-tasks/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
     }),
   deleteLocalTask: (id: string) =>
     request<{ ok: boolean }>(`/api/yunxiao/local-tasks/${encodeURIComponent(id)}`, {

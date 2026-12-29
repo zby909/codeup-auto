@@ -14,9 +14,12 @@ import {
   listAllWorkitemPrefs,
   listRunBugsByWorkitemId,
   listRuns,
+  localTaskStatusById,
   recordRunBug,
   saveSettings,
+  updateLocalTask,
   upsertWorkitemPrefs,
+  type LocalTaskPatch,
 } from '../db/index.js';
 import { readEmbeddableRunScreenshots } from '../testing/service.js';
 import { validateOptionalCliArg } from '../runners/context-sync.js';
@@ -42,6 +45,7 @@ import {
   listSprints,
   listWorkitemTypeFields,
   listWorkitems,
+  localTaskSummary,
   openWorkitemFileStream,
   postWorkitemComment,
   resolveYunxiaoAuth,
@@ -741,13 +745,13 @@ yunxiaoRouter.put('/workitems/:workitemId/status', async (req, res, next) => {
     const releaseExternalWrite = beginExternalWrite();
     try {
       assertUpdateIdle();
-      await updateWorkitemStatus(req.params.workitemId, statusId, {
+      const workitem = await updateWorkitemStatus(req.params.workitemId, statusId, {
         ...(expectedProfileId ? { expectedProfileId } : {}),
         ...(expectedOrgId ? { expectedOrgId } : {}),
         ...(expectedUserId ? { expectedUserId } : {}),
         requireExpectedIdentity: !isNonRemoteItem,
       });
-      res.json({ ok: true });
+      res.json({ ok: true, workitem });
     } finally {
       releaseExternalWrite();
     }
@@ -794,13 +798,7 @@ yunxiaoRouter.post('/workitems/:workitemId/comments', async (req, res, next) => 
 });
 
 yunxiaoRouter.post('/local-tasks', (req, res) => {
-  const subject = typeof req.body?.subject === 'string' ? req.body.subject.trim() : '';
-  const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
-  const category = typeof req.body?.category === 'string' ? req.body.category.trim() : 'Task';
-  if (!subject) {
-    res.status(400).json({ error: '任务标题不能为空' });
-    return;
-  }
+  const { subject = '', description = '', category = 'Task', priority = '中' } = req.body || {};
   const shortId = crypto.randomUUID().replace(/-/g, '').slice(0, 6).toUpperCase();
   const task = createLocalTask({
     id: `local-${shortId.toLowerCase()}`,
@@ -808,10 +806,39 @@ yunxiaoRouter.post('/local-tasks', (req, res) => {
     subject,
     description,
     category,
+    priority,
     status_name: '待处理',
     created_at: Date.now(),
   });
-  res.json({ task });
+  res.json({ task, workitem: localTaskSummary(task) });
+});
+
+yunxiaoRouter.patch('/local-tasks/:id', (req, res) => {
+  const body = req.body;
+  const allowed = ['subject', 'description', 'category', 'priority', 'statusName', 'statusId', 'pinned'];
+  const fields = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body) : [];
+  if (!fields.length || fields.some((key) => !allowed.includes(key))) {
+    res.status(400).json({ error: '请提供有效的本地任务更新字段' });
+    return;
+  }
+  const patch: LocalTaskPatch = {};
+  for (const field of ['subject', 'description', 'category', 'priority'] as const) {
+    if (field in body) patch[field] = body[field];
+  }
+  if ('pinned' in body) {
+    patch.pinned = typeof body.pinned === 'boolean' ? Number(body.pinned) : body.pinned;
+  }
+  if ('statusName' in body) patch.status_name = body.statusName;
+  if ('statusId' in body) {
+    const status = localTaskStatusById(body.statusId);
+    if ('statusName' in body && status.name !== body.statusName) {
+      res.status(400).json({ error: '状态名称与状态 ID 不一致' });
+      return;
+    }
+    patch.status_name = status.name;
+  }
+  const task = updateLocalTask(req.params.id, patch);
+  res.json({ task, workitem: localTaskSummary(task) });
 });
 
 yunxiaoRouter.delete('/local-tasks/:id', (req, res) => {
@@ -823,7 +850,7 @@ yunxiaoRouter.delete('/local-tasks/:id', (req, res) => {
   if (result === 'has_runs') {
     const relatedRuns = listRuns(req.params.id);
     res.status(409).json({
-      error: `该本地任务关联了 ${relatedRuns.length || 1} 条历史运行记录，请先删除对应运行记录后再删除任务，以免留下无法回看的孤儿记录`,
+      error: `该任务关联了 ${relatedRuns.length || 1} 条历史运行记录。可将状态改为「已完成」或「已关闭」，开启「隐藏已关闭」收起任务。如需删除，请先删除关联的运行会话。`,
     });
     return;
   }

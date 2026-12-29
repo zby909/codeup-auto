@@ -9,7 +9,12 @@ import { markdownToSimpleYunxiaoHtml } from '../testing/service.js';
 import {
   getSettings,
   getYunxiaoProfileById,
+  getLocalTaskById,
+  LOCAL_TASK_STATUSES,
+  localTaskStatusById,
   listLocalTasks,
+  updateLocalTask,
+  type LocalTaskRecord,
   listYunxiaoProfiles,
   saveSettings,
   upsertYunxiaoProfile,
@@ -701,6 +706,35 @@ export function parseTimestampMs(val: unknown): number {
   return 0;
 }
 
+export function localTaskSummary(t: LocalTaskRecord) {
+  const status = LOCAL_TASK_STATUSES.find((s) => s.name === t.status_name) ?? LOCAL_TASK_STATUSES[0];
+  return {
+    id: t.id,
+    serialNumber: t.serial_number,
+    subject: t.subject,
+    category: t.category,
+    workitemTypeName: t.category === 'Bug' ? '缺陷' : t.category === 'Req' ? '需求' : '任务',
+    statusId: status.id,
+    statusName: status.name,
+    workflowStatuses: LOCAL_TASK_STATUSES.map((s) => ({ ...s, displayName: s.name })),
+    assignedToId: 'local',
+    assignedToName: '我',
+    creatorName: '我',
+    verifierIds: [],
+    verifierNames: [],
+    verifierName: '',
+    participantIds: [],
+    participantNames: [],
+    priority: t.priority,
+    seriousLevel: '',
+    createdAt: t.created_at,
+    updatedAt: t.updated_at || t.created_at,
+    isMine: true,
+    isLocal: true,
+    isPinned: t.pinned === 1,
+  } satisfies YunxiaoWorkitemSummary;
+}
+
 export async function listWorkitems(
   projectId: string,
   sprintId?: string
@@ -710,36 +744,13 @@ export async function listWorkitems(
   mode: 'live' | 'mock';
   yunxiaoError?: string;
 }> {
-  const buildLocalItems = (userId: string, userName: string): YunxiaoWorkitemSummary[] =>
-    listLocalTasks().map((t) => ({
-      id: t.id,
-      serialNumber: t.serial_number,
-      subject: t.subject,
-      category: t.category,
-      workitemTypeName: t.category === 'Bug' ? '缺陷' : t.category === 'Req' ? '需求' : '本地任务',
-      statusId: 'local',
-      statusName: t.status_name,
-      assignedToId: userId,
-      assignedToName: userName,
-      creatorName: userName,
-      verifierIds: [],
-      verifierNames: [],
-      verifierName: '',
-      participantIds: [userId],
-      participantNames: [userName],
-      priority: '中',
-      seriousLevel: '',
-      createdAt: t.created_at,
-      updatedAt: t.created_at,
-      isMine: true,
-      isLocal: true,
-    }));
+  const currentLocalItems = () => listLocalTasks().map(localTaskSummary);
 
   let id: Awaited<ReturnType<typeof getIdentity>>;
   try {
     id = await getIdentity();
   } catch (err) {
-    const localItems = buildLocalItems('local', '我');
+    const localItems = currentLocalItems();
     const errMsg = err instanceof Error ? err.message : String(err);
     if (localItems.length > 0) {
       return {
@@ -752,14 +763,13 @@ export async function listWorkitems(
     throw err;
   }
 
-  const localItems = buildLocalItems(id.user.id, id.user.name);
-
   if (id.mode === 'mock') {
-    const combined = [...localItems, ...MOCK_WORKITEMS.map(toSummary)];
+    const combined = [...currentLocalItems(), ...MOCK_WORKITEMS.map(toSummary)];
     return { items: combined, total: combined.length, mode: 'mock' };
   }
 
   if (!projectId) {
+    const localItems = currentLocalItems();
     return { items: localItems, total: localItems.length, mode: 'live' };
   }
 
@@ -798,6 +808,7 @@ export async function listWorkitems(
   try {
     first = await fetchPage(1);
   } catch (err) {
+    const localItems = currentLocalItems();
     if (localItems.length > 0) {
       return {
         items: localItems,
@@ -823,6 +834,8 @@ export async function listWorkitems(
     }
   }
 
+  // Read local state after remote pagination, which may overlap local edits.
+  const localItems = currentLocalItems();
   const items = [
     ...localItems,
     ...rawList.map((r) => normalizeWorkitemSummary(r, id.user.id)),
@@ -875,29 +888,10 @@ export async function getWorkitemDetail(
 ): Promise<YunxiaoWorkitemDetail> {
   // 1. Check local manual tasks
   if (workitemId.startsWith('local-')) {
-    const local = listLocalTasks().find((t) => t.id === workitemId);
-    if (!local) throw new Error('本地任务不存在');
+    const local = getLocalTaskById(workitemId);
+    if (!local) throw Object.assign(new Error('本地任务不存在'), { status: 404 });
     return {
-      id: local.id,
-      serialNumber: local.serial_number,
-      subject: local.subject,
-      category: local.category,
-      workitemTypeName: local.category === 'Bug' ? '缺陷' : local.category === 'Req' ? '需求' : '本地任务',
-      statusId: 'local',
-      statusName: local.status_name,
-      assignedToName: '我',
-      creatorName: '我',
-      verifierIds: [],
-      verifierNames: [],
-      verifierName: '',
-      participantIds: [],
-      participantNames: [],
-      priority: '中',
-      seriousLevel: '',
-      createdAt: local.created_at,
-      updatedAt: local.created_at,
-      isMine: true,
-      isLocal: true,
+      ...localTaskSummary(local),
       descriptionMarkdown: local.description,
       images: [],
       comments: [],
@@ -908,11 +902,10 @@ export async function getWorkitemDetail(
           actionType: 'created',
           eventTime: local.created_at,
           operatorName: '我',
-          summary: `创建了 ${local.category === 'Bug' ? '缺陷' : local.category === 'Req' ? '需求' : '本地任务'}`,
+          summary: '创建了本地任务',
         },
       ],
       attachments: [],
-      workflowStatuses: [],
     };
   }
 
@@ -2069,8 +2062,12 @@ export async function updateWorkitemStatus(
   workitemId: string,
   statusId: string,
   expectation?: YunxiaoIdentityExpectation
-): Promise<void> {
-  if (workitemId.startsWith('local-') || workitemId.startsWith('mock-')) return;
+): Promise<YunxiaoWorkitemSummary | undefined> {
+  if (workitemId.startsWith('local-')) {
+    const status = localTaskStatusById(statusId);
+    return localTaskSummary(updateLocalTask(workitemId, { status_name: status.name }));
+  }
+  if (workitemId.startsWith('mock-')) return;
   const { id, authSnap } = await resolveVerifiedYunxiaoWriteContext(expectation);
   if (id.mode === 'mock') return;
   await yunxiaoFetch(

@@ -10,6 +10,7 @@ import { killChildProcessTree, shouldHideChildWindow } from '../runners/detect.j
 import {
   createHttpError,
   formatGitFailureOutput,
+  isGitIndexLockError,
   redactSecretsInGitText,
   runGit,
 } from './exec.js';
@@ -306,10 +307,26 @@ export async function commitAndPushWorktree(
     ]);
     const beforeStashTop = beforeStashRes.exitCode === 0 ? beforeStashRes.stdout.trim() : '';
 
-    await assertDeliveryWorktreeStable(branchRef, headBeforeSha, '暂存改动前', !headBeforeSha);
-    const addRes = await runGit(worktreePath, ['add', '-A'], 60_000);
+    // Idempotent `git add -A` may briefly collide with external tools (e.g. VS Code Git refresh)
+    // holding `index.lock`; retry briefly with worktree-stability re-verification before failing.
+    const indexLockRetryDelays = [250, 500, 1000];
+    let addRes: Awaited<ReturnType<typeof runGit>> = { stdout: '', stderr: '', exitCode: 1 };
+    for (let attempt = 0; attempt <= indexLockRetryDelays.length; attempt++) {
+      await assertDeliveryWorktreeStable(branchRef, headBeforeSha, '暂存改动前', !headBeforeSha);
+      addRes = await runGit(worktreePath, ['add', '-A'], 60_000);
+      if (addRes.exitCode === 0) break;
+      if (!isGitIndexLockError(addRes) || attempt === indexLockRetryDelays.length) break;
+      await new Promise((resolve) => setTimeout(resolve, indexLockRetryDelays[attempt]));
+    }
     if (addRes.exitCode !== 0) {
-      throw new Error(`git add 失败：${formatGitFailureOutput(addRes) || addRes.stderr}`);
+      const addDetail = formatGitFailureOutput(addRes) || addRes.stderr;
+      if (isGitIndexLockError(addRes)) {
+        throw createHttpError(
+          `git add 失败（工作区索引被 index.lock 占用，已自动重试仍未释放；可能是 VS Code / 其他 Git 进程正在操作，或此前中断残留了锁文件；确认无 Git 进程运行后可删除提示中的 index.lock 再试）：${addDetail}`,
+          409
+        );
+      }
+      throw new Error(`git add 失败：${addDetail}`);
     }
     const writeTreeRes = await runGit(worktreePath, ['write-tree'], 10_000);
     const preCommitTreeSha =
@@ -446,7 +463,9 @@ export async function commitAndPushWorktree(
         }
         const prefix = commitRes.timedOut
           ? 'git commit 超时（超过 5 分钟，可能被 pre-commit 钩子阻塞）'
-          : 'git commit 失败';
+          : isGitIndexLockError(commitRes)
+            ? 'git commit 失败（工作区索引被 index.lock 占用；确认无 Git 进程运行后可删除提示中的 index.lock 再试）'
+            : 'git commit 失败';
         throw new Error(`${prefix}：${detail || '未知错误'}${recoveryNote}`);
       }
     } else {
