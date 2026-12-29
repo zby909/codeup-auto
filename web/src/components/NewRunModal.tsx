@@ -276,14 +276,12 @@ export function NewRunModal(props: NewRunModalProps) {
     <div
       data-codeup-overlay="true"
       className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-0 sm:p-4"
-      onClick={() => void handleClose()}
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-label="新建 AI 会话"
         className="w-full h-dvh sm:h-auto sm:max-w-xl sm:max-h-[92dvh] rounded-none sm:rounded-xl border-0 sm:border border-[#E4E4E7] bg-white shadow-2xl flex flex-col overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="px-4 sm:px-5 py-3.5 border-b border-[#E4E4E7] flex items-center justify-between gap-3 shrink-0">

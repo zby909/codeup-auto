@@ -110,7 +110,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
 
   return (
     <header
-      className="shrink-0 select-none"
+      className="shrink-0"
       style={{
         backgroundColor: 'var(--surface-editor)',
         borderBottom: '1px solid var(--line)',
@@ -134,7 +134,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
           )}
 
           <span
-            className={`${detail.isLocal ? 'hidden sm:inline-flex' : 'inline-flex'} items-center gap-1.5 px-1.5 md:px-2 py-0.5 rounded font-mono text-[11px] md:text-[12px] font-semibold shrink-0`}
+            className={`${detail.isLocal ? 'hidden sm:inline-flex' : 'inline-flex'} items-center gap-1.5 px-1.5 md:px-2 py-0.5 rounded font-mono text-[11px] md:text-[12px] font-semibold shrink-0 select-text`}
             style={{
               backgroundColor: 'var(--surface-subtle)',
               color: 'var(--ink-primary)',
@@ -163,7 +163,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
           )}
 
           <h1
-            className="text-[14px] md:text-[16px] font-semibold leading-snug tracking-[-0.015em] truncate"
+            className="text-[14px] md:text-[16px] font-semibold leading-snug tracking-[-0.015em] truncate select-text"
             style={{ color: 'var(--ink-primary)' }}
             title={detail.subject}
           >
@@ -444,7 +444,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
       <div className="h-9 px-2.5 md:px-4 flex items-center justify-between gap-2 md:gap-3">
         <nav
           aria-label="工作区视图切换"
-          className="flex items-center gap-3 md:gap-4 h-full min-w-0 overflow-x-auto no-scrollbar"
+          className="flex items-center gap-3 md:gap-4 h-full min-w-0 overflow-x-auto no-scrollbar select-none"
         >
           {/* View 1: Task/Testcase Brief */}
           <button
@@ -679,7 +679,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
 
       {bannerError && (
         <div
-          className="mx-2.5 md:mx-4 mb-2 rounded-lg px-3 py-1.5 text-xs break-words"
+          className="mx-2.5 md:mx-4 mb-2 rounded-lg px-3 py-1.5 text-xs break-words select-text"
           style={{
             backgroundColor: 'var(--danger-soft)',
             border: '1px solid var(--danger-border)',

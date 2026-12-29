@@ -335,7 +335,7 @@ export const TopBar = memo(function TopBar({
 
             {urlOpen && (
               <div
-                className="fixed inset-x-3 top-12 sm:absolute sm:inset-x-auto sm:left-0 sm:top-9 sm:w-96 rounded-xl shadow-xl p-4 z-50 animate-panel-enter"
+                className="fixed inset-x-3 top-12 sm:absolute sm:inset-x-auto sm:left-0 sm:top-9 sm:w-96 rounded-xl shadow-xl p-4 z-50 animate-panel-enter select-text"
                 style={{
                   backgroundColor: 'var(--surface-raised)',
                   border: '1px solid var(--line)',

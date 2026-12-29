@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -104,6 +104,7 @@ export function RunsDrawer({
   const [batchCleaning, setBatchCleaning] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const backdropDownRef = useRef(false);
 
   useEffect(() => {
     if (open) {
@@ -353,11 +354,17 @@ export function RunsDrawer({
     <div
       data-codeup-overlay="true"
       className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex justify-end"
-      onClick={onClose}
+      onMouseDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        const shouldClose = backdropDownRef.current && e.target === e.currentTarget;
+        backdropDownRef.current = false;
+        if (shouldClose) onClose();
+      }}
     >
       <aside
         className="w-full max-w-xl h-full bg-[var(--surface-nav)] border-l border-[var(--line)] shadow-2xl flex flex-col"
-        onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="px-4 sm:px-5 py-3.5 bg-[var(--surface-editor)] border-b border-[var(--line)] flex items-center justify-between gap-3 shrink-0">

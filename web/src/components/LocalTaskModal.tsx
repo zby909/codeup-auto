@@ -103,7 +103,6 @@ export function LocalTaskModal({ initialTask, onClose, onSave, onPatch, onReload
     <div
       data-codeup-overlay="true"
       className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-4"
-      onClick={(e) => { if (!saving && e.target === e.currentTarget) onClose(); }}
     >
       <form
         ref={formRef}

@@ -954,11 +954,6 @@ export function CreateBugModal({
   const modalNode = (
     <div
       className="fixed inset-0 z-50 bg-black/40 backdrop-blur-[2px] flex items-center justify-center p-0 sm:p-5"
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !submitting) {
-          handleSafeClose();
-        }
-      }}
       data-codeup-overlay="true"
     >
       <div
@@ -966,7 +961,6 @@ export function CreateBugModal({
         aria-modal="true"
         aria-label="提云效缺陷（Bug）"
         className="w-full h-dvh sm:h-auto sm:w-[min(96vw,1080px)] sm:max-w-5xl sm:max-h-[92dvh] rounded-none sm:rounded-xl border-0 sm:border border-[#E4E4E7] bg-white shadow-2xl flex flex-col overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="px-3.5 sm:px-5 py-3 sm:py-3.5 border-b border-[#E4E4E7] flex items-center justify-between gap-3 shrink-0">

@@ -860,11 +860,12 @@ export function SettingsModal({
     <div
       data-codeup-overlay="true"
       className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-0 sm:p-4"
-      onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="工作台设置"
         className="w-full h-dvh sm:h-auto sm:max-w-4xl sm:max-h-[88dvh] rounded-none sm:rounded-xl border-0 sm:border border-[#E4E4E7] bg-white shadow-2xl flex flex-col overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
       >
         {/* Header — Clean Single-Row Title Bar + Flush Underline Tabs */}
         <div className="border-b border-[#E4E4E7] bg-white shrink-0">

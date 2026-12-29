@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ChevronDown,
@@ -290,6 +290,7 @@ export const DiffViewerSection = memo(function DiffViewerSection({
     }
   }, [visible, fullscreen]);
 
+  const fullscreenBackdropDownRef = useRef(false);
   useEffect(() => {
     if (!fullscreen) return;
     const onKey = (e: KeyboardEvent) => {
@@ -740,11 +741,21 @@ export const DiffViewerSection = memo(function DiffViewerSection({
       <div
         data-codeup-overlay="true"
         className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] p-4 sm:p-6 flex items-center justify-center"
-        onClick={() => setFullscreen(false)}
+        onMouseDown={(e) => {
+          fullscreenBackdropDownRef.current = e.target === e.currentTarget;
+        }}
+        onClick={(e) => {
+          const shouldClose =
+            fullscreenBackdropDownRef.current && e.target === e.currentTarget;
+          fullscreenBackdropDownRef.current = false;
+          if (shouldClose) setFullscreen(false);
+        }}
       >
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="全屏 Diff 审阅"
           className="w-full h-full max-w-[1640px] rounded-xl border border-[var(--line)] bg-[var(--surface-editor)] overflow-hidden flex flex-col shadow-2xl"
-          onClick={(e) => e.stopPropagation()}
         >
           <div className="h-10 px-4 border-b border-[var(--line)] bg-[var(--surface-nav)] flex items-center justify-between gap-3 shrink-0">
             <div className="flex items-center gap-2.5 min-w-0">

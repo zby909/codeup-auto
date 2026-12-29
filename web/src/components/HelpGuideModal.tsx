@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   BookOpen,
@@ -137,6 +137,7 @@ export function HelpGuideModal({
   onOpenSettings,
 }: HelpGuideModalProps) {
   const [section, setSection] = useState<HelpGuideSection>(initialSection);
+  const backdropDownRef = useRef(false);
 
   useEffect(() => {
     if (open) {
@@ -168,11 +169,20 @@ export function HelpGuideModal({
     <div
       data-codeup-overlay="true"
       className="fixed inset-0 z-50 bg-slate-950/30 backdrop-blur-[2px] flex items-center justify-center p-0 sm:p-4"
-      onClick={onClose}
+      onMouseDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        const shouldClose = backdropDownRef.current && e.target === e.currentTarget;
+        backdropDownRef.current = false;
+        if (shouldClose) onClose();
+      }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="工作台使用说明与配置手册"
         className="w-full h-dvh sm:h-auto sm:max-w-4xl sm:max-h-[88dvh] rounded-none sm:rounded-xl border-0 sm:border border-[#E4E4E7] bg-white shadow-2xl flex flex-col overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="px-4 sm:px-6 py-3.5 border-b border-[#E4E4E7] bg-white flex items-center justify-between gap-3 shrink-0">

@@ -1195,6 +1195,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
   }, [visible, commitPendingNotesSync]);
 
   // Close document preview modal on Escape (ImageLightbox handles its own Escape)
+  const previewBackdropDownRef = useRef(false);
   useEffect(() => {
     if (!previewDoc) return;
     const onKey = (e: KeyboardEvent) => {
@@ -1959,15 +1960,24 @@ export const TaskDetailPane = memo(function TaskDetailPane({
           <div
             data-codeup-overlay="true"
             className="fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-6"
-            onClick={() => setPreviewDoc(null)}
+            onMouseDown={(e) => {
+              previewBackdropDownRef.current = e.target === e.currentTarget;
+            }}
+            onClick={(e) => {
+              const shouldClose =
+                previewBackdropDownRef.current && e.target === e.currentTarget;
+              previewBackdropDownRef.current = false;
+              if (shouldClose) setPreviewDoc(null);
+            }}
           >
             <div
+              role="dialog"
+              aria-modal="true"
               className="w-full max-w-3xl max-h-[90dvh] sm:max-h-[82vh] rounded-xl shadow-2xl flex flex-col overflow-hidden"
               style={{
                 backgroundColor: 'var(--surface-raised)',
                 border: '1px solid var(--line)',
               }}
-              onClick={(e) => e.stopPropagation()}
             >
               <div
                 className="px-5 py-3.5 flex items-center justify-between gap-3"

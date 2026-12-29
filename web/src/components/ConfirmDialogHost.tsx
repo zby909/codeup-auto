@@ -126,11 +126,9 @@ export function ConfirmDialogHost() {
       aria-modal="true"
       aria-labelledby="ui-confirm-dialog-title"
       className="fixed inset-0 z-[90] bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4"
-      onClick={() => settleCurrentDialog(false)}
     >
       <div
         className="animate-panel-enter w-full max-w-[440px] rounded-xl border border-[#E4E4E7] bg-white shadow-2xl overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
       >
         <div className="px-5 pt-4 pb-3 flex items-start gap-3">
           <div
