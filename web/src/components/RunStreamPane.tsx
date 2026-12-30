@@ -22,6 +22,7 @@ import {
   ImagePlus,
   ListPlus,
   Loader2,
+  MessageSquare,
   Pencil,
   Play,
   RotateCcw,
@@ -36,6 +37,10 @@ import {
 import { api } from '../api';
 import { copyTextSafe } from '../utils/clipboard';
 import { readFileAsDataUrl } from '../utils/format';
+import {
+  createMobileScrollHideState,
+  stepMobileScrollHide,
+} from '../utils/mobileScrollHide';
 import { confirmDialog } from './ConfirmDialogHost';
 import { samePaneProps } from '../utils/runEvents';
 import { ImageLightbox, type LightboxImageItem } from './LazyImageLightbox';
@@ -163,6 +168,10 @@ const RunComposer = memo(function RunComposer({
   onAfterSend,
   onGoToDiff,
   onPreviewImage,
+  mobileCollapsed = false,
+  onFocusStateChange,
+  onDraftStateChange,
+  textareaRefExternal,
 }: {
   run: RunRecord;
   worktreeExists?: boolean;
@@ -189,6 +198,10 @@ const RunComposer = memo(function RunComposer({
   onAfterSend: () => void;
   onGoToDiff: () => void;
   onPreviewImage?: (url: string) => void;
+  mobileCollapsed?: boolean;
+  onFocusStateChange?: (focused: boolean) => void;
+  onDraftStateChange?: (hasDraft: boolean) => void;
+  textareaRefExternal?: React.RefObject<HTMLTextAreaElement | null>;
 }) {
   const [followup, setFollowup] = useState(() => composerDraftsByRun.get(run.id)?.text || '');
   const [followupImages, setFollowupImages] = useState<UploadedImage[]>(
@@ -238,6 +251,7 @@ const RunComposer = memo(function RunComposer({
     return 56;
   });
   const [isResizingInput, setIsResizingInput] = useState(false);
+  const [mobileConfigOpen, setMobileConfigOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const isMountedRef = useRef(true);
@@ -247,6 +261,15 @@ const RunComposer = memo(function RunComposer({
       isMountedRef.current = false;
     };
   }, []);
+
+  const hasCurrentDraft = Boolean(followup.trim() || followupImages.length > 0);
+  useEffect(() => {
+    onDraftStateChange?.(hasCurrentDraft);
+  }, [hasCurrentDraft, onDraftStateChange]);
+
+  useEffect(() => {
+    setMobileConfigOpen(false);
+  }, [run.id]);
 
   // Isolate unsent follow-up drafts per run.id across run switches AND reset transient busy locks
   useEffect(() => {
@@ -802,7 +825,16 @@ const RunComposer = memo(function RunComposer({
 
   return (
     <div
-      className="px-2.5 md:px-6 pt-2 pb-[max(0.625rem,env(safe-area-inset-bottom))] md:pb-3.5 shrink-0"
+      data-testid="run-composer-container"
+      onFocusCapture={() => onFocusStateChange?.(true)}
+      onBlurCapture={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          onFocusStateChange?.(false);
+        }
+      }}
+      className={`${
+        mobileCollapsed ? 'hidden md:block' : 'block'
+      } px-2.5 md:px-6 pt-2 pb-[max(0.625rem,env(safe-area-inset-bottom))] md:pb-3.5 shrink-0`}
       style={{ backgroundColor: 'var(--surface-editor)' }}
     >
       <div className="max-w-[960px] mx-auto w-full space-y-2">
@@ -1423,6 +1455,7 @@ const RunComposer = memo(function RunComposer({
           )}
 
           <textarea
+            ref={textareaRefExternal}
             value={followup}
             rows={2}
             style={{ height: `${inputHeight}px`, maxHeight: '32vh' }}
@@ -1493,7 +1526,7 @@ const RunComposer = memo(function RunComposer({
 
           {/* Borderless Inline Controls Footer */}
           <div className="px-2 md:px-3 py-1.5 border-t border-[#F0F0F2] flex items-center justify-between gap-1.5 md:gap-2 flex-wrap">
-            <div className="flex items-center gap-0.5 flex-wrap min-w-0">
+            <div className="flex items-center gap-0.5 min-w-0 shrink-0">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -1533,114 +1566,153 @@ const RunComposer = memo(function RunComposer({
                   </span>
                 </div>
               ) : (
-                <>
-                  <select
-                    value={nextRunner}
-                    onChange={(e) => {
-                      const r = e.target.value as RunnerType;
-                      userTouchedConfigRef.current = true;
-                      setNextRunner(r);
-                      setNextModel('');
-                      setNextEffort('');
-                    }}
-                    disabled={Boolean(sending)}
-                    className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-semibold text-[#111113] focus:outline-none cursor-pointer transition"
-                    title="本轮/下轮追问引擎"
-                  >
-                    {clis.map((c) => (
-                      <option key={c.id} value={c.id} disabled={!c.available}>
-                        {c.id.toUpperCase()}
-                        {c.available ? '' : ' (未装)'}
-                      </option>
-                    ))}
-                  </select>
-
-                  <select
-                    value={nextModel}
-                    onChange={(e) => {
-                      userTouchedConfigRef.current = true;
-                      setNextModel(e.target.value);
-                      setNextEffort('');
-                    }}
-                    disabled={Boolean(sending)}
-                    className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-1.5 md:px-2 py-1 text-[11px] font-mono text-[#52525B] max-w-[120px] sm:max-w-[210px] truncate focus:outline-none cursor-pointer transition"
-                    title="切换本轮/下轮模型"
-                  >
-                    <option value="">
-                      默认{runnerDefaultModel ? ` (${runnerDefaultModel})` : ''}
-                    </option>
-                    {runnerModels.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label}
-                      </option>
-                    ))}
-                    {nextModel && !runnerModels.some((m) => m.id === nextModel) && (
-                      <option value={nextModel}>{nextModel} (自定义)</option>
-                    )}
-                  </select>
-
-                  {runnerEfforts.length > 0 && (
-                    <select
-                      value={nextEffort}
-                      onChange={(e) => {
-                        userTouchedConfigRef.current = true;
-                        setNextEffort(e.target.value);
-                      }}
-                      disabled={Boolean(sending)}
-                      className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-medium text-[#52525B] focus:outline-none cursor-pointer transition"
-                      title="默认使用该模型真实支持的最高思考/推理档位"
-                    >
-                      <option value="">
-                        思考: 最高
-                        {effectiveNextDefaultEffort ? ` (${effectiveNextDefaultEffort})` : ''}
-                      </option>
-                      {runnerEfforts.map((ef) => (
-                        <option key={ef} value={ef}>
-                          思考: {ef}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-
-                  <PermissionSelect
-                    runner={nextRunner}
-                    value={nextPerm}
-                    onChange={(val) => {
-                      userTouchedConfigRef.current = true;
-                      setNextPerm(val);
-                    }}
-                    disabled={Boolean(sending)}
-                    forcedReadonly={nextMode === 'plan'}
-                    disableFull={(run.workspaces || []).some((w) => w.access === 'readonly')}
-                    size="xs"
-                    popoverDirection="up"
-                    variant="ghost"
+                <button
+                  type="button"
+                  data-testid="mobile-composer-config-toggle"
+                  onClick={() => setMobileConfigOpen((v) => !v)}
+                  aria-expanded={mobileConfigOpen}
+                  className={`md:hidden inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                    mobileConfigOpen
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-border)]'
+                      : 'bg-[var(--surface-subtle)] text-[var(--ink-secondary)] border border-[var(--line)]'
+                  }`}
+                  title="展开或收起引擎、模型与模式配置"
+                >
+                  <SlidersHorizontal className="w-3 h-3 shrink-0" />
+                  <span className="font-semibold uppercase">{nextRunner}</span>
+                  <span className="opacity-60">·</span>
+                  <span>
+                    {nextMode === 'plan'
+                      ? run.workitem_id.startsWith('tc:') || run.repo_id === SCRATCH_REPO_ID
+                        ? '分析'
+                        : '规划'
+                      : run.workitem_id.startsWith('tc:') || run.repo_id === SCRATCH_REPO_ID
+                        ? '实测'
+                        : '编码'}
+                  </span>
+                  <ChevronDown
+                    className={`w-3 h-3 shrink-0 transition-transform ${
+                      mobileConfigOpen ? 'rotate-180' : ''
+                    }`}
                   />
+                </button>
+              )}
+            </div>
 
+            {!(isCrossReviewRunning && activeCrossState) && (
+              <div
+                className={`${
+                  mobileConfigOpen
+                    ? 'flex flex-wrap items-center gap-1 w-full pt-1.5 mt-0.5 border-t border-[#F0F0F2] order-last'
+                    : 'hidden'
+                } md:flex md:flex-wrap md:items-center md:gap-0.5 md:w-auto md:pt-0 md:mt-0 md:border-0 md:order-none min-w-0`}
+              >
+                <select
+                  value={nextRunner}
+                  onChange={(e) => {
+                    const r = e.target.value as RunnerType;
+                    userTouchedConfigRef.current = true;
+                    setNextRunner(r);
+                    setNextModel('');
+                    setNextEffort('');
+                  }}
+                  disabled={Boolean(sending)}
+                  className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-semibold text-[#111113] focus:outline-none cursor-pointer transition"
+                  title="本轮/下轮追问引擎"
+                >
+                  {clis.map((c) => (
+                    <option key={c.id} value={c.id} disabled={!c.available}>
+                      {c.id.toUpperCase()}
+                      {c.available ? '' : ' (未装)'}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={nextModel}
+                  onChange={(e) => {
+                    userTouchedConfigRef.current = true;
+                    setNextModel(e.target.value);
+                    setNextEffort('');
+                  }}
+                  disabled={Boolean(sending)}
+                  className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-1.5 md:px-2 py-1 text-[11px] font-mono text-[#52525B] max-w-[120px] sm:max-w-[210px] truncate focus:outline-none cursor-pointer transition"
+                  title="切换本轮/下轮模型"
+                >
+                  <option value="">
+                    默认{runnerDefaultModel ? ` (${runnerDefaultModel})` : ''}
+                  </option>
+                  {runnerModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                  {nextModel && !runnerModels.some((m) => m.id === nextModel) && (
+                    <option value={nextModel}>{nextModel} (自定义)</option>
+                  )}
+                </select>
+
+                {runnerEfforts.length > 0 && (
                   <select
-                    value={nextMode}
+                    value={nextEffort}
                     onChange={(e) => {
                       userTouchedConfigRef.current = true;
-                      setNextMode(e.target.value as RunMode);
+                      setNextEffort(e.target.value);
                     }}
                     disabled={Boolean(sending)}
                     className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-medium text-[#52525B] focus:outline-none cursor-pointer transition"
-                    title="本轮/下轮追问模式"
+                    title="默认使用该模型真实支持的最高思考/推理档位"
                   >
-                    <option value="plan">
-                      {run.workitem_id.startsWith('tc:') || run.repo_id === SCRATCH_REPO_ID
-                        ? '只读分析'
-                        : '只读规划'}
+                    <option value="">
+                      思考: 最高
+                      {effectiveNextDefaultEffort ? ` (${effectiveNextDefaultEffort})` : ''}
                     </option>
-                    <option value="execute">
-                      {run.workitem_id.startsWith('tc:') || run.repo_id === SCRATCH_REPO_ID
-                        ? 'AI 实测'
-                        : '编码执行'}
-                    </option>
+                    {runnerEfforts.map((ef) => (
+                      <option key={ef} value={ef}>
+                        思考: {ef}
+                      </option>
+                    ))}
                   </select>
-                </>
-              )}
-            </div>
+                )}
+
+                <PermissionSelect
+                  runner={nextRunner}
+                  value={nextPerm}
+                  onChange={(val) => {
+                    userTouchedConfigRef.current = true;
+                    setNextPerm(val);
+                  }}
+                  disabled={Boolean(sending)}
+                  forcedReadonly={nextMode === 'plan'}
+                  disableFull={(run.workspaces || []).some((w) => w.access === 'readonly')}
+                  size="xs"
+                  popoverDirection="up"
+                  variant="ghost"
+                />
+
+                <select
+                  value={nextMode}
+                  onChange={(e) => {
+                    userTouchedConfigRef.current = true;
+                    setNextMode(e.target.value as RunMode);
+                  }}
+                  disabled={Boolean(sending)}
+                  className="bg-transparent hover:bg-[#F4F4F5] focus:bg-[#F4F4F5] rounded-md px-2 py-1 text-[11px] font-medium text-[#52525B] focus:outline-none cursor-pointer transition"
+                  title="本轮/下轮追问模式"
+                >
+                  <option value="plan">
+                    {run.workitem_id.startsWith('tc:') || run.repo_id === SCRATCH_REPO_ID
+                      ? '只读分析'
+                      : '只读规划'}
+                  </option>
+                  <option value="execute">
+                    {run.workitem_id.startsWith('tc:') || run.repo_id === SCRATCH_REPO_ID
+                      ? 'AI 实测'
+                      : '编码执行'}
+                  </option>
+                </select>
+              </div>
+            )}
 
             {(() => {
               const hasDraft = Boolean(followup.trim() || followupImages.length > 0);
@@ -1849,6 +1921,12 @@ export const RunStreamPane = memo(function RunStreamPane({
   const [openErr, setOpenErr] = useState('');
   const [expandAllProcess, setExpandAllProcess] = useState(false);
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+  const [mobileComposerCollapsed, setMobileComposerCollapsed] = useState(false);
+  const [hasComposerDraft, setHasComposerDraft] = useState(false);
+  const [mobileAborting, setMobileAborting] = useState(false);
+  const composerFocusedRef = useRef(false);
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const mobileScrollHideRef = useRef(createMobileScrollHideState(false));
   const [previewImg, setPreviewImg] = useState<string | null>(null);
   const [wsPopoverOpen, setWsPopoverOpen] = useState(false);
   const wsPopoverRef = useRef<HTMLDivElement>(null);
@@ -1889,6 +1967,7 @@ export const RunStreamPane = memo(function RunStreamPane({
         if (cur && prevHeight > 0) {
           const delta = cur.scrollHeight - prevHeight;
           if (delta > 0) {
+            programmaticScrollUntilRef.current = Date.now() + 200;
             cur.scrollTop = prevTop + delta;
           }
         }
@@ -1903,7 +1982,16 @@ export const RunStreamPane = memo(function RunStreamPane({
     savedScrollTopRef.current = el.scrollTop;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const atBottom = distanceFromBottom <= 72;
-    if (Date.now() < programmaticScrollUntilRef.current && autoScrollRef.current) {
+    const now = Date.now();
+    const isProgrammatic = now < programmaticScrollUntilRef.current;
+    if (isProgrammatic && autoScrollRef.current) {
+      mobileScrollHideRef.current = {
+        ...mobileScrollHideRef.current,
+        lastScrollTop: el.scrollTop,
+        downAccum: 0,
+        upAccum: 0,
+        initialized: true,
+      };
       if (atBottom) {
         programmaticScrollUntilRef.current = 0;
         setShowJumpToBottom(false);
@@ -1912,6 +2000,59 @@ export const RunStreamPane = memo(function RunStreamPane({
     }
     autoScrollRef.current = atBottom;
     setShowJumpToBottom((prev) => (prev === !atBottom ? prev : !atBottom));
+
+    const hideStep = stepMobileScrollHide(mobileScrollHideRef.current, {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      now,
+      isMobile: typeof window !== 'undefined' && window.innerWidth < 768,
+      isFocused: composerFocusedRef.current,
+      programmatic: isProgrammatic,
+    });
+    mobileScrollHideRef.current = hideStep.next;
+    if (hideStep.changed) {
+      setMobileComposerCollapsed(hideStep.next.collapsed);
+    }
+  }, []);
+
+  const handleComposerFocusState = useCallback((focused: boolean) => {
+    composerFocusedRef.current = focused;
+    if (focused && mobileScrollHideRef.current.collapsed) {
+      mobileScrollHideRef.current = {
+        ...createMobileScrollHideState(false),
+        lockUntil: Date.now() + 360,
+        initialized: true,
+        lastScrollTop: scrollContainerRef.current?.scrollTop ?? 0,
+      };
+      setMobileComposerCollapsed(false);
+    }
+  }, []);
+
+  const handleExpandMobileComposer = useCallback((focusInput = true) => {
+    mobileScrollHideRef.current = {
+      ...createMobileScrollHideState(false),
+      lockUntil: Date.now() + 400,
+      initialized: true,
+      lastScrollTop: scrollContainerRef.current?.scrollTop ?? 0,
+    };
+    setMobileComposerCollapsed(false);
+    if (focusInput) {
+      requestAnimationFrame(() => {
+        composerTextareaRef.current?.focus();
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    const onResize = () => {
+      if (window.innerWidth >= 768 && mobileScrollHideRef.current.collapsed) {
+        mobileScrollHideRef.current = createMobileScrollHideState(false);
+        setMobileComposerCollapsed(false);
+      }
+    };
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => window.removeEventListener('resize', onResize);
   }, []);
 
   useEffect(() => {
@@ -1921,6 +2062,10 @@ export const RunStreamPane = memo(function RunStreamPane({
     }
     autoScrollRef.current = true;
     savedScrollTopRef.current = 0;
+    mobileScrollHideRef.current = createMobileScrollHideState(false);
+    composerFocusedRef.current = false;
+    setMobileComposerCollapsed(false);
+    setMobileAborting(false);
     setShowJumpToBottom(false);
     setOpenErr('');
     setOpenToast('');
@@ -1964,6 +2109,7 @@ export const RunStreamPane = memo(function RunStreamPane({
         programmaticScrollUntilRef.current = Date.now() + 120;
         el.scrollTop = el.scrollHeight;
       } else if (savedScrollTopRef.current > 0) {
+        programmaticScrollUntilRef.current = Date.now() + 200;
         el.scrollTop = savedScrollTopRef.current;
       }
     });
@@ -2224,15 +2370,15 @@ export const RunStreamPane = memo(function RunStreamPane({
       className="flex-1 flex flex-col min-h-0"
       style={{ backgroundColor: 'var(--surface-editor)' }}
     >
-      {/* Crisp 36px Single-Line Session Telemetry Ribbon */}
+      {/* Crisp 36px Single-Line Session Telemetry Ribbon (compact horizontal scroll on mobile) */}
       <div
-        className="min-h-9 px-2.5 md:px-4 py-1.5 md:py-1 flex items-center justify-between gap-1.5 md:gap-2 text-[11.5px] shrink-0 flex-wrap xl:flex-nowrap"
+        className="min-h-9 px-2.5 md:px-4 py-1 flex items-center justify-between gap-1.5 md:gap-2 text-[11.5px] shrink-0 flex-nowrap overflow-x-auto no-scrollbar md:overflow-visible md:flex-wrap xl:flex-nowrap"
         style={{
           backgroundColor: 'var(--surface-nav)',
           borderBottom: '1px solid var(--line)',
         }}
       >
-        <div className="flex items-center gap-1.5 text-[#71717A] min-w-0 flex-wrap overflow-visible">
+        <div className="flex items-center gap-1.5 text-[#71717A] min-w-0 shrink-0 md:shrink md:flex-wrap overflow-visible whitespace-nowrap">
           {/* Active Local Repository / Sandbox & Branch */}
           {isScratchRun ? (
             <span
@@ -2273,7 +2419,7 @@ export const RunStreamPane = memo(function RunStreamPane({
                         {wsPopoverOpen && (
                           <div
                             data-testid="stream-multi-workspace-popover"
-                            className="absolute left-0 top-full mt-1.5 w-[340px] max-w-[calc(100vw-24px)] rounded-xl border border-[#E4E4E7] bg-white shadow-xl z-40 p-2 space-y-1.5 text-left"
+                            className="fixed inset-x-3 top-28 md:inset-x-auto md:absolute md:left-0 md:top-full md:mt-1.5 md:w-[340px] max-w-[calc(100vw-24px)] rounded-xl border border-[#E4E4E7] bg-white shadow-xl z-40 p-2 space-y-1.5 text-left whitespace-normal"
                           >
                             <div className="px-2 py-1 flex items-center justify-between gap-2 border-b border-[#F4F4F5]">
                               <span className="text-[11px] font-semibold text-[#111113]">
@@ -2499,7 +2645,7 @@ export const RunStreamPane = memo(function RunStreamPane({
         </div>
 
         {/* Quiet Ghost Actions */}
-        <div className="flex items-center gap-0.5 flex-wrap shrink-0">
+        <div className="flex items-center gap-0.5 flex-nowrap md:flex-wrap shrink-0 whitespace-nowrap">
           {onUpdateVerdict &&
             (run.workitem_id.startsWith('tc:') ||
               run.repo_id === SCRATCH_REPO_ID ||
@@ -2698,7 +2844,7 @@ export const RunStreamPane = memo(function RunStreamPane({
                       }
                     });
                   }}
-                  className="p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
+                  className="hidden md:inline-flex p-1.5 rounded-md text-[#71717A] hover:text-[#111113] hover:bg-[#F4F4F5] transition cursor-pointer"
                   title={`复制目录路径：${copyTargetPath}`}
                 >
                   <Copy className="w-3 h-3" />
@@ -2818,7 +2964,9 @@ export const RunStreamPane = memo(function RunStreamPane({
               autoScrollRef.current = false;
             }
           }}
-          className="flex-1 overflow-y-auto px-3 py-3 md:px-6 md:py-5"
+          className={`flex-1 overflow-y-auto px-3 py-3 md:px-6 md:py-5 ${
+            mobileComposerCollapsed ? 'pb-16 md:pb-5' : ''
+          }`}
         >
           <div className="max-w-[960px] mx-auto w-full space-y-4 animate-panel-enter">
             {eventsMeta?.hasMore && eventsMeta.omittedCount > 0 && onLoadOlderEvents && (
@@ -2997,16 +3145,105 @@ export const RunStreamPane = memo(function RunStreamPane({
           <button
             type="button"
             onClick={() => scrollToBottom(!isRunning)}
-            className="animate-msg-enter absolute bottom-3 right-6 z-10 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white hover:bg-[#FAFAFA] border border-[#E4E4E7] shadow-sm text-xs font-medium text-[#111113] transition cursor-pointer"
+            className={`animate-msg-enter ${
+              mobileComposerCollapsed ? 'hidden md:inline-flex' : 'inline-flex'
+            } absolute bottom-3 right-3 md:right-6 z-10 items-center gap-1.5 px-3 py-1.5 rounded-md bg-white hover:bg-[#FAFAFA] border border-[#E4E4E7] shadow-sm text-xs font-medium text-[#111113] transition cursor-pointer`}
           >
             {isRunning && <span className="w-1.5 h-1.5 rounded-full bg-[var(--running)] animate-pulse" />}
             <ArrowDown className="w-3.5 h-3.5 text-[#71717A]" />
             <span>{isRunning ? '回到底部看实时输出' : '回到底部'}</span>
           </button>
         )}
+
+        {/* Mobile Floating Action Bar while Composer is Auto-Hidden on Downward Scroll */}
+        {mobileComposerCollapsed && (
+          <div
+            data-testid="mobile-collapsed-composer-bar"
+            className="md:hidden absolute bottom-3 inset-x-3 z-20 flex items-center justify-between gap-2 pointer-events-none pb-safe"
+          >
+            <div className="pointer-events-auto">
+              {showJumpToBottom && (
+                <button
+                  type="button"
+                  onClick={() => scrollToBottom(!isRunning)}
+                  className="inline-flex items-center gap-1.5 h-9 px-3 rounded-full bg-[var(--surface-raised)] border border-[var(--line)] shadow-md text-xs font-medium text-[var(--ink-primary)] cursor-pointer transition active:scale-95"
+                >
+                  {isRunning && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--running)] animate-pulse" />
+                  )}
+                  <ArrowDown className="w-3.5 h-3.5 text-[var(--ink-muted)]" />
+                  <span>底部</span>
+                </button>
+              )}
+            </div>
+
+            <div className="pointer-events-auto flex items-center gap-1.5 ml-auto">
+              {isRunning && (
+                <button
+                  type="button"
+                  disabled={mobileAborting}
+                  onClick={async () => {
+                    if (mobileAborting) return;
+                    setMobileAborting(true);
+                    try {
+                      await onAbort();
+                    } finally {
+                      setMobileAborting(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 h-9 px-3 rounded-full bg-rose-50 border border-rose-200 text-rose-700 shadow-md text-xs font-medium cursor-pointer transition active:scale-95 disabled:opacity-50"
+                >
+                  {mobileAborting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Square className="w-3 h-3 fill-current" />
+                  )}
+                  <span>中止</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                data-testid="mobile-expand-composer-btn"
+                onClick={() =>
+                  handleExpandMobileComposer(
+                    !(
+                      !isRunning &&
+                      run.mode === 'plan' &&
+                      run.status === 'waiting_review' &&
+                      !hasComposerDraft
+                    )
+                  )
+                }
+                className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full shadow-lg text-xs font-medium cursor-pointer transition active:scale-95"
+                style={{
+                  backgroundColor: 'var(--primary)',
+                  color: 'var(--primary-on)',
+                }}
+              >
+                <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {hasComposerDraft
+                    ? '继续草稿'
+                    : isRunning
+                      ? '排队 / 插话'
+                      : run.mode === 'plan' && run.status === 'waiting_review'
+                        ? '确认方案 / 追问'
+                        : '追问 / 输入'}
+                </span>
+                {(hasComposerDraft || queuedFollowups.length > 0) && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                    style={{ backgroundColor: 'var(--accent)' }}
+                  />
+                )}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* Isolated Floating Composer */}
+      {/* Isolated Floating Composer (kept mounted across mobile scroll-hide so drafts never clear) */}
       <RunComposer
         run={run}
         worktreeExists={worktreeExists}
@@ -3033,6 +3270,10 @@ export const RunStreamPane = memo(function RunStreamPane({
         onAfterSend={handleAfterSend}
         onGoToDiff={onGoToDiff}
         onPreviewImage={setPreviewImg}
+        mobileCollapsed={mobileComposerCollapsed}
+        onFocusStateChange={handleComposerFocusState}
+        onDraftStateChange={setHasComposerDraft}
+        textareaRefExternal={composerTextareaRef}
       />
 
       {/* Portaled Image Lightbox for Tab 02 conversation, queue & composer images */}

@@ -5292,6 +5292,7 @@ export default function App() {
     >
       <TopBar
         sidebarMode={sidebarMode}
+        mobileHidden={mobilePane === 'workspace'}
         identity={identity}
         yunxiaoProfiles={yunxiaoProfiles}
         projects={projects}
@@ -5330,8 +5331,12 @@ export default function App() {
       {!onboardingDismissed &&
         identity &&
         (identity.mode === 'mock' || repos.length === 0 || !clis.some((c) => c.available)) && (
-          <div className="px-3 py-1.5 md:px-4 md:py-2 bg-[#FAFAFA] border-b border-[#E4E4E7] flex items-center justify-between gap-2 md:gap-3 flex-wrap text-xs shrink-0">
-            <div className="flex items-center gap-2 flex-wrap">
+          <div
+            className={`px-3 py-1.5 md:px-4 md:py-2 bg-[#FAFAFA] border-b border-[#E4E4E7] ${
+              mobilePane === 'workspace' ? 'hidden md:flex' : 'flex'
+            } items-center justify-between gap-2 md:gap-3 flex-nowrap overflow-x-auto no-scrollbar md:flex-wrap md:overflow-visible text-xs shrink-0 whitespace-nowrap`}
+          >
+            <div className="flex items-center gap-2 flex-nowrap md:flex-wrap shrink-0">
               <span className="inline-flex items-center gap-1.5 font-medium text-[#111113]">
                 <Sparkles className="w-3.5 h-3.5 text-[#2563EB]" />
                 <span>首次使用 3 步就绪：</span>

@@ -34,6 +34,11 @@ import type {
 } from '../types';
 import { ImageLightbox, type LightboxImageItem } from './LazyImageLightbox';
 import { MarkdownView, extractPreviewImagesFromMarkdown } from './MarkdownView';
+import { formatAvatarInitial } from '../utils/format';
+import {
+  createMobileScrollHideState,
+  stepMobileScrollHide,
+} from '../utils/mobileScrollHide';
 import {
   formatDateTime,
   formatItemTimestampsTooltip,
@@ -778,8 +783,8 @@ const CommentsSection = memo(function CommentsSection({
       >
         <div className="flex items-center justify-between gap-2 text-[11px] text-[#71717A]">
           <div className="flex items-center gap-1.5 min-w-0">
-            <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-[#EFF6FF] border border-[#BFDBFE] text-[10px] font-semibold text-[#2563EB] shrink-0">
-              {(c.authorName || '?').slice(-2)}
+            <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-[#EFF6FF] border border-[#BFDBFE] text-[11px] font-semibold leading-none whitespace-nowrap overflow-hidden select-none text-[#2563EB] shrink-0">
+              {formatAvatarInitial(c.authorName, '?')}
             </span>
             <span className="font-semibold text-[#111113] truncate">{c.authorName}</span>
             <span className="px-1.5 py-0.25 rounded bg-white border border-[#E4E4E7] text-[10px] text-[#71717A] shrink-0">
@@ -823,11 +828,11 @@ const CommentsSection = memo(function CommentsSection({
       {showConnector && (
         <span
           aria-hidden="true"
-          className="absolute left-[13px] top-7 bottom-0 w-px bg-[#E4E4E7]"
+          className="absolute left-[15.5px] top-7 bottom-0 w-px bg-[#E4E4E7]"
         />
       )}
-      <span className="relative z-10 inline-flex items-center justify-center w-6 h-6 rounded-full bg-[#F4F4F5] border border-[#E4E4E7] text-[10px] font-medium text-[#52525B] shrink-0 mt-0.5">
-        {(act.operatorName || '系').slice(-2)}
+      <span className="relative z-10 inline-flex items-center justify-center w-6 h-6 rounded-full bg-[#F4F4F5] border border-[#E4E4E7] text-[11px] font-medium leading-none whitespace-nowrap overflow-hidden select-none text-[#52525B] shrink-0 mt-0.5">
+        {formatAvatarInitial(act.operatorName, '系')}
       </span>
       <div className="min-w-0 flex-1 space-y-0.5">
         <div className="flex items-center gap-2 flex-wrap text-[11.5px]">
@@ -999,15 +1004,51 @@ export const TaskDetailPane = memo(function TaskDetailPane({
 }: TaskDetailPaneProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [showAllPresets, setShowAllPresets] = useState(false);
+  const [mobileFooterCollapsed, setMobileFooterCollapsed] = useState(false);
+  const rootContainerRef = useRef<HTMLDivElement>(null);
+  const mobileScrollHideRef = useRef(createMobileScrollHideState(false));
+  const programmaticScrollUntilRef = useRef(0);
 
   // Close narrow/mobile Command Deck drawer when switching workitems or leaving Tab 01
   useEffect(() => {
     setDrawerOpen(false);
+    mobileScrollHideRef.current = createMobileScrollHideState(false);
+    programmaticScrollUntilRef.current = 0;
+    setMobileFooterCollapsed(false);
   }, [detail.id]);
 
   useEffect(() => {
     if (!visible) setDrawerOpen(false);
   }, [visible]);
+
+  useEffect(() => {
+    if (drawerOpen && mobileFooterCollapsed) {
+      mobileScrollHideRef.current = createMobileScrollHideState(false);
+      setMobileFooterCollapsed(false);
+    }
+  }, [drawerOpen, mobileFooterCollapsed]);
+
+  // Keep auto-hide reset strictly aligned with the `@[900px]` workspace container breakpoint
+  useEffect(() => {
+    const syncNarrowBreakpoint = () => {
+      const width = rootContainerRef.current?.clientWidth || window.innerWidth;
+      if (width >= 900 && mobileScrollHideRef.current.collapsed) {
+        mobileScrollHideRef.current = createMobileScrollHideState(false);
+        setMobileFooterCollapsed(false);
+      }
+    };
+    const el = rootContainerRef.current;
+    let ro: ResizeObserver | null = null;
+    if (el && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(syncNarrowBreakpoint);
+      ro.observe(el);
+    }
+    window.addEventListener('resize', syncNarrowBreakpoint, { passive: true });
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', syncNarrowBreakpoint);
+    };
+  }, []);
 
   useEffect(() => {
     if (!drawerOpen) return;
@@ -1189,6 +1230,7 @@ export const TaskDetailPane = memo(function TaskDetailPane({
     requestAnimationFrame(() => {
       const el = scrollContainerRef.current;
       if (el && savedScrollTopRef.current > 0) {
+        programmaticScrollUntilRef.current = Date.now() + 200;
         el.scrollTop = savedScrollTopRef.current;
       }
     });
@@ -1371,17 +1413,43 @@ export const TaskDetailPane = memo(function TaskDetailPane({
     (notesDraft.trim() ? 1 : 0) + userImages.length + userAttachments.length;
 
   return (
-    <div className="relative flex-1 flex flex-col @[900px]:flex-row min-h-0 overflow-hidden">
+    <div
+      ref={rootContainerRef}
+      className="relative flex-1 flex flex-col @[900px]:flex-row min-h-0 overflow-hidden"
+    >
       {/* Left Primary Spec / Testcase Reading Surface (Full-height independent scroll) */}
       <div
         ref={scrollContainerRef}
+        onTouchStart={() => {
+          programmaticScrollUntilRef.current = 0;
+        }}
+        onWheel={() => {
+          programmaticScrollUntilRef.current = 0;
+        }}
         onScroll={(e) => {
           const el = e.currentTarget;
           if (el.clientHeight > 0) {
             savedScrollTopRef.current = el.scrollTop;
+            const containerWidth = rootContainerRef.current?.clientWidth || window.innerWidth;
+            const now = Date.now();
+            const res = stepMobileScrollHide(mobileScrollHideRef.current, {
+              scrollTop: el.scrollTop,
+              scrollHeight: el.scrollHeight,
+              clientHeight: el.clientHeight,
+              now,
+              isMobile: containerWidth < 900,
+              isFocused: drawerOpen,
+              programmatic: now < programmaticScrollUntilRef.current,
+            });
+            mobileScrollHideRef.current = res.next;
+            if (res.changed) {
+              setMobileFooterCollapsed(res.next.collapsed);
+            }
           }
         }}
-        className="flex-1 min-w-0 overflow-y-auto px-3.5 py-3.5 md:px-6 md:py-5"
+        className={`flex-1 min-w-0 overflow-y-auto px-3.5 py-3.5 md:px-6 md:py-5 ${
+          mobileFooterCollapsed ? 'pb-16 @[900px]:pb-5' : ''
+        }`}
         style={{ backgroundColor: 'var(--surface-editor)' }}
       >
         <div className="max-w-[920px] space-y-5 animate-panel-enter">
@@ -1396,7 +1464,10 @@ export const TaskDetailPane = memo(function TaskDetailPane({
             <div className="flex items-center gap-4">
               <button
                 type="button"
-                onClick={() => descAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                onClick={() => {
+                  programmaticScrollUntilRef.current = Date.now() + 800;
+                  descAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }}
                 className="hover:underline cursor-pointer"
                 style={{ color: 'var(--ink-primary)' }}
               >
@@ -1405,7 +1476,10 @@ export const TaskDetailPane = memo(function TaskDetailPane({
               {detail.attachments.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => attAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                  onClick={() => {
+                    programmaticScrollUntilRef.current = Date.now() + 800;
+                    attAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }}
                   className="hover:underline cursor-pointer inline-flex items-center gap-1"
                 >
                   <span>附件</span>
@@ -1417,7 +1491,10 @@ export const TaskDetailPane = memo(function TaskDetailPane({
               {!detail.isTestcase && (
                 <button
                   type="button"
-                  onClick={() => commentAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                  onClick={() => {
+                    programmaticScrollUntilRef.current = Date.now() + 800;
+                    commentAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }}
                   className="hover:underline cursor-pointer inline-flex items-center gap-1"
                 >
                   <span>{detail.isLocal && detail.comments.length === 0 ? '动态' : '动态与评论'}</span>
@@ -1919,37 +1996,73 @@ export const TaskDetailPane = memo(function TaskDetailPane({
         )}
       </aside>
 
-      {/* Narrow-Screen Bottom Summary Bar (<900px workspace width) */}
+      {/* Narrow-Screen Bottom Summary Bar (<900px workspace width; auto-hides on mobile downward scroll) */}
       {commandDeckFooter && (
-        <div
-          className="@[900px]:hidden shrink-0 px-3 @[560px]:px-4 py-2 @[560px]:py-0 @[560px]:h-12 flex flex-col @[560px]:flex-row @[560px]:items-center @[560px]:justify-between gap-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] @[560px]:pb-0"
-          style={{
-            backgroundColor: 'var(--surface-editor)',
-            borderTop: '1px solid var(--line)',
-          }}
-        >
-          <button
-            type="button"
-            onClick={() => setDrawerOpen(true)}
-            className="inline-flex items-center justify-between @[560px]:justify-start gap-2 text-[12px] font-medium cursor-pointer min-w-0 w-full @[560px]:w-auto"
-            style={{ color: 'var(--ink-primary)' }}
+        <>
+          <div
+            data-testid="mobile-detail-footer"
+            className={`@[900px]:hidden shrink-0 px-3 @[560px]:px-4 py-2 @[560px]:py-0 @[560px]:h-12 ${
+              mobileFooterCollapsed ? 'hidden' : 'flex'
+            } flex-col @[560px]:flex-row @[560px]:items-center @[560px]:justify-between gap-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] @[560px]:pb-0`}
+            style={{
+              backgroundColor: 'var(--surface-editor)',
+              borderTop: '1px solid var(--line)',
+            }}
           >
-            <span className="inline-flex items-center gap-2 min-w-0">
-              <PanelRightOpen className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
-              <span className="truncate">
-                {narrowSummaryLabel || 'AI 补充与启动配置'}
-                {supplementsTotal > 0 ? ` · 补充 +${supplementsTotal}` : ''}
-              </span>
-            </span>
-            <span
-              className="@[560px]:hidden text-[11px] font-medium shrink-0"
-              style={{ color: 'var(--accent)' }}
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(true)}
+              className="inline-flex items-center justify-between @[560px]:justify-start gap-2 text-[12px] font-medium cursor-pointer min-w-0 w-full @[560px]:w-auto"
+              style={{ color: 'var(--ink-primary)' }}
             >
-              展开配置
-            </span>
-          </button>
-          <div className="w-full @[560px]:w-auto shrink-0">{commandDeckFooter}</div>
-        </div>
+              <span className="inline-flex items-center gap-2 min-w-0">
+                <PanelRightOpen className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
+                <span className="truncate">
+                  {narrowSummaryLabel || 'AI 补充与启动配置'}
+                  {supplementsTotal > 0 ? ` · 补充 +${supplementsTotal}` : ''}
+                </span>
+              </span>
+              <span
+                className="@[560px]:hidden text-[11px] font-medium shrink-0"
+                style={{ color: 'var(--accent)' }}
+              >
+                展开配置
+              </span>
+            </button>
+            <div className="w-full @[560px]:w-auto shrink-0">{commandDeckFooter}</div>
+          </div>
+
+          {mobileFooterCollapsed && !drawerOpen && (
+            <div className="@[900px]:hidden absolute bottom-3 right-3 z-20 pb-safe pointer-events-none">
+              <button
+                type="button"
+                data-testid="mobile-detail-expand-bar-btn"
+                onClick={() => {
+                  mobileScrollHideRef.current = {
+                    ...createMobileScrollHideState(false),
+                    lockUntil: Date.now() + 400,
+                    initialized: true,
+                    lastScrollTop: scrollContainerRef.current?.scrollTop ?? 0,
+                  };
+                  setMobileFooterCollapsed(false);
+                }}
+                className="pointer-events-auto inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full shadow-lg text-xs font-medium cursor-pointer transition active:scale-95"
+                style={{
+                  backgroundColor: 'var(--primary)',
+                  color: 'var(--primary-on)',
+                }}
+              >
+                <PanelRightOpen className="w-3.5 h-3.5 shrink-0" />
+                <span>配置 / 启动</span>
+                {supplementsTotal > 0 && (
+                  <span className="px-1.5 py-0 rounded-full text-[10px] font-mono bg-white/20">
+                    +{supplementsTotal}
+                  </span>
+                )}
+              </button>
+            </div>
+          )}
+        </>
       )}
 
       {/* Extracted Document Preview Modal (portaled to body to escape scroll/transform ancestors) */}

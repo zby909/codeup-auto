@@ -441,10 +441,10 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
       </div>
 
       {/* Row 2 (36px): Object View Switcher Tabs + High-Signal Inline Meta + Session Picker */}
-      <div className="h-9 px-2.5 md:px-4 flex items-center justify-between gap-2 md:gap-3">
+      <div className="h-9 px-2.5 md:px-4 flex items-center justify-between gap-1.5 sm:gap-2 md:gap-3 overflow-hidden">
         <nav
           aria-label="工作区视图切换"
-          className="flex items-center gap-3 md:gap-4 h-full min-w-0 overflow-x-auto no-scrollbar select-none"
+          className="flex items-center gap-2 sm:gap-3 md:gap-4 h-full min-w-0 flex-1 overflow-x-auto no-scrollbar select-none"
         >
           {/* View 1: Task/Testcase Brief */}
           <button
@@ -491,14 +491,14 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
             <span>{detail.isTestcase ? '测试会话' : '执行会话'}</span>
             {isRunning ? (
               <span
-                className="inline-flex items-center gap-1 px-1.5 py-0 rounded text-[10.5px] font-medium"
+                className="inline-flex items-center gap-1 px-1 sm:px-1.5 py-0 rounded text-[10px] sm:text-[10.5px] font-medium"
                 style={{ backgroundColor: 'var(--running-soft)', color: 'var(--running)' }}
               >
                 <span
                   className="w-1.5 h-1.5 rounded-full animate-pulse"
                   style={{ backgroundColor: 'var(--running)' }}
                 />
-                <span>运行中</span>
+                <span className="hidden sm:inline">运行中</span>
               </span>
             ) : isFailed ? (
               <span
@@ -570,7 +570,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
         </nav>
 
         {/* Right: Visible High-Frequency Meta + Session Picker */}
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0 shrink-0">
           {/* Visible High-Signal Meta (Assignee, Verifier, Directory) */}
           <div
             className="hidden @2xl:flex items-center gap-2.5 min-w-0 text-[12px]"
@@ -619,7 +619,7 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
               <select
                 value={activeRunId || ''}
                 onChange={(e) => onSelectRunId(e.target.value)}
-                className="h-[26px] rounded-md px-1.5 sm:px-2 text-[11px] sm:text-[11.5px] font-mono max-w-[100px] sm:max-w-[144px] @4xl:max-w-[212px] truncate cursor-pointer wb-input"
+                className="h-[26px] rounded-md px-1 sm:px-2 text-[11px] sm:text-[11.5px] font-mono max-w-[74px] sm:max-w-[144px] @4xl:max-w-[212px] truncate cursor-pointer wb-input"
                 title="切换当前任务的独立运行会话"
               >
                 {taskRuns.map((r) => {
@@ -666,8 +666,9 @@ export const WorkspaceHeader = memo(function WorkspaceHeader({
               <button
                 type="button"
                 onClick={onOpenNewRunModal}
-                className="inline-flex h-[26px] items-center gap-1 px-2 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer btn-secondary"
+                className="inline-flex h-[26px] items-center gap-1 px-1.5 sm:px-2 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer btn-secondary"
                 title="新建独立 AI 会话（不影响当前会话）"
+                aria-label="新建独立 AI 会话"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span className="hidden @3xl:inline">新会话</span>

@@ -178,7 +178,7 @@ const PatchLinesView = memo(function PatchLinesView({
   const remaining = parsedLines.length - visibleLines.length;
 
   return (
-    <div className="font-mono text-[12.5px] leading-[21px] overflow-x-auto bg-[var(--surface-editor)]">
+    <div className="font-mono text-[11.5px] sm:text-[12.5px] leading-[19px] sm:leading-[21px] overflow-x-auto bg-[var(--surface-editor)]">
       <div className="min-w-max">
         {visibleLines.map((row, idx) => {
           let rowCls = 'text-[var(--ink-body)]';
@@ -201,16 +201,16 @@ const PatchLinesView = memo(function PatchLinesView({
           return (
             <div key={idx} className={`${rowCls} flex`}>
               <span
-                className={`w-10 shrink-0 select-none text-right pr-2 text-[10.5px] border-r tabular-nums ${gutterCls}`}
+                className={`w-7 sm:w-10 shrink-0 select-none text-right pr-1 sm:pr-2 text-[10px] sm:text-[10.5px] border-r tabular-nums ${gutterCls}`}
               >
                 {row.oldNum}
               </span>
               <span
-                className={`w-10 shrink-0 select-none text-right pr-2 text-[10.5px] border-r tabular-nums ${gutterCls}`}
+                className={`w-7 sm:w-10 shrink-0 select-none text-right pr-1 sm:pr-2 text-[10px] sm:text-[10.5px] border-r tabular-nums ${gutterCls}`}
               >
                 {row.newNum}
               </span>
-              <span className="px-3.5 whitespace-pre flex-1">{row.text || ' '}</span>
+              <span className="px-2 sm:px-3.5 whitespace-pre flex-1">{row.text || ' '}</span>
             </div>
           );
         })}
@@ -740,7 +740,7 @@ export const DiffViewerSection = memo(function DiffViewerSection({
     return createPortal(
       <div
         data-codeup-overlay="true"
-        className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] p-4 sm:p-6 flex items-center justify-center"
+        className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] p-0 sm:p-6 flex items-center justify-center"
         onMouseDown={(e) => {
           fullscreenBackdropDownRef.current = e.target === e.currentTarget;
         }}
@@ -755,7 +755,7 @@ export const DiffViewerSection = memo(function DiffViewerSection({
           role="dialog"
           aria-modal="true"
           aria-label="全屏 Diff 审阅"
-          className="w-full h-full max-w-[1640px] rounded-xl border border-[var(--line)] bg-[var(--surface-editor)] overflow-hidden flex flex-col shadow-2xl"
+          className="w-full h-full max-w-[1640px] rounded-none sm:rounded-xl border-0 sm:border border-[var(--line)] bg-[var(--surface-editor)] overflow-hidden flex flex-col shadow-2xl"
         >
           <div className="h-10 px-4 border-b border-[var(--line)] bg-[var(--surface-nav)] flex items-center justify-between gap-3 shrink-0">
             <div className="flex items-center gap-2.5 min-w-0">

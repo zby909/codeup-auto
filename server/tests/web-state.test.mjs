@@ -1780,3 +1780,126 @@ test('normalizeWindowsMarkdownLinkPaths normalizes drive, relative, UNC, parenth
   ].join('\n');
   assert.equal(normalizeWindowsMarkdownLinkPaths(preserved), preserved);
 });
+
+test('formatAvatarInitial produces a single non-wrapping avatar character for Chinese, Latin, and annotated display names', async () => {
+  const { formatAvatarInitial } = await tsImport('../../web/src/utils/format.ts', import.meta.url);
+  assert.equal(formatAvatarInitial('张宝艺'), '艺');
+  assert.equal(formatAvatarInitial('李四'), '四');
+  assert.equal(formatAvatarInitial('我'), '我');
+  assert.equal(formatAvatarInitial('系统'), '系');
+  assert.equal(formatAvatarInitial('Alex (演示模式)'), 'A');
+  assert.equal(formatAvatarInitial('john.doe（外部）'), 'J');
+  assert.equal(formatAvatarInitial('   ', 'U'), 'U');
+  assert.equal(formatAvatarInitial(undefined), '?');
+});
+
+test('stepMobileScrollHide auto-hides on mobile downward scroll, resists layout-resize & iOS overscroll bounce, and respects focus', async () => {
+  const { createMobileScrollHideState, stepMobileScrollHide } = await tsImport(
+    '../../web/src/utils/mobileScrollHide.ts',
+    import.meta.url
+  );
+  let state = createMobileScrollHideState(false);
+
+  // First sample initializes scrollTop without changing state
+  let r = stepMobileScrollHide(state, {
+    scrollTop: 0,
+    scrollHeight: 1600,
+    clientHeight: 500,
+    now: 1000,
+    isMobile: true,
+  });
+  state = r.next;
+  assert.equal(r.changed, false);
+  assert.equal(state.collapsed, false);
+
+  // Downward scroll past threshold (> 28px & scrollTop > 24) collapses composer
+  r = stepMobileScrollHide(state, {
+    scrollTop: 80,
+    scrollHeight: 1600,
+    clientHeight: 500,
+    now: 1100,
+    isMobile: true,
+  });
+  state = r.next;
+  assert.equal(r.changed, true);
+  assert.equal(state.collapsed, true);
+
+  // Immediate resize-induced scroll delta during 320ms cooldown MUST NOT flicker back open
+  r = stepMobileScrollHide(state, {
+    scrollTop: 20,
+    scrollHeight: 1600,
+    clientHeight: 680,
+    now: 1200,
+    isMobile: true,
+  });
+  state = r.next;
+  assert.equal(r.changed, false);
+  assert.equal(state.collapsed, true);
+
+  // iOS rubber-band overscroll past bottom (scrollTop > maxScrollTop) then bouncing back to maxScrollTop MUST NOT reopen
+  r = stepMobileScrollHide(state, {
+    scrollTop: 1000, // maxScrollTop = 920
+    scrollHeight: 1600,
+    clientHeight: 680,
+    now: 1600,
+    isMobile: true,
+  });
+  state = r.next;
+  r = stepMobileScrollHide(state, {
+    scrollTop: 920,
+    scrollHeight: 1600,
+    clientHeight: 680,
+    now: 1660,
+    isMobile: true,
+  });
+  state = r.next;
+  assert.equal(state.collapsed, true);
+
+  // Genuine upward scroll >= 36px after cooldown reveals composer
+  r = stepMobileScrollHide(state, {
+    scrollTop: 870,
+    scrollHeight: 1600,
+    clientHeight: 680,
+    now: 1700,
+    isMobile: true,
+  });
+  state = r.next;
+  assert.equal(r.changed, true);
+  assert.equal(state.collapsed, false);
+
+  // Focused input never collapses on scroll down
+  r = stepMobileScrollHide(state, {
+    scrollTop: 960,
+    scrollHeight: 1600,
+    clientHeight: 680,
+    now: 2200,
+    isMobile: true,
+    isFocused: true,
+  });
+  state = r.next;
+  assert.equal(state.collapsed, false);
+
+  // Programmatic scroll jump (e.g. tab restore / anchor scrollIntoView / older events load) never auto-hides
+  r = stepMobileScrollHide(state, {
+    scrollTop: 1200,
+    scrollHeight: 2000,
+    clientHeight: 680,
+    now: 2400,
+    isMobile: true,
+    programmatic: true,
+  });
+  state = r.next;
+  assert.equal(r.changed, false);
+  assert.equal(state.collapsed, false);
+
+  // Desktop viewport always forces collapsed = false
+  r = stepMobileScrollHide({ ...state, collapsed: true }, {
+    scrollTop: 400,
+    scrollHeight: 1600,
+    clientHeight: 680,
+    now: 2500,
+    isMobile: false,
+  });
+  assert.equal(r.changed, true);
+  assert.equal(r.next.collapsed, false);
+});

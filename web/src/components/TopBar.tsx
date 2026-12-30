@@ -23,9 +23,11 @@ import type {
   YunxiaoTestRepo,
 } from '../types';
 import type { SidebarMode } from './TesthubSidebar';
+import { formatAvatarInitial } from '../utils/format';
 
 interface TopBarProps {
   sidebarMode: SidebarMode;
+  mobileHidden?: boolean;
   identity: YunxiaoIdentity | null;
   yunxiaoProfiles: SafeYunxiaoProfile[];
   projects: YunxiaoProject[];
@@ -63,6 +65,7 @@ interface TopBarProps {
 
 export const TopBar = memo(function TopBar({
   sidebarMode,
+  mobileHidden = false,
   identity,
   yunxiaoProfiles,
   projects,
@@ -185,11 +188,13 @@ export const TopBar = memo(function TopBar({
     }
   };
 
-  const userInitial = identity?.user?.name?.trim().slice(-1) || 'U';
+  const userInitial = formatAvatarInitial(identity?.user?.name, 'U');
 
   return (
     <header
-      className="h-11 md:h-10 shrink-0 px-2.5 md:px-3 flex items-center justify-between gap-1.5 md:gap-3 relative z-30 select-none"
+      className={`h-11 md:h-10 shrink-0 px-2.5 md:px-3 ${
+        mobileHidden ? 'hidden md:flex' : 'flex'
+      } items-center justify-between gap-1.5 md:gap-3 relative z-30 select-none`}
       style={{
         backgroundColor: 'var(--surface-editor)',
         borderBottom: '1px solid var(--line)',
@@ -573,7 +578,7 @@ export const TopBar = memo(function TopBar({
               title={`${identity?.user?.name || activeProfile?.name || '云效连接'} · ${activeProfile ? `当前主体: ${activeProfile.name}` : `凭证来源: ${identity?.tokenSource || '未连接'}`}（点击切换或新增公司云效主体）`}
             >
               <span
-                className="w-5 h-5 rounded-md text-[10px] font-semibold flex items-center justify-center shrink-0"
+                className="w-5 h-5 rounded-md text-[10px] font-semibold leading-none whitespace-nowrap overflow-hidden flex items-center justify-center shrink-0"
                 style={{
                   backgroundColor: 'var(--accent-soft)',
                   border: '1px solid var(--accent-border)',

@@ -42,3 +42,24 @@ export function parseJsonMeta(raw?: string): Record<string, unknown> {
     return {};
   }
 }
+
+/**
+ * Extract a single crisp avatar character that never wraps or overflows a compact circular badge.
+ * - Strips trailing parenthetical labels like "Alex (演示模式)" -> "A"
+ * - Keeps idiomatic single CJK character ("张宝艺" -> "艺", "系统" -> "系", "我" -> "我")
+ * - Uses uppercased first letter/digit for Latin names
+ */
+export function formatAvatarInitial(name?: string | null, fallback = '?'): string {
+  const cleaned = String(name || '')
+    .replace(/\s*[（(][^）)]*[）)]\s*$/g, '')
+    .trim();
+  if (!cleaned) return fallback;
+  if (cleaned === '系统') return '系';
+  const cjkMatches = cleaned.match(/[\u3400-\u9fff]/g);
+  if (cjkMatches && cjkMatches.length > 0) {
+    return cjkMatches[cjkMatches.length - 1];
+  }
+  const latin = cleaned.match(/[A-Za-z0-9]/);
+  if (latin) return latin[0].toUpperCase();
+  return Array.from(cleaned)[0] || fallback;
+}
