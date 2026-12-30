@@ -20,7 +20,10 @@ interface UpdateModalProps {
   updateInfo: UpdateCheckResult | null;
   updateJob: UpdateJobState | null;
   activeRunCount: number;
-  onUpdateState: (info: UpdateCheckResult | null, job: UpdateJobState | null) => void;
+  onCheckUpdates: (
+    force: boolean
+  ) => Promise<{ update: UpdateCheckResult; job: UpdateJobState; committed: boolean } | null>;
+  onUpdateJobState: (job: UpdateJobState) => void;
   onClose: () => void;
 }
 
@@ -57,7 +60,8 @@ export function UpdateModal({
   updateInfo,
   updateJob,
   activeRunCount,
-  onUpdateState,
+  onCheckUpdates,
+  onUpdateJobState,
   onClose,
 }: UpdateModalProps) {
   const [checking, setChecking] = useState(false);
@@ -66,10 +70,24 @@ export function UpdateModal({
   const [reconnectTimedOut, setReconnectTimedOut] = useState(false);
   const [localError, setLocalError] = useState('');
   const logEndRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  const checkOpIdRef = useRef(0);
+  openRef.current = open;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      checkOpIdRef.current += 1;
+    };
+  }, []);
 
   const isBusy =
     !reconnectTimedOut &&
     (starting || Boolean(updateJob && BUSY_PHASES.includes(updateJob.phase)) || reconnecting);
+  const awaitingManualRestart = Boolean(
+    updateJob?.phase === 'completed' && updateJob?.needsManualRestart
+  );
 
   // Escape to close when not mid-update
   useEffect(() => {
@@ -85,28 +103,32 @@ export function UpdateModal({
     return () => window.removeEventListener('keydown', onKey, true);
   }, [open, isBusy, onClose]);
 
-  // Refresh check when opened if not busy
+  // Refresh check when opened if not busy (sequenced via shared coordinator in App)
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      checkOpIdRef.current += 1;
+      setChecking(false);
+      return;
+    }
     setLocalError('');
-    if (isBusy) return;
+    if (isBusy || updateJobRef.current?.phase === 'completed') return;
     let cancelled = false;
+    const opId = ++checkOpIdRef.current;
     setChecking(true);
-    void api
-      .checkUpdates(false)
-      .then((res) => {
-        if (!cancelled) onUpdateState(res.update, res.job);
-      })
+    void onCheckUpdates(false)
       .catch((e) => {
-        if (!cancelled) setLocalError(e instanceof Error ? e.message : String(e));
+        if (!cancelled && mountedRef.current && openRef.current && checkOpIdRef.current === opId) {
+          setLocalError(e instanceof Error ? e.message : String(e));
+        }
       })
       .finally(() => {
-        if (!cancelled) setChecking(false);
+        if (!cancelled && mountedRef.current && checkOpIdRef.current === opId) setChecking(false);
       });
     return () => {
       cancelled = true;
+      checkOpIdRef.current += 1;
     };
-  }, [open]);
+  }, [open, onCheckUpdates]);
 
   const sawServerDownRef = useRef(false);
   const initialServerPidRef = useRef<number | null>(null);
@@ -141,20 +163,26 @@ export function UpdateModal({
     };
   }, [open]);
 
-  // Refresh version metadata once manual-restart update transitions to completed (not cancelled by phase change)
+  // Refresh version metadata once manual-restart update transitions to completed (unified with checking/checkOpIdRef)
   useEffect(() => {
     if (!open || updateJob?.phase !== 'completed') return;
     let cancelled = false;
-    void api
-      .checkUpdates(true)
-      .then((c) => {
-        if (!cancelled) onUpdateState(c.update, updateJobRef.current);
+    const opId = ++checkOpIdRef.current;
+    setChecking(true);
+    void onCheckUpdates(true)
+      .catch(() => {
+        // Keep completed banner intact if post-build metadata refresh fails transiently
       })
-      .catch(() => {});
+      .finally(() => {
+        if (!cancelled && mountedRef.current && checkOpIdRef.current === opId) {
+          setChecking(false);
+        }
+      });
     return () => {
       cancelled = true;
+      checkOpIdRef.current += 1;
     };
-  }, [open, updateJob?.phase, onUpdateState]);
+  }, [open, updateJob?.phase, onCheckUpdates]);
 
   // Poll update status while job is running; once restarting or server drops, wait for real server restart & reload
   const isPollingPhase =
@@ -254,7 +282,7 @@ export function UpdateModal({
               return;
             }
           }
-          onUpdateState(updateInfoRef.current, res.job);
+          onUpdateJobState(res.job);
           if (res.job.phase === 'completed' || res.job.phase === 'failed') {
             sawServerDownRef.current = false;
             setReconnecting(false);
@@ -277,7 +305,7 @@ export function UpdateModal({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [open, isPollingPhase, onUpdateState]);
+  }, [open, isPollingPhase, onUpdateJobState]);
 
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ block: 'nearest' });
@@ -287,20 +315,24 @@ export function UpdateModal({
 
   const handleForceCheck = async () => {
     if (checking || isBusy) return;
+    const opId = ++checkOpIdRef.current;
     setChecking(true);
     setLocalError('');
     try {
-      const res = await api.checkUpdates(true);
-      onUpdateState(res.update, res.job);
+      await onCheckUpdates(true);
     } catch (e) {
-      setLocalError(e instanceof Error ? e.message : String(e));
+      if (mountedRef.current && openRef.current && checkOpIdRef.current === opId) {
+        setLocalError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setChecking(false);
+      if (mountedRef.current && checkOpIdRef.current === opId) {
+        setChecking(false);
+      }
     }
   };
 
   const handleApply = async () => {
-    if (starting || isBusy || activeRunCount > 0) return;
+    if (checking || starting || isBusy || awaitingManualRestart || activeRunCount > 0) return;
     const wasTimedOut = reconnectTimedOut;
     setStarting(true);
     setLocalError('');
@@ -315,14 +347,18 @@ export function UpdateModal({
         }
       }
       const res = await api.applyUpdate();
-      onUpdateState(updateInfo, res.job);
+      onUpdateJobState(res.job);
     } catch (e) {
       if (wasTimedOut && updateJobRef.current && BUSY_PHASES.includes(updateJobRef.current.phase)) {
         setReconnectTimedOut(true);
       }
-      setLocalError(e instanceof Error ? e.message : String(e));
+      if (mountedRef.current) {
+        setLocalError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setStarting(false);
+      if (mountedRef.current) {
+        setStarting(false);
+      }
     }
   };
 
@@ -609,8 +645,10 @@ export function UpdateModal({
                 !updateInfo?.configured ||
                 Boolean(updateInfo.error) ||
                 Boolean(updateInfo.isDowngradeTarget) ||
+                checking ||
                 starting ||
                 isBusy ||
+                awaitingManualRestart ||
                 activeRunCount > 0 ||
                 !updateInfo.hasUpdate
               }
@@ -625,8 +663,10 @@ export function UpdateModal({
               <span>
                 {isBusy
                   ? '更新进行中...'
-                  : updateInfo?.hasUpdate
-                    ? '一键更新并重启'
+                  : awaitingManualRestart
+                    ? '请先重启服务'
+                    : updateInfo?.hasUpdate
+                      ? '一键更新并重启'
                     : '已是最新版本'}
               </span>
             </button>

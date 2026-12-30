@@ -547,8 +547,9 @@ export const TopBar = memo(function TopBar({
         {(hasUpdate || updateBusy) && (
           <button
             type="button"
+            data-testid="topbar-update-btn"
             onClick={onOpenUpdateModal}
-            className="inline-flex h-7 items-center gap-1.5 px-1 sm:px-2 rounded-md text-[12px] font-medium transition cursor-pointer"
+            className="relative inline-flex h-7 items-center gap-1.5 px-1 sm:px-2 rounded-md text-[12px] font-medium transition cursor-pointer"
             style={{
               backgroundColor: 'var(--accent-soft)',
               color: 'var(--accent)',
@@ -560,8 +561,22 @@ export const TopBar = memo(function TopBar({
                 : `发现新版本${updateLatestVersion ? ` v${updateLatestVersion}` : ''}，点击查看更新内容并一键升级`
             }
           >
-            <ArrowUpCircle className={`w-3.5 h-3.5 ${updateBusy ? 'animate-pulse' : ''}`} />
-            <span className="hidden lg:inline">{updateBusy ? '更新中...' : '更新'}</span>
+            <span className="relative inline-flex shrink-0">
+              <ArrowUpCircle className={`w-3.5 h-3.5 ${updateBusy ? 'animate-pulse' : ''}`} />
+              {hasUpdate && !updateBusy && (
+                <span
+                  className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full animate-pulse"
+                  style={{ backgroundColor: 'var(--accent)' }}
+                />
+              )}
+            </span>
+            <span className="hidden lg:inline">
+              {updateBusy
+                ? '更新中...'
+                : updateLatestVersion
+                  ? `更新 v${updateLatestVersion.replace(/^v/i, '')}`
+                  : '更新'}
+            </span>
           </button>
         )}
 

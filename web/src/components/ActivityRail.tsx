@@ -220,6 +220,7 @@ interface MobileBottomNavProps {
   activeRunCount: number;
   waitingReviewCount: number;
   needsSetupDot: boolean;
+  hasUpdate?: boolean;
   onSelectMode: (mode: SidebarMode) => void;
   onOpenRunsDrawer: () => void;
   onOpenSettings: () => void;
@@ -230,6 +231,7 @@ export const MobileBottomNav = memo(function MobileBottomNav({
   activeRunCount,
   waitingReviewCount,
   needsSetupDot,
+  hasUpdate = false,
   onSelectMode,
   onOpenRunsDrawer,
   onOpenSettings,
@@ -313,10 +315,12 @@ export const MobileBottomNav = memo(function MobileBottomNav({
       >
         <span className="relative inline-flex">
           <Settings className="w-[18px] h-[18px]" />
-          {needsSetupDot && (
+          {(hasUpdate || needsSetupDot) && (
             <span
-              className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full"
-              style={{ backgroundColor: 'var(--warning)' }}
+              className={`absolute -top-0.5 -right-1 w-2 h-2 rounded-full ${
+                hasUpdate ? 'animate-pulse' : ''
+              }`}
+              style={{ backgroundColor: hasUpdate ? 'var(--accent)' : 'var(--warning)' }}
             />
           )}
         </span>

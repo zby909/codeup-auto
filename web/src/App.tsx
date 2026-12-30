@@ -24,6 +24,7 @@ import { TaskDetailPane } from './components/TaskDetailPane';
 import { TaskSidebar } from './components/TaskSidebar';
 import type { SidebarMode } from './components/TesthubSidebar';
 import { TopBar } from './components/TopBar';
+import { UpdateNoticeToast } from './components/UpdateNoticeToast';
 import { WorkspaceHeader } from './components/WorkspaceHeader';
 import { contiguousWindowEnd, mergeEventsBySeq } from './utils/runEvents';
 import {
@@ -41,6 +42,21 @@ import {
   observeRunStatusTransition,
   type RunNotificationPayload,
 } from './utils/runNotification';
+import {
+  createUpdateCheckCoordinator,
+  DESKTOP_NOTIFICATIONS_STORAGE,
+  detectUpgradedVersion,
+  DISMISSED_UPDATE_KEY_STORAGE,
+  getUpdateNotificationKey,
+  isUpdateJobBusy,
+  LAST_SEEN_VERSION_STORAGE,
+  resolveNotificationStorageSync,
+  shouldShowUpdateBanner,
+  startBusyUpdateRecoveryPolling,
+  tryDispatchUpdateDesktopNotification,
+  UPDATE_POLL_INTERVAL_MS,
+  type UpdateCheckCoordinator,
+} from './utils/updateNotification';
 import {
   createEpochSingleFlight,
   createServerInstanceTracker,
@@ -773,8 +789,20 @@ export default function App() {
   const [helpOpen, setHelpOpen] = useState(false);
   const [helpSection, setHelpSection] = useState<HelpGuideSection>('quickstart');
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const updateModalOpenRef = useRef(updateModalOpen);
+  updateModalOpenRef.current = updateModalOpen;
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateJob, setUpdateJob] = useState<UpdateJobState | null>(null);
+  const [dismissedUpdateKey, setDismissedUpdateKey] = useState<string>(() => {
+    try {
+      return localStorage.getItem(DISMISSED_UPDATE_KEY_STORAGE) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [sessionDismissedUpdateKey, setSessionDismissedUpdateKey] = useState('');
+  const updateCoordinatorRef = useRef<UpdateCheckCoordinator | null>(null);
+  const upgradedVersionNotifiedRef = useRef(false);
   const [localTaskEditor, setLocalTaskEditor] = useState<'create' | WorkitemDetail | null>(null);
   const localTaskEditorRef = useRef(localTaskEditor);
   localTaskEditorRef.current = localTaskEditor;
@@ -798,7 +826,7 @@ export default function App() {
   const [onboardingDismissed, setOnboardingDismissed] = useState(() =>
     readStoredBool('codeup_onboardingDismissed', false)
   );
-  hasOpenOverlayRef.current =
+  const hasOpenOverlay =
     settingsOpen ||
     helpOpen ||
     updateModalOpen ||
@@ -806,6 +834,7 @@ export default function App() {
     runsDrawerOpen ||
     newRunModalOpen ||
     bugModalState.open;
+  hasOpenOverlayRef.current = hasOpenOverlay;
 
   // Keep refs to latest settings/repos/filters for clean hydration & stable callbacks
   const identityScopeRef = useRef('');
@@ -5228,42 +5257,260 @@ export default function App() {
     handleOpenHelp('quickstart');
   }, [handleOpenHelp]);
   const onTopBarOpenUpdateModal = useCallback(() => setUpdateModalOpen(true), []);
-  const handleUpdateState = useCallback(
-    (info: UpdateCheckResult | null, job: UpdateJobState | null) => {
-      if (info !== undefined) setUpdateInfo(info);
-      if (job !== undefined) setUpdateJob(job);
+
+  const isUpdateBusy = isUpdateJobBusy(updateJob);
+  const isUpdateBusyRef = useRef(isUpdateBusy);
+  isUpdateBusyRef.current = isUpdateBusy;
+
+  const processUpdateNotificationEffects = useCallback(
+    (
+      info: UpdateCheckResult | null | undefined,
+      job: UpdateJobState | null | undefined,
+      allowDesktopNotify: boolean
+    ) => {
+      if (!info) return;
+
+      // 1. One-time celebratory toast when the running app genuinely reloads onto a strictly newer version
+      if (!upgradedVersionNotifiedRef.current) {
+        try {
+          const prevStored = localStorage.getItem(LAST_SEEN_VERSION_STORAGE) || '';
+          const { upgraded, shouldPersist, completedCheck, nextStoredVersion } =
+            detectUpgradedVersion(info, job, prevStored);
+          if (shouldPersist && nextStoredVersion) {
+            localStorage.setItem(LAST_SEEN_VERSION_STORAGE, nextStoredVersion);
+          }
+          if (completedCheck) {
+            upgradedVersionNotifiedRef.current = true;
+          }
+          if (upgraded && nextStoredVersion) {
+            showNotifToast('ok', `工作台已更新至 v${nextStoredVersion}`, 5500);
+          }
+        } catch {
+          // Do not consume one-shot check flag on transient storage errors
+        }
+      }
+
+      // 2. Cross-tab serialized, bounded-history OS desktop notification
+      const permission: NotificationPermission | 'unsupported' =
+        typeof Notification === 'undefined' ? 'unsupported' : Notification.permission;
+      let storage: Storage | null = null;
+      try {
+        storage = window.localStorage;
+      } catch {
+        storage = null;
+      }
+      const locks =
+        typeof navigator !== 'undefined' && 'locks' in navigator
+          ? (navigator.locks as unknown as {
+              request: <T>(
+                name: string,
+                options: { ifAvailable?: boolean },
+                callback: (lock: unknown | null) => Promise<T> | T
+              ) => Promise<T>;
+            })
+          : null;
+      void tryDispatchUpdateDesktopNotification({
+        info,
+        job,
+        allowDesktopNotify,
+        isModalOpen: updateModalOpenRef.current,
+        notificationsEnabled: notificationsEnabledRef.current,
+        permission,
+        storage,
+        locks,
+        createNotification: (payload) => {
+          const notif = new Notification(payload.title, {
+            body: payload.body,
+            tag: payload.tag,
+          });
+          notif.onclick = () => {
+            try {
+              window.focus();
+            } catch {
+              // ignore
+            }
+            setUpdateModalOpen(true);
+            notif.close();
+          };
+        },
+      });
     },
-    []
+    [showNotifToast]
   );
+
+  const processUpdateNotificationEffectsRef = useRef(processUpdateNotificationEffects);
+  processUpdateNotificationEffectsRef.current = processUpdateNotificationEffects;
+
+  const handleUpdateJobState = useCallback((job: UpdateJobState) => {
+    const coord = updateCoordinatorRef.current;
+    if (coord) {
+      coord.noteExternalJobState(job);
+    } else {
+      isUpdateBusyRef.current = isUpdateJobBusy(job);
+      setUpdateJob(job);
+    }
+  }, []);
+
+  const handleModalCheckUpdates = useCallback(async (force: boolean) => {
+    const coord = updateCoordinatorRef.current;
+    if (!coord) return null;
+    return coord.runCheck({
+      force,
+      bypassCooldown: true,
+      allowDesktopNotify: false,
+      skipIfBusy: false,
+      isBusy: isUpdateBusyRef.current,
+    });
+  }, []);
+
   const onTopBarOpenNewLocalTask = useCallback(() => setLocalTaskEditor('create'), []);
 
-  // Quiet background update check 2.5s after initial mount (non-blocking)
+  // Unified update check coordinator created inside the mount effect (React 18 StrictMode-safe):
+  // - 2.5s after mount, every 30m while visible, and on tab wake-up (15m success / 60s error cooldown)
+  // - Sequences background checks, manual UpdateModal checks, and external `/apply` & `/status` job updates
+  // - Decoupled from transient `isUpdateBusy` effect cleanups (P1-01)
+  // - Synchronizes cross-tab storage (dismissed version, desktop notification toggle, localStorage.clear)
   useEffect(() => {
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      void api
-        .checkUpdates(false)
-        .then((res) => {
-          if (cancelled) return;
-          setUpdateInfo(res.update);
-          setUpdateJob(res.job);
+    const coord = createUpdateCheckCoordinator({
+      fetchCheck: (force) => api.checkUpdates(force),
+      onCommit: ({ update, job, allowDesktopNotify }) => {
+        isUpdateBusyRef.current = isUpdateJobBusy(job);
+        setUpdateInfo(update);
+        setUpdateJob(job);
+        processUpdateNotificationEffectsRef.current(update, job, allowDesktopNotify);
+      },
+      onJobState: (job) => {
+        isUpdateBusyRef.current = isUpdateJobBusy(job);
+        setUpdateJob(job);
+      },
+    });
+    updateCoordinatorRef.current = coord;
+
+    const runBgCheck = (bypassCooldown = false) => {
+      void coord
+        .runCheck({
+          force: false,
+          bypassCooldown,
+          allowDesktopNotify: true,
+          skipIfBusy: true,
+          isBusy: isUpdateBusyRef.current,
         })
         .catch(() => {
           // ignore offline / unconfigured update check errors
         });
-    }, 2500);
+    };
+
+    const initTimer = window.setTimeout(() => runBgCheck(true), 2500);
+    const pollTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        runBgCheck(false);
+      }
+    }, UPDATE_POLL_INTERVAL_MS);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        runBgCheck(false);
+      }
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (
+        e.key !== null &&
+        e.key !== DISMISSED_UPDATE_KEY_STORAGE &&
+        e.key !== DESKTOP_NOTIFICATIONS_STORAGE
+      ) {
+        return;
+      }
+      const perm: NotificationPermission | 'unsupported' =
+        typeof Notification === 'undefined' ? 'unsupported' : Notification.permission;
+      const patch = resolveNotificationStorageSync(e.key, e.newValue, perm);
+      if (patch.dismissedUpdateKey !== undefined) {
+        setDismissedUpdateKey(patch.dismissedUpdateKey);
+      }
+      if (patch.notificationsEnabled !== undefined) {
+        setNotificationsEnabled(patch.notificationsEnabled);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('storage', onStorage);
     return () => {
-      cancelled = true;
-      clearTimeout(timer);
+      window.clearTimeout(initTimer);
+      window.clearInterval(pollTimer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('storage', onStorage);
+      coord.dispose();
+      if (updateCoordinatorRef.current === coord) {
+        updateCoordinatorRef.current = null;
+      }
     };
   }, []);
 
-  const isUpdateBusy = Boolean(
-    updateJob &&
-      ['checking', 'downloading', 'applying', 'installing', 'building', 'restarting'].includes(
-        updateJob.phase
-      )
+  // P1-01: When another tab starts an update and this tab observes a busy job without UpdateModal open,
+  // poll lightweight `/api/updater/status` until the job settles; exiting busy mode hands off the fresh
+  // `recovery: true` check to the mount-scoped `updateCoordinatorRef` so this effect's cleanup NEVER cancels it.
+  useEffect(() => {
+    if (!isUpdateBusy || updateModalOpen) return;
+    const coord = updateCoordinatorRef.current;
+    if (!coord) return;
+    const poller = startBusyUpdateRecoveryPolling({
+      coordinator: coord,
+      fetchStatus: () => api.getUpdateStatus(),
+      isVisible: () => document.visibilityState === 'visible',
+    });
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        void poller.pollOnce();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      poller.cleanup();
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [isUpdateBusy, updateModalOpen]);
+
+  const currentUpdateKey = useMemo(() => getUpdateNotificationKey(updateInfo), [updateInfo]);
+  const hasActionableUpdate = Boolean(currentUpdateKey);
+  const showUpdateNotice = useMemo(
+    () =>
+      shouldShowUpdateBanner({
+        info: updateInfo,
+        dismissedKey: dismissedUpdateKey,
+        sessionDismissedKey: sessionDismissedUpdateKey,
+        modalOpen: hasOpenOverlay || Boolean(notifToast),
+        isUpdateBusy,
+      }),
+    [
+      updateInfo,
+      dismissedUpdateKey,
+      sessionDismissedUpdateKey,
+      hasOpenOverlay,
+      notifToast,
+      isUpdateBusy,
+    ]
   );
+
+  const handleOpenUpdateFromNotice = useCallback(() => {
+    if (currentUpdateKey) {
+      setSessionDismissedUpdateKey(currentUpdateKey);
+    }
+    setUpdateModalOpen(true);
+  }, [currentUpdateKey]);
+
+  const handleSnoozeUpdateNotice = useCallback(() => {
+    if (currentUpdateKey) {
+      setSessionDismissedUpdateKey(currentUpdateKey);
+    }
+  }, [currentUpdateKey]);
+
+  const handleDismissUpdateVersion = useCallback(() => {
+    if (!currentUpdateKey) return;
+    setDismissedUpdateKey(currentUpdateKey);
+    setSessionDismissedUpdateKey(currentUpdateKey);
+    try {
+      localStorage.setItem(DISMISSED_UPDATE_KEY_STORAGE, currentUpdateKey);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [currentUpdateKey]);
 
   const busyTaskIds = useMemo(() => [...updatingStatusIds, ...deletingTaskIds], [updatingStatusIds, deletingTaskIds]);
   const selectSidebarTask = useCallback((id: string) => {
@@ -5309,7 +5556,7 @@ export default function App() {
         repoCount={repos.length}
         notificationsEnabled={notificationsEnabled}
         notificationSupported={notificationSupported}
-        hasUpdate={Boolean(updateInfo?.hasUpdate)}
+        hasUpdate={hasActionableUpdate}
         updateBusy={isUpdateBusy}
         updateLatestVersion={updateInfo?.latestVersion}
         isDark={isDark}
@@ -6051,6 +6298,7 @@ export default function App() {
           activeRunCount={globalRunningIds.length}
           waitingReviewCount={waitingReviewCount}
           needsSetupDot={needsSetupDot}
+          hasUpdate={hasActionableUpdate}
           onSelectMode={selectMobileMode}
           onOpenRunsDrawer={onTopBarOpenRunsDrawer}
           onOpenSettings={openMobileSettings}
@@ -6083,7 +6331,7 @@ export default function App() {
           modelsCatalog={modelsCatalog}
           repos={repos}
           themeMode={themeMode}
-          hasUpdate={Boolean(updateInfo?.hasUpdate)}
+          hasUpdate={hasActionableUpdate}
           onChangeThemeMode={setThemeMode}
           onOpenHelp={handleOpenHelpFromSettings}
           onOpenUpdateModal={handleOpenUpdateFromSettings}
@@ -6101,7 +6349,8 @@ export default function App() {
         updateInfo={updateInfo}
         updateJob={updateJob}
         activeRunCount={globalRunningIds.length}
-        onUpdateState={handleUpdateState}
+        onCheckUpdates={handleModalCheckUpdates}
+        onUpdateJobState={handleUpdateJobState}
         onClose={handleCloseUpdateModal}
       />
       </Suspense>}
@@ -6169,28 +6418,42 @@ export default function App() {
       </Suspense>}
 
       {notifToast && (
-        <div
-          className={`fixed top-12 sm:top-14 left-3 right-3 sm:left-auto sm:right-4 z-50 sm:max-w-md rounded-lg border px-3.5 py-2.5 text-xs shadow-lg flex items-start gap-2.5 animate-panel-enter ${
-            notifToast.tone === 'warn'
-              ? 'border-amber-300 bg-amber-50 text-amber-900'
-              : notifToast.tone === 'info'
-                ? 'border-[var(--line)] bg-[var(--surface-raised)] text-[var(--ink-primary)]'
-                : 'border-emerald-200 bg-emerald-50 text-emerald-800'
-          }`}
-          role="status"
-        >
-          {notifToast.loading && (
-            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 mt-0.5 text-[var(--accent)]" />
-          )}
-          <span className="leading-relaxed">{notifToast.text}</span>
-          <button
-            type="button"
-            onClick={clearNotifToast}
-            className="p-0.5 rounded opacity-70 hover:opacity-100 cursor-pointer shrink-0"
-            aria-label="关闭提示"
+        <div className="fixed top-12 sm:top-14 left-3 right-3 sm:left-auto sm:right-4 z-[60] sm:w-[360px] max-h-[calc(100dvh-4rem)] overflow-y-auto pointer-events-none">
+          <div
+            className={`pointer-events-auto rounded-lg border px-3.5 py-2.5 text-xs shadow-lg flex items-start gap-2.5 animate-panel-enter ${
+              notifToast.tone === 'warn'
+                ? 'border-amber-300 bg-amber-50 text-amber-900'
+                : notifToast.tone === 'info'
+                  ? 'border-[var(--line)] bg-[var(--surface-raised)] text-[var(--ink-primary)]'
+                  : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+            }`}
+            role="status"
           >
-            <X className="w-3.5 h-3.5" />
-          </button>
+            {notifToast.loading && (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 mt-0.5 text-[var(--accent)]" />
+            )}
+            <span className="leading-relaxed flex-1">{notifToast.text}</span>
+            <button
+              type="button"
+              onClick={clearNotifToast}
+              className="p-0.5 rounded opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+              aria-label="关闭提示"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Update Notice sits at z-[25] (below TopBar z-30 popovers & z-50 modals) and yields to overlays/toasts */}
+      {showUpdateNotice && updateInfo && (
+        <div className="fixed top-12 sm:top-14 left-3 right-3 sm:left-auto sm:right-4 z-[25] sm:w-[360px] max-h-[calc(100dvh-4rem)] overflow-y-auto pointer-events-none">
+          <UpdateNoticeToast
+            updateInfo={updateInfo}
+            onOpenUpdateModal={handleOpenUpdateFromNotice}
+            onSnooze={handleSnoozeUpdateNotice}
+            onDismissVersion={handleDismissUpdateVersion}
+          />
         </div>
       )}
     </div>

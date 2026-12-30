@@ -1903,3 +1903,708 @@ test('stepMobileScrollHide auto-hides on mobile downward scroll, resists layout-
   assert.equal(r.changed, true);
   assert.equal(r.next.collapsed, false);
 });
+
+test('updateNotification helpers handle strict SemVer, release dedupe keys, snooze/dismiss gating, cross-tab desktop locks, storage sync, safe post-upgrade detection, and coordinator sequencing', async () => {
+  const {
+    buildUpdateDesktopNotification,
+    compareSemverStrict,
+    createUpdateCheckCoordinator,
+    DESKTOP_NOTIFICATIONS_STORAGE,
+    detectUpgradedVersion,
+    DISMISSED_UPDATE_KEY_STORAGE,
+    getUpdateNotificationKey,
+    hasNotifiedUpdateKey,
+    isUpdateJobBusy,
+    MAX_NOTIFIED_UPDATE_KEYS,
+    readNotifiedUpdateKeys,
+    recordNotifiedUpdateKey,
+    resolveNotificationStorageSync,
+    shouldShowUpdateBanner,
+    startBusyUpdateRecoveryPolling,
+    tryDispatchUpdateDesktopNotification,
+    UPDATE_ERROR_COOLDOWN_MS,
+  } = await tsImport('../../web/src/utils/updateNotification.ts', import.meta.url);
+
+  // P2-02: Strict SemVer 2.0.0 alignment (numeric prerelease idents & malformed rejection, single v prefix only)
+  assert.equal(compareSemverStrict('0.6.16', '0.6.15'), 1);
+  assert.equal(compareSemverStrict('v0.6.15', '0.6.15'), 0);
+  assert.equal(compareSemverStrict('vv0.6.16', '0.6.15'), null);
+  assert.equal(compareSemverStrict('0.6.15', '0.6.15-beta.1'), 1);
+  assert.equal(compareSemverStrict('0.6.16-beta.10', '0.6.16-beta.2'), 1);
+  assert.equal(compareSemverStrict('0.6.16-beta.2', '0.6.16-beta.10'), -1);
+  assert.equal(compareSemverStrict('0.6.16invalid', '0.6.15'), null);
+  assert.equal(compareSemverStrict('0.6.14', '0.6.15'), -1);
+
+  const baseInfo = {
+    configured: true,
+    githubRepo: 'zby909/codeup-auto',
+    branch: 'main',
+    repoUrl: 'https://github.com/zby909/codeup-auto',
+    releasesUrl: 'https://github.com/zby909/codeup-auto/releases',
+    installMode: 'archive',
+    canAutoRestart: true,
+    prebuiltReady: true,
+    prebuiltUrl: '',
+    prebuiltSha256: '',
+    prebuiltSizeBytes: 0,
+    currentVersion: '0.6.15',
+    currentCommit: 'aaaaaaa',
+    currentCommitShort: 'aaaaaaa',
+    latestVersion: '0.6.16',
+    latestCommit: 'bbbbbbb1234',
+    latestCommitShort: 'bbbbbbb',
+    latestCommitDate: '2026-12-30T02:00:00Z',
+    latestCommitMessage: 'feat(web): add update notification banner\n\ndetails here',
+    hasUpdate: true,
+    isDowngradeTarget: false,
+    aheadCount: 0,
+    behindCount: 2,
+    commits: [],
+    checkedAt: Date.now(),
+  };
+
+  const key = getUpdateNotificationKey(baseInfo);
+  assert.equal(key, '0.6.16|bbbbbbb');
+  assert.equal(getUpdateNotificationKey({ ...baseInfo, hasUpdate: false }), '');
+  assert.equal(getUpdateNotificationKey({ ...baseInfo, isDowngradeTarget: true }), '');
+  assert.equal(getUpdateNotificationKey({ ...baseInfo, error: 'network fail' }), '');
+  assert.equal(isUpdateJobBusy({ phase: 'downloading' }), true);
+  assert.equal(isUpdateJobBusy({ phase: 'idle' }), false);
+
+  assert.equal(
+    shouldShowUpdateBanner({
+      info: baseInfo,
+      dismissedKey: '',
+      sessionDismissedKey: '',
+      modalOpen: false,
+      isUpdateBusy: false,
+    }),
+    true
+  );
+  // Session snooze hides for current session
+  assert.equal(
+    shouldShowUpdateBanner({
+      info: baseInfo,
+      dismissedKey: '',
+      sessionDismissedKey: key,
+      modalOpen: false,
+      isUpdateBusy: false,
+    }),
+    false
+  );
+  // Dismissing v0.6.16 suppresses v0.6.16, but a newer v0.6.17 automatically shows again
+  assert.equal(
+    shouldShowUpdateBanner({
+      info: baseInfo,
+      dismissedKey: key,
+      sessionDismissedKey: '',
+      modalOpen: false,
+      isUpdateBusy: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldShowUpdateBanner({
+      info: { ...baseInfo, latestVersion: '0.6.17', latestCommitShort: 'ccccccc' },
+      dismissedKey: key,
+      sessionDismissedKey: '',
+      modalOpen: false,
+      isUpdateBusy: false,
+    }),
+    true
+  );
+  // Hidden while overlay is open or update job is busy
+  assert.equal(
+    shouldShowUpdateBanner({
+      info: baseInfo,
+      dismissedKey: '',
+      sessionDismissedKey: '',
+      modalOpen: true,
+      isUpdateBusy: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldShowUpdateBanner({
+      info: baseInfo,
+      dismissedKey: '',
+      sessionDismissedKey: '',
+      modalOpen: false,
+      isUpdateBusy: true,
+    }),
+    false
+  );
+
+  // Desktop notification payload
+  const payload = buildUpdateDesktopNotification(baseInfo);
+  assert.ok(payload);
+  assert.equal(payload.title, 'Codeup Auto 发现新版本 v0.6.16');
+  assert.match(payload.body, /v0\.6\.15 → v0\.6\.16/);
+  assert.match(payload.body, /支持预编译秒更/);
+  assert.match(payload.body, /feat\(web\): add update notification banner/);
+  assert.equal(payload.tag, 'codeup-update-0.6.16|bbbbbbb');
+
+  // Same-version rolling commit notification
+  const rollingPayload = buildUpdateDesktopNotification({
+    ...baseInfo,
+    latestVersion: '0.6.15',
+    latestCommitShort: 'ddddddd',
+    behindCount: 1,
+  });
+  assert.ok(rollingPayload);
+  assert.equal(rollingPayload.title, 'Codeup Auto 有新更新 (ddddddd)');
+
+  // P2-01: Post-upgrade detection blocks busy, needsManualRestart, failed, vv-prefixed, and malformed versions
+  // and only sets `completedCheck: true` on valid settled responses
+  assert.deepEqual(detectUpgradedVersion({ currentVersion: '0.6.15' }, { phase: 'idle' }, ''), {
+    upgraded: false,
+    shouldPersist: true,
+    completedCheck: true,
+    nextStoredVersion: '0.6.15',
+  });
+  assert.deepEqual(
+    detectUpgradedVersion({ currentVersion: '0.6.16' }, { phase: 'completed', needsManualRestart: true }, '0.6.15'),
+    { upgraded: false, shouldPersist: false, completedCheck: false, nextStoredVersion: '0.6.15' }
+  );
+  assert.deepEqual(
+    detectUpgradedVersion({ currentVersion: '0.6.16' }, { phase: 'downloading' }, '0.6.15'),
+    { upgraded: false, shouldPersist: false, completedCheck: false, nextStoredVersion: '0.6.15' }
+  );
+  assert.deepEqual(
+    detectUpgradedVersion({ currentVersion: '0.6.16' }, { phase: 'failed' }, '0.6.15'),
+    { upgraded: false, shouldPersist: false, completedCheck: false, nextStoredVersion: '0.6.15' }
+  );
+  assert.deepEqual(
+    detectUpgradedVersion({ currentVersion: '0.6.16invalid' }, { phase: 'idle' }, '0.6.15'),
+    { upgraded: false, shouldPersist: false, completedCheck: false, nextStoredVersion: '0.6.15' }
+  );
+  assert.deepEqual(
+    detectUpgradedVersion({ currentVersion: 'vv0.6.16' }, { phase: 'idle' }, '0.6.15'),
+    { upgraded: false, shouldPersist: false, completedCheck: false, nextStoredVersion: '0.6.15' }
+  );
+  assert.deepEqual(
+    detectUpgradedVersion({ currentVersion: '0.6.16-beta.10' }, { phase: 'idle' }, '0.6.16-beta.2'),
+    { upgraded: true, shouldPersist: true, completedCheck: true, nextStoredVersion: '0.6.16-beta.10' }
+  );
+  assert.deepEqual(
+    detectUpgradedVersion({ currentVersion: '0.6.16' }, { phase: 'idle' }, '0.6.15'),
+    { upgraded: true, shouldPersist: true, completedCheck: true, nextStoredVersion: '0.6.16' }
+  );
+
+  // P1-02: Bounded notified history (31st entry evicts 1st) + failure rollback + lock parameter/null-lock verification
+  const mem = new Map([[DESKTOP_NOTIFICATIONS_STORAGE, 'true']]);
+  const storage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)); },
+  };
+  for (let i = 1; i <= MAX_NOTIFIED_UPDATE_KEYS + 1; i++) {
+    recordNotifiedUpdateKey(storage, `H-${i}`);
+  }
+  const hist = readNotifiedUpdateKeys(storage);
+  assert.equal(hist.length, MAX_NOTIFIED_UPDATE_KEYS);
+  assert.equal(hist.includes('H-1'), false, '31st entry must evict oldest H-1');
+  assert.equal(hist.includes(`H-${MAX_NOTIFIED_UPDATE_KEYS + 1}`), true);
+  assert.equal(hasNotifiedUpdateKey(storage, 'H-2'), true);
+
+  // P2-04: Async Web Lock race with concurrent localStorage.clear():
+  // Opt-in starts as 'true', lock callback suspends, another tab runs clear(), then lock resumes -> MUST NOT fire
+  const raceClearMem = new Map([[DESKTOP_NOTIFICATIONS_STORAGE, 'true']]);
+  const raceClearStorage = {
+    getItem: (k) => (raceClearMem.has(k) ? raceClearMem.get(k) : null),
+    setItem: (k, v) => { raceClearMem.set(k, String(v)); },
+  };
+  let releaseClearLock;
+  const suspendedLockReady = new Promise((resolve) => {
+    releaseClearLock = resolve;
+  });
+  let lockEntered;
+  const enteredPromise = new Promise((resolve) => {
+    lockEntered = resolve;
+  });
+  const suspendingLocks = {
+    request: async (_name, _opts, cb) => {
+      lockEntered();
+      await suspendedLockReady;
+      return cb({ name: _name });
+    },
+  };
+  let clearedCount = 0;
+  const clearedPromise = tryDispatchUpdateDesktopNotification({
+    info: baseInfo,
+    job: { phase: 'idle' },
+    allowDesktopNotify: true,
+    isModalOpen: false,
+    notificationsEnabled: true,
+    permission: 'granted',
+    storage: raceClearStorage,
+    locks: suspendingLocks,
+    createNotification: () => { clearedCount++; },
+  });
+  await enteredPromise;
+  // Simulate another tab calling localStorage.clear() while lock callback is suspended
+  raceClearMem.clear();
+  releaseClearLock();
+  const clearedRes = await clearedPromise;
+  assert.equal(clearedRes, false);
+  assert.equal(clearedCount, 0);
+  assert.equal(hasNotifiedUpdateKey(raceClearStorage, key), false);
+
+  // Construction throw must NOT mark key as notified, allowing subsequent retry to succeed
+  let createdCount = 0;
+  const failedAttempt = await tryDispatchUpdateDesktopNotification({
+    info: baseInfo,
+    job: { phase: 'idle' },
+    allowDesktopNotify: true,
+    isModalOpen: false,
+    notificationsEnabled: true,
+    permission: 'granted',
+    storage,
+    createNotification: () => {
+      throw new Error('notification blocked');
+    },
+  });
+  assert.equal(failedAttempt, false);
+  assert.equal(hasNotifiedUpdateKey(storage, key), false);
+
+  // Busy job blocks desktop notification
+  const busyAttempt = await tryDispatchUpdateDesktopNotification({
+    info: baseInfo,
+    job: { phase: 'building' },
+    allowDesktopNotify: true,
+    isModalOpen: false,
+    notificationsEnabled: true,
+    permission: 'granted',
+    storage,
+    createNotification: () => { createdCount++; },
+  });
+  assert.equal(busyAttempt, false);
+  assert.equal(createdCount, 0);
+
+  // Null Web Lock (`ifAvailable: true` when held by another tab) rejects dispatch cleanly
+  const lockCalls = [];
+  const heldLocks = {
+    request: async (name, opts, cb) => {
+      lockCalls.push({ name, opts });
+      return cb(null);
+    },
+  };
+  const nullLockRes = await tryDispatchUpdateDesktopNotification({
+    info: baseInfo,
+    job: { phase: 'idle' },
+    allowDesktopNotify: true,
+    isModalOpen: false,
+    notificationsEnabled: true,
+    permission: 'granted',
+    storage,
+    locks: heldLocks,
+    createNotification: () => { createdCount++; },
+  });
+  assert.equal(nullLockRes, false);
+  assert.equal(createdCount, 0);
+  assert.equal(lockCalls.length, 1);
+  assert.equal(lockCalls[0].name, 'codeup-update-desktop-notify');
+  assert.deepEqual(lockCalls[0].opts, { ifAvailable: true });
+
+  // Async Web Lock serialization: two concurrent tabs enter lock request asynchronously -> strictly 1 fires
+  let asyncLockHeld = false;
+  let asyncLockCalls = 0;
+  const asyncLocks = {
+    request: async (_name, _opts, cb) => {
+      asyncLockCalls++;
+      if (asyncLockHeld) return cb(null);
+      asyncLockHeld = true;
+      await Promise.resolve();
+      try {
+        return await cb({ name: _name });
+      } finally {
+        asyncLockHeld = false;
+      }
+    },
+  };
+  const [tabA, tabB] = await Promise.all([
+    tryDispatchUpdateDesktopNotification({
+      info: baseInfo,
+      job: { phase: 'idle' },
+      allowDesktopNotify: true,
+      isModalOpen: false,
+      notificationsEnabled: true,
+      permission: 'granted',
+      storage,
+      locks: asyncLocks,
+      createNotification: () => { createdCount++; },
+    }),
+    tryDispatchUpdateDesktopNotification({
+      info: baseInfo,
+      job: { phase: 'idle' },
+      allowDesktopNotify: true,
+      isModalOpen: false,
+      notificationsEnabled: true,
+      permission: 'granted',
+      storage,
+      locks: asyncLocks,
+      createNotification: () => { createdCount++; },
+    }),
+  ]);
+  assert.equal(asyncLockCalls, 2);
+  assert.equal(createdCount, 1);
+  assert.equal(Number(tabA) + Number(tabB), 1);
+  assert.equal(hasNotifiedUpdateKey(storage, key), true);
+
+  // P2-04: Cross-tab storage sync handles dismiss, notification toggle, and localStorage.clear()
+  assert.deepEqual(resolveNotificationStorageSync(DISMISSED_UPDATE_KEY_STORAGE, key, 'granted'), {
+    dismissedUpdateKey: key,
+  });
+  assert.deepEqual(resolveNotificationStorageSync(DESKTOP_NOTIFICATIONS_STORAGE, 'false', 'granted'), {
+    notificationsEnabled: false,
+  });
+  assert.deepEqual(resolveNotificationStorageSync(DESKTOP_NOTIFICATIONS_STORAGE, 'true', 'granted'), {
+    notificationsEnabled: true,
+  });
+  assert.deepEqual(resolveNotificationStorageSync(DESKTOP_NOTIFICATIONS_STORAGE, 'true', 'denied'), {
+    notificationsEnabled: false,
+  });
+  assert.deepEqual(resolveNotificationStorageSync(null, null, 'granted'), {
+    dismissedUpdateKey: '',
+    notificationsEnabled: false,
+  });
+
+  // Coordinator + startBusyUpdateRecoveryPolling end-to-end concurrency tests (r3 P1-01, P2-01, P2-02, P2-03)
+  let clock = 10_000;
+  const committedHistory = [];
+  const jobHistory = [];
+  const pendingResolvers = [];
+  const idleJob = { phase: 'idle', message: '', logs: [], startedAt: null, finishedAt: null };
+  const downloadingJob = { phase: 'downloading', message: '拉取中', logs: [], startedAt: 10_000, finishedAt: null };
+  const infoA = { ...baseInfo, latestVersion: '0.6.16', latestCommitShort: 'old1600' };
+  const infoB = { ...baseInfo, latestVersion: '0.6.17', latestCommitShort: 'new1700' };
+  const upToDateInfo = { ...baseInfo, currentVersion: '0.6.16', latestVersion: '0.6.16', hasUpdate: false };
+
+  const coord = createUpdateCheckCoordinator({
+    now: () => clock,
+    cooldownMs: 15 * 60_000,
+    errorCooldownMs: UPDATE_ERROR_COOLDOWN_MS,
+    fetchCheck: (force) =>
+      new Promise((resolve, reject) => {
+        pendingResolvers.push({ force, resolve, reject });
+      }),
+    onCommit: (payload) => committedHistory.push(payload),
+    onJobState: (job) => jobHistory.push(job),
+  });
+
+  // 1. Slow manual force-check A starts first (seq=1), then fast force-check B starts (seq=2) and resolves first
+  const reqA = coord.runCheck({ force: true, bypassCooldown: true, allowDesktopNotify: false });
+  const reqB = coord.runCheck({ force: true, bypassCooldown: true, allowDesktopNotify: false });
+  assert.equal(pendingResolvers.length, 2);
+
+  pendingResolvers[1].resolve({ update: infoB, job: idleJob });
+  const resB = await reqB;
+  assert.equal(resB?.committed, true);
+  assert.equal(committedHistory.length, 1);
+  assert.equal(committedHistory[0].update.latestVersion, '0.6.17');
+
+  // Slow A resolves AFTER B -> MUST be discarded so stale A never overwrites newer B
+  pendingResolvers[0].resolve({ update: infoA, job: idleJob });
+  const resA = await reqA;
+  assert.equal(resA?.committed, false);
+  assert.equal(committedHistory.length, 1);
+
+  // 2. r3 P2-01: Normal check arriving while force-check is in flight MUST join force-check instead of
+  // issuing a cached `fetchCheck(false)` or invalidating the force-check's sequence!
+  const forceC = coord.runCheck({ force: true, bypassCooldown: true, allowDesktopNotify: false });
+  assert.equal(pendingResolvers.length, 3);
+  assert.equal(pendingResolvers[2].force, true);
+  const normalDuringForce = coord.runCheck({ force: false, bypassCooldown: true, allowDesktopNotify: false });
+  assert.equal(pendingResolvers.length, 3, 'normal check must join in-flight force check without calling fetchCheck(false)');
+  pendingResolvers[2].resolve({ update: infoB, job: idleJob });
+  const [resForceC, resJoinedNormal] = await Promise.all([forceC, normalDuringForce]);
+  assert.equal(resForceC?.committed, true);
+  assert.equal(resJoinedNormal?.committed, true);
+  assert.equal(committedHistory.length, 2);
+  assert.equal(committedHistory[1].update.latestVersion, '0.6.17');
+
+  // 3. r3 P1-01: In-flight `/check` returning stale `idle` MUST be discarded after `/apply` commits `downloading`
+  const preApplyCheck = coord.runCheck({ force: false, bypassCooldown: true, allowDesktopNotify: false });
+  assert.equal(pendingResolvers.length, 4);
+  coord.noteExternalJobState(downloadingJob);
+  assert.equal(jobHistory.at(-1)?.phase, 'downloading');
+  // Background check while busy (even before React re-renders) must skip via coordinator `knownBusy`
+  assert.equal(await coord.runCheck({ force: false, bypassCooldown: true, skipIfBusy: true, isBusy: false }), null);
+  // Stale pre-apply `/check` finally returns `idle` -> MUST NOT overwrite `downloading`!
+  pendingResolvers[3].resolve({ update: infoA, job: idleJob });
+  const stalePreApplyRes = await preApplyCheck;
+  assert.equal(stalePreApplyRes?.committed, false);
+  assert.equal(committedHistory.length, 2);
+  assert.equal(jobHistory.at(-1)?.phase, 'downloading');
+
+  // 4. r3 P2-02A: Quick modal close & reopen while normal check is in flight shares promise and propagates rejection
+  coord.noteExternalJobState(idleJob);
+  const modalOpen1 = coord.runCheck({ force: false, bypassCooldown: true, allowDesktopNotify: false, skipIfBusy: false });
+  const modalOpen2 = coord.runCheck({ force: false, bypassCooldown: true, allowDesktopNotify: false, skipIfBusy: false });
+  assert.equal(pendingResolvers.length, 5, 'reopened modal joins active normal check');
+  pendingResolvers[4].reject(new Error('network blip'));
+  await assert.rejects(() => modalOpen1, /network blip/);
+  await assert.rejects(() => modalOpen2, /network blip/);
+
+  // 5. r3 P1-01 + P2-02B: Real `startBusyUpdateRecoveryPolling` cleanup triggered synchronously when
+  // `/status` transitions `building -> idle` (even while an older superseded normal check is STILL pending!)
+  // MUST still fire and commit the post-busy recovery `/check`!
+  const oldSupersededNormal = coord.runCheck({ force: false, bypassCooldown: true, allowDesktopNotify: false, skipIfBusy: false });
+  assert.equal(pendingResolvers.length, 6);
+  // Supersede that old normal check with a busy job state while it is STILL pending
+  coord.noteExternalJobState(downloadingJob);
+
+  let clearedIntervalHandle = null;
+  let pollerCleanedUp = false;
+  let pollerRef = null;
+  const recoveryCoord = createUpdateCheckCoordinator({
+    now: () => clock,
+    cooldownMs: 15 * 60_000,
+    fetchCheck: (force) =>
+      new Promise((resolve) => {
+        pendingResolvers.push({ force, resolve });
+      }),
+    onCommit: (payload) => committedHistory.push(payload),
+    onJobState: (job) => {
+      jobHistory.push(job);
+      // Mirror React tearing down the `[isUpdateBusy, updateModalOpen]` effect as soon as job exits busy!
+      if (!isUpdateJobBusy(job) && pollerRef && !pollerCleanedUp) {
+        pollerCleanedUp = true;
+        pollerRef.cleanup();
+      }
+    },
+  });
+  // Put an older superseded normal request in-flight on recoveryCoord too (P2-02B)
+  const stuckPreBusyCheck = recoveryCoord.runCheck({ force: false, bypassCooldown: true, skipIfBusy: false });
+  assert.equal(pendingResolvers.length, 7);
+  recoveryCoord.noteExternalJobState(downloadingJob);
+
+  let statusCallCount = 0;
+  pollerRef = startBusyUpdateRecoveryPolling({
+    coordinator: recoveryCoord,
+    fetchStatus: async () => {
+      statusCallCount++;
+      return { job: idleJob };
+    },
+    isVisible: () => true,
+    setIntervalFn: () => 999,
+    clearIntervalFn: (h) => { clearedIntervalHandle = h; },
+  });
+  await pollerRef.pollOnce();
+  assert.equal(pollerCleanedUp, true, 'real poller.cleanup() ran synchronously on busy exit');
+  assert.equal(clearedIntervalHandle, 999);
+  assert.equal(pendingResolvers.length, 8, 'recovery check launched despite stuck superseded normal check');
+  // Subsequent pollOnce after cleanup must be ignored
+  await pollerRef.pollOnce();
+  assert.equal(statusCallCount, 1);
+
+  // Resolve the stuck old check first (must be discarded), then resolve the recovery check (must commit!)
+  pendingResolvers[6].resolve({ update: infoA, job: downloadingJob });
+  assert.equal((await stuckPreBusyCheck)?.committed, false);
+  pendingResolvers[7].resolve({ update: upToDateInfo, job: idleJob });
+  // Flush microtasks for fire-and-forget recovery promise
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(committedHistory.length, 3);
+  assert.equal(committedHistory[2].update.hasUpdate, false);
+  assert.equal(committedHistory[2].update.currentVersion, '0.6.16');
+
+  // Resolve oldSupersededNormal on `coord` too so no dangling promise remains
+  pendingResolvers[5].resolve({ update: infoA, job: idleJob });
+  assert.equal((await oldSupersededNormal)?.committed, false);
+  recoveryCoord.dispose();
+
+  // 5b. r4 P2-02: Real `startBusyUpdateRecoveryPolling` while a valid force-check IS already in flight:
+  // - Case A: in-flight force-check is NOT invalidated and NOT preempted by cached `fetchCheck(false)`;
+  //   when it commits fresh settled data, zero redundant `/check` is fired!
+  const forceRecoveryCommits = [];
+  const forceRecoveryCalls = [];
+  const forceRecoveryCoord = createUpdateCheckCoordinator({
+    now: () => clock,
+    cooldownMs: 15 * 60_000,
+    fetchCheck: (force) =>
+      new Promise((resolve, reject) => {
+        forceRecoveryCalls.push({ force, resolve, reject });
+      }),
+    onCommit: (payload) => forceRecoveryCommits.push(payload),
+    onJobState: () => {},
+  });
+  const inFlightForceA = forceRecoveryCoord.runCheck({ force: true, bypassCooldown: true, allowDesktopNotify: false });
+  assert.equal(forceRecoveryCalls.length, 1);
+  assert.equal(forceRecoveryCalls[0].force, true);
+  const forcePollerA = startBusyUpdateRecoveryPolling({
+    coordinator: forceRecoveryCoord,
+    fetchStatus: async () => ({ job: idleJob }),
+    isVisible: () => true,
+    setIntervalFn: () => 1001,
+    clearIntervalFn: () => {},
+  });
+  await forcePollerA.pollOnce();
+  forcePollerA.cleanup();
+  // Must NOT launch a cached `fetchCheck(false)` while force-check is still in flight
+  assert.equal(forceRecoveryCalls.length, 1);
+  forceRecoveryCalls[0].resolve({ update: upToDateInfo, job: idleJob });
+  const forceResA = await inFlightForceA;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(forceResA?.committed, true);
+  assert.equal(forceRecoveryCalls.length, 1, 'fresh settled force-check reused without redundant fetch');
+  assert.equal(forceRecoveryCommits.length, 1);
+  assert.equal(forceRecoveryCommits[0].allowDesktopNotify, true, 'recovery upgraded allowDesktopNotify');
+
+  // - Case B: in-flight force-check returns stale pre-idle busy state (or fails) -> recovery automatically
+  //   follows up with a fresh `force: true` check bypassing backend 5m cache!
+  const inFlightForceB = forceRecoveryCoord.runCheck({ force: true, bypassCooldown: true, allowDesktopNotify: false });
+  assert.equal(forceRecoveryCalls.length, 2);
+  const forcePollerB = startBusyUpdateRecoveryPolling({
+    coordinator: forceRecoveryCoord,
+    fetchStatus: async () => ({ job: idleJob }),
+    isVisible: () => true,
+    setIntervalFn: () => 1002,
+    clearIntervalFn: () => {},
+  });
+  await forcePollerB.pollOnce();
+  forcePollerB.cleanup();
+  assert.equal(forceRecoveryCalls.length, 2, 'still waiting for in-flight force check first');
+  forceRecoveryCalls[1].reject(new Error('restarting'));
+  await assert.rejects(() => inFlightForceB, /restarting/);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(forceRecoveryCalls.length, 3, 'failed force check triggers fresh follow-up recovery check');
+  assert.equal(forceRecoveryCalls[2].force, true, 'recovery follow-up bypasses 5m cache with force=true');
+  forceRecoveryCalls[2].resolve({ update: upToDateInfo, job: idleJob });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(forceRecoveryCommits.length, 2);
+
+  // - Case C (r5 P2-01): in-flight force-check resolves cleanly with STALE pre-idle busy snapshot (`downloading`):
+  //   MUST NOT commit stale busy to UI and MUST NOT advance cooldown; MUST follow up with exactly 1 `force: true` check!
+  const staleBusyCommits = [];
+  const staleBusyCalls = [];
+  const staleBusyCoord = createUpdateCheckCoordinator({
+    now: () => clock,
+    cooldownMs: 15 * 60_000,
+    fetchCheck: (force) =>
+      new Promise((resolve) => {
+        staleBusyCalls.push({ force, resolve });
+      }),
+    onCommit: (payload) => staleBusyCommits.push(payload),
+    onJobState: () => {},
+  });
+  const staleBusyForce = staleBusyCoord.runCheck({ force: true, bypassCooldown: true, allowDesktopNotify: false });
+  const staleBusyPoller = startBusyUpdateRecoveryPolling({
+    coordinator: staleBusyCoord,
+    fetchStatus: async () => ({ job: idleJob }),
+    isVisible: () => true,
+    setIntervalFn: () => 1003,
+    clearIntervalFn: () => {},
+  });
+  await staleBusyPoller.pollOnce();
+  staleBusyPoller.cleanup();
+  assert.equal(staleBusyCalls.length, 1);
+  // Old force check resolves with stale pre-idle `downloading` snapshot
+  staleBusyCalls[0].resolve({ update: infoA, job: downloadingJob });
+  const staleBusyRes = await staleBusyForce;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(staleBusyRes?.committed, false, 'stale busy force snapshot must NOT commit');
+  assert.equal(staleBusyCommits.length, 0, 'UI must not regress to stale busy state');
+  assert.equal(staleBusyCoord.getLastCheckAt(), 0, 'stale busy snapshot must not advance cooldown');
+  assert.equal(staleBusyCalls.length, 2, 'must follow up with exactly one fresh recovery check');
+  assert.equal(staleBusyCalls[1].force, true);
+  staleBusyCalls[1].resolve({ update: upToDateInfo, job: idleJob });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(staleBusyCommits.length, 1);
+  assert.equal(staleBusyCommits[0].job.phase, 'idle');
+  assert.equal(staleBusyCommits[0].update.hasUpdate, false);
+
+  // - Case D: in-flight force-check resolves with HTTP 200 `{ update: { error } }` during busy-exit recovery:
+  //   suppresses stale error commit and follows up with a fresh `force: true` recovery check!
+  const beforeErrCommits = staleBusyCommits.length;
+  const errDuringRecovery = staleBusyCoord.runCheck({ force: true, bypassCooldown: true, allowDesktopNotify: false });
+  const errRecoveryPoller = startBusyUpdateRecoveryPolling({
+    coordinator: staleBusyCoord,
+    fetchStatus: async () => ({ job: idleJob }),
+    isVisible: () => true,
+    setIntervalFn: () => 1004,
+    clearIntervalFn: () => {},
+  });
+  await errRecoveryPoller.pollOnce();
+  errRecoveryPoller.cleanup();
+  assert.equal(staleBusyCalls.length, 3);
+  staleBusyCalls[2].resolve({
+    update: { ...baseInfo, hasUpdate: false, error: '检查 GitHub 更新失败：ECONNRESET' },
+    job: idleJob,
+  });
+  assert.equal((await errDuringRecovery)?.committed, false);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(staleBusyCommits.length, beforeErrCommits, 'stale pre-idle error suppressed before follow-up');
+  assert.equal(staleBusyCalls.length, 4);
+  assert.equal(staleBusyCalls[3].force, true);
+  staleBusyCalls[3].resolve({ update: upToDateInfo, job: idleJob });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(staleBusyCommits.length, beforeErrCommits + 1);
+
+  // - Case E: new `/apply` (`noteExternalJobState(downloadingJob)`) arrives while recovery awaits in-flight force check:
+  //   MUST abort recovery without firing a follow-up check or overwriting the new upgrade!
+  const preemptedForce = staleBusyCoord.runCheck({ force: true, bypassCooldown: true, allowDesktopNotify: false });
+  const preemptPoller = startBusyUpdateRecoveryPolling({
+    coordinator: staleBusyCoord,
+    fetchStatus: async () => ({ job: idleJob }),
+    isVisible: () => true,
+    setIntervalFn: () => 1005,
+    clearIntervalFn: () => {},
+  });
+  await preemptPoller.pollOnce();
+  preemptPoller.cleanup();
+  assert.equal(staleBusyCalls.length, 5);
+  staleBusyCoord.noteExternalJobState(downloadingJob);
+  staleBusyCalls[4].resolve({ update: infoA, job: downloadingJob });
+  assert.equal((await preemptedForce)?.committed, false);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(staleBusyCalls.length, 5, 'preempted recovery must NOT fire follow-up check');
+  assert.equal(staleBusyCommits.length, beforeErrCommits + 1);
+
+  staleBusyCoord.dispose();
+  forceRecoveryCoord.dispose();
+
+  // 6. r3 P2-03: HTTP 200 `{ update: { error } }` uses short errorCooldownMs (60s) instead of full 15m cooldown,
+  // and transient network rejection leaves cooldown untouched!
+  let mode = 'reject';
+  const errorCommits = [];
+  const retryCoord = createUpdateCheckCoordinator({
+    now: () => clock,
+    cooldownMs: 15 * 60_000,
+    errorCooldownMs: UPDATE_ERROR_COOLDOWN_MS,
+    fetchCheck: async () => {
+      if (mode === 'reject') {
+        throw new Error('server restarting');
+      }
+      if (mode === 'http200-error') {
+        return {
+          update: { ...baseInfo, hasUpdate: false, error: '检查 GitHub 更新失败：ETIMEDOUT' },
+          job: idleJob,
+        };
+      }
+      return { update: upToDateInfo, job: idleJob };
+    },
+    onCommit: (payload) => errorCommits.push(payload),
+  });
+  await assert.rejects(() => retryCoord.runCheck({ force: false, bypassCooldown: true }));
+  assert.equal(retryCoord.getLastCheckAt(), 0, 'network throw must not advance lastCheckAt');
+
+  mode = 'http200-error';
+  const errRes = await retryCoord.runCheck({ force: false, bypassCooldown: false });
+  assert.equal(errRes?.committed, true);
+  assert.equal(errorCommits.length, 1);
+  assert.match(errorCommits[0].update.error, /ETIMEDOUT/);
+
+  // Within 60s error cooldown -> throttled; after 60s (still well under 15m) -> retries and succeeds!
+  clock += 30_000;
+  assert.equal(await retryCoord.runCheck({ force: false, bypassCooldown: false }), null);
+  clock += 31_000;
+  mode = 'ok';
+  const okAfterError = await retryCoord.runCheck({ force: false, bypassCooldown: false });
+  assert.equal(okAfterError?.committed, true);
+  assert.equal(errorCommits.length, 2);
+  // Once succeeded, normal 15-minute cooldown applies again (90s later still throttled)
+  clock += 90_000;
+  assert.equal(await retryCoord.runCheck({ force: false, bypassCooldown: false }), null);
+  retryCoord.dispose();
+
+  coord.dispose();
+});
