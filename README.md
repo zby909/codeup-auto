@@ -61,8 +61,8 @@
       <sub>纯 <code>127.0.0.1</code> 运行，Token 与代码永不外传</sub>
     </td>
     <td align="center" width="25%">
-      <strong>150+ 项自动化单测</strong><br />
-      <sub>覆盖多目录隔离、真实 Git 合并护栏、安全代理与多引擎</sub>
+      <strong>250+ 项自动化单测</strong><br />
+      <sub>覆盖多目录隔离、真实 Git 合并护栏、更新通知与多引擎</sub>
     </td>
   </tr>
 </table>
@@ -120,7 +120,7 @@
 </p>
 
 > [!TIP]
-> 以上 4 张预览图均截取自内置**离线演示模式**（零真实业务数据），下载启动后不配任何 Token 即可直接体验全套界面与交互；当前版本已进一步升级极简科技风 Titanium × Cobalt 主题、Testhub 测试工作台、一键提缺陷、Worktree 路由无扰合并与手机/FRP 响应式适配。
+> 以上 4 张预览图均截取自内置**离线演示模式**（零真实业务数据），下载启动后不配任何 Token 即可直接体验全套界面与交互；当前版本已进一步升级极简科技风 Titanium × Cobalt 主题、Testhub 测试工作台、一键提缺陷、Worktree 路由无扰合并、主动更新通知（浮窗 + 桌面提醒）与手机/FRP 响应式滚动收起适配。
 
 ---
 
@@ -178,7 +178,7 @@ flowchart LR
     <td width="50%" valign="top">
       <h3>🔁 双 AI 实时交叉验证</h3>
       <ul>
-        <li>自由组合 Reviewer 与 Coder 自动循环审查修复（单轮 / 固定轮 / 循环直至 <code>PASS</code>）。</li>
+        <li>自由组合 Reviewer 与 Coder 自动循环审查修复（单轮 / 固定轮 / 循环直至 <code>PASS</code>），支持<strong>只读代码审查</strong>与<strong>浏览器实测审查</strong>（禁改源码但可启服务/调浏览器验证）。</li>
         <li>支持<strong>全量分支</strong>或<strong>仅未提交改动</strong>审查范围，内置轻量防过度防御护栏，并提供<strong>可自定义增删排序</strong>的互审快捷指令。</li>
         <li>互审期间随时<strong>人工插话裁决</strong>（下一棒注入 / 立即打断当前棒），异常中断支持一键<strong>断点续跑</strong>。</li>
       </ul>
@@ -205,8 +205,8 @@ flowchart LR
       <h3>🚀 零依赖便携版 & 一键在线秒更</h3>
       <ul>
         <li>GitHub Actions 自动产出 <strong>Windows / macOS (Apple Silicon & Intel) 免装 Node 便携包</strong>，解压双击即用。</li>
-        <li>内置版本检测与<strong>一键在线更新并重启</strong>，自动拉取轻量预编译包原地更新，严格保留 <code>.data/</code>、<code>.local/</code> 与 <code>.runtime/</code>。</li>
-        <li>内置存储清理与合并临时工作区诊断面板、手机/FRP 响应式适配、Windows 孙进程防黑框闪窗与 150+ 项自动化回归测试。</li>
+        <li>内置<strong>主动更新通知</strong>（30 分钟静默巡检、切回自动刷新、右上角更新卡片、顶栏/底栏脉冲提醒与跨页签去重系统桌面通知）及<strong>一键在线秒更并重启</strong>，原地更新严格保留 <code>.data/</code>、<code>.local/</code> 与 <code>.runtime/</code>。</li>
+        <li>内置存储清理与合并临时工作区诊断面板、手机/FRP 向下滚动自动收起输入框优化、Windows 孙进程防黑框闪窗与 250+ 项自动化回归测试。</li>
       </ul>
     </td>
   </tr>
@@ -274,8 +274,19 @@ npm install -g @anthropic-ai/claude-code
 # Codex CLI（OpenAI / ChatGPT Pro）
 npm install -g @openai/codex
 
-# Pi CLI（多模型 Coding Agent）
-npm install -g @mariozechner/pi-coding-agent
+# Pi CLI（多模型 Coding Agent，官方新包 1.x 内置原生 `pi mcp` 管理）
+# 注：旧包 @mariozechner/pi-coding-agent 已停更于 0.73.1，如曾安装请先卸载再装新包
+npm install -g @earendil-works/pi-coding-agent@latest
+
+# 可选：为 Pi 接入 chrome-devtools MCP（仅需让 AI 打开浏览器实测页面与截图时安装；纯写代码无需安装）
+npm install -g chrome-devtools-mcp@latest
+# macOS / Linux：
+pi mcp add chrome-devtools --env CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS=1 --env CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY=1 -- chrome-devtools-mcp --headless --isolated --no-usageStatistics --no-performanceCrux
+# Windows PowerShell（直接用 node 启动真实 JS 入口，避免 .cmd 封装问题）：
+# $pkg = Join-Path (npm root -g).Trim() 'chrome-devtools-mcp'
+# $entry = [IO.Path]::GetFullPath((Join-Path $pkg (Get-Content "$pkg\package.json" -Raw | ConvertFrom-Json).bin.'chrome-devtools-mcp'))
+# pi mcp add chrome-devtools --env CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS=1 --env CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY=1 '--' (Get-Command node).Source $entry --headless --isolated --no-usageStatistics --no-performanceCrux
+pi mcp list   # 看到 chrome-devtools: connected 即生效
 
 # Antigravity CLI (agy)：按官方客户端指引安装并登录即可
 ```

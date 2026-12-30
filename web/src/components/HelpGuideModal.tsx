@@ -367,7 +367,7 @@ export function HelpGuideModal({
                   <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                   <div>
                     <strong>无云效也可直接使用：</strong>
-                    点击顶栏「+ 本地任务」可直接创建本地需求/缺陷并调度 AI 编码，不受云效连接限制。
+                    点击顶栏「+ 本地任务」可直接创建本地需求/缺陷并调度 AI 编码，左侧「本地工作项」支持独立折叠与归类管理，不受云效连接限制。
                   </div>
                 </div>
               </>
@@ -538,7 +538,10 @@ export function HelpGuideModal({
                         <strong>Ctrl+Enter</strong> 立即打断当前输出并插队执行；排队项支持编辑、立即执行或删除。
                       </li>
                       <li>
-                        追问时可在输入框左下角随时切换其他 AI 引擎/模型，工作台会自动把前期上下文和代码改动交接给新引擎；支持手机端通过 FRP 远程浏览与下发任务。
+                        追问时可在输入框左下角随时切换其他 AI 引擎/模型，工作台会自动把前期上下文和代码改动交接给新引擎；同一任务下支持新建多条相互隔离的独立会话（各带独立补充配置与多工作目录组合）。
+                      </li>
+                      <li>
+                        手机端通过 FRP 访问时，向下滑动对话区会自动收起底部追问输入框以扩大阅读视野，向上滑动或点右下角快捷按钮即可呼出。
                       </li>
                     </ul>
                   </div>
@@ -555,7 +558,7 @@ export function HelpGuideModal({
                         <strong>隔离 Worktree / 主目录直连 / 独立测试沙盒</strong>：研发任务默认隔离 Worktree 并行开发，不污染主仓库；非 Git 目录或测试人员可免绑仓库使用独立沙盒。
                       </li>
                       <li>
-                        <strong>双 AI 实时交叉验证</strong>：指定另一款引擎作为 Reviewer，自动完成多轮「审查 → 修复 → 复核」，中断后支持一键断点续跑。
+                        <strong>双 AI 实时交叉验证</strong>：指定另一款引擎作为 Reviewer，支持「代码审查」与「浏览器实测审查（禁改源码但可启动项目/调浏览器验证）」，自动完成多轮「审查 → 修复 → 复核」，中断后支持一键断点续跑。
                       </li>
                       <li>
                         <strong>独立 AI 文案与不碰主仓库的本地合并</strong>：Commit 与云效评论均支持独立 AI 一键生成；合并目标分支优先复用干净的已有 Worktree 或自动在独立临时合并 Worktree 内执行 Rebase → Fast-Forward，<strong>主仓库有未提交改动也能放心合并推送</strong>，且始终保护 <code className="font-mono text-[#052563]">main / master / prod/*</code>。
@@ -587,8 +590,8 @@ export function HelpGuideModal({
                     cmd="npm install -g @anthropic-ai/claude-code"
                   />
                   <CopyableCommand
-                    label="Pi CLI（多模型，按本机 Pi 配置直接使用）"
-                    cmd="npm install -g @mariozechner/pi-coding-agent"
+                    label="Pi CLI（多模型，官方 1.x 新包内置原生 pi mcp；旧包 @mariozechner/pi-coding-agent 已停更）"
+                    cmd="npm install -g @earendil-works/pi-coding-agent@latest"
                   />
                   <div className="rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] px-3.5 py-2.5">
                     <div className="text-[11px] font-medium text-[#171717] mb-0.5">
@@ -598,6 +601,41 @@ export function HelpGuideModal({
                       随 Antigravity 客户端安装并完成登录后即可自动识别，自动继承系统代理与全量可选模型 / 思考强度。
                     </div>
                   </div>
+                </div>
+
+                <div className="rounded-2xl border border-[#DCE8FF] bg-[#EEF4FF]/55 p-4 space-y-2.5">
+                  <div className="space-y-1">
+                    <div className="text-xs font-semibold text-[#052563]">
+                      可选：为 Pi CLI 接入浏览器实测能力（chrome-devtools-mcp）
+                    </div>
+                    <p className="text-[11.5px] text-[#3F3F46]">
+                      纯写代码、跑单测与 Git 交付<strong>无需安装</strong>。如果希望 Pi 自动打开页面实测交互、查看控制台/网络报错并截图验收，可先安装 Chrome 与{' '}
+                      <code className="px-1 py-0.5 rounded bg-white border border-[#DCE8FF] font-mono text-[#052563]">
+                        chrome-devtools-mcp
+                      </code>
+                      ，再通过 Pi 1.x 内置的 <code className="font-mono text-[#052563]">pi mcp add</code> 注册（装完运行{' '}
+                      <code className="font-mono text-[#052563]">pi mcp list</code> 看到 <code className="font-mono text-[#052563]">connected</code> 即可）：
+                    </p>
+                  </div>
+                  <CopyableCommand
+                    label="1. 安装 chrome-devtools-mcp（Windows / macOS 通用）"
+                    cmd="npm install -g chrome-devtools-mcp@latest"
+                  />
+                  <CopyableCommand
+                    label="2a. Windows PowerShell 注册到 Pi（直连 node + 真实 JS 入口，避免 .cmd 封装问题）"
+                    cmd={`$pkg = Join-Path (npm root -g).Trim() 'chrome-devtools-mcp'; $bin = (Get-Content (Join-Path $pkg 'package.json') -Raw | ConvertFrom-Json).bin.'chrome-devtools-mcp'; $entry = [IO.Path]::GetFullPath((Join-Path $pkg $bin)); pi mcp add chrome-devtools --env CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS=1 --env CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY=1 '--' (Get-Command node).Source $entry --headless --isolated --no-usageStatistics --no-performanceCrux; pi mcp list`}
+                  />
+                  <CopyableCommand
+                    label="2b. macOS / Linux 注册到 Pi"
+                    cmd="pi mcp add chrome-devtools --env CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS=1 --env CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY=1 -- chrome-devtools-mcp --headless --isolated --no-usageStatistics --no-performanceCrux && pi mcp list"
+                  />
+                  <p className="text-[11px] text-[#52525B]">
+                    提示：默认采用无头隔离浏览器，不干扰日常 Chrome；若需复用已登录的本机 Chrome 调试端口，可将参数中的{' '}
+                    <code className="font-mono text-[#052563]">--headless --isolated</code> 替换为{' '}
+                    <code className="font-mono text-[#052563]">--browserUrl http://127.0.0.1:9222</code>（或 Chrome 144+ 用{' '}
+                    <code className="font-mono text-[#052563]">--auto-connect</code>）重新执行一次覆盖即可。旧包用户请先{' '}
+                    <code className="font-mono text-[#052563]">npm uninstall -g @mariozechner/pi-coding-agent</code> 再安装新版。
+                  </p>
                 </div>
 
                 <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-1.5">
@@ -680,6 +718,15 @@ export function HelpGuideModal({
                       ，会在 <code className="font-mono">release/</code> 下生成自动剔除{' '}
                       <code className="font-mono">.data/</code>、<code className="font-mono">.local/</code>、
                       <code className="font-mono">node_modules/</code> 并完成隐私自检的干净压缩包。
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] p-3.5 space-y-1">
+                    <div className="font-semibold text-[#171717]">
+                      Q：如何获取新版本更新通知与一键升级？
+                    </div>
+                    <p className="text-[11.5px] text-[#52525B]">
+                      工作台启动后会自动静默检查更新，此后每 30 分钟及切回标签页时自动刷新；发现新版本会在页面右上角弹出更新卡片并在顶栏 / 移动端底栏亮起更新提示（若已授权桌面通知，还会跨页签去重发送系统提醒）。点击「查看并更新 → 一键更新并重启」即可原地秒更，严格保留本机数据与 Token。
                     </p>
                   </div>
 
