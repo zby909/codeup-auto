@@ -335,6 +335,8 @@ pnpm pack:portable -- --all                  # 构建 Windows + macOS 全平台�
   - Windows PowerShell：`$env:PORT=4319; .\启动工作台.cmd`
   - macOS / Linux：`PORT=4319 ./start.command`
 - **从开发源码目录迁移到便携版怎么保留历史数据？**  
-  先关闭旧工作台，将 `.data/workbench.db`（及如有 `-wal`/`-shm`）、`.data/uploads/`、`.data/run-assets/`、`.data/pi-sessions/` 和 `.local/` 拷入新目录（**不要拷贝 `.data-owner.json`、锁文件与 `worktrees/`**），再启动新包即可；清理过的历史会话如需返工，点击对话底部的「重建 Worktree 继续此会话」即可保留原上下文继续开发。
+  先关闭旧工作台，将 `.data/workbench.db`（及如有 `-wal`/`-shm`）、`.data/uploads/`、`.data/run-assets/`、旧版遗留的 `.data/pi-sessions/`（如有，新 Pi 会话默认已写入 `~/.pi/agent/sessions/`）和 `.local/` 拷入新目录（**不要拷贝 `.data-owner.json`、锁文件与 `worktrees/`**），再启动新包即可；清理过的历史会话如需返工，点击对话底部的「重建 Worktree 继续此会话」即可保留工作台历史上下文继续开发（重建后会开启新 CLI 会话并自动交接上下文）。
+- **Pi CLI 会话存放在哪里？如何被 CC-Switch 检测？**  
+  新建 Pi 会话默认沿用 Pi CLI 原生存储目录（`~/.pi/agent/sessions/--<编码路径>--/`，并遵循 `PI_CODING_AGENT_SESSION_DIR` 与 `settings.json` 中的 `sessionDir` 配置，同时自动拦截指向当前工作区或只读参考目录的不安全重定向），可被 CC-Switch 及 `pi --resume` 直接识别。旧版 `.data/pi-sessions/` 中的历史会话仍支持原目录续跑；工作台「存储清理」与删除任务仅清理 `.data/pi-sessions/` 遗留文件，不会主动删除 Pi 全局会话。请注意原生会话会持久化完整任务提示词与测试环境信息，请妥善管理本机隐私及外部会话工具的访问权限。
 
 </details>

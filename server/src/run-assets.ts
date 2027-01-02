@@ -9,7 +9,7 @@ export function isPathInsideRoot(candidatePath: string, rootPath: string): boole
   const r = normalizePathForCompare(rootPath);
   if (!c || !r) return false;
   const rel = path.relative(r, c);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 export function isLexicalPathInsideRoot(candidatePath: string, rootPath: string): boolean {
@@ -20,7 +20,7 @@ export function isLexicalPathInsideRoot(candidatePath: string, rootPath: string)
     process.platform === 'win32' ? r.toLowerCase() : r,
     process.platform === 'win32' ? c.toLowerCase() : c
   );
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 export function isNonSymlinkDirectory(dirPath: string): boolean {

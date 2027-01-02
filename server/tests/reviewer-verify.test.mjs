@@ -41,7 +41,12 @@ const {
 } = await import('../dist/runners/agy.js');
 const { buildClaudeExecArgs } = await import('../dist/runners/claude.js');
 const { buildCodexExecArgs } = await import('../dist/runners/codex.js');
-const { buildPiExecArgs, computePiResumeToolModifiers } = await import('../dist/runners/pi.js');
+const {
+  buildPiExecArgs,
+  computePiResumeToolModifiers,
+  hasPiSessionTranscriptFile,
+  inspectPiSessionTranscriptStatus,
+} = await import('../dist/runners/pi.js');
 const { buildCrossReverifyPrompt, buildCrossReviewPrompt } = await import(
   '../dist/runners/review.js'
 );
@@ -2276,4 +2281,209 @@ test('v0.6.7 platform audit fixes: delivery 409 guards, noop local commit preser
     clearYunxiaoCache();
     await new Promise((r) => mockYx.close(r));
   }
+});
+
+test('P1-05 + R2-P1-03 + R2-P1-05: cross-review rebuilds full Round 2 context when Pi Reviewer transcript is missing, and pre-spawn 403 does not leave pending integrity block', async () => {
+  const repoDir = createTempGitRepo('pi-missing-rev', 'main');
+  const repoId = `repo-pi-missing-${Date.now()}`;
+  const runId = `run-pi-missing-${Date.now()}`;
+  const envId = `env-pi-missing-${Date.now()}`;
+  const now = Date.now();
+
+  const registered = registerRepo(repoId, 'pi-missing-repo', repoDir, { baseBranch: 'main' });
+  upsertRepo({
+    ...registered,
+    extra_rules: '必须严格遵守项目自定义审查规范-RULE-999',
+  });
+  const repoFp = await getRepoIdentityFingerprint(repoDir);
+  upsertTestEnvProfile({
+    id: envId,
+    name: 'Pi Missing Rev Env',
+    base_url: 'https://uat.example.com',
+    browser_mode: 'cdp_reuse',
+    cdp_port: 9222,
+    auth_type: 'credentials',
+    storage_entries: '[]',
+    login_url: '',
+    username: 'qa_user',
+    password: 'PI_MISSING_SECRET_777',
+    extra_notes: '',
+    created_at: now - 5_000,
+    updated_at: now - 5_000,
+  });
+  fs.writeFileSync(path.join(repoDir, 'app.ts'), 'export const changed = 2;\n', 'utf8');
+
+  createRunRecord({
+    id: runId,
+    workitem_id: 'mock-wi-pi-missing-1',
+    workitem_serial: 'FGWH-777',
+    workitem_subject: 'Pi Reviewer missing session recovery',
+    workitem_type: '需求',
+    repo_id: repoId,
+    runner: 'codex',
+    model: '',
+    effort: '',
+    actual_model: '',
+    actual_effort: '',
+    last_usage: '{}',
+    permission_mode: 'workspace',
+    workspace_mode: 'direct',
+    mode: 'execute',
+    status: 'aborted',
+    branch_name: 'main',
+    base_branch: 'main',
+    worktree_path: repoDir,
+    repo_common_dir: repoFp,
+    session_id: '',
+    test_env_id: envId,
+    test_env_name: 'Pi Missing Rev Env',
+    test_env_snapshot: '{}',
+    test_env_updated_at: now - 5_000,
+    cross_state: JSON.stringify({
+      crossSessionId: 'xr-pi-missing-1',
+      reviewerRunner: 'pi',
+      reviewerModel: '',
+      reviewerEffort: '',
+      autoFix: false,
+      untilPass: false,
+      maxFixRounds: 1,
+      customPrompt: '',
+      reviewScope: 'full',
+      reviewExecutionMode: 'verify',
+      reviewerSessionId: 'codeup-deleted-pi-rev-sid',
+      testEnvUpdatedAt: now - 5_000,
+      pass: 2,
+      stage: 'reviewer',
+      lastDiffHash: '',
+      lastReviewSummary: '第 1 轮审查摘要',
+      lastReviewerActualModel: 'pi',
+      lastCoderReply: 'Coder 已修复',
+      status: 'interrupted',
+      updatedAt: now - 1_000,
+    }),
+    user_notes: '人工补充高优先级约束-NOTE-888',
+    summary: '',
+    error_message: '',
+    mr_url: '',
+    created_at: now - 5_000,
+    updated_at: now - 1_000,
+  });
+
+  // Part A: R2-P1-04 & R2-P1-05 — Unsafe Pi env var fails closed BEFORE clearing checkpoint reviewerSessionId
+  // and BEFORE leaving behind an erroneous `integrityStatus: 'pending'` lock!
+  const prevPiSessionDirEnv = process.env.PI_CODING_AGENT_SESSION_DIR;
+  try {
+    process.env.PI_CODING_AGENT_SESSION_DIR = path.join(repoDir, 'unsafe-inside-repo');
+    await resumeCrossReviewLoopSession(
+      runId,
+      undefined,
+      (runner, execParams) => launchRunnerProcess(runner, execParams),
+      { inspectPiSessionTranscriptStatusFn: inspectPiSessionTranscriptStatus }
+    );
+    await waitForRunIdle(runId);
+    const runAfterUnsafe = getRunById(runId);
+    const cpAfterUnsafe = getResumableCrossCheckpoint(runAfterUnsafe);
+    assert.equal(
+      cpAfterUnsafe?.reviewerSessionId,
+      'codeup-deleted-pi-rev-sid',
+      'unsafe Pi config MUST NOT wipe existing reviewerSessionId'
+    );
+    assert.notEqual(
+      cpAfterUnsafe?.integrityStatus,
+      'pending',
+      'pre-spawn 403 MUST NOT leave behind a phantom pending integrity lock'
+    );
+  } finally {
+    if (prevPiSessionDirEnv === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
+    else process.env.PI_CODING_AGENT_SESSION_DIR = prevPiSessionDirEnv;
+  }
+
+  // Part B: With safe Pi config, missing transcript resets reviewerSessionId AND rebuilds full Round 2 context
+  let capturedResumeSid = 'UNSET';
+  let capturedPrompt = '';
+  await resumeCrossReviewLoopSession(
+    runId,
+    undefined,
+    (runner, execParams) =>
+      launchRunnerProcess(runner, execParams, (_r, wp) => {
+        capturedResumeSid = wp.resumeSessionId || '';
+        capturedPrompt = wp.prompt || '';
+        const summary = '结论标记：PASS\n\n核验通过';
+        wp.onSummary(summary);
+        wp.onEvent({ kind: 'message', title: 'Review', content: summary });
+        return { abort: () => {}, done: Promise.resolve({ exitCode: 0, summary }) };
+      }),
+    { inspectPiSessionTranscriptStatusFn: inspectPiSessionTranscriptStatus }
+  );
+  await waitForRunIdle(runId);
+
+  assert.equal(capturedResumeSid, '', 'missing Pi Reviewer transcript MUST clear stale resumeSessionId');
+  assert.ok(
+    capturedPrompt.includes('PI_MISSING_SECRET_777'),
+    'reset Pi Reviewer session MUST re-inject full testEnv credentials into the fresh prompt'
+  );
+  assert.ok(
+    capturedPrompt.includes('人工补充高优先级约束-NOTE-888') &&
+      capturedPrompt.includes('必须严格遵守项目自定义审查规范-RULE-999'),
+    'R2-P1-03: reset Round 2 full-scope Reviewer session MUST rebuild user notes and repo rules'
+  );
+  const events = listRunEvents(runId);
+  assert.ok(
+    events.some((e) => e.kind === 'system' && e.title.includes('未找到原 Pi Reviewer 会话文件')),
+    'system event should inform user that missing Pi Reviewer transcript triggered a fresh session'
+  );
+
+  // Part C: R3-P1-04 — Synchronous error WITHOUT `failedBeforeSpawn: true` (e.g. post-spawn event write failure)
+  // MUST keep `integrityStatus: 'pending'` fail-closed instead of rolling back!
+  const runIdPostSpawnErr = `run-pi-postspawn-${Date.now()}`;
+  createRunRecord({
+    id: runIdPostSpawnErr,
+    workitem_id: 'mock-wi-pi-postspawn',
+    workitem_serial: 'FGWH-778',
+    workitem_subject: 'Post-spawn throw keeps pending integrity guard',
+    workitem_type: '需求',
+    repo_id: repoId,
+    runner: 'codex',
+    model: '',
+    effort: '',
+    actual_model: '',
+    actual_effort: '',
+    last_usage: '{}',
+    permission_mode: 'workspace',
+    workspace_mode: 'direct',
+    mode: 'execute',
+    status: 'waiting_review',
+    branch_name: 'main',
+    base_branch: 'main',
+    worktree_path: repoDir,
+    repo_common_dir: repoFp,
+    session_id: '',
+    user_notes: '',
+    summary: '',
+    error_message: '',
+    mr_url: '',
+    created_at: now - 5_000,
+    updated_at: now - 1_000,
+  });
+  await startCrossReviewLoopSession(
+    {
+      runId: runIdPostSpawnErr,
+      reviewerRunner: 'pi',
+      autoFix: false,
+      reviewScope: 'uncommitted',
+      reviewExecutionMode: 'verify',
+    },
+    undefined,
+    () => {
+      // Throw without `failedBeforeSpawn: true` (simulates post-spawn callback failure)
+      throw new Error('simulated post-spawn SQLite write failure');
+    }
+  );
+  await waitForRunIdle(runIdPostSpawnErr);
+  const cpAfterPostSpawnErr = getResumableCrossCheckpoint(getRunById(runIdPostSpawnErr));
+  assert.equal(
+    cpAfterPostSpawnErr?.integrityStatus,
+    'pending',
+    'R3-P1-04: ambiguous synchronous throw without failedBeforeSpawn MUST stay fail-closed (pending)'
+  );
 });

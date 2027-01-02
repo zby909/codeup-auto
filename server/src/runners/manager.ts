@@ -57,7 +57,10 @@ import {
   removeEmptyManagedContainerDir,
   removeTargetedStaleAdminDirsForWorktreePath,
 } from '../git/service.js';
-import { hasPiSessionTranscriptFile } from './pi.js';
+import {
+  inspectPiSessionTranscriptStatus,
+  resolveSafePiSessionStorage,
+} from './pi.js';
 import { isUpdateInProgress } from '../updater/service.js';
 import {
   getWorkitemDetail,
@@ -1382,6 +1385,7 @@ export async function startNewTaskRun(input: {
         worktreePath: execRoots.cwd || targetDir,
         writableRoots: execRoots.writableRoots,
         referenceRoots: execRoots.referenceRoots,
+        protectedWorkspaceRoots: execRoots.allWorkspacePaths,
         expectedBranch: boundBranch,
         prompt,
         imagePaths,
@@ -1631,11 +1635,31 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
     // Re-read the latest run row right before computing supplement delta so edits saved during precheck are captured.
     const contextRun = getRunById(existing.id) || existing;
     const delta = computeWorkitemContextDelta(contextRun);
-    const piSessionMissing =
-      !switchingRunner &&
-      nextRunner === 'pi' &&
-      Boolean(existing.session_id) &&
-      !hasPiSessionTranscriptFile(existing.session_id);
+    // R2-P1-04: Validate Pi session storage & transcript status BEFORE mutating DB `session_id`
+    // so an unsafe config or temporary directory I/O error fails closed without wiping valid bindings!
+    let piSessionMissing = false;
+    if (nextRunner === 'pi') {
+      const piExecRoots = resolveRunExecutionRoots(contextRun);
+      const piCwd = piExecRoots.cwd || existing.worktree_path;
+      const piCheckOpts = {
+        cwd: piCwd,
+        protectedWorkspaceRoots: piExecRoots.allWorkspacePaths,
+        writableRoots: piExecRoots.writableRoots,
+        referenceRoots: piExecRoots.referenceRoots,
+      };
+      if (!switchingRunner && existing.session_id) {
+        const piStatus = inspectPiSessionTranscriptStatus(existing.session_id, piCheckOpts);
+        if (piStatus.status === 'unsafe') {
+          throw Object.assign(new Error(piStatus.reason), { status: 403 });
+        }
+        if (piStatus.status === 'unavailable') {
+          throw Object.assign(new Error(piStatus.reason), { status: 409 });
+        }
+        piSessionMissing = piStatus.status === 'missing';
+      } else {
+        resolveSafePiSessionStorage({ ...piCheckOpts, throwOnUnsafe: true });
+      }
+    }
     const prevSyncedImages = parseUploadFilenames(contextRun.synced_user_images);
     const prevSyncedAttachments = parseUploadFilenames(contextRun.synced_user_attachments);
 
@@ -2036,6 +2060,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             worktreePath: handoffExecRoots.cwd || capturedExisting.worktree_path,
             writableRoots: handoffExecRoots.writableRoots,
             referenceRoots: handoffExecRoots.referenceRoots,
+            protectedWorkspaceRoots: handoffExecRoots.allWorkspacePaths,
             expectedBranch: capturedExisting.branch_name,
             prompt,
             imagePaths: allImagePaths,
@@ -2306,6 +2331,7 @@ export async function continueTaskRun(input: ContinueTaskInput): Promise<RunReco
             worktreePath: resumeExecRoots.cwd || capturedExisting.worktree_path,
             writableRoots: resumeExecRoots.writableRoots,
             referenceRoots: resumeExecRoots.referenceRoots,
+            protectedWorkspaceRoots: resumeExecRoots.allWorkspacePaths,
             expectedBranch: capturedExisting.branch_name,
             prompt,
             imagePaths: allImagePaths,
@@ -2421,6 +2447,7 @@ async function executeTurn(opts: {
   worktreePath: string;
   writableRoots?: string[];
   referenceRoots?: string[];
+  protectedWorkspaceRoots?: string[];
   expectedBranch?: string;
   prompt: string;
   imagePaths: string[];
@@ -2614,6 +2641,7 @@ async function executeTurn(opts: {
         worktreePath: opts.worktreePath,
         writableRoots: cliWritableRoots,
         referenceRoots: opts.referenceRoots,
+        protectedWorkspaceRoots: opts.protectedWorkspaceRoots,
         mode: opts.mode,
         prompt: opts.prompt,
         imagePaths: opts.imagePaths,

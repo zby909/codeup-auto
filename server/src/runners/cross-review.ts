@@ -65,6 +65,12 @@ import {
   parseReviewVerdict,
 } from './review.js';
 import {
+  inspectPiSessionTranscriptStatus,
+  resolveSafePiSessionStorage,
+  type PiSessionLookupOptions,
+  type PiSessionLookupStatus,
+} from './pi.js';
+import {
   acquireRunControlLock,
   acquireWorkspaceWriteLocks,
   activeHandles,
@@ -774,6 +780,11 @@ async function launchCrossReviewLoop(
     countUserEventsFn?: typeof countRunUserEvents;
     getWritableGitWorkspacesFn?: typeof getWritableGitRunWorkspaces;
     ensureModelsCatalogFn?: (runner: RunnerType) => Promise<unknown>;
+    hasPiSessionTranscriptFn?: (sessionId: string, opts?: PiSessionLookupOptions) => boolean;
+    inspectPiSessionTranscriptStatusFn?: (
+      sessionId: string,
+      opts?: PiSessionLookupOptions
+    ) => PiSessionLookupStatus;
   }
 ): Promise<{ run: RunRecord; crossSessionId: string }> {
   const autoFix = initialCheckpoint.autoFix === true;
@@ -1379,6 +1390,109 @@ async function launchCrossReviewLoop(
         }
       }
 
+      // P1-05 + R2-P1-02 + R2-P1-04: Verify Pi CLI transcript files before resuming Coder/Reviewer
+      // (both at loop start AND before each subsequent round in case deleted mid-loop).
+      // Distinguishes `unsafe` / `unavailable` (fail closed WITHOUT clearing DB bindings) from `missing`
+      // (cleanly reset session ID and rebuild full prompt context).
+      const shouldVerifyPiTranscript =
+        launchRunnerFn === launchRunnerProcess ||
+        Boolean(testHooks?.inspectPiSessionTranscriptStatusFn) ||
+        Boolean(testHooks?.hasPiSessionTranscriptFn);
+      const inspectPiStatusForCross = (
+        sessionId: string,
+        opts: PiSessionLookupOptions
+      ): PiSessionLookupStatus => {
+        if (testHooks?.inspectPiSessionTranscriptStatusFn) {
+          return testHooks.inspectPiSessionTranscriptStatusFn(sessionId, opts);
+        }
+        if (testHooks?.hasPiSessionTranscriptFn) {
+          return testHooks.hasPiSessionTranscriptFn(sessionId, opts)
+            ? {
+                status: 'found',
+                transcript: { filePath: '', dir: '', source: 'native' },
+              }
+            : { status: 'missing' };
+        }
+        return inspectPiSessionTranscriptStatus(sessionId, opts);
+      };
+      const buildPiProtectedOptsForRoots = (
+        roots: ReturnType<typeof resolveRunExecutionRoots>
+      ): PiSessionLookupOptions => ({
+        cwd: roots.cwd || existing.worktree_path,
+        protectedWorkspaceRoots: dedupeNormalizedPaths([
+          roots.cwd,
+          existing.worktree_path,
+          ...roots.allWorkspacePaths,
+          ...roots.writableRoots,
+          ...roots.referenceRoots,
+        ]),
+        writableRoots: roots.writableRoots,
+        referenceRoots: roots.referenceRoots,
+      });
+      const verifyPiCoderSessionLive = (
+        roots: ReturnType<typeof resolveRunExecutionRoots>
+      ): void => {
+        if (!shouldVerifyPiTranscript || existing.runner !== 'pi' || !coderSessionId) return;
+        const status = inspectPiStatusForCross(coderSessionId, buildPiProtectedOptsForRoots(roots));
+        if (status.status === 'unsafe') {
+          throw Object.assign(new Error(status.reason), { status: 403 });
+        }
+        if (status.status === 'unavailable') {
+          throw Object.assign(new Error(status.reason), { status: 409 });
+        }
+        if (status.status === 'missing') {
+          coderSessionId = '';
+          coderCrossSecretSnapshot.clear();
+          clearRunSessionSecretPool(existing.id);
+          updateAndBroadcastRun(existing.id, {
+            session_id: '',
+            session_has_rotated_secrets: 0,
+          });
+          recordAndEmit(existing.id, {
+            kind: 'system',
+            title: '未找到原 Pi Coder 会话文件，互审期间将开启新会话',
+            content: '原 Pi 会话文件可能已被清理或目录变更，后续修复将自动注入完整任务、工作区与审查上下文。',
+            meta: { isCrossDialogue: true, crossSessionId },
+          });
+        }
+      };
+      const verifyPiReviewerSessionLive = (
+        roots: ReturnType<typeof resolveRunExecutionRoots>
+      ): void => {
+        if (
+          !shouldVerifyPiTranscript ||
+          initialCheckpoint.reviewerRunner !== 'pi' ||
+          !reviewerSessionId
+        ) {
+          return;
+        }
+        const status = inspectPiStatusForCross(
+          reviewerSessionId,
+          buildPiProtectedOptsForRoots(roots)
+        );
+        if (status.status === 'unsafe') {
+          throw Object.assign(new Error(status.reason), { status: 403 });
+        }
+        if (status.status === 'unavailable') {
+          throw Object.assign(new Error(status.reason), { status: 409 });
+        }
+        if (status.status === 'missing') {
+          reviewerSessionId = '';
+          persistCheckpoint({
+            reviewerSessionId: '',
+            reviewerSessionHasRotatedSecrets: false,
+          });
+          recordAndEmit(existing.id, {
+            kind: 'system',
+            title: '未找到原 Pi Reviewer 会话文件，本轮审查将开启新会话',
+            content: '原 Pi Reviewer 会话文件已不存在，已重置断点会话 ID 并重新注入完整审查与测试环境上下文。',
+            meta: { isCrossDialogue: true, crossSessionId },
+          });
+        }
+      };
+      verifyPiCoderSessionLive(execRoots);
+      verifyPiReviewerSessionLive(execRoots);
+
       const runActorTurn = async (cfg: {
       actor: 'reviewer' | 'coder';
       stage: 'brief' | 'reviewer' | 'coder';
@@ -1555,6 +1669,30 @@ async function launchCrossReviewLoop(
                 screenshotsDir: ensureRunScreenshotsDir(existing.id),
               })
             : undefined;
+        // R2-P0-02: Separate Pi forbidden-storage roots from CLI write permissions so read-only /
+        // Reviewer turns still protect external writable repos without granting write flags!
+        const stepProtectedWorkspaceRoots = dedupeNormalizedPaths([
+          turnExecRoots.cwd,
+          existing.worktree_path,
+          ...turnExecRoots.allWorkspacePaths,
+          ...turnExecRoots.writableRoots,
+          ...turnExecRoots.referenceRoots,
+        ]);
+        const stepExtraEnv = buildExtraEnv(cfg.runner);
+
+        // R2-P1-05: Pre-check Pi session storage safety BEFORE persisting `integrityStatus: 'pending'`
+        // so an unsafe Pi config never leaves behind a phantom integrity lock when no process spawned!
+        if (cfg.runner === 'pi' && shouldVerifyPiTranscript) {
+          resolveSafePiSessionStorage({
+            cwd: turnExecRoots.cwd || existing.worktree_path,
+            protectedWorkspaceRoots: stepProtectedWorkspaceRoots,
+            writableRoots: stepWritableRoots,
+            referenceRoots: turnExecRoots.referenceRoots,
+            env: { ...process.env, ...stepExtraEnv },
+            throwOnUnsafe: true,
+          });
+        }
+
         // Zero-await final abort guard right before spawning child process
         if (aborted) {
           return {
@@ -1568,6 +1706,7 @@ async function launchCrossReviewLoop(
 
         // P1-02: Synchronously persist `integrityStatus: 'pending'` BEFORE spawning Reviewer verify CLI
         // so any crash/restart prior to post-turn verification fails closed and blocks auto-resume!
+        const prevIntegrityStatus = checkpoint.integrityStatus;
         if (isReviewerVerifyStep) {
           persistCheckpoint({
             pass: cfg.round,
@@ -1577,85 +1716,113 @@ async function launchCrossReviewLoop(
           });
         }
 
-        const handle = launchRunnerFn(cfg.runner, {
-          runId: existing.id,
-          turnIndex: stepTurn,
-          worktreePath: turnExecRoots.cwd || existing.worktree_path,
-          writableRoots: stepWritableRoots,
-          referenceRoots: turnExecRoots.referenceRoots,
-          mode: cfg.mode,
-          permissionMode: cfg.permissionMode,
-          reviewVerify: isReviewerVerifyStep,
-          redactSecrets: cfg.redactSecrets,
-          prompt: cfg.prompt,
-          imagePaths: cfg.imagePaths || [],
-          attachmentPaths: cfg.attachmentPaths,
-          model: effectiveTurnModel || undefined,
-          effort: resolvedTurnEffort || undefined,
-          provider: cfg.provider || undefined,
-          resumeSessionId: cfg.resumeSessionId,
-          extraEnv: buildExtraEnv(cfg.runner),
-          onSpawned: () => {
-            try {
-              cfg.onLaunched?.();
-            } catch {
-              // non-fatal
-            }
-          },
-          onSessionId: (sid) => {
-            if (cfg.persistCoderSession) {
-              coderSessionId = sid;
-              bindRunSessionSecretPoolSessionId(existing.id, cfg.runner, sid);
-              updateAndBroadcastRun(existing.id, { session_id: sid });
-            } else {
-              reviewerSessionId = sid;
-              persistCheckpoint({ reviewerSessionId: sid });
-            }
-          },
-          onEvent: (ev) => {
-            const prefix =
-              cfg.actor === 'reviewer'
-                ? `Reviewer · ${cfg.runner.toUpperCase()}`
-                : `Coder · ${cfg.runner.toUpperCase()}`;
-            recordAndEmit(existing.id, {
-              ...ev,
-              title:
-                ev.kind === 'message'
-                  ? `${prefix}（${cfg.phaseLabel}）`
-                  : `[${prefix}] ${ev.title}`,
-              meta: {
-                ...(ev.meta || {}),
-                isCrossDialogue: true,
-                isReview: cfg.actor === 'reviewer' && ev.kind === 'message',
-                ...(cfg.stage === 'brief' ? { isBriefTurn: true } : {}),
-                crossSessionId,
+        let handle: RunningHandle;
+        try {
+          handle = launchRunnerFn(cfg.runner, {
+            runId: existing.id,
+            turnIndex: stepTurn,
+            worktreePath: turnExecRoots.cwd || existing.worktree_path,
+            writableRoots: stepWritableRoots,
+            referenceRoots: turnExecRoots.referenceRoots,
+            protectedWorkspaceRoots: stepProtectedWorkspaceRoots,
+            mode: cfg.mode,
+            permissionMode: cfg.permissionMode,
+            reviewVerify: isReviewerVerifyStep,
+            redactSecrets: cfg.redactSecrets,
+            prompt: cfg.prompt,
+            imagePaths: cfg.imagePaths || [],
+            attachmentPaths: cfg.attachmentPaths,
+            model: effectiveTurnModel || undefined,
+            effort: resolvedTurnEffort || undefined,
+            provider: cfg.provider || undefined,
+            resumeSessionId: cfg.resumeSessionId,
+            extraEnv: stepExtraEnv,
+            onSpawned: () => {
+              try {
+                cfg.onLaunched?.();
+              } catch {
+                // non-fatal
+              }
+            },
+            onSessionId: (sid) => {
+              if (cfg.persistCoderSession) {
+                coderSessionId = sid;
+                bindRunSessionSecretPoolSessionId(existing.id, cfg.runner, sid);
+                updateAndBroadcastRun(existing.id, { session_id: sid });
+              } else {
+                reviewerSessionId = sid;
+                persistCheckpoint({ reviewerSessionId: sid });
+              }
+            },
+            onEvent: (ev) => {
+              const prefix =
+                cfg.actor === 'reviewer'
+                  ? `Reviewer · ${cfg.runner.toUpperCase()}`
+                  : `Coder · ${cfg.runner.toUpperCase()}`;
+              recordAndEmit(existing.id, {
+                ...ev,
+                title:
+                  ev.kind === 'message'
+                    ? `${prefix}（${cfg.phaseLabel}）`
+                    : `[${prefix}] ${ev.title}`,
+                meta: {
+                  ...(ev.meta || {}),
+                  isCrossDialogue: true,
+                  isReview: cfg.actor === 'reviewer' && ev.kind === 'message',
+                  ...(cfg.stage === 'brief' ? { isBriefTurn: true } : {}),
+                  crossSessionId,
+                  actor: cfg.actor,
+                  stage: cfg.stage,
+                  runner: cfg.runner,
+                  model: actualModel,
+                  round: cfg.round,
+                  phaseLabel: cfg.phaseLabel,
+                },
+              });
+            },
+            onSummary: (s) => {
+              if (s.trim()) capturedSummary = s.trim();
+            },
+            onTelemetry: (t) => {
+              if (t.actualModel) actualModel = t.actualModel;
+            },
+            onStreamDelta: (chunk) => {
+              broadcastStreamDelta(existing.id, {
+                ...chunk,
                 actor: cfg.actor,
-                stage: cfg.stage,
                 runner: cfg.runner,
                 model: actualModel,
+                label: `${cfg.actor === 'reviewer' ? 'Reviewer' : 'Coder'} · ${cfg.runner.toUpperCase()} · ${cfg.phaseLabel}`,
                 round: cfg.round,
-                phaseLabel: cfg.phaseLabel,
-              },
+                crossSessionId,
+              });
+            },
+          });
+        } catch (preSpawnErr) {
+          // R2-P1-05 + R3-P1-04: Roll back `integrityStatus` ONLY when the error carries explicit
+          // `failedBeforeSpawn === true` proof that no OS child process was ever spawned;
+          // otherwise stay fail-closed (`pending`)!
+          if (
+            isReviewerVerifyStep &&
+            (preSpawnErr as { failedBeforeSpawn?: unknown })?.failedBeforeSpawn === true
+          ) {
+            persistCheckpoint({
+              pass: cfg.round,
+              stage: 'reviewer',
+              integrityStatus: prevIntegrityStatus,
+              integrityViolation: undefined,
             });
-          },
-          onSummary: (s) => {
-            if (s.trim()) capturedSummary = s.trim();
-          },
-          onTelemetry: (t) => {
-            if (t.actualModel) actualModel = t.actualModel;
-          },
-          onStreamDelta: (chunk) => {
-            broadcastStreamDelta(existing.id, {
-              ...chunk,
-              actor: cfg.actor,
-              runner: cfg.runner,
-              model: actualModel,
-              label: `${cfg.actor === 'reviewer' ? 'Reviewer' : 'Coder'} · ${cfg.runner.toUpperCase()} · ${cfg.phaseLabel}`,
-              round: cfg.round,
-              crossSessionId,
-            });
-          },
-        });
+          }
+          throw preSpawnErr;
+        }
+        if (isReviewerVerifyStep && handle.failedBeforeSpawn) {
+          persistCheckpoint({
+            pass: cfg.round,
+            stage: 'reviewer',
+            integrityStatus: prevIntegrityStatus,
+            integrityViolation: undefined,
+          });
+        }
 
         currentChild = handle;
         let res: {
@@ -2279,6 +2446,9 @@ async function launchCrossReviewLoop(
               `xr-rev-uimg-${crossSessionId.slice(-4)}-r${pass}a${reviewerAttempt}`
             );
 
+            // R2-P1-02: Re-check Pi Reviewer transcript right before each pass in case deleted mid-loop
+            verifyPiReviewerSessionLive(resolveRunExecutionRoots(getRunById(existing.id) || existing));
+
             const hasExistingRevSession = Boolean(
               (pass > 1 || isResume || reviewerReinterjected || userFollowupReadonlyPass) &&
                 reviewerSessionId
@@ -2379,7 +2549,26 @@ async function launchCrossReviewLoop(
                     interruptedByUser: reviewerReinterjected,
                     interjectionImageCount: revInterjectionImages.length,
                     userFollowupOnly: userFollowupReadonlyPass,
+                    ...(!hasExistingRevSession
+                      ? {
+                          coderBrief,
+                          incrementalContext: checkpoint.incrementalContext,
+                          workitemSubject: workitem?.subject || existing.workitem_subject,
+                          workitemDescription: workitem?.descriptionMarkdown || '',
+                          workitemComments: reviewComments,
+                          workitemNonImageAttachments: reviewNonImageYunxiaoAttachments,
+                          repoExtraRules: effectiveRepoExtraRules,
+                          workspacesBlock: workspacesFactBlock,
+                          userNotes: reviewUserNotes,
+                          attachments: reviewAttachments,
+                          imageCount: reviewImagePaths.length,
+                          yunxiaoImageCount: yunxiaoReviewImagePaths.length,
+                        }
+                      : {}),
                   });
+
+            const needsFullReviewerAssets =
+              (pass === 1 && !userFollowupReadonlyPass) || !hasExistingRevSession;
 
             revRes = await runActorTurn({
               actor: 'reviewer',
@@ -2395,14 +2584,12 @@ async function launchCrossReviewLoop(
               reviewVerify: isVerifyReview,
               redactSecrets: turnRedactSecrets,
               prompt: reviewPrompt,
-              imagePaths:
-                pass === 1 && !userFollowupReadonlyPass
-                  ? [...reviewImagePaths, ...revInterjectionImages]
-                  : revInterjectionImages,
-              attachmentPaths:
-                pass === 1 && !userFollowupReadonlyPass
-                  ? reviewAttachments.map((a) => a.localPath)
-                  : [],
+              imagePaths: needsFullReviewerAssets
+                ? [...reviewImagePaths, ...revInterjectionImages]
+                : revInterjectionImages,
+              attachmentPaths: needsFullReviewerAssets
+                ? reviewAttachments.map((a) => a.localPath)
+                : [],
               resumeSessionId: hasExistingRevSession ? reviewerSessionId : undefined,
               persistCoderSession: false,
               onLaunched: () => {
@@ -2864,6 +3051,8 @@ async function launchCrossReviewLoop(
           });
 
           const latestRunForCoder = getRunById(existing.id) || existing;
+          // R2-P1-02: Re-check Pi Coder transcript right before each fix turn in case deleted mid-loop
+          verifyPiCoderSessionLive(resolveRunExecutionRoots(latestRunForCoder));
           const coderDelta = computeWorkitemContextDelta(latestRunForCoder);
           const coderIsFreshSession = !coderSessionId;
           const coderPrevImages = parseUploadFilenames(latestRunForCoder.synced_user_images);
@@ -3290,6 +3479,11 @@ export async function startCrossReviewLoopSession(
     countUserEventsFn?: typeof countRunUserEvents;
     getWritableGitWorkspacesFn?: typeof getWritableGitRunWorkspaces;
     ensureModelsCatalogFn?: (runner: RunnerType) => Promise<unknown>;
+    hasPiSessionTranscriptFn?: (sessionId: string, opts?: PiSessionLookupOptions) => boolean;
+    inspectPiSessionTranscriptStatusFn?: (
+      sessionId: string,
+      opts?: PiSessionLookupOptions
+    ) => PiSessionLookupStatus;
   }
 ): Promise<{ run: RunRecord; crossSessionId: string }> {
   if (isUpdateInProgress()) {
@@ -3381,6 +3575,11 @@ export async function resumeCrossReviewLoopSession(
     countUserEventsFn?: typeof countRunUserEvents;
     getWritableGitWorkspacesFn?: typeof getWritableGitRunWorkspaces;
     ensureModelsCatalogFn?: (runner: RunnerType) => Promise<unknown>;
+    hasPiSessionTranscriptFn?: (sessionId: string, opts?: PiSessionLookupOptions) => boolean;
+    inspectPiSessionTranscriptStatusFn?: (
+      sessionId: string,
+      opts?: PiSessionLookupOptions
+    ) => PiSessionLookupStatus;
   }
 ): Promise<{ run: RunRecord; crossSessionId: string }> {
   if (isUpdateInProgress()) {

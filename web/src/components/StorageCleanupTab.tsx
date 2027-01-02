@@ -107,7 +107,7 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
     }
     if (optPiSessions && overview.piSessions.cleanableCount > 0) {
       summaryParts.push(
-        `Pi 会话日志 ${overview.piSessions.cleanableCount} 项（${formatBytes(overview.piSessions.cleanableBytes)}）`
+        `Pi 遗留会话 ${overview.piSessions.cleanableCount} 项（${formatBytes(overview.piSessions.cleanableBytes)}）`
       );
     }
     if (optRunAssets && overview.runAssets.cleanableCount > 0) {
@@ -265,7 +265,7 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
   const segments = overview
     ? [
         { label: 'Worktree 隔离目录', bytes: overview.worktrees.bytes, color: 'bg-[#0757F3]' },
-        { label: 'Pi 会话日志', bytes: overview.piSessions.bytes, color: 'bg-violet-500' },
+        { label: 'Pi 历史会话（遗留）', bytes: overview.piSessions.bytes, color: 'bg-violet-500' },
         { label: '上传截图与附件', bytes: overview.uploads.bytes, color: 'bg-amber-500' },
         { label: '任务临时素材', bytes: overview.runAssets.bytes, color: 'bg-teal-500' },
         { label: 'SQLite 数据库', bytes: overview.database.bytes, color: 'bg-slate-500' },
@@ -398,7 +398,7 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
             <span>
               瘦身完成！共释放{' '}
               <strong className="font-mono tabular-nums">{formatBytes(lastResult.freedBytes)}</strong>
-              （Worktree {lastResult.removedWorktrees} 个 · Pi 会话 {lastResult.removedPiSessions} 个 ·
+              （Worktree {lastResult.removedWorktrees} 个 · Pi 遗留会话 {lastResult.removedPiSessions} 个 ·
               临时素材 {lastResult.removedRunAssets} 个 · 孤儿上传 {lastResult.removedUploads} 个
               {lastResult.vacuumed ? ' · 已完成 SQLite VACUUM' : ''}）
             </span>
@@ -564,9 +564,10 @@ export function StorageCleanupTab({ onCleaned }: StorageCleanupTabProps) {
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-[#171717]">
                   <Terminal className="w-3.5 h-3.5 text-violet-600" />
-                  <span>清理已结束任务的 Pi CLI 历史会话</span>
+                  <span>清理历史遗留的 Pi CLI 本地会话（.data/pi-sessions）</span>
                 </div>
                 <p className="text-[11px] text-[#71717A] mt-0.5">
+                  新会话默认写入 Pi 全局目录（~/.pi/agent/sessions，供 CC-Switch 等工具识别）；此处仅清理旧版遗留文件。
                   共 {overview.piSessions.count} 项（总计 {formatBytes(overview.piSessions.bytes)}），
                   受保护 {overview.piSessions.protectedCount} 项，可清理 {overview.piSessions.cleanableCount} 项
                 </p>

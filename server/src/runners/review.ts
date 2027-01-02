@@ -543,6 +543,19 @@ export function buildCrossReverifyPrompt(input: {
   interruptedByUser?: boolean;
   interjectionImageCount?: number;
   userFollowupOnly?: boolean;
+  // R2-P1-03: Full base context injected ONLY when Reviewer starts a fresh session on Round 2+
+  coderBrief?: string;
+  incrementalContext?: IncrementalReviewContext;
+  workitemSubject?: string;
+  workitemDescription?: string;
+  workitemComments?: Array<{ authorName: string; createdAt?: number; content: string }>;
+  workitemNonImageAttachments?: Array<{ name: string; size?: number }>;
+  repoExtraRules?: string;
+  workspacesBlock?: string;
+  userNotes?: string;
+  attachments?: PromptAttachment[];
+  imageCount?: number;
+  yunxiaoImageCount?: number;
 }): string {
   const { run, diff, round, coderReply, isFinalCheck, untilPass } = input;
   const isUncommittedScope = input.reviewScope === 'uncommitted';
@@ -568,6 +581,95 @@ export function buildCrossReverifyPrompt(input: {
   const scopeNote = isUncommittedScope
     ? `\n（审查范围：仅当前未提交改动 · 基线 \`${diff.baseHeadOid ? diff.baseHeadOid.slice(0, 8) : 'HEAD'}\`，请聚焦本次改动与 Coder 回应，若 Coder 举证充分且无真实回归请直接给 PASS。）\n`
     : '';
+  // R2-P1-03: When Reviewer starts a fresh session on Round 2+ (e.g. deleted native Pi transcript
+  // or credential rotation reset), rebuild the full base context matching `reviewScope`.
+  let freshBaseContextSection = '';
+  if (!input.hasExistingReviewerSession) {
+    const parts: string[] = [];
+    const effectiveSubject = (input.workitemSubject || run.workitem_subject || '').trim();
+    if (effectiveSubject) {
+      parts.push(
+        `\n- **关联任务**：[${run.workitem_serial}] (${run.workitem_type}) ${effectiveSubject}\n`
+      );
+    }
+    const workspacesText = (input.workspacesBlock || '').trim();
+    if (workspacesText) parts.push(`\n${workspacesText}\n`);
+    const briefText = (input.coderBrief || '').trim();
+    if (briefText) {
+      parts.push(
+        `\n## 主 AI（Coder）提供的上下文参考\n> 以下为编码主 AI 的自述背景，仅供参考，请以实际代码独立核实判断。\n\n${briefText.slice(0, 6000)}${briefText.length > 6000 ? '\n...(已截断)' : ''}\n`
+      );
+    } else if (isUncommittedScope) {
+      const incSec = buildIncrementalContextSection(input.incrementalContext);
+      if (incSec) parts.push(incSec);
+    }
+    if (!isUncommittedScope) {
+      const notesText = (input.userNotes || '').trim();
+      if (notesText) {
+        parts.push(`\n## 开发者人工补充要求 / 业务约束（高优先级）\n${notesText}\n`);
+      }
+      const descText = (input.workitemDescription || '').trim();
+      if (descText) {
+        parts.push(
+          `\n## 原始需求 / 缺陷描述\n${descText.slice(0, 6000)}${descText.length > 6000 ? '\n...(其余内容已截断)' : ''}\n`
+        );
+      }
+      const commentsList = (input.workitemComments || []).filter((c) => c.content.trim());
+      if (commentsList.length > 0) {
+        parts.push(
+          `\n## 云效原单评论区补充信息（共 ${commentsList.length} 条）\n${commentsList
+            .slice(-20)
+            .map((c, idx) => {
+              const dt = c.createdAt ? new Date(c.createdAt).toLocaleString('zh-CN') : '';
+              return `${idx + 1}. **${c.authorName || '成员'}**${dt ? ` (${dt})` : ''}：\n${c.content.trim().slice(0, 1200)}`;
+            })
+            .join('\n\n')}\n`
+        );
+      }
+      const nonImgAtts = input.workitemNonImageAttachments || [];
+      if (nonImgAtts.length > 0) {
+        parts.push(
+          `\n## 云效原单非图片附件（如视频/压缩包等，AI 无法直接播放，请结合开发者补充说明与截图判断）\n${nonImgAtts
+            .map((att) => {
+              const sizeText =
+                typeof att.size === 'number' && att.size > 0
+                  ? ` (${att.size >= 1024 * 1024 ? `${(att.size / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(att.size / 1024))} KB`})`
+                  : '';
+              return `- ${att.name}${sizeText}`;
+            })
+            .join('\n')}\n`
+        );
+      }
+    }
+    const rulesText = (input.repoExtraRules || '').trim();
+    if (rulesText) {
+      parts.push(
+        rulesText.startsWith('## ') ? `\n${rulesText}\n` : `\n## 仓库特定规范与约束\n${rulesText}\n`
+      );
+    }
+    if (!isUncommittedScope) {
+      const attSection = buildAttachmentsBlock(
+        input.attachments || [],
+        '任务关联的需求附件文档（只读参考）'
+      );
+      if (attSection) parts.push(attSection);
+      const totalImgCount = input.imageCount || 0;
+      if (totalImgCount > 0) {
+        const yxImgCount = Math.min(totalImgCount, Math.max(0, input.yunxiaoImageCount || 0));
+        const userImgCount = Math.max(0, totalImgCount - yxImgCount);
+        parts.push(
+          `\n（本次复核因新建 Reviewer 会话已重新附带 ${totalImgCount} 张原始截图${
+            yxImgCount > 0 && userImgCount > 0
+              ? `，其中 ${yxImgCount} 张来自云效原单，${userImgCount} 张由开发者额外补充`
+              : yxImgCount > 0
+                ? '（来自云效原单）'
+                : '（由开发者额外补充）'
+          }，请结合界面、报错或标注信息核查。）\n`
+        );
+      }
+    }
+    freshBaseContextSection = parts.join('');
+  }
   const prevSummarySection = input.previousReviewSummary?.trim()
     ? `\n## 上一轮你的审查意见摘要\n${input.previousReviewSummary.trim().slice(0, 4000)}${input.previousReviewSummary.trim().length > 4000 ? '\n...(已截断)' : ''}\n`
     : '';
@@ -591,7 +693,7 @@ export function buildCrossReverifyPrompt(input: {
   return `# 交叉代码复核（Cross-Engine Re-Verify · ${isUncommittedScope ? '仅未提交改动 · ' : ''}第 ${round} 轮${isFinalCheck ? ' · 最终复核' : ''}）
 
 ${introLine}
-${testEnvSection}${interjectionSection}${focusNote}${scopeNote}${convergenceNote}${prevSummarySection}${coderSection}
+${freshBaseContextSection}${testEnvSection}${interjectionSection}${focusNote}${scopeNote}${convergenceNote}${prevSummarySection}${coderSection}
 ## 最新变更文件清单（共 ${diff.files.length} 个）
 ${formatFilesSummary(diff)}
 

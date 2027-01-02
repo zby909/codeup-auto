@@ -327,6 +327,91 @@ test('getStorageOverview classifies worktreeItems and removeStorageWorktree enfo
   assert.equal(db.getRunById(piRunId)?.session_id, '', 'deleting Pi session file must clear stale session_id in DB');
   db.deleteRunRecord(scratchRunId);
   db.deleteRunRecord(piRunId);
+
+  // P1-06 + R2-P1-06 + R2-P2-03:
+  // 1) Deleting an OLD legacy `.data/pi-sessions/` file MUST NOT wipe a run's live native Pi session_id!
+  // 2) Unknown non-workbench `.jsonl` files inside `.data/pi-sessions/` MUST stay protected (never deleted by GC)!
+  const piKeepRunId = 'picleankeep1';
+  const piKeepNativeSid = `codeup-${piKeepRunId}-t5-native`;
+  const piKeepAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-pi-keep-agent-'));
+  const prevPiAgentDirEnv = process.env.PI_CODING_AGENT_DIR;
+  const prevPiSessionDirEnv = process.env.PI_CODING_AGENT_SESSION_DIR;
+  try {
+    process.env.PI_CODING_AGENT_DIR = piKeepAgentDir;
+    delete process.env.PI_CODING_AGENT_SESSION_DIR;
+    const { encodePiSessionCwdDirName } = await import('../dist/runners/pi.js');
+    const nativeDir = path.join(piKeepAgentDir, 'sessions', encodePiSessionCwdDirName(mainRepo));
+    fs.mkdirSync(nativeDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(nativeDir, `2027-01-02T08-00-00-000Z_${piKeepNativeSid}.jsonl`),
+      `${JSON.stringify({ type: 'session', version: 3, id: piKeepNativeSid, cwd: mainRepo })}\n`,
+      'utf8'
+    );
+    const oldLegacyFile = path.join(config.PI_SESSIONS_DIR, `2026-12-14_codeup-${piKeepRunId}-t1-old.jsonl`);
+    fs.writeFileSync(
+      oldLegacyFile,
+      `${JSON.stringify({ type: 'session', version: 3, id: `codeup-${piKeepRunId}-t1-old`, cwd: mainRepo })}\n`,
+      'utf8'
+    );
+    const userPersonalFile = path.join(config.PI_SESSIONS_DIR, '2026-01-01_personal-session.jsonl');
+    fs.writeFileSync(
+      userPersonalFile,
+      `${JSON.stringify({ type: 'session', version: 3, id: 'personal-session', cwd: mainRepo })}\n`,
+      'utf8'
+    );
+    const old30h = new Date(Date.now() - 30 * 60 * 60 * 1000);
+    fs.utimesSync(userPersonalFile, old30h, old30h);
+    db.createRunRecord({
+      id: piKeepRunId,
+      workitem_id: 'wi-pi-keep-1',
+      workitem_serial: 'FGWH-998',
+      workitem_subject: 'Pi run migrated to native session',
+      workitem_type: '需求',
+      repo_id: 'repo-1',
+      runner: 'pi',
+      model: '',
+      effort: '',
+      actual_model: '',
+      actual_effort: '',
+      last_usage: '{}',
+      permission_mode: 'workspace',
+      workspace_mode: 'direct',
+      mode: 'execute',
+      status: 'completed',
+      branch_name: 'feat/keep',
+      base_branch: 'develop',
+      worktree_path: mainRepo,
+      session_id: piKeepNativeSid,
+      user_notes: '',
+      summary: '',
+      error_message: '',
+      mr_url: '',
+      created_at: now - 10_000,
+      updated_at: now - 5_000,
+    });
+    const cleanKeepRes = await storage.cleanupStorage({ piSessions: true });
+    assert.equal(cleanKeepRes.removedPiSessions, 1);
+    assert.equal(fs.existsSync(oldLegacyFile), false);
+    assert.equal(
+      fs.existsSync(userPersonalFile),
+      true,
+      'non-workbench personal session file inside legacy dir MUST stay protected from GC'
+    );
+    assert.equal(
+      db.getRunById(piKeepRunId)?.session_id,
+      piKeepNativeSid,
+      'cleaning legacy .data/pi-sessions file MUST preserve live native session_id in DB'
+    );
+    fs.rmSync(userPersonalFile, { force: true });
+    db.deleteRunRecord(piKeepRunId);
+  } finally {
+    if (prevPiAgentDirEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevPiAgentDirEnv;
+    if (prevPiSessionDirEnv === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
+    else process.env.PI_CODING_AGENT_SESSION_DIR = prevPiSessionDirEnv;
+    fs.rmSync(piKeepAgentDir, { recursive: true, force: true });
+  }
+
   const branchVerify = git(mainRepo, ['rev-parse', '--verify', `refs/heads/${legacyBranch}`]);
   assert.ok(branchVerify.length >= 7, 'git branch must be preserved after manual worktree deletion');
 

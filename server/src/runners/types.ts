@@ -101,6 +101,11 @@ export interface RunnerExecutionParams {
   writableRoots?: string[];
   /** Read-only reference directories (diagnostics only; NEVER passed to CLI writable flags). */
   referenceRoots?: string[];
+  /**
+   * All workspace & reference roots that external CLI session logs (e.g. Pi `sessionDir`) must NEVER write into.
+   * Kept separate from `writableRoots` so read-only / Reviewer turns still protect external writable repos without granting write flags.
+   */
+  protectedWorkspaceRoots?: string[];
   mode: RunMode;
   prompt: string;
   imagePaths: string[];

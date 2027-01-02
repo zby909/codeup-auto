@@ -309,17 +309,28 @@ test('extractPiSessionRunId accurately extracts runId from multi-hyphen Pi sessi
   assert.equal(contextSync.extractPiSessionRunId('unrelated-session.jsonl'), null);
 });
 
-test('deleting Pi sessions preserves another run sharing the same ID prefix', (t) => {
+test('deleting Pi sessions preserves another run sharing the same ID prefix and non-jsonl/dir entries', (t) => {
   const current = path.join(config.PI_SESSIONS_DIR, '2026_codeup-run-t1-abc.jsonl');
   const other = path.join(config.PI_SESSIONS_DIR, 'codeup-run-other-t1-abc.jsonl');
+  const backupFile = path.join(config.PI_SESSIONS_DIR, 'backup-codeup-run-t1.jsonl.bak');
+  const prefixNotes = path.join(config.PI_SESSIONS_DIR, 'notes-codeup-run-t1.jsonl');
+  const fakeDir = path.join(config.PI_SESSIONS_DIR, 'codeup-run-t1-dir.jsonl');
   t.after(() => {
-    for (const file of [current, other]) fs.rmSync(file, { force: true });
+    for (const p of [current, other, backupFile, prefixNotes, fakeDir]) {
+      fs.rmSync(p, { recursive: true, force: true });
+    }
   });
   fs.writeFileSync(current, '');
   fs.writeFileSync(other, '');
+  fs.writeFileSync(backupFile, '');
+  fs.writeFileSync(prefixNotes, '');
+  fs.mkdirSync(fakeDir, { recursive: true });
   contextSync.cleanupRunDiskAssets('run');
   assert.equal(fs.existsSync(current), false);
   assert.equal(fs.existsSync(other), true);
+  assert.equal(fs.existsSync(backupFile), true, 'non-.jsonl backup file MUST be preserved');
+  assert.equal(fs.existsSync(prefixNotes), true, 'unanchored filename MUST be preserved');
+  assert.equal(fs.existsSync(fakeDir), true, 'directory matching runId MUST NEVER be recursively deleted');
 });
 
 test('listUserEventMetaStrings returns only user event metas containing userImageFiles', () => {

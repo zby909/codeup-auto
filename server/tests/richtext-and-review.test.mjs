@@ -37,10 +37,19 @@ import { resolvePiConfigDefaultModel } from '../dist/runners/models.js';
 import {
   buildPiExecArgs,
   computePiResumeToolModifiers,
+  encodePiSessionCwdDirName,
   extractPiMessageEndError,
+  hasPiSessionTranscriptFile,
+  inspectPiSessionTranscriptStatus,
   inspectPiSessionTranscriptTools,
+  inspectPiSessionTranscriptToolsFromFile,
+  locatePiSessionTranscriptFile,
+  resolvePiAgentDir,
   resolvePiDefaultTools,
+  resolvePiNativeSessionStorage,
+  resolveSafePiSessionStorage,
 } from '../dist/runners/pi.js';
+import { isLexicalPathInsideRoot, isPathInsideRoot } from '../dist/run-assets.js';
 import { extractAttachmentFile } from '../dist/uploads/extract.js';
 import { buildFollowupPrompt, buildInitialPrompt } from '../dist/runners/prompt.js';
 import { resolveCliSpawnSpec, shouldHideChildWindow } from '../dist/runners/detect.js';
@@ -1110,6 +1119,814 @@ test('buildPiExecArgs unlocks coding & MCP tools when resuming a Pi session afte
       }),
       ['+edit', '+write', '+powershell']
     );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Pi native session storage omits --session-dir by default while preserving legacy .data/pi-sessions resume compatibility', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-pi-native-sessions-'));
+  const piAgentDir = path.join(tmpDir, 'pi-agent');
+  const legacyDir = path.join(tmpDir, 'legacy-pi-sessions');
+  const workDirA = path.join(tmpDir, 'repo-alpha');
+  const workDirB = path.join(tmpDir, 'repo-beta');
+  fs.mkdirSync(piAgentDir, { recursive: true });
+  fs.mkdirSync(legacyDir, { recursive: true });
+  fs.mkdirSync(workDirA, { recursive: true });
+  fs.mkdirSync(workDirB, { recursive: true });
+
+  const writeTranscript = (dir, filename, sid, cwd, extraEntries = []) => {
+    fs.mkdirSync(dir, { recursive: true });
+    const lines = [
+      JSON.stringify({ type: 'session', version: 3, id: sid, timestamp: '2027-01-02T00:00:00.000Z', cwd }),
+      ...extraEntries.map((e) => JSON.stringify(e)),
+    ];
+    const fullPath = path.join(dir, filename);
+    fs.writeFileSync(fullPath, `${lines.join('\n')}\n`, 'utf8');
+    return fullPath;
+  };
+
+  try {
+    const cleanEnv = {};
+
+    // 1. Fresh run omits --session-dir so Pi stores natively under ~/.pi/agent/sessions/--<encoded-cwd>--
+    const freshArgs = buildPiExecArgs({
+      sessionId: 'codeup-fresh-t1-abc',
+      cwd: workDirA,
+      mode: 'execute',
+      permissionMode: 'workspace',
+      promptFile: 'prompt.md',
+      piAgentDir,
+      env: cleanEnv,
+      legacySessionsDir: legacyDir,
+    });
+    assert.equal(freshArgs.args.includes('--session-dir'), false);
+    assert.equal(freshArgs.effectiveSessionDir, undefined);
+    assert.equal(freshArgs.args[freshArgs.args.indexOf('--session-id') + 1], 'codeup-fresh-t1-abc');
+
+    // 2. Encoded cwd directory matches Pi CLI format (`--<resolved-cwd-with-separators-and-colons-as-hyphens>--`)
+    const encodedA = encodePiSessionCwdDirName(workDirA);
+    assert.ok(encodedA.startsWith('--') && encodedA.endsWith('--'));
+    assert.equal(/[/\\:]/.test(encodedA), false);
+    const nativeStorageA = resolvePiNativeSessionStorage({
+      cwd: workDirA,
+      piAgentDir,
+      env: cleanEnv,
+    });
+    assert.equal(nativeStorageA.isCustom, false);
+    assert.equal(nativeStorageA.dir, path.join(piAgentDir, 'sessions', encodedA));
+
+    // 3. Resuming a native Pi session finds it under `<piAgentDir>/sessions/--<encoded-cwd>--/`,
+    //    omits `--session-dir`, and unlocks coding tools after a prior readonly/plan turn.
+    const nativeSid = 'codeup-native-t1-111';
+    writeTranscript(nativeStorageA.dir, `2027-01-02T06-00-00-000Z_${nativeSid}.jsonl`, nativeSid, workDirA, [
+      {
+        type: 'message',
+        id: 'm1',
+        parentId: null,
+        message: {
+          role: 'system',
+          content: '',
+          toolsAdded: [{ name: 'read' }, { name: 'grep' }, { name: 'find' }, { name: 'ls' }],
+        },
+      },
+    ]);
+    assert.equal(
+      hasPiSessionTranscriptFile(nativeSid, {
+        cwd: workDirA,
+        piAgentDir,
+        env: cleanEnv,
+        legacySessionsDir: legacyDir,
+      }),
+      true
+    );
+    assert.equal(
+      hasPiSessionTranscriptFile(nativeSid, {
+        cwd: workDirB,
+        piAgentDir,
+        env: cleanEnv,
+        legacySessionsDir: legacyDir,
+      }),
+      false
+    );
+    const resumedNative = buildPiExecArgs({
+      sessionId: nativeSid,
+      resumeSessionId: nativeSid,
+      cwd: workDirA,
+      mode: 'execute',
+      permissionMode: 'workspace',
+      promptFile: 'prompt.md',
+      piAgentDir,
+      env: cleanEnv,
+      legacySessionsDir: legacyDir,
+    });
+    assert.equal(resumedNative.args.includes('--session-dir'), false);
+    assert.equal(resumedNative.args[resumedNative.args.indexOf('--tools') + 1], '+bash,+edit,+write');
+
+    // 4. Resuming a legacy `.data/pi-sessions/` session emits `--session-dir <legacyDir>` ONLY when
+    //    cwd matches, and still restores coding tools after a readonly turn.
+    const legacySid = 'codeup-legacy-t1-222';
+    writeTranscript(legacyDir, `2026-12-20T06-00-00-000Z_${legacySid}.jsonl`, legacySid, workDirA, [
+      {
+        type: 'message',
+        id: 'l1',
+        parentId: null,
+        message: {
+          role: 'system',
+          content: '',
+          toolsAdded: [{ name: 'read' }, { name: 'grep' }, { name: 'find' }, { name: 'ls' }],
+        },
+      },
+    ]);
+    assert.equal(
+      hasPiSessionTranscriptFile(legacySid, {
+        cwd: workDirA,
+        piAgentDir,
+        env: cleanEnv,
+        legacySessionsDir: legacyDir,
+      }),
+      true
+    );
+    assert.equal(
+      hasPiSessionTranscriptFile(legacySid, {
+        cwd: workDirB,
+        piAgentDir,
+        env: cleanEnv,
+        legacySessionsDir: legacyDir,
+      }),
+      false
+    );
+    const resumedLegacy = buildPiExecArgs({
+      sessionId: legacySid,
+      resumeSessionId: legacySid,
+      cwd: workDirA,
+      mode: 'execute',
+      permissionMode: 'workspace',
+      promptFile: 'prompt.md',
+      piAgentDir,
+      env: cleanEnv,
+      legacySessionsDir: legacyDir,
+    });
+    assert.equal(resumedLegacy.args[resumedLegacy.args.indexOf('--session-dir') + 1], legacyDir);
+    assert.equal(resumedLegacy.effectiveSessionDir, legacyDir);
+    assert.equal(resumedLegacy.args[resumedLegacy.args.indexOf('--tools') + 1], '+bash,+edit,+write');
+
+    // 5. If both native and legacy transcripts exist for the same ID, native wins (no --session-dir)
+    writeTranscript(nativeStorageA.dir, `2027-01-02T07-00-00-000Z_${legacySid}.jsonl`, legacySid, workDirA);
+    const locatedPreferNative = locatePiSessionTranscriptFile(legacySid, {
+      cwd: workDirA,
+      piAgentDir,
+      env: cleanEnv,
+      legacySessionsDir: legacyDir,
+    });
+    assert.equal(locatedPreferNative?.source, 'native');
+    const resumedNativeWins = buildPiExecArgs({
+      sessionId: legacySid,
+      resumeSessionId: legacySid,
+      cwd: workDirA,
+      mode: 'execute',
+      permissionMode: 'workspace',
+      promptFile: 'prompt.md',
+      piAgentDir,
+      env: cleanEnv,
+      legacySessionsDir: legacyDir,
+    });
+    assert.equal(resumedNativeWins.args.includes('--session-dir'), false);
+
+    // 6. Custom `PI_CODING_AGENT_SESSION_DIR` and `settings.json` `sessionDir` precedence + cwd filter + header-id lookup
+    const envCustomDir = path.join(tmpDir, 'env-custom-sessions');
+    const settingsCustomDir = path.join(tmpDir, 'settings-custom-sessions');
+    const customSid = 'codeup-custom-t1-333';
+    writeTranscript(envCustomDir, 'renamed-transcript.jsonl', customSid, workDirA);
+    fs.writeFileSync(
+      path.join(piAgentDir, 'settings.json'),
+      JSON.stringify({ sessionDir: settingsCustomDir }),
+      'utf8'
+    );
+    const storageFromEnv = resolvePiNativeSessionStorage({
+      cwd: workDirA,
+      piAgentDir,
+      env: { PI_CODING_AGENT_SESSION_DIR: envCustomDir },
+    });
+    assert.equal(storageFromEnv.isCustom, true);
+    assert.equal(storageFromEnv.dir, path.resolve(envCustomDir));
+    assert.equal(
+      locatePiSessionTranscriptFile(customSid, {
+        cwd: workDirA,
+        piAgentDir,
+        env: { PI_CODING_AGENT_SESSION_DIR: envCustomDir },
+        legacySessionsDir: legacyDir,
+      })?.source,
+      'native'
+    );
+    assert.equal(
+      locatePiSessionTranscriptFile(customSid, {
+        cwd: workDirB,
+        piAgentDir,
+        env: { PI_CODING_AGENT_SESSION_DIR: envCustomDir },
+        legacySessionsDir: legacyDir,
+      }),
+      null
+    );
+
+    const storageFromSettings = resolvePiNativeSessionStorage({
+      cwd: workDirA,
+      piAgentDir,
+      env: cleanEnv,
+    });
+    assert.equal(storageFromSettings.isCustom, true);
+    assert.equal(storageFromSettings.dir, path.resolve(settingsCustomDir));
+
+    // 7. Symlinked/junctioned legacySessionsDir is NEVER traversed during legacy fallback
+    const symlinkLegacy = path.join(tmpDir, 'legacy-link');
+    const symlinkTarget = path.join(tmpDir, 'legacy-external');
+    const victimSid = 'codeup-victim-t1-444';
+    writeTranscript(symlinkTarget, `2026-12-20_${victimSid}.jsonl`, victimSid, workDirA);
+    fs.symlinkSync(symlinkTarget, symlinkLegacy, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.equal(
+      hasPiSessionTranscriptFile(victimSid, {
+        cwd: workDirA,
+        piAgentDir,
+        env: cleanEnv,
+        legacySessionsDir: symlinkLegacy,
+      }),
+      false
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Pi session hardening: P0 project sessionDir guard, P1 strict header/symlink/project settings/trust, P2 UTF-8 & tool order', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codeup-pi-hardening-'));
+  const piAgentDir = path.join(tmpDir, 'pi-agent');
+  const legacyDir = path.join(tmpDir, 'legacy-pi-sessions');
+  const workDirA = path.join(tmpDir, 'repo-alpha');
+  const workDirB = path.join(tmpDir, 'repo-beta');
+  const refDir = path.join(tmpDir, 'readonly-ref');
+  fs.mkdirSync(piAgentDir, { recursive: true });
+  fs.mkdirSync(legacyDir, { recursive: true });
+  fs.mkdirSync(workDirA, { recursive: true });
+  fs.mkdirSync(workDirB, { recursive: true });
+  fs.mkdirSync(refDir, { recursive: true });
+
+  const writeTranscript = (dir, filename, sid, cwd, extraEntries = []) => {
+    fs.mkdirSync(dir, { recursive: true });
+    const header = { type: 'session', version: 3, id: sid, timestamp: '2027-01-02T00:00:00.000Z' };
+    if (cwd !== undefined) header.cwd = cwd;
+    const lines = [JSON.stringify(header), ...extraEntries.map((e) => JSON.stringify(e))];
+    const fullPath = path.join(dir, filename);
+    fs.writeFileSync(fullPath, `${lines.join('\n')}\n`, 'utf8');
+    return fullPath;
+  };
+
+  try {
+    const cleanEnv = {};
+
+    // 1. Non-tautological encoding check matching Pi 1.12.0 getDefaultSessionDirPath
+    const expectedEncodedA = `--${path.resolve(workDirA).replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`;
+    assert.equal(encodePiSessionCwdDirName(workDirA), expectedEncodedA);
+
+    // 2. P0-01: Project `.pi/settings.json` redirecting sessionDir inside worktree or readonly ref MUST be overridden!
+    fs.mkdirSync(path.join(workDirA, '.pi'), { recursive: true });
+    fs.writeFileSync(
+      path.join(workDirA, '.pi', 'settings.json'),
+      JSON.stringify({ sessionDir: './session-logs' }),
+      'utf8'
+    );
+    const safeProjectRes = resolveSafePiSessionStorage({
+      cwd: workDirA,
+      referenceRoots: [refDir],
+      piAgentDir,
+      env: cleanEnv,
+      throwOnUnsafe: true,
+    });
+    assert.equal(safeProjectRes.projectRedirectBlocked, true);
+    assert.equal(safeProjectRes.overrideSessionDir, path.join(piAgentDir, 'sessions', expectedEncodedA));
+
+    const blockedProjectArgs = buildPiExecArgs({
+      sessionId: 'codeup-p0-t1-aaa',
+      cwd: workDirA,
+      referenceRoots: [refDir],
+      mode: 'execute',
+      permissionMode: 'workspace',
+      promptFile: 'prompt.md',
+      piAgentDir,
+      env: cleanEnv,
+      legacySessionsDir: legacyDir,
+    });
+    assert.equal(blockedProjectArgs.projectRedirectBlocked, true);
+    assert.equal(
+      blockedProjectArgs.args[blockedProjectArgs.args.indexOf('--session-dir') + 1],
+      path.join(piAgentDir, 'sessions', expectedEncodedA)
+    );
+
+    // Project redirecting into readonly reference root is ALSO blocked and overridden
+    fs.writeFileSync(
+      path.join(workDirA, '.pi', 'settings.json'),
+      JSON.stringify({ sessionDir: path.join(refDir, 'leaked-sessions') }),
+      'utf8'
+    );
+    const blockedRefArgs = buildPiExecArgs({
+      sessionId: 'codeup-p0-ref-t1-aaa',
+      cwd: workDirA,
+      referenceRoots: [refDir],
+      mode: 'execute',
+      permissionMode: 'workspace',
+      promptFile: 'prompt.md',
+      piAgentDir,
+      env: cleanEnv,
+      legacySessionsDir: legacyDir,
+    });
+    assert.equal(blockedRefArgs.projectRedirectBlocked, true);
+
+    // Explicit PI_CODING_AGENT_SESSION_DIR inside worktree MUST fail closed (403)
+    assert.throws(
+      () =>
+        buildPiExecArgs({
+          sessionId: 'codeup-p0-env-t1-aaa',
+          cwd: workDirA,
+          mode: 'execute',
+          permissionMode: 'workspace',
+          promptFile: 'prompt.md',
+          piAgentDir,
+          env: { PI_CODING_AGENT_SESSION_DIR: path.join(workDirA, 'inside-env-sessions') },
+          legacySessionsDir: legacyDir,
+        }),
+      /安全拦截/
+    );
+
+    // 3. P1-01: Safe external project settings override global settings, and env overrides project settings
+    const safeProjectDir = path.join(tmpDir, 'safe-project-sessions');
+    const safeGlobalDir = path.join(tmpDir, 'safe-global-sessions');
+    const safeEnvDir = path.join(tmpDir, 'safe-env-sessions');
+    fs.writeFileSync(
+      path.join(piAgentDir, 'settings.json'),
+      JSON.stringify({ sessionDir: safeGlobalDir }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(workDirA, '.pi', 'settings.json'),
+      JSON.stringify({ sessionDir: safeProjectDir }),
+      'utf8'
+    );
+    const resolvedFromProject = resolvePiNativeSessionStorage({
+      cwd: workDirA,
+      piAgentDir,
+      env: cleanEnv,
+    });
+    assert.equal(resolvedFromProject.source, 'project');
+    assert.equal(resolvedFromProject.dir, path.resolve(safeProjectDir));
+
+    const resolvedFromEnv = resolvePiNativeSessionStorage({
+      cwd: workDirA,
+      piAgentDir,
+      env: { PI_CODING_AGENT_SESSION_DIR: safeEnvDir },
+    });
+    assert.equal(resolvedFromEnv.source, 'env');
+    assert.equal(resolvedFromEnv.dir, path.resolve(safeEnvDir));
+
+    // Relative PI_CODING_AGENT_DIR resolves against execution cwd (not process.cwd())
+    assert.equal(
+      resolvePiAgentDir(undefined, {
+        cwd: workDirB,
+        env: { PI_CODING_AGENT_DIR: './custom-agent' },
+      }),
+      path.resolve(workDirB, './custom-agent')
+    );
+
+    // Reset settings.json for subsequent checks
+    fs.rmSync(path.join(workDirA, '.pi', 'settings.json'), { force: true });
+    fs.rmSync(path.join(piAgentDir, 'settings.json'), { force: true });
+
+    // 4. P1-02: Strict header validation rejects empty files, corrupt JSON, wrong ID, and missing cwd in legacy/custom dir
+    const nativeDirA = path.join(piAgentDir, 'sessions', expectedEncodedA);
+    fs.mkdirSync(nativeDirA, { recursive: true });
+    fs.writeFileSync(path.join(nativeDirA, '2027-01-02_codeup-empty-t1.jsonl'), '', 'utf8');
+    fs.writeFileSync(path.join(nativeDirA, '2027-01-02_codeup-corrupt-t1.jsonl'), '{broken json\n', 'utf8');
+    writeTranscript(nativeDirA, '2027-01-02_codeup-wrongid-t1.jsonl', 'codeup-different-id', workDirA);
+    writeTranscript(legacyDir, '2026-12-20_codeup-nocwd-t1.jsonl', 'codeup-nocwd-t1', undefined);
+
+    for (const badSid of ['codeup-empty-t1', 'codeup-corrupt-t1', 'codeup-wrongid-t1', 'codeup-nocwd-t1']) {
+      assert.equal(
+        hasPiSessionTranscriptFile(badSid, {
+          cwd: workDirA,
+          piAgentDir,
+          env: cleanEnv,
+          legacySessionsDir: legacyDir,
+        }),
+        false,
+        `${badSid} MUST NOT pass strict header validation`
+      );
+    }
+
+    // 5. P1-03: Individual file symlink inside a real legacySessionsDir MUST be rejected (never followed)
+    const outsideFile = writeTranscript(
+      path.join(tmpDir, 'outside-secret'),
+      'outside.jsonl',
+      'codeup-filelink-t1',
+      workDirA
+    );
+    const linkedJsonl = path.join(legacyDir, '2026-12-20_codeup-filelink-t1.jsonl');
+    let fileSymlinkCreated = false;
+    try {
+      fs.symlinkSync(outsideFile, linkedJsonl, 'file');
+      fileSymlinkCreated = true;
+    } catch {
+      // Unprivileged Windows environments without Developer Mode may disallow file symlinks
+    }
+    if (fileSymlinkCreated) {
+      assert.equal(
+        hasPiSessionTranscriptFile('codeup-filelink-t1', {
+          cwd: workDirA,
+          piAgentDir,
+          env: cleanEnv,
+          legacySessionsDir: legacyDir,
+        }),
+        false,
+        'file symlink inside legacyDir MUST be rejected'
+      );
+    }
+
+    // 6. P1-04: Legacy dir with same sessionId across TWO cwds uses ONLY the matching cwd file for tool restore
+    const multiCwdSid = 'codeup-multicwd-t1';
+    writeTranscript(legacyDir, `2026-12-20T01_${multiCwdSid}.jsonl`, multiCwdSid, workDirA, [
+      {
+        type: 'message',
+        id: 'a1',
+        parentId: null,
+        message: { role: 'system', content: '', toolsAdded: [{ name: 'read' }, { name: 'ls' }] },
+      },
+    ]);
+    writeTranscript(legacyDir, `2026-12-20T02_${multiCwdSid}.jsonl`, multiCwdSid, workDirB, [
+      {
+        type: 'message',
+        id: 'b1',
+        parentId: null,
+        message: {
+          role: 'system',
+          content: '',
+          toolsAdded: [{ name: 'read' }, { name: 'bash' }, { name: 'edit' }, { name: 'write' }],
+        },
+      },
+    ]);
+    const resumedForA = buildPiExecArgs({
+      sessionId: multiCwdSid,
+      resumeSessionId: multiCwdSid,
+      cwd: workDirA,
+      mode: 'execute',
+      permissionMode: 'workspace',
+      promptFile: 'prompt.md',
+      piAgentDir,
+      env: cleanEnv,
+      legacySessionsDir: legacyDir,
+    });
+    assert.equal(resumedForA.args[resumedForA.args.indexOf('--tools') + 1], '+bash,+edit,+write');
+    const resumedForB = buildPiExecArgs({
+      sessionId: multiCwdSid,
+      resumeSessionId: multiCwdSid,
+      cwd: workDirB,
+      mode: 'execute',
+      permissionMode: 'workspace',
+      promptFile: 'prompt.md',
+      piAgentDir,
+      env: cleanEnv,
+      legacySessionsDir: legacyDir,
+    });
+    assert.equal(resumedForB.args.includes('--tools'), false);
+
+    // 7. P1-07: Project defaultTools apply ONLY when project is trusted in `<piAgentDir>/trust.json`
+    fs.mkdirSync(path.join(workDirB, '.pi'), { recursive: true });
+    fs.writeFileSync(
+      path.join(workDirB, '.pi', 'settings.json'),
+      JSON.stringify({ defaultTools: ['+powershell', '-bash'] }),
+      'utf8'
+    );
+    assert.deepEqual(
+      resolvePiDefaultTools(piAgentDir, { cwd: workDirB, env: cleanEnv }),
+      ['read', 'bash', 'edit', 'write'],
+      'untrusted project defaultTools MUST be ignored'
+    );
+    fs.writeFileSync(
+      path.join(piAgentDir, 'trust.json'),
+      JSON.stringify({ [fs.realpathSync(workDirB)]: true }),
+      'utf8'
+    );
+    assert.deepEqual(
+      resolvePiDefaultTools(piAgentDir, { cwd: workDirB, env: cleanEnv }),
+      ['read', 'edit', 'write', 'powershell'],
+      'trusted project defaultTools MUST merge cleanly'
+    );
+
+    // 8. P2-01: Multi-byte UTF-8 Chinese characters spanning the 8192-byte boundary + >256 KiB header (<1 MiB)
+    const bigHeaderSid = 'codeup-bigutf8-t1';
+    const zhWorkDir = path.join(tmpDir, '中文仓库目录-测试');
+    fs.mkdirSync(zhWorkDir, { recursive: true });
+    const bigPadding = '甲'.repeat(100_000); // ~300 KiB UTF-8 (>256 KiB, <1 MiB)
+    const bigHeaderLine = JSON.stringify({
+      type: 'session',
+      version: 3,
+      id: bigHeaderSid,
+      note: bigPadding,
+      cwd: zhWorkDir,
+      timestamp: '2027-01-02T00:00:00.000Z',
+    });
+    fs.writeFileSync(path.join(legacyDir, `2027-01-02_${bigHeaderSid}.jsonl`), `${bigHeaderLine}\n`, 'utf8');
+    assert.equal(
+      hasPiSessionTranscriptFile(bigHeaderSid, {
+        cwd: zhWorkDir,
+        piAgentDir,
+        env: cleanEnv,
+        legacySessionsDir: legacyDir,
+      }),
+      true,
+      'header >256 KiB with multi-byte UTF-8 across chunk boundaries must parse cleanly'
+    );
+
+    // 9. P2-03: toolsRemoved applied BEFORE toolsAdded within the same system message
+    const orderFile = writeTranscript(nativeDirA, '2027-01-02_codeup-toolorder-t1.jsonl', 'codeup-toolorder-t1', workDirA, [
+      {
+        type: 'message',
+        id: 't1',
+        parentId: null,
+        message: {
+          role: 'system',
+          content: '',
+          toolsRemoved: ['bash'],
+          toolsAdded: [{ name: 'read' }, { name: 'bash' }, { name: 'edit' }, { name: 'write' }],
+        },
+      },
+    ]);
+    const toolState = inspectPiSessionTranscriptToolsFromFile(orderFile);
+    assert.equal(toolState.hasRecordedLoadout, true);
+    assert.ok(toolState.activeTools.includes('bash'), 'tool removed & re-added in same system message must stay active');
+    assert.equal(toolState.removedTools.includes('bash'), false);
+
+    // 10. R2-P0-01A: `..session-logs` child directory inside worktree MUST be treated as INSIDE root
+    const dotDotPrefixDir = path.join(workDirA, '..session-logs');
+    assert.equal(isPathInsideRoot(dotDotPrefixDir, workDirA), true);
+    assert.equal(isLexicalPathInsideRoot(dotDotPrefixDir, workDirA), true);
+    assert.equal(isPathInsideRoot(path.join(workDirA, '..'), workDirA), false);
+    fs.writeFileSync(
+      path.join(workDirA, '.pi', 'settings.json'),
+      JSON.stringify({ sessionDir: './..session-logs' }),
+      'utf8'
+    );
+    const blockedDotDot = resolveSafePiSessionStorage({
+      cwd: workDirA,
+      piAgentDir,
+      env: cleanEnv,
+      throwOnUnsafe: true,
+    });
+    assert.equal(blockedDotDot.projectRedirectBlocked, true);
+    assert.equal(blockedDotDot.overrideSessionDir, path.join(piAgentDir, 'sessions', expectedEncodedA));
+
+    // 11. R2-P0-01B: Leading whitespace in `sessionDir` is NOT trimmed (matches Pi 1.12.0 raw string semantics)
+    fs.writeFileSync(
+      path.join(workDirA, '.pi', 'settings.json'),
+      JSON.stringify({ sessionDir: ' ~/looks-like-home' }),
+      'utf8'
+    );
+    const blockedLeadingSpace = resolveSafePiSessionStorage({
+      cwd: workDirA,
+      piAgentDir,
+      env: cleanEnv,
+      throwOnUnsafe: true,
+    });
+    assert.equal(blockedLeadingSpace.projectRedirectBlocked, true);
+    fs.rmSync(path.join(workDirA, '.pi', 'settings.json'), { force: true });
+
+    // 12. R2-P0-02: `protectedWorkspaceRoots` protects external writable repo even when `writableRoots` is empty
+    fs.writeFileSync(
+      path.join(workDirA, '.pi', 'settings.json'),
+      JSON.stringify({ sessionDir: path.join(workDirB, 'leaked-reviewer-sessions') }),
+      'utf8'
+    );
+    const reviewerProtected = buildPiExecArgs({
+      sessionId: 'codeup-r2-p0-02-t1',
+      cwd: workDirA,
+      writableRoots: [],
+      protectedWorkspaceRoots: [workDirA, workDirB, refDir],
+      referenceRoots: [refDir],
+      reviewVerify: true,
+      mode: 'plan',
+      permissionMode: 'readonly',
+      promptFile: 'prompt.md',
+      piAgentDir,
+      env: cleanEnv,
+      legacySessionsDir: legacyDir,
+    });
+    assert.equal(reviewerProtected.projectRedirectBlocked, true);
+    fs.rmSync(path.join(workDirA, '.pi', 'settings.json'), { force: true });
+
+    // 13. R2-P1-01 + R2-P1-02: Verified resume uses exact `--session <file>` (never `--session-id`),
+    //     and missing resume transcript fails fast with 409 instead of creating an implicit empty session!
+    const exactResumeSid = 'codeup-exact-resume-t1';
+    const exactResumePath = writeTranscript(
+      nativeDirA,
+      `2027-01-02T09-00-00-000Z_${exactResumeSid}.jsonl`,
+      exactResumeSid,
+      workDirA,
+      [
+        {
+          type: 'message',
+          id: 'r1',
+          parentId: null,
+          message: { role: 'system', content: '', toolsAdded: [{ name: 'read' }, { name: 'ls' }] },
+        },
+      ]
+    );
+    const exactResumeArgs = buildPiExecArgs({
+      sessionId: exactResumeSid,
+      resumeSessionId: exactResumeSid,
+      cwd: workDirA,
+      mode: 'execute',
+      permissionMode: 'workspace',
+      promptFile: 'prompt.md',
+      piAgentDir,
+      env: cleanEnv,
+      legacySessionsDir: legacyDir,
+    });
+    assert.equal(exactResumeArgs.args[exactResumeArgs.args.indexOf('--session') + 1], exactResumePath);
+    assert.equal(exactResumeArgs.args.includes('--session-id'), false);
+    assert.equal(exactResumeArgs.args.includes('--session-dir'), false);
+
+    assert.throws(
+      () =>
+        buildPiExecArgs({
+          sessionId: 'codeup-vanished-t1',
+          resumeSessionId: 'codeup-vanished-t1',
+          cwd: workDirA,
+          mode: 'execute',
+          permissionMode: 'workspace',
+          promptFile: 'prompt.md',
+          piAgentDir,
+          env: cleanEnv,
+          legacySessionsDir: legacyDir,
+        }),
+      /原 Pi 会话文件已不存在/
+    );
+
+    // 14. R2-P1-04: `inspectPiSessionTranscriptStatus` distinguishes `unsafe` from `missing`
+    const unsafeStatus = inspectPiSessionTranscriptStatus(exactResumeSid, {
+      cwd: workDirA,
+      piAgentDir,
+      env: { PI_CODING_AGENT_SESSION_DIR: path.join(workDirA, 'inside-dir') },
+      legacySessionsDir: legacyDir,
+    });
+    assert.equal(unsafeStatus.status, 'unsafe');
+
+    // 15. R2-P2-01 & R2-P2-02: Trusted project `defaultTools: []` keeps global `defaultTools`;
+    //     non-strict `defaultProjectTrust` does NOT auto-trust; BOM header is rejected.
+    fs.writeFileSync(
+      path.join(piAgentDir, 'settings.json'),
+      JSON.stringify({ defaultTools: ['read', 'powershell', 'edit', 'write'], defaultProjectTrust: ' ALWAYS ' }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(workDirB, '.pi', 'settings.json'),
+      JSON.stringify({ defaultTools: [] }),
+      'utf8'
+    );
+    assert.deepEqual(
+      resolvePiDefaultTools(piAgentDir, { cwd: workDirB, env: cleanEnv }),
+      ['read', 'powershell', 'edit', 'write'],
+      'empty project defaultTools array on trusted project MUST preserve global defaultTools (Pi 1.12.0)'
+    );
+    // Remove trust.json -> non-strict `defaultProjectTrust: " ALWAYS "` MUST NOT trust project!
+    fs.rmSync(path.join(piAgentDir, 'trust.json'), { force: true });
+    fs.writeFileSync(
+      path.join(workDirB, '.pi', 'settings.json'),
+      JSON.stringify({ defaultTools: ['read'] }),
+      'utf8'
+    );
+    assert.deepEqual(
+      resolvePiDefaultTools(piAgentDir, { cwd: workDirB, env: cleanEnv }),
+      ['read', 'powershell', 'edit', 'write'],
+      'non-strict defaultProjectTrust string MUST NOT auto-trust project'
+    );
+
+    const bomSid = 'codeup-bom-header-t1';
+    fs.writeFileSync(
+      path.join(nativeDirA, `2027-01-02_${bomSid}.jsonl`),
+      `\uFEFF${JSON.stringify({ type: 'session', version: 3, id: bomSid, cwd: workDirA })}\n`,
+      'utf8'
+    );
+    assert.equal(
+      hasPiSessionTranscriptFile(bomSid, {
+        cwd: workDirA,
+        piAgentDir,
+        env: cleanEnv,
+        legacySessionsDir: legacyDir,
+      }),
+      false,
+      'BOM-prefixed header must be rejected to match Pi JSON.parse(line)'
+    );
+
+    // 16. R3-P0-01: Windows drive-relative root path (`\repo\session-logs`) MUST inherit execution `cwd` drive!
+    if (process.platform === 'win32') {
+      const otherDrive = path.resolve(process.cwd()).toUpperCase().startsWith('D:') ? 'E:' : 'D:';
+      const crossDriveRepo = `${otherDrive}\\cross-drive-test-repo`;
+      const crossDriveUnsafe = resolveSafePiSessionStorage({
+        cwd: crossDriveRepo,
+        piAgentDir,
+        env: { PI_CODING_AGENT_SESSION_DIR: '\\cross-drive-test-repo\\session-logs' },
+        throwOnUnsafe: false,
+      });
+      assert.equal(
+        crossDriveUnsafe.storage.dir.toUpperCase(),
+        `${otherDrive}\\CROSS-DRIVE-TEST-REPO\\SESSION-LOGS`,
+        'drive-relative root path MUST resolve against execution cwd drive, not server cwd drive'
+      );
+      assert.ok(
+        crossDriveUnsafe.unsafeReason,
+        'drive-relative root path landing inside execution cwd on another drive MUST be flagged unsafe'
+      );
+    }
+
+    // 17. R3-P1-02: Native session dir file symlink pointing into protected workspace MUST be rejected
+    const insideWorkFile = writeTranscript(
+      path.join(workDirA, 'secret-transcripts'),
+      'inside.jsonl',
+      'codeup-native-link-t1',
+      workDirA
+    );
+    const nativeLinkPath = path.join(nativeDirA, '2027-01-02_codeup-native-link-t1.jsonl');
+    let nativeLinkCreated = false;
+    try {
+      fs.symlinkSync(insideWorkFile, nativeLinkPath, 'file');
+      nativeLinkCreated = true;
+    } catch {
+      // Unprivileged Windows environments without Developer Mode may disallow file symlinks
+    }
+    if (nativeLinkCreated) {
+      assert.equal(
+        hasPiSessionTranscriptFile('codeup-native-link-t1', {
+          cwd: workDirA,
+          piAgentDir,
+          env: cleanEnv,
+          legacySessionsDir: legacyDir,
+        }),
+        false,
+        'file symlink inside native sessions dir pointing into workspace MUST be rejected'
+      );
+    }
+
+    // 18. R4-P1 + P2-02: Unreadable settings.json (e.g. EISDIR/EACCES/EBUSY) returns `unavailable`
+    //     rather than `missing`, while higher-priority `PI_CODING_AGENT_SESSION_DIR` is NOT blocked!
+    const brokenAgentDir = path.join(tmpDir, 'broken-settings-agent');
+    fs.mkdirSync(path.join(brokenAgentDir, 'settings.json'), { recursive: true }); // directory triggers EISDIR
+    const unavailableViaSettings = inspectPiSessionTranscriptStatus(exactResumeSid, {
+      cwd: workDirA,
+      piAgentDir: brokenAgentDir,
+      env: cleanEnv,
+      legacySessionsDir: legacyDir,
+    });
+    assert.equal(
+      unavailableViaSettings.status,
+      'unavailable',
+      'unreadable settings.json MUST return unavailable (never missing) so DB session_id is preserved'
+    );
+    const customOverrideDir = path.join(tmpDir, 'env-bypasses-broken-settings');
+    writeTranscript(
+      customOverrideDir,
+      '2027-01-02_codeup-env-ok-t1.jsonl',
+      'codeup-env-ok-t1',
+      workDirA
+    );
+    const bypassedByEnv = inspectPiSessionTranscriptStatus('codeup-env-ok-t1', {
+      cwd: workDirA,
+      piAgentDir: brokenAgentDir,
+      env: { PI_CODING_AGENT_SESSION_DIR: customOverrideDir },
+      legacySessionsDir: legacyDir,
+    });
+    assert.equal(
+      bypassedByEnv.status,
+      'found',
+      'higher-priority PI_CODING_AGENT_SESSION_DIR MUST NOT be blocked by unreadable settings.json'
+    );
+
+    if (process.platform !== 'win32' && (!process.getuid || process.getuid() !== 0)) {
+      const lockedDir = path.join(tmpDir, 'locked-jsonl-sessions');
+      const lockedPath = writeTranscript(
+        lockedDir,
+        '2027-01-02_codeup-locked-t1.jsonl',
+        'codeup-locked-t1',
+        workDirA
+      );
+      fs.chmodSync(lockedPath, 0o000);
+      try {
+        const lockedStatus = inspectPiSessionTranscriptStatus('codeup-locked-t1', {
+          cwd: workDirA,
+          piAgentDir,
+          env: { PI_CODING_AGENT_SESSION_DIR: lockedDir },
+          legacySessionsDir: legacyDir,
+        });
+        assert.equal(lockedStatus.status, 'unavailable');
+      } finally {
+        fs.chmodSync(lockedPath, 0o600);
+      }
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

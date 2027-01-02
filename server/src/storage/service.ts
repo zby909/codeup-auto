@@ -107,7 +107,9 @@ import {
   isRepoCommonMergeActive,
   SCRATCH_REPO_ID,
 } from '../runners/runtime-state.js';
-import { extractPiSessionRunId } from '../runners/context-sync.js';
+import { extractManagedPiSessionJsonlRunId } from '../runners/context-sync.js';
+import { inspectPiSessionTranscriptStatus } from '../runners/pi.js';
+import { resolveRunExecutionRoots } from '../runners/workspaces.js';
 
 export interface StorageCategoryStats {
   bytes: number;
@@ -1715,15 +1717,10 @@ async function scanStorageInternals() {
         continue;
       }
       const bytes = await calcEntryBytesSafe(fullPath);
-      let isProtected = false;
-      const rid = extractPiSessionRunId(ent.name);
-      if (rid) {
-        if (protectedRunIds.has(rid)) {
-          isProtected = true;
-        }
-      } else if (now - entryStat.mtimeMs < PI_UNKNOWN_GRACE_MS) {
-        isProtected = true;
-      }
+      // R2-P1-06 + R3-P1-03: Only regular `.jsonl` files strictly matching workbench legacy naming
+      // (`codeup-<runId>`) are eligible for GC; unknown files, backups, and dirs stay protected!
+      const rid = entryStat.isFile() ? extractManagedPiSessionJsonlRunId(ent.name) : null;
+      const isProtected = !rid || protectedRunIds.has(rid);
       piSessions.push({ fullPath, name: ent.name, bytes, protected: isProtected, runId: rid || undefined });
     }
   }
@@ -2049,8 +2046,12 @@ export async function cleanupStorage(
         } catch {
           continue;
         }
-        if (liveStat.isSymbolicLink() || (!liveStat.isFile() && !liveStat.isDirectory())) {
-          warnings.push(`安全拦截：跳过符号链接或非法类型 Pi 会话路径：${item.name}`);
+        if (
+          liveStat.isSymbolicLink() ||
+          !liveStat.isFile() ||
+          !extractManagedPiSessionJsonlRunId(item.name)
+        ) {
+          warnings.push(`安全拦截：跳过符号链接或非遗留 Pi 会话文件：${item.name}`);
           continue;
         }
         try {
@@ -2059,13 +2060,24 @@ export async function cleanupStorage(
             warnings.push(`安全拦截：拒绝删除越界 Pi 会话路径：${item.name}`);
             continue;
           }
-          fs.rmSync(realEntry, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 });
+          fs.unlinkSync(realEntry);
           removedPiSessions++;
           if (item.runId) {
             const latest = getRunById(item.runId);
             if (latest && latest.runner === 'pi' && latest.session_id) {
-              updateRunRecord(latest.id, { session_id: '', session_has_rotated_secrets: 0 });
-              clearRunSessionSecretPool(latest.id);
+              // P1-06 + R2-P1-04: Clear DB session binding ONLY when the run's CURRENT Pi session
+              // is confirmed `missing` (never wipe when `found`, `unsafe`, or `unavailable`!).
+              const execRoots = resolveRunExecutionRoots(latest);
+              const activeStatus = inspectPiSessionTranscriptStatus(latest.session_id, {
+                cwd: execRoots.cwd || latest.worktree_path,
+                protectedWorkspaceRoots: execRoots.allWorkspacePaths,
+                writableRoots: execRoots.writableRoots,
+                referenceRoots: execRoots.referenceRoots,
+              });
+              if (activeStatus.status === 'missing') {
+                updateRunRecord(latest.id, { session_id: '', session_has_rotated_secrets: 0 });
+                clearRunSessionSecretPool(latest.id);
+              }
             }
           }
         } catch {

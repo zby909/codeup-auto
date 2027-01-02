@@ -827,6 +827,20 @@ export function extractPiSessionRunId(entryName: string): string | null {
   return legacy ? legacy[1] : null;
 }
 
+/**
+ * R3-P1-03: Anchored workbench legacy Pi `.jsonl` filename matcher shared across both
+ * batch storage GC and single-run deletion (`cleanupRunDiskAssets`) so non-`.jsonl` files,
+ * backup archives, directories, or unrelated personal sessions inside `.data/pi-sessions/`
+ * are NEVER deleted.
+ */
+export function extractManagedPiSessionJsonlRunId(entryName: string): string | null {
+  if (!entryName || !entryName.endsWith('.jsonl')) return null;
+  const m = entryName.match(
+    /^(?:[0-9TZ._-]+_)?codeup-([a-zA-Z0-9_-]+?)(?:-t\d+(?:-[a-zA-Z0-9]+)?)?\.jsonl$/
+  );
+  return m ? m[1] : null;
+}
+
 export { ensureRunScreenshotsDir, getVerifiedRunScreenshotsDir };
 
 function isPathInsideDir(childPath: string, parentDir: string): boolean {
@@ -899,20 +913,16 @@ export function cleanupRunDiskAssets(runId: string): void {
     try {
       const realPiRoot = fs.realpathSync(PI_SESSIONS_DIR);
       for (const ent of fs.readdirSync(realPiRoot, { withFileTypes: true })) {
-        if (extractPiSessionRunId(ent.name) !== runId) continue;
-        if (ent.isSymbolicLink()) continue;
+        // R3-P1-03: Delete ONLY verified regular `.jsonl` files matching workbench naming for this exact runId
+        if (extractManagedPiSessionJsonlRunId(ent.name) !== runId) continue;
+        if (ent.isSymbolicLink() || !ent.isFile()) continue;
         const full = path.join(realPiRoot, ent.name);
         try {
           const st = fs.lstatSync(full);
-          if (st.isSymbolicLink()) continue;
+          if (st.isSymbolicLink() || !st.isFile()) continue;
           const realEntry = fs.realpathSync(full);
           if (!isPathInsideRoot(realEntry, realPiRoot) || realEntry === realPiRoot) continue;
-          fs.rmSync(realEntry, {
-            recursive: true,
-            force: true,
-            maxRetries: 2,
-            retryDelay: 50,
-          });
+          fs.unlinkSync(realEntry);
         } catch {
           // ignore
         }
